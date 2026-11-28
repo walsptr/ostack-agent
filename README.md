@@ -24,6 +24,202 @@ push and pull request on Python 3.9 (`ubuntu-22.04`) and the latest stable
 Python 3.13 (`ubuntu-latest`). The workflow has read-only repository
 permissions and uses no secrets or cloud credentials.
 
+## Setup (RHOSP 17.1)
+
+The agent runs on the director (undercloud) or a bastion host that reaches
+the overcloud public API and the overcloud nodes over ssh. Every step uses
+placeholders (`example.com` names, `192.0.2.0/24` documentation addresses);
+replace them with your values. Steps that create or change something in the
+cloud are **human steps done by the operator**: `ostack` itself never creates,
+changes or deletes anything.
+
+### 1. Install on the director or bastion
+
+Install as an unprivileged user (for example `stack` on the director) in a
+Python 3.9 virtualenv (RHEL 9 `python3`). No root and no system packages are
+needed:
+
+```sh
+git clone <repo-url> ~/ostack-agent
+cd ~/ostack-agent
+python3 -m venv ~/.venvs/ostack
+. ~/.venvs/ostack/bin/activate
+pip install .
+```
+
+This installs the `ostack-agent` command and its alias `ostack` in the
+virtualenv.
+
+### 2. Reader application credential (operator, human step)
+
+The operator creates one application credential for the agent, with the
+`reader` role only and the GET-only access rules from
+[`access-rules.example.yaml`](access-rules.example.yaml). The access rules
+limit the credential, on the server side, to the exact `GET` paths that
+`ostack` uses (servers, instance actions, hypervisors, compute services,
+quotas, network agents, ports, volumes). Any other method or path is refused
+by each service whose keystonemiddleware has `[keystone_authtoken]
+service_type` configured; verify this in a lab (see `docs/DECISIONS.md`).
+This is a second read-only layer next to the client-side guard in
+`ostack_agent.readonly`. The file is plain JSON (valid YAML too), because
+`openstack application credential create --access-rules` reads JSON.
+
+Each rule's `service` must equal the `service_type` that keystonemiddleware
+uses on that API. The example uses `compute`, `network` and `volumev3`; for
+Cinder this may instead be `volume` or `block-storage` on your cloud, so
+adjust `volumev3` if volume commands are refused.
+
+Run as the operator, with the operator's own credentials, in the project the
+agent should see:
+
+```sh
+openstack application credential create ostack-agent-reader \
+    --role reader \
+    --access-rules access-rules.example.yaml \
+    --expiration "$(date -u -d '+90 days' +%Y-%m-%dT%H:%M:%S)" \
+    --description "ostack-agent read-only"
+```
+
+Do not pass `--unrestricted`. The command prints the credential ID and secret
+once; hand them to the agent host through a secure channel. Rotate by
+creating a new credential and deleting the old one (again a human step).
+Use a short expiry (90 days in the example) and rotate before it ends.
+
+Troubleshooting: if every API call with this credential returns `401`,
+`[keystone_authtoken] service_type` is probably unset on that service
+(keystonemiddleware fails closed for credentials with access rules), or
+Keystone `[access_rules_config]` rejected the rules.
+
+Policy note for RHOSP 17.1 (Wallaby): with the default policies,
+`os-hypervisors`, `os-services` and network `agents` usually require the
+`admin` role (the new `reader` defaults for them are system-scoped, and an
+application credential is always project-scoped). With the `reader` role
+alone, `ostack info hypervisor`, `ostack info service` and `ostack info agent`
+can therefore fail with `403 Forbidden`; all other commands keep working, and
+`ostack cp-health` and the node checks (`ostack node <node> uptime`, ...)
+still cover the control plane over ssh.
+Network quota details may be refused the same way (`ostack info quota` then
+shows an error row for `network` only). Options:
+
+- Keep `reader` only (default): accept the 403 for those three commands.
+- Preferred when those commands are needed: have the cloud owner grant
+  `reader` the needed GET policies through a policy override in the
+  director templates. This is a cloud configuration change, outside the
+  agent.
+- Not recommended: create the credential from a user that holds `admin` in
+  the project, still with the GET-only access rules. With the Wallaby
+  default policies a project admin is effectively a cloud admin, and the
+  access rules (whose enforcement is unverified, including on the Keystone
+  API) become the only server-side barrier against writes. If used at all,
+  first prove in a lab that a non-GET request with this credential returns
+  `401`/`403` on nova, neutron and cinder, and that a Keystone write
+  (`POST /v3/users`) is refused.
+
+The choice and its reasons are recorded in `docs/DECISIONS.md`.
+
+### 3. clouds.yaml
+
+Put the credential in `~/.config/openstack/clouds.yaml` on the agent host
+and make the file readable by its owner only (`chmod 600`):
+
+```yaml
+clouds:
+  overcloud-reader:
+    auth_type: v3applicationcredential
+    auth:
+      auth_url: https://overcloud.example.com:13000
+      application_credential_id: <APP_CRED_ID>
+      application_credential_secret: <APP_CRED_SECRET>
+    region_name: regionOne
+    interface: public
+    identity_api_version: 3
+```
+
+```sh
+chmod 600 ~/.config/openstack/clouds.yaml
+```
+
+Never put the secret in `config.yaml`, in the repository or in a shell
+history line.
+
+### 4. config.yaml
+
+Copy [`config.example.yaml`](config.example.yaml) to `./config.yaml` or
+`~/.config/ostack-agent/config.yaml` and set `platform: rhosp`, `cloud` (the
+name in `clouds.yaml`, here `overcloud-reader`), `ssh_user: ostack-ro` and
+the node inventory (see [Configuration](#configuration)).
+
+### 5. ssh access to the nodes
+
+On each overcloud node, install the read-only wrapper and the `ostack-ro`
+user as described in [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md).
+On the agent host, use a dedicated key that is used for nothing else:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/ostack-ro_ed25519 -C ostack-agent
+```
+
+Install its public key on the nodes (INSTALL.md step 3) and tell ssh to use
+it for the node addresses in `~/.ssh/config`:
+
+```text
+Host 192.0.2.*
+    IdentityFile ~/.ssh/ostack-ro_ed25519
+    IdentitiesOnly yes
+```
+
+The adapter calls ssh with `BatchMode=yes` and `StrictHostKeyChecking=yes`
+and `ssh_user: ostack-ro`, so there is never a prompt: the host keys of all
+nodes must already be in `~/.ssh/known_hosts`. Scan each node's key into a
+temporary file first and print its fingerprint:
+
+```sh
+keyfile=$(mktemp)
+ssh-keyscan -t ed25519 192.0.2.10 > "$keyfile"
+ssh-keygen -lf "$keyfile"
+```
+
+Compare it with the fingerprint shown on the node itself (console or an
+already trusted session):
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Only when both match, append the key and remove the temporary file:
+
+```sh
+cat "$keyfile" >> ~/.ssh/known_hosts
+rm -f "$keyfile"
+```
+
+### 6. Verify
+
+Run these in order; each one checks one more layer:
+
+```sh
+ostack detect
+ostack info server
+ostack node <node> uptime
+ostack cp-health
+```
+
+1. `ostack detect` prints `rhosp` (config and platform).
+2. `ostack info server` lists servers (clouds.yaml, credential, access
+   rules).
+3. `ostack node <node> uptime` answers from one node (ssh key, known_hosts,
+   wrapper).
+4. `ostack cp-health` shows the pacemaker and container summary of the
+   controllers (wrapper sudoers rules).
+
+### 7. Run the agent
+
+Start Claude Code from the root of this repository (or of a project that
+holds a copy of `.claude/skills/`), so the skills in `.claude/skills/` are
+loaded, with the virtualenv active so `ostack` is on `PATH`. Then ask in
+plain language, for example "is the control plane healthy?" or "why is
+server `<id>` in ERROR?". See [Skills](#skills).
+
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command

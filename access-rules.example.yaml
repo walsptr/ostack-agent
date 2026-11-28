@@ -1,0 +1,22 @@
+[
+  {"service": "compute", "method": "GET", "path": "/v2.1"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/servers"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/servers/*"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/servers/*/os-instance-actions"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/os-hypervisors"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/os-hypervisors/*"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/os-services"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/os-quota-sets/*"},
+  {"service": "compute", "method": "GET", "path": "/v2.1/os-quota-sets/*/detail"},
+  {"service": "network", "method": "GET", "path": "/v2.0/agents"},
+  {"service": "network", "method": "GET", "path": "/v2.0/agents/*"},
+  {"service": "network", "method": "GET", "path": "/v2.0/ports"},
+  {"service": "network", "method": "GET", "path": "/v2.0/ports/*"},
+  {"service": "network", "method": "GET", "path": "/v2.0/quotas/*/details"},
+  {"service": "volumev3", "method": "GET", "path": "/v3"},
+  {"service": "volumev3", "method": "GET", "path": "/v3/"},
+  {"service": "volumev3", "method": "GET", "path": "/v3/*/volumes"},
+  {"service": "volumev3", "method": "GET", "path": "/v3/*/volumes/*"},
+  {"service": "volumev3", "method": "GET", "path": "/v3/*/os-quota-sets/*"}
+]
