@@ -1,18 +1,11 @@
-from typing import List
-
-import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import __version__
-from ostack_agent.cli import NOT_IMPLEMENTED_EXIT, app
+from ostack_agent.cli import app
 
 runner = CliRunner()
 
 COMMANDS = ["detect", "info", "events", "logs", "cp-health", "node"]
-
-STUB_INVOCATIONS = [
-    ["detect"],
-]
 
 
 def test_help_lists_all_commands() -> None:
@@ -31,21 +24,6 @@ def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert __version__ in result.output
-
-
-@pytest.mark.parametrize("args", STUB_INVOCATIONS)
-def test_stub_not_implemented(args: List[str]) -> None:
-    result = runner.invoke(app, args)
-    assert result.exit_code == NOT_IMPLEMENTED_EXIT
-    assert result.exit_code != 0
-    assert "not implemented yet" in result.output
-
-
-@pytest.mark.parametrize("args", STUB_INVOCATIONS)
-def test_stub_accepts_json(args: List[str]) -> None:
-    result = runner.invoke(app, args + ["--json"])
-    assert result.exit_code == NOT_IMPLEMENTED_EXIT
-    assert "not implemented yet" in result.output
 
 
 def test_events_rejects_unknown_kind() -> None:

@@ -30,13 +30,12 @@ The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
 accepts `--json`. Output is plain text without colors, at most 40 lines by
 default (overflow becomes one `... N more` line); `--json` prints valid JSON
 with the same selected fields and no line limit. All output is redacted.
-Commands marked "stub" print "not implemented yet" to stderr and exit with
-code 2; runtime errors (config problems, cloud not set, resource not found,
+Runtime errors (config problems, cloud not set, resource not found,
 invalid ID, API failures) print one short line to stderr and exit with code 1.
 
 | Command | Purpose |
 | --- | --- |
-| `ostack detect` | detect the platform (stub) |
+| `ostack detect` | platform from `config.yaml`, else detected from local markers (RHOSP `/etc/rhosp-release`) |
 | `ostack info server [id]` | server list, or details of one server by ID or name |
 | `ostack info hypervisor [id]` | hypervisor list, or details of one hypervisor by ID or hostname |
 | `ostack info service [id]` | compute service list, or one compute service by exact ID |
@@ -48,6 +47,32 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
+
+### `ostack detect`
+
+Shows the platform. `config.yaml` always wins: with `platform: rhosp|rhoso|kolla`
+that value is printed with `source: config` and no file is read. With
+`platform: auto` (or no config file) only local markers are checked, without
+network, ssh or subprocess calls. For now the only marker is
+`/etc/rhosp-release` (a fixed path; it cannot be changed by env vars or
+options): at most its first 256 bytes are read, only the first line is used,
+and it counts only if it starts with
+`Red Hat OpenStack Platform release X.Y`. Only the version is shown, never
+the file content. A missing, unreadable, binary or unrecognized file is not
+evidence. RHOSO and kolla are not detected yet.
+
+```
+$ ostack detect
+platform: rhosp | source: detected | version: 17.1
+evidence: /etc/rhosp-release
+$ ostack detect --json
+{"platform": "rhosp", "source": "detected", "version": "17.1", "evidence": ["/etc/rhosp-release"]}
+```
+
+Exit code 0 when the platform is known (config or detected). When nothing is
+detected the output is `platform: unknown | source: none` and the command
+exits 1, asking to set `platform` in `config.yaml`. An invalid config exits 1
+without echoing config values.
 
 ### `ostack info server`
 
@@ -324,9 +349,13 @@ Reads one service's logs from the nodes in `config.yaml` over ssh, through
 the [node wrapper](#node-wrapper) (protocol requests `tail` / `grep-req`
 only), and prints them as normalized lines
 `timestamp | node | service | level | message` (UTC, oldest first, merged
-across nodes, secrets redacted). Only `platform: rhosp` is supported for now:
-`platform: auto` (or no config file) exits 1 asking to set `platform: rhosp`
-until detection exists, and `rhoso`/`kolla` exit 1 with "not supported yet".
+across nodes, secrets redacted). Only RHOSP is supported for now:
+`platform: rhosp` runs without any version check; `platform: auto` (or no
+config file) runs [detection](#ostack-detect) and continues only for a
+detected RHOSP 17.x. Nothing detected exits 1 with "platform could not be
+detected; set 'platform: rhosp' in config.yaml", another RHOSP release exits 1
+with "not supported" (set `platform: rhosp` to override), and
+`rhoso`/`kolla` exit 1 with "not supported yet".
 At least one node must be configured. ssh runs with `BatchMode=yes` and
 `StrictHostKeyChecking=yes`, so the node host keys must already be in
 `known_hosts`.
@@ -371,7 +400,8 @@ input errors.
 Runs one whitelisted read-only check on one node from `config.yaml` over ssh,
 through the [node wrapper](#node-wrapper) (protocol request `check <name>`
 only; there is no way to run any other command). Platform and node rules are
-the same as for `ostack logs`: only `platform: rhosp` for now, and the node
+the same as for `ostack logs`: only RHOSP for now (`platform: rhosp`, or
+`auto` with a detected RHOSP 17.x), and the node
 must be listed in `config.yaml`.
 
 - `<node>`: one node name from `config.yaml`.
@@ -410,7 +440,8 @@ timeout / not found.
 Summarizes control plane health from the controllers over ssh, through the
 [node wrapper](#node-wrapper) (protocol requests `cp pacemaker` and
 `cp containers` only). Platform rules are the same as for `ostack logs`
-(only `platform: rhosp` for now). The controllers are the nodes with
+(only RHOSP for now: `platform: rhosp`, or `auto` with a detected RHOSP
+17.x). The controllers are the nodes with
 `roles: [controller]` in `config.yaml`; without any the command exits 1 with
 `no controller nodes configured`. `--node N` checks only that node (it must
 be in `config.yaml`; an unknown name exits 1 without being echoed). On every
@@ -518,7 +549,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`) and by `ostack logs`, `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs`, `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
 
 ## Read-only guard
 

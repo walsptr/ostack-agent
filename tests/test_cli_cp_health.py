@@ -22,6 +22,7 @@ from ostack_agent.cphealth import (
     ContainerStatus,
     PacemakerStatus,
 )
+from ostack_agent.detect import Detection
 from ostack_agent.output import MAX_VALUE_LEN
 from ostack_agent.platform import rhosp
 from ostack_agent.platform.base import CpHealthResult, NodeError, PlatformError
@@ -748,3 +749,48 @@ def test_help_mentions_verdict_and_crm_mon_cost() -> None:
     assert "--node" in text and "--json" in text
     assert "OK|DEGRADED|UNKNOWN" in text
     assert "every controller" in text
+
+
+# ---------------------------------------------------------------------------
+# platform: auto resolved by detection (cli.platform_detector is injected)
+# ---------------------------------------------------------------------------
+
+AUTO_CONFIG = CONFIG.replace("platform: rhosp", "platform: auto")
+
+
+def test_auto_detected_rhosp_17_runs_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, AUTO_CONFIG)
+    monkeypatch.setattr(
+        cli,
+        "platform_detector",
+        lambda cfg: Detection(platform="rhosp", source="detected", version="17.1"),
+    )
+    fake = _fake(monkeypatch, _ok_result())
+    result = _invoke()
+    assert result.exit_code == 0
+    assert result.output.splitlines()[0] == "overall: OK"
+    assert fake.calls == [None]
+
+
+@pytest.mark.parametrize(
+    "found, message",
+    [
+        (Detection(platform="unknown", source="none"), "platform could not be detected"),
+        (
+            Detection(platform="rhosp", source="detected", version="16.2"),
+            "ostack cp-health: detected RHOSP release is not supported",
+        ),
+    ],
+)
+def test_auto_rejected_without_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: Detection, message: str
+) -> None:
+    _config(tmp_path, monkeypatch, AUTO_CONFIG)
+    monkeypatch.setattr(cli, "platform_detector", lambda cfg: found)
+    fake = _fake(monkeypatch, _ok_result())
+    result = _invoke()
+    assert result.exit_code == ERROR_EXIT
+    assert message in result.output
+    assert fake.calls == []

@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import cli
 from ostack_agent.cli import ERROR_EXIT, LOG_MAX_LINES, app
+from ostack_agent.detect import Detection
 from ostack_agent.normalize import LogRecord
 from ostack_agent.platform.base import LogResult, NodeError
 from ostack_agent.platform.rhosp import SERVICES, RhospAdapter, RunResult
@@ -480,7 +481,7 @@ def _factory_must_not_run(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
             "platform: auto\nnodes:\n  - name: c0\n    address: 192.0.2.1\n",
             "set 'platform: rhosp'",
         ),
-        ("nodes:\n  - name: c0\n    address: 192.0.2.1\n", "detection is not available"),
+        ("nodes:\n  - name: c0\n    address: 192.0.2.1\n", "could not be detected"),
         ("platform: rhoso\nnodes:\n  - name: c0\n    address: 192.0.2.1\n", "not supported yet"),
         ("platform: kolla\nnodes:\n  - name: c0\n    address: 192.0.2.1\n", "not supported yet"),
         ("platform: rhosp\n", "no nodes configured"),
@@ -542,3 +543,66 @@ def test_help_mentions_services_and_since_format() -> None:
     assert "<n>(s|m|h|d)" in flat
     assert "30d" in flat
     assert "req-<uuid>" in flat
+
+
+# ---------------------------------------------------------------------------
+# platform: auto resolved by detection (cli.platform_detector is injected)
+# ---------------------------------------------------------------------------
+
+
+def _detected(monkeypatch: pytest.MonkeyPatch, platform: str, version: Any) -> List[Any]:
+    seen: List[Any] = []
+
+    def detector(cfg: Any) -> Detection:
+        seen.append(cfg.platform)
+        if platform == "unknown":
+            return Detection(platform="unknown", source="none")
+        return Detection(
+            platform=platform, source="detected", version=version, evidence=("/etc/x",)
+        )
+
+    monkeypatch.setattr(cli, "platform_detector", detector)
+    return seen
+
+
+def test_auto_detected_rhosp_17_runs_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", "platform: auto"))
+    seen = _detected(monkeypatch, "rhosp", "17.1")
+    fake = _fake(monkeypatch, {ADDR0: ok(LOG0), ADDR1: ok(LOG1)})
+    result = _invoke([SVC])
+    assert result.exit_code == 0
+    assert seen == ["auto"]
+    assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "platform, version, message",
+    [
+        ("unknown", None, "platform could not be detected; set 'platform: rhosp' in config.yaml"),
+        ("rhosp", "16.2", "ostack logs: detected RHOSP release is not supported"),
+        ("rhosp", "18.0", "not supported"),
+        ("rhosp", None, "not supported"),
+        ("rhoso", None, "ostack logs: platform not supported yet"),
+    ],
+)
+def test_auto_rejected_without_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, version: Any, message: str
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", "platform: auto"))
+    _detected(monkeypatch, platform, version)
+    called = _factory_must_not_run(monkeypatch)
+    result = _invoke([SVC])
+    assert result.exit_code == ERROR_EXIT
+    assert message in result.stderr
+    assert called == []
+
+
+def test_explicit_rhosp_skips_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch)
+    seen = _detected(monkeypatch, "rhosp", "16.2")
+    _fake(monkeypatch, {ADDR0: ok(LOG0), ADDR1: ok(LOG1)})
+    result = _invoke([SVC])
+    assert result.exit_code == 0
+    assert seen == []

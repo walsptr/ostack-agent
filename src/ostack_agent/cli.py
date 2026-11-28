@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Seque
 import typer
 
 from ostack_agent import __version__
+from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
@@ -68,6 +69,14 @@ connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_f
 # runner). Tests replace it with an adapter on a fake runner; nothing else
 # should.
 rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
+
+# Dependency injection point: Config -> Detection (default: local markers
+# such as /etc/rhosp-release). Tests replace it so they never read the host
+# /etc; nothing else should.
+platform_detector: Callable[[Config], platform_detect.Detection] = platform_detect.detect
+
+# `platform: auto` is only accepted for RHOSP releases with this major version.
+SUPPORTED_RHOSP_MAJOR = "17"
 
 # `ostack logs` text output: at most LOG_MAX_LINES log lines (including the
 # "earlier lines omitted" marker), then at most LOG_MAX_NODE_LINES lines about
@@ -335,8 +344,39 @@ def main(
 
 @app.command()
 def detect(json_out: bool = JsonOpt) -> None:
-    """Detect the OpenStack platform (RHOSP, RHOSO, kolla)."""
-    _not_implemented("detect")
+    """Show the platform: from config.yaml, else detected from local markers.
+
+    Only RHOSP is detected for now (from /etc/rhosp-release). Exit code 1
+    when the platform is unknown.
+    """
+    try:
+        found = platform_detector(load_config())
+    except ConfigError as exc:
+        _fail(str(exc))
+    _emit(render_json(_detect_json(found)) if json_out else _detect_text(found))
+    if found.platform == platform_detect.UNKNOWN:
+        _fail(
+            "platform could not be detected; set 'platform' (rhosp, rhoso or kolla) in config.yaml"
+        )
+
+
+def _detect_text(found: platform_detect.Detection) -> str:
+    parts = [f"platform: {found.platform}", f"source: {found.source}"]
+    if found.version is not None:
+        parts.append(f"version: {found.version}")
+    lines = [" | ".join(parts)]
+    if found.evidence:
+        lines.append("evidence: " + ", ".join(found.evidence))
+    return redact_text("\n".join(lines))
+
+
+def _detect_json(found: platform_detect.Detection) -> Dict[str, Any]:
+    return {
+        "platform": found.platform,
+        "source": found.source,
+        "version": found.version,
+        "evidence": list(found.evidence),
+    }
 
 
 @app.command()
@@ -427,16 +467,28 @@ def logs(
 def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAdapter:
     """RHOSP adapter after platform, nodes and ``node`` checks (names not echoed)."""
     if cfg.platform == "auto":
-        raise ConfigError(
-            "platform detection is not available yet; set 'platform: rhosp' in config.yaml"
-        )
-    if cfg.platform != "rhosp":
+        _require_detected_rhosp(cfg, command)
+    elif cfg.platform != "rhosp":
         raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp)")
     if not cfg.nodes:
         raise ConfigError("no nodes configured; add nodes to config.yaml")
     if node is not None:
         cfg.get_node(node)  # ConfigError for an unknown node (name not echoed)
     return rhosp_adapter_factory(cfg)
+
+
+def _require_detected_rhosp(cfg: Config, command: str) -> None:
+    """Raise ConfigError unless `platform: auto` resolves to RHOSP 17.x."""
+    found = platform_detector(cfg)
+    if found.platform == platform_detect.UNKNOWN:
+        raise ConfigError("platform could not be detected; set 'platform: rhosp' in config.yaml")
+    if found.platform != "rhosp":
+        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp)")
+    if platform_detect.major_version(found.version) != SUPPORTED_RHOSP_MAJOR:
+        raise ConfigError(
+            f"ostack {command}: detected RHOSP release is not supported "
+            f"(only {SUPPORTED_RHOSP_MAJOR}.x); set 'platform: rhosp' in config.yaml to override"
+        )
 
 
 def _node_lines(
