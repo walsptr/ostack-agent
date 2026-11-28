@@ -1,0 +1,750 @@
+"""Tests for `ostack cp-health` (RHOSP).
+
+No real ssh: ``cli.rhosp_adapter_factory`` is replaced either by a fake
+adapter that returns a prepared ``CpHealthResult`` or by a ``RhospAdapter``
+on a fake runner answering from tests/fixtures/rhosp/cp/.
+"""
+
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+from typer.testing import CliRunner
+
+from ostack_agent import cli
+from ostack_agent.cli import CP_MAX_LINES, ERROR_EXIT, app
+from ostack_agent.cphealth import (
+    KEY_BUNDLES,
+    BundleSummary,
+    Capped,
+    ContainerStatus,
+    PacemakerStatus,
+)
+from ostack_agent.output import MAX_VALUE_LEN
+from ostack_agent.platform import rhosp
+from ostack_agent.platform.base import CpHealthResult, NodeError, PlatformError
+from ostack_agent.platform.rhosp import RhospAdapter, RunResult
+
+runner = CliRunner()
+
+CP = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "cp"
+SECRET = "zz9q"  # noqa: S105 - fake value, must never be printed
+EVIL = "evil-INPUT-zz9"
+
+CONFIG = """\
+platform: rhosp
+ssh_user: ostack-ro
+nodes:
+  - name: controller-0
+    address: 192.0.2.10
+    roles: [controller]
+  - name: controller-1
+    address: 192.0.2.11
+    roles: [controller]
+  - name: compute-0
+    address: 192.0.2.20
+    roles: [compute]
+"""
+NO_CONTROLLERS = """\
+platform: rhosp
+nodes:
+  - name: compute-0
+    address: 192.0.2.20
+    roles: [compute]
+"""
+CONTROLLERS = ("controller-0", "controller-1")
+
+
+def _healthy_pacemaker() -> PacemakerStatus:
+    return PacemakerStatus(
+        parsed=True,
+        quorum=True,
+        dc="controller-1",
+        online=Capped(CONTROLLERS),
+        bundles=tuple(BundleSummary(name=b, total=2, healthy=2) for b in KEY_BUNDLES),
+    )
+
+
+def _healthy_containers() -> ContainerStatus:
+    return ContainerStatus(total=10, running=10)
+
+
+def _ok_result(**changes: Any) -> CpHealthResult:
+    base = CpHealthResult(
+        pacemaker=_healthy_pacemaker(),
+        pacemaker_node="controller-0",
+        containers_by_node=tuple((n, _healthy_containers()) for n in CONTROLLERS),
+    )
+    return dataclasses.replace(base, **changes)
+
+
+def _pcmk(**changes: Any) -> CpHealthResult:
+    return _ok_result(pacemaker=dataclasses.replace(_healthy_pacemaker(), **changes))
+
+
+def _ctr(**changes: Any) -> CpHealthResult:
+    bad = dataclasses.replace(_healthy_containers(), **changes)
+    return _ok_result(
+        containers_by_node=(("controller-0", _healthy_containers()), ("controller-1", bad))
+    )
+
+
+class FakeAdapter:
+    def __init__(self, outcome: Any) -> None:
+        self.outcome = outcome
+        self.calls: List[Optional[str]] = []
+
+    def cp_health(self, node: Optional[str] = None) -> CpHealthResult:
+        self.calls.append(node)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str = CONFIG) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("OSTACK_CONFIG", str(cfg))
+
+
+@pytest.fixture
+def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch)
+
+
+def _fake(monkeypatch: pytest.MonkeyPatch, outcome: Any) -> FakeAdapter:
+    fake = FakeAdapter(outcome)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: fake)
+    return fake
+
+
+def _invoke(*args: str) -> Any:
+    return runner.invoke(app, ["cp-health", *args])
+
+
+# ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+
+
+def test_all_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _fake(monkeypatch, _ok_result())
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert (
+        lines[1] == "pacemaker (from controller-0): quorum yes | dc controller-1 | maintenance no"
+    )
+    assert lines[2] == "nodes: online controller-0,controller-1 | offline - | standby - | other -"
+    assert lines[3] == "galera-bundle: 2/2 healthy"
+    assert lines[-2:] == [
+        "containers controller-0: running 10/10",
+        "containers controller-1: running 10/10",
+    ]
+    assert fake.calls == [None]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(_pcmk(quorum=False), id="no-quorum"),
+        pytest.param(_pcmk(quorum=None), id="quorum-unknown"),
+        pytest.param(_pcmk(maintenance_mode=True), id="maintenance"),
+        pytest.param(_pcmk(offline=Capped(("controller-1",))), id="offline"),
+        pytest.param(_pcmk(standby=Capped(("controller-1",))), id="standby"),
+        pytest.param(_pcmk(other=Capped(("controller-1 pending",))), id="other-node"),
+        pytest.param(_pcmk(missing_bundles=("ovn-dbs-bundle",)), id="missing-bundle"),
+        pytest.param(
+            _pcmk(
+                bundles=(
+                    BundleSummary("galera-bundle", 3, 2, Capped(("galera-bundle-2 Stopped",))),
+                )
+            ),
+            id="bundle-unhealthy",
+        ),
+        pytest.param(_pcmk(stopped_resources=Capped(("ip-x Stopped",))), id="stopped"),
+        pytest.param(_pcmk(failed_actions=Capped(("x_monitor_0 on c0",))), id="failed-action"),
+        pytest.param(_ctr(unhealthy=Capped(("nova_api",))), id="ctr-unhealthy"),
+        pytest.param(_ctr(exited_nonzero=Capped(("nova_api",))), id="ctr-exited"),
+        pytest.param(_ctr(other=Capped(("nova_api Created",))), id="ctr-other"),
+        pytest.param(_ctr(malformed=1), id="ctr-malformed"),
+        pytest.param(_ctr(total=0, running=0), id="ctr-none"),
+        pytest.param(_ctr(truncated=True), id="ctr-truncated"),
+        pytest.param(_pcmk(truncated=True), id="pcmk-truncated"),
+        pytest.param(_pcmk(online=Capped()), id="no-online-node"),
+        pytest.param(
+            _pcmk(
+                bundles=tuple(
+                    BundleSummary(
+                        name=b,
+                        total=0 if b == "galera-bundle" else 2,
+                        healthy=0 if b == "galera-bundle" else 2,
+                    )
+                    for b in KEY_BUNDLES
+                )
+            ),
+            id="key-bundle-empty",
+        ),
+        pytest.param(
+            _pcmk(bundles_omitted=3, bundles_omitted_unhealthy=1), id="hidden-bundle-unhealthy"
+        ),
+        pytest.param(
+            _ok_result(containers_by_node=(("controller-0", _healthy_containers()),)),
+            id="ctr-missing-for-target",
+        ),
+        pytest.param(
+            _ok_result(errors=(NodeError("controller-1", "pacemaker: ssh failed"),)),
+            id="errors",
+        ),
+    ],
+)
+def test_degraded(cfg: None, monkeypatch: pytest.MonkeyPatch, outcome: CpHealthResult) -> None:
+    _fake(monkeypatch, outcome)
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "overall: DEGRADED"
+
+
+@pytest.mark.parametrize(
+    "outcome, line",
+    [
+        (_ok_result(pacemaker=None, pacemaker_node=None), "pacemaker: unavailable"),
+        (
+            _ok_result(pacemaker=PacemakerStatus(parsed=False)),
+            "pacemaker (from controller-0): unrecognized output",
+        ),
+    ],
+)
+def test_unknown_with_containers_exits_0(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, outcome: CpHealthResult, line: str
+) -> None:
+    _fake(monkeypatch, outcome)
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[:2] == ["overall: UNKNOWN", line]
+    assert not any(x.startswith("nodes:") for x in lines)
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_unknown_without_containers_exits_1_but_prints(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, json_out: bool
+) -> None:
+    outcome = CpHealthResult(
+        pacemaker=PacemakerStatus(parsed=False),
+        pacemaker_node="controller-1",
+        errors=(
+            NodeError("controller-0", "pacemaker: unrecognized crm_mon output"),
+            NodeError("controller-1", "pacemaker: unrecognized crm_mon output"),
+            NodeError("controller-0", "containers: ssh failed: timeout"),
+            NodeError("controller-1", "containers: ssh failed: timeout"),
+        ),
+    )
+    _fake(monkeypatch, outcome)
+    result = _invoke(*(["--json"] if json_out else []))
+    assert result.exit_code == ERROR_EXIT
+    if json_out:
+        data = json.loads(result.stdout)
+        assert data["overall"] == "UNKNOWN"
+        assert len(data["errors"]) == 4
+    else:
+        assert result.stdout.splitlines()[0] == "overall: UNKNOWN"
+        assert "error: controller-0: containers: ssh failed: timeout" in result.stdout
+
+
+def test_single_node_target(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # With --node only that node needs a container result.
+    outcome = _ok_result(containers_by_node=(("controller-1", _healthy_containers()),))
+    fake = _fake(monkeypatch, outcome)
+    result = _invoke("--node", "controller-1")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "overall: OK"
+    assert fake.calls == ["controller-1"]
+
+
+def test_single_node_without_its_containers_is_degraded(
+    cfg: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcome = _ok_result(containers_by_node=(("controller-0", _healthy_containers()),))
+    _fake(monkeypatch, outcome)
+    result = _invoke("--node", "controller-1")
+    assert result.output.splitlines()[0] == "overall: DEGRADED"
+
+
+# ---------------------------------------------------------------------------
+# Config / adapter errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "platform, expected",
+    [("auto", "platform: rhosp"), ("rhoso", "not supported"), ("kolla", "not supported")],
+)
+def test_platform_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", f"platform: {platform}"))
+    fake = _fake(monkeypatch, _ok_result())
+    result = _invoke()
+    assert result.exit_code == ERROR_EXIT
+    assert expected in result.output
+    assert fake.calls == []
+
+
+def test_unknown_node_not_echoed(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _fake(monkeypatch, _ok_result())
+    result = _invoke("--node", EVIL)
+    assert result.exit_code == ERROR_EXIT
+    assert EVIL not in result.output
+    assert fake.calls == []
+
+
+def test_no_controllers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch, NO_CONTROLLERS)
+    monkeypatch.setattr(
+        cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=_never_runner)
+    )
+    result = _invoke()
+    assert result.exit_code == ERROR_EXIT
+    assert "no controller nodes configured" in result.output
+
+
+def _never_runner(argv: List[str]) -> RunResult:
+    raise AssertionError("ssh must not run")
+
+
+def test_platform_error_lists_nodes_on_stderr(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    errors = (
+        NodeError("controller-0", f"pacemaker: ssh failed password={SECRET}"),
+        NodeError("controller-1", "containers: ssh failed"),
+    )
+    _fake(monkeypatch, PlatformError("all control plane checks failed", errors))
+    result = _invoke()
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "ostack: all nodes failed" in result.stderr
+    assert "error: controller-1: containers: ssh failed" in result.stderr
+    assert SECRET not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Text limits and redaction
+# ---------------------------------------------------------------------------
+
+
+def _huge_result() -> CpHealthResult:
+    many = Capped(tuple(f"item-{i} " + "x" * 80 for i in range(10)), 7)
+    bundles = tuple(BundleSummary(f"bundle-{i}", 3, 1, many) for i in range(len(KEY_BUNDLES) + 10))
+    pcmk = PacemakerStatus(
+        parsed=True,
+        quorum=False,
+        dc="controller-0",
+        online=Capped(tuple(f"controller-{i}" for i in range(32)), 5),
+        offline=many,
+        standby=many,
+        other=many,
+        bundles=bundles,
+        bundles_omitted=4,
+        missing_bundles=KEY_BUNDLES,
+        stopped_resources=many,
+        failed_actions=many,
+    )
+    ctr = ContainerStatus(total=50, running=20, unhealthy=many, exited_nonzero=many, other=many)
+    return CpHealthResult(
+        pacemaker=pcmk,
+        pacemaker_node="controller-0",
+        containers_by_node=tuple((f"controller-{i}", ctr) for i in range(20)),
+        errors=tuple(NodeError(f"controller-{i}", "containers: ssh failed") for i in range(20)),
+    )
+
+
+def test_text_is_bounded(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _huge_result())
+    result = _invoke()
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert len(lines) <= CP_MAX_LINES
+    assert all(len(line) <= MAX_VALUE_LEN for line in lines)
+    assert lines[0] == "overall: DEGRADED"
+    assert "bundles: 4 more not shown (0 unhealthy)" in lines
+    assert any(line.startswith("missing bundles: ") for line in lines)
+    assert any(line.startswith("stopped: ") for line in lines)
+    assert any(line.startswith("failed actions: ") for line in lines)
+    assert "containers: 15 more nodes not shown" in lines
+    assert lines[-1] == "error: 16 more errors"
+    # Every node-state list stays visible with its overflow count.
+    assert lines[2].startswith("nodes: online controller-0,")
+    assert "(+34 more) | offline item-0 " in lines[2]
+    assert " | standby item-0 " in lines[2]
+    assert lines[2].endswith(" | other item-0 " + "x" * 40 + "... (+16 more)")
+
+
+def test_text_cap_constant_applies(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "CP_MAX_LINES", 10)
+    _fake(monkeypatch, _huge_result())
+    lines = _invoke().output.splitlines()
+    assert len(lines) == 10
+    assert lines[-1].startswith("... ") and lines[-1].endswith(" more")
+
+
+def test_container_line_parts(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctr = ContainerStatus(
+        total=5,
+        running=3,
+        unhealthy=Capped(("nova_api",)),
+        exited_nonzero=Capped(("a", "b"), 2),
+        other=Capped(("c Created",)),
+        malformed=1,
+    )
+    _fake(monkeypatch, _ok_result(containers_by_node=(("controller-0", ctr),)))
+    lines = _invoke().output.splitlines()
+    assert (
+        "containers controller-0: running 3/5 | unhealthy nova_api | exited a,b (+2 more)"
+        " | other c Created | malformed 1"
+    ) in lines
+
+
+def _secret_result() -> CpHealthResult:
+    pcmk = dataclasses.replace(
+        _healthy_pacemaker(),
+        failed_actions=Capped((f"galera_monitor password={SECRET}",)),
+        stopped_resources=Capped((f"ip-x Stopped token={SECRET}",)),
+    )
+    ctr = ContainerStatus(total=1, running=0, other=Capped((f"c1 Created password={SECRET}",)))
+    return CpHealthResult(
+        pacemaker=pcmk,
+        pacemaker_node="controller-0",
+        containers_by_node=(("controller-0", ctr),),
+        errors=(NodeError("controller-1", f"containers: ssh failed password={SECRET}"),),
+    )
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_secrets_redacted(cfg: None, monkeypatch: pytest.MonkeyPatch, json_out: bool) -> None:
+    _fake(monkeypatch, _secret_result())
+    result = _invoke(*(["--json"] if json_out else []))
+    assert result.exit_code == 0
+    assert SECRET not in result.output
+    assert "***" in result.output
+    if json_out:
+        json.loads(result.output)
+
+
+# ---------------------------------------------------------------------------
+# JSON
+# ---------------------------------------------------------------------------
+
+
+def test_json_shape(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome = _pcmk(
+        quorum=False,
+        online=Capped(("controller-0",), 2),
+        bundles=(BundleSummary("galera-bundle", 3, 2, Capped(("galera-bundle-2 Stopped",))),),
+    )
+    outcome = dataclasses.replace(
+        outcome, errors=(NodeError("controller-1", "containers: ssh failed"),)
+    )
+    _fake(monkeypatch, outcome)
+    result = _invoke("--json")
+    assert result.exit_code == 0
+    data: Dict[str, Any] = json.loads(result.output)
+    assert list(data) == ["overall", "pacemaker_node", "pacemaker", "containers", "errors"]
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker_node"] == "controller-0"
+    pcmk = data["pacemaker"]
+    assert pcmk["quorum"] is False
+    assert pcmk["online"] == {"items": ["controller-0"], "omitted": 2}
+    assert pcmk["bundles"] == [
+        {
+            "name": "galera-bundle",
+            "total": 3,
+            "healthy": 2,
+            "unhealthy": {"items": ["galera-bundle-2 Stopped"], "omitted": 0},
+        }
+    ]
+    assert set(pcmk) == {
+        "parsed",
+        "quorum",
+        "dc",
+        "maintenance_mode",
+        "online",
+        "offline",
+        "standby",
+        "other",
+        "bundles",
+        "bundles_omitted",
+        "bundles_omitted_unhealthy",
+        "missing_bundles",
+        "stopped_resources",
+        "failed_actions",
+        "truncated",
+    }
+    assert data["containers"][0] == {
+        "node": "controller-0",
+        "total": 10,
+        "running": 10,
+        "unhealthy": {"items": [], "omitted": 0},
+        "exited_nonzero": {"items": [], "omitted": 0},
+        "other": {"items": [], "omitted": 0},
+        "malformed": 0,
+        "truncated": False,
+    }
+    assert data["errors"] == [{"node": "controller-1", "message": "containers: ssh failed"}]
+
+
+def test_json_null_pacemaker(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _ok_result(pacemaker=None, pacemaker_node=None))
+    data = json.loads(_invoke("--json").output)
+    assert data["overall"] == "UNKNOWN"
+    assert data["pacemaker"] is None
+    assert data["pacemaker_node"] is None
+
+
+# ---------------------------------------------------------------------------
+# End to end through RhospAdapter with fixture output
+# ---------------------------------------------------------------------------
+
+
+class CpRunner:
+    def __init__(self, responses: Dict[Tuple[str, str], bytes]) -> None:
+        self.responses = responses
+        self.calls: List[List[str]] = []
+
+    def __call__(self, argv: List[str]) -> RunResult:
+        assert isinstance(argv, list) and all(isinstance(a, str) for a in argv)
+        self.calls.append(argv)
+        word, check = argv[-1].split(" ")
+        assert word == "cp"
+        return RunResult(0, self.responses[(argv[-2], check)], b"")
+
+
+def _adapter(monkeypatch: pytest.MonkeyPatch, crm: str) -> CpRunner:
+    crm_bytes = (CP / crm).read_bytes()
+    podman = (CP / "podman_ps.txt").read_bytes()
+    responses = {
+        (addr, check): crm_bytes if check == "pacemaker" else podman
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    return fake
+
+
+def test_fixture_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _adapter(monkeypatch, "crm_mon.txt")
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert (
+        lines[1] == "pacemaker (from controller-0): quorum yes | dc controller-1 | maintenance no"
+    )
+    assert "rabbitmq-bundle: 2/3 healthy | unhealthy: rabbitmq-bundle-2 Stopped" in lines
+    assert any(line.startswith("failed actions: rabbitmq-bundle-2_monitor_60000") for line in lines)
+    assert any(line.startswith("containers controller-1: running") for line in lines)
+    assert len(lines) <= CP_MAX_LINES
+    # Never touches the compute node.
+    assert all(call[-2] != "192.0.2.20" for call in fake.calls)
+
+
+def test_fixture_degraded_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _adapter(monkeypatch, "crm_mon_degraded.txt")
+    result = _invoke("--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker"]["quorum"] is False
+    assert data["pacemaker"]["maintenance_mode"] is True
+    assert data["pacemaker"]["missing_bundles"] == ["ovn-dbs-bundle"]
+
+
+def test_hidden_healthy_bundles_stay_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _pcmk(bundles_omitted=3))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert "bundles: 3 more not shown (0 unhealthy)" in lines
+
+
+def test_empty_podman_output_is_degraded(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = (CP / "crm_mon.txt").read_bytes()
+    responses = {
+        (addr, check): crm if check == "pacemaker" else b""
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "containers controller-0: running 0/0 | no containers" in lines
+    assert "containers controller-1: running 0/0 | no containers" in lines
+
+
+def _crm_with_extra_bundles(count: int, bad: int) -> bytes:
+    """Healthy fixture-like crm_mon with ``count`` extra bundles, ``bad`` unhealthy."""
+    lines = [
+        "Cluster Summary:",
+        "  * Current DC: controller-0 (version 2.1.5) - partition with quorum",
+        "Node List:",
+        "  * Online: [ controller-0 controller-1 ]",
+        "Full List of Resources:",
+    ]
+    for name in KEY_BUNDLES:
+        lines.append(f"  * Container bundle set: {name} [img]:")
+        lines.append(f"    * {name}-0\t(ocf:heartbeat:podman):\t Started controller-0")
+    for i in range(count):
+        state = "Stopped" if i == bad else "Started controller-0"
+        lines.append(f"  * Container bundle set: extra{i}-bundle [img]:")
+        lines.append(f"    * extra{i}-bundle-0\t(ocf:heartbeat:podman):\t {state}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _healthy_podman() -> bytes:
+    return b"keystone|Up 3 days ago (healthy)\nnova_api|Up 3 days ago (healthy)\n"
+
+
+@pytest.mark.parametrize("count", [11, 12, 20, 40])
+@pytest.mark.parametrize("json_out", [False, True])
+def test_unhealthy_extra_bundle_beyond_cap_is_visible_and_degraded(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, count: int, json_out: bool
+) -> None:
+    responses = {
+        (addr, check): _crm_with_extra_bundles(count, bad=count - 1)
+        if check == "pacemaker"
+        else _healthy_podman()
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    result = _invoke(*(["--json"] if json_out else []))
+    assert result.exit_code == 0, result.output
+    bad = f"extra{count - 1}-bundle"
+    if json_out:
+        data = json.loads(result.output)
+        assert data["overall"] == "DEGRADED"
+        assert bad in [b["name"] for b in data["pacemaker"]["bundles"]]
+        assert data["pacemaker"]["bundles_omitted_unhealthy"] == 0
+    else:
+        lines = result.output.splitlines()
+        assert lines[0] == "overall: DEGRADED"
+        assert f"{bad}: 0/1 healthy | unhealthy: {bad}-0 Stopped" in lines
+
+
+def test_extra_bundles_all_healthy_is_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Control for the test above: same layout with no unhealthy bundle is OK.
+    responses = {
+        (addr, check): _crm_with_extra_bundles(12, bad=-1)
+        if check == "pacemaker"
+        else _healthy_podman()
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: OK", lines
+    assert "bundles: 2 more not shown (0 unhealthy)" in lines
+
+
+def test_empty_extra_bundle_does_not_degrade(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only key bundles must have instances; an empty non-key bundle is 0/0.
+    bundles = _healthy_pacemaker().bundles + (BundleSummary("extra-bundle", 0, 0),)
+    _fake(monkeypatch, _pcmk(bundles=bundles))
+    assert _invoke().output.splitlines()[0] == "overall: OK"
+
+
+def test_truncated_crm_mon_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Healthy view whose failed action lies beyond the line cap: never OK.
+    head = _crm_with_extra_bundles(0, bad=-1)
+    filler = "".join(
+        f"  * stonith-{i}\t(stonith:fence_ipmilan):\t Started controller-0\n"
+        for i in range(rhosp.MAX_CP_LINES)
+    ).encode()
+    failed = b"Failed Resource Actions:\n  * galera-bundle-0_monitor_0 on controller-0 'error'\n"
+    responses = {
+        (addr, check): head + filler + failed if check == "pacemaker" else _healthy_podman()
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert lines[1].endswith(" | output truncated")
+    data = json.loads(_invoke("--json").output)
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker"]["truncated"] is True
+
+
+def test_truncated_containers_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    podman = b"".join(b"c%d|Up 1 day ago\n" % i for i in range(rhosp.MAX_CP_LINES + 1))
+    responses = {
+        (addr, check): _crm_with_extra_bundles(0, bad=-1) if check == "pacemaker" else podman
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    total = rhosp.MAX_CP_LINES
+    assert f"containers controller-0: running {total}/{total} | output truncated" in lines
+
+
+def test_garbled_bundle_replica_is_degraded(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = _crm_with_extra_bundles(0, bad=-1).replace(
+        b"    * galera-bundle-0\t(ocf:heartbeat:podman):\t Started controller-0\n",
+        b"    * galera-bundle-0\t(ocf:heartbeat:podman):\t Started controller-0\n"
+        b"    * galera-bundle-1 FAILED something weird\n",
+    )
+    assert b"something weird" in crm
+    responses = {
+        (addr, check): crm if check == "pacemaker" else _healthy_podman()
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "galera-bundle: 1/2 healthy | unhealthy: galera-bundle-1 unrecognized" in lines
+
+
+def test_error_overflow_label_is_per_check(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    errors = tuple(
+        NodeError("controller-0", f"{check}: ssh failed {i}")
+        for i in range(4)
+        for check in ("pacemaker", "containers")
+    )
+    _fake(monkeypatch, _ok_result(errors=errors))
+    lines = _invoke().output.splitlines()
+    assert lines[-1] == f"error: {len(errors) - (cli.LOG_MAX_NODE_LINES - 1)} more errors"
+    assert not any("more nodes failed" in line for line in lines)
+
+
+def test_node_lines_default_label_unchanged() -> None:
+    errors = [NodeError(f"n-{i}", "x") for i in range(10)]
+    assert cli._node_lines((), errors)[-1].endswith(" more nodes failed")
+
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
+
+
+def test_help_mentions_verdict_and_crm_mon_cost() -> None:
+    result = runner.invoke(app, ["cp-health", "--help"])
+    assert result.exit_code == 0
+    text = " ".join(result.output.split())
+    assert "--node" in text and "--json" in text
+    assert "OK|DEGRADED|UNKNOWN" in text
+    assert "every controller" in text

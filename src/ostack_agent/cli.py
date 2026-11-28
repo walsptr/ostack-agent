@@ -6,7 +6,7 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
-from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 import typer
 
@@ -26,8 +26,10 @@ from ostack_agent.api.client import (
     require_cloud,
 )
 from ostack_agent.config import Config, ConfigError, load_config
+from ostack_agent.cphealth import KEY_BUNDLES, Capped, ContainerStatus, PacemakerStatus
 from ostack_agent.normalize import format_record, parse_since, record_to_dict, validate_req_id
 from ostack_agent.output import (
+    EMPTY,
     MAX_VALUE_LEN,
     format_value,
     one_line,
@@ -39,6 +41,7 @@ from ostack_agent.output import (
 from ostack_agent.platform import rhosp
 from ostack_agent.platform.base import (
     CheckResult,
+    CpHealthResult,
     LogResult,
     NodeError,
     PlatformAdapter,
@@ -78,6 +81,21 @@ LOG_MAX_NODE_LINES = 5
 # `ostack node` text output: at most NODE_MAX_LINES lines in total, including
 # the header line and the "more lines omitted" marker (must be >= 3).
 NODE_MAX_LINES = 40
+
+# `ostack cp-health` text output: verdicts, at most CP_MAX_CONTAINER_LINES
+# container lines (including the "more nodes" line) and at most CP_MAX_LINES
+# lines in total.
+CP_OK = "OK"
+CP_DEGRADED = "DEGRADED"
+CP_UNKNOWN = "UNKNOWN"
+CP_MAX_CONTAINER_LINES = 6
+CP_MAX_LINES = 40
+# Soft length of one list inside a cp-health line (node states, unhealthy
+# containers, ...), so several lists fit in one MAX_VALUE_LEN line.
+CP_PART_LEN = 50
+# Same for a line that holds a single list (unhealthy bundle instances,
+# stopped resources, failed actions).
+CP_WIDE_PART_LEN = 240
 
 
 def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
@@ -421,8 +439,15 @@ def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAd
     return rhosp_adapter_factory(cfg)
 
 
-def _node_lines(skipped: Sequence[str], errors: Sequence[NodeError]) -> List[str]:
-    """Short, redacted lines about skipped and failed nodes (bounded count)."""
+def _node_lines(
+    skipped: Sequence[str],
+    errors: Sequence[NodeError],
+    overflow: str = "more nodes failed",
+) -> List[str]:
+    """Short, redacted lines about skipped and failed nodes (bounded count).
+
+    Errors beyond the limit become one ``error: N <overflow>`` line.
+    """
     lines: List[str] = []
     if skipped:
         lines.append("skipped (no log): " + ", ".join(skipped))
@@ -430,7 +455,7 @@ def _node_lines(skipped: Sequence[str], errors: Sequence[NodeError]) -> List[str
     shown = errors if len(errors) <= room else errors[: room - 1]
     lines.extend(f"error: {e.node}: {e.message}" for e in shown)
     if len(shown) < len(errors):
-        lines.append(f"error: {len(errors) - len(shown)} more nodes failed")
+        lines.append(f"error: {len(errors) - len(shown)} {overflow}")
     return [redact_text(truncate(one_line(line), MAX_VALUE_LEN)) for line in lines]
 
 
@@ -467,9 +492,242 @@ def _logs_json(result: LogResult) -> Dict[str, Any]:
 
 
 @app.command("cp-health")
-def cp_health(json_out: bool = JsonOpt) -> None:
-    """Summarize control plane health."""
-    _not_implemented("cp-health")
+def cp_health(
+    node: Optional[str] = typer.Option(
+        None,
+        "--node",
+        help="Check only this node from config (default: every node with role 'controller').",
+    ),
+    json_out: bool = JsonOpt,
+) -> None:
+    """Summarize control plane health (RHOSP: pacemaker + containers via the node wrapper).
+
+    The first line is the verdict: "overall: OK|DEGRADED|UNKNOWN". UNKNOWN
+    means no usable pacemaker view. Then pacemaker quorum/DC/maintenance,
+    node states, key bundles (galera, rabbitmq, ...), containers per
+    controller and per-node errors. Without a quorate controller, crm_mon is
+    asked on every controller in turn (one ssh call each).
+    """
+    try:
+        cfg = load_config()
+        adapter = _rhosp_adapter(cfg, node, "cp-health")
+        result = adapter.cp_health(node)
+    except PlatformError as exc:
+        _fail_nodes(str(exc), exc.errors)
+    except (ConfigError, ValueError, ReadOnlyViolation) as exc:
+        _fail(str(exc))
+    verdict = _cp_verdict(result, _cp_targets(cfg, node))
+    _emit(render_json(_cp_json(result, verdict)) if json_out else _cp_text(result, verdict))
+    if verdict == CP_UNKNOWN and not result.containers_by_node:
+        raise typer.Exit(code=ERROR_EXIT)
+
+
+def _cp_targets(cfg: Config, node: Optional[str]) -> Tuple[str, ...]:
+    """Names of the nodes the adapter was asked to check."""
+    if node is not None:
+        return (node,)
+    return tuple(n.name for n in cfg.nodes if rhosp.CONTROLLER_ROLE in n.roles)
+
+
+def _pacemaker_ok(pcmk: PacemakerStatus) -> bool:
+    key_bundles = [b for b in pcmk.bundles if b.name in KEY_BUNDLES]
+    return (
+        not pcmk.truncated
+        and pcmk.quorum is True
+        and bool(pcmk.online.items)
+        and not pcmk.maintenance_mode
+        and not pcmk.offline.items
+        and not pcmk.standby.items
+        and not pcmk.other.items
+        and not pcmk.missing_bundles
+        and all(b.healthy == b.total for b in pcmk.bundles)
+        and pcmk.bundles_omitted_unhealthy == 0
+        and all(b.total > 0 for b in key_bundles)
+        and not pcmk.stopped_resources.items
+        and not pcmk.failed_actions.items
+    )
+
+
+def _containers_ok(status: ContainerStatus) -> bool:
+    # A controller without any container is not a healthy control plane node.
+    return status.total > 0 and not (
+        status.truncated
+        or status.unhealthy.items
+        or status.exited_nonzero.items
+        or status.other.items
+        or status.malformed
+    )
+
+
+def _cp_verdict(result: CpHealthResult, targets: Sequence[str]) -> str:
+    """OK only if every check passed on every target; UNKNOWN without pacemaker view."""
+    pcmk = result.pacemaker
+    if pcmk is None or not pcmk.parsed:
+        return CP_UNKNOWN
+    containers = dict(result.containers_by_node)
+    ok = (
+        _pacemaker_ok(pcmk)
+        and not result.errors
+        and bool(targets)
+        and all(name in containers and _containers_ok(containers[name]) for name in targets)
+    )
+    return CP_OK if ok else CP_DEGRADED
+
+
+def _capped_text(capped: Capped, sep: str = ",", limit: int = CP_PART_LEN) -> str:
+    """Items joined by ``sep`` within about ``limit`` characters.
+
+    Items that do not fit are counted into the ``(+N more)`` suffix instead
+    of being cut by the final line truncation, so the count stays visible.
+    """
+    if not capped.items and not capped.omitted:
+        return EMPTY
+    shown: List[str] = []
+    used = 0
+    for item in capped.items:
+        # Redact before any cut so a secret cannot be split out of reach.
+        item = redact_text(one_line(item))
+        cost = len(item) + (len(sep) if shown else 0)
+        if shown and used + cost > limit:
+            break
+        shown.append(truncate(item, limit) if not shown else item)
+        used += cost
+    hidden = capped.omitted + len(capped.items) - len(shown)
+    text = sep.join(shown)
+    if hidden:
+        text = f"{text} (+{hidden} more)".strip()
+    return text
+
+
+def _yes_no(value: Optional[bool]) -> str:
+    if value is None:
+        return "unknown"
+    return "yes" if value else "no"
+
+
+def _pacemaker_lines(result: CpHealthResult) -> List[str]:
+    pcmk = result.pacemaker
+    if pcmk is None:
+        return ["pacemaker: unavailable"]
+    source = f"pacemaker (from {result.pacemaker_node or EMPTY})"
+    if not pcmk.parsed:
+        return [f"{source}: unrecognized output"]
+    lines = [
+        f"{source}: quorum {_yes_no(pcmk.quorum)} | dc {pcmk.dc or EMPTY}"
+        f" | maintenance {_yes_no(pcmk.maintenance_mode)}"
+        + (" | output truncated" if pcmk.truncated else ""),
+        f"nodes: online {_capped_text(pcmk.online)} | offline {_capped_text(pcmk.offline)}"
+        f" | standby {_capped_text(pcmk.standby)} | other {_capped_text(pcmk.other)}",
+    ]
+    for bundle in pcmk.bundles:
+        line = f"{bundle.name}: {bundle.healthy}/{bundle.total} healthy"
+        if bundle.unhealthy.items or bundle.unhealthy.omitted:
+            line += " | unhealthy: " + _capped_text(bundle.unhealthy, "; ", CP_WIDE_PART_LEN)
+        lines.append(line)
+    if pcmk.bundles_omitted:
+        lines.append(
+            f"bundles: {pcmk.bundles_omitted} more not shown"
+            f" ({pcmk.bundles_omitted_unhealthy} unhealthy)"
+        )
+    if pcmk.missing_bundles:
+        lines.append("missing bundles: " + ", ".join(pcmk.missing_bundles))
+    if pcmk.stopped_resources.items or pcmk.stopped_resources.omitted:
+        lines.append("stopped: " + _capped_text(pcmk.stopped_resources, "; ", CP_WIDE_PART_LEN))
+    if pcmk.failed_actions.items or pcmk.failed_actions.omitted:
+        lines.append("failed actions: " + _capped_text(pcmk.failed_actions, "; ", CP_WIDE_PART_LEN))
+    return lines
+
+
+def _container_line(name: str, status: ContainerStatus) -> str:
+    parts = [f"containers {name}: running {status.running}/{status.total}"]
+    for label, capped in (
+        ("unhealthy", status.unhealthy),
+        ("exited", status.exited_nonzero),
+        ("other", status.other),
+    ):
+        if capped.items or capped.omitted:
+            sep = "; " if label == "other" else ","
+            parts.append(f"{label} {_capped_text(capped, sep=sep)}")
+    if status.total == 0:
+        parts.append("no containers")
+    if status.truncated:
+        parts.append("output truncated")
+    if status.malformed:
+        parts.append(f"malformed {status.malformed}")
+    return " | ".join(parts)
+
+
+def _cp_text(result: CpHealthResult, verdict: str) -> str:
+    lines = [f"overall: {verdict}"] + _pacemaker_lines(result)
+    containers = list(result.containers_by_node)
+    if len(containers) > CP_MAX_CONTAINER_LINES:
+        keep = CP_MAX_CONTAINER_LINES - 1
+        hidden = len(containers) - keep
+        lines.extend(_container_line(name, status) for name, status in containers[:keep])
+        lines.append(f"containers: {hidden} more nodes not shown")
+    else:
+        lines.extend(_container_line(name, status) for name, status in containers)
+    safe = [redact_text(truncate(one_line(line), MAX_VALUE_LEN)) for line in lines]
+    # Error lines are already bounded, cleaned and redacted by _node_lines.
+    safe.extend(_node_lines((), result.errors, overflow="more errors"))
+    if len(safe) > CP_MAX_LINES:
+        keep = CP_MAX_LINES - 1
+        safe = safe[:keep] + [f"... {len(safe) - keep} more"]
+    return redact_text("\n".join(safe))
+
+
+def _capped_json(capped: Capped) -> Dict[str, Any]:
+    return {"items": list(capped.items), "omitted": capped.omitted}
+
+
+def _pacemaker_json(pcmk: PacemakerStatus) -> Dict[str, Any]:
+    return {
+        "parsed": pcmk.parsed,
+        "quorum": pcmk.quorum,
+        "dc": pcmk.dc,
+        "maintenance_mode": pcmk.maintenance_mode,
+        "online": _capped_json(pcmk.online),
+        "offline": _capped_json(pcmk.offline),
+        "standby": _capped_json(pcmk.standby),
+        "other": _capped_json(pcmk.other),
+        "bundles": [
+            {
+                "name": b.name,
+                "total": b.total,
+                "healthy": b.healthy,
+                "unhealthy": _capped_json(b.unhealthy),
+            }
+            for b in pcmk.bundles
+        ],
+        "bundles_omitted": pcmk.bundles_omitted,
+        "bundles_omitted_unhealthy": pcmk.bundles_omitted_unhealthy,
+        "missing_bundles": list(pcmk.missing_bundles),
+        "stopped_resources": _capped_json(pcmk.stopped_resources),
+        "failed_actions": _capped_json(pcmk.failed_actions),
+        "truncated": pcmk.truncated,
+    }
+
+
+def _cp_json(result: CpHealthResult, verdict: str) -> Dict[str, Any]:
+    return {
+        "overall": verdict,
+        "pacemaker_node": result.pacemaker_node,
+        "pacemaker": None if result.pacemaker is None else _pacemaker_json(result.pacemaker),
+        "containers": [
+            {
+                "node": name,
+                "total": status.total,
+                "running": status.running,
+                "unhealthy": _capped_json(status.unhealthy),
+                "exited_nonzero": _capped_json(status.exited_nonzero),
+                "other": _capped_json(status.other),
+                "malformed": status.malformed,
+                "truncated": status.truncated,
+            }
+            for name, status in result.containers_by_node
+        ],
+        "errors": [{"node": e.node, "message": e.message} for e in result.errors],
+    }
 
 
 @app.command()

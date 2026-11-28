@@ -1046,21 +1046,64 @@ def test_cp_health_builds_every_argv_before_running():
 
 
 def test_cp_health_output_capped(monkeypatch):
-    monkeypatch.setattr(rhosp, "MAX_CHECK_LINES", 3)
+    monkeypatch.setattr(rhosp, "MAX_CP_LINES", 3)
     responses = _all_ok()
     responses[(C0.address, "containers")] = ok(b"a|Up\nb|Up\nc|Up\nd|Up\ne|Up\n")
+    responses[(C1.address, "containers")] = ok(b"a|Up\nb|Up\nc|Up\n")
     a, _ = _cp(responses)
-    status = dict(a.cp_health().containers_by_node)["controller-0"]
-    assert status.total == 3
+    by_node = dict(a.cp_health().containers_by_node)
+    assert by_node["controller-0"].total == 3
+    assert by_node["controller-0"].truncated is True
+    # Exactly at the cap (with or without a final newline) is not truncated.
+    assert by_node["controller-1"].truncated is False
+
+
+@pytest.mark.parametrize("data", [b"a|Up\nb|Up\nc|Up", b"a|Up\nb|Up\nc|Up\n", b""])
+def test_cp_health_not_truncated_at_cap(monkeypatch, data):
+    monkeypatch.setattr(rhosp, "MAX_CP_LINES", 3)
+    responses = _all_ok()
+    responses[(C0.address, "containers")] = ok(data)
+    a, _ = _cp(responses)
+    assert dict(a.cp_health().containers_by_node)["controller-0"].truncated is False
+
+
+def test_cp_health_pacemaker_truncated_hides_nothing_silently(monkeypatch):
+    # Failed actions past the line cap would be dropped: the view must say so.
+    extra = "".join(
+        f"  * stonith-fence_ipmilan-{i}\t(stonith:fence_ipmilan):\t Started controller-0\n"
+        for i in range(rhosp.MAX_CP_LINES)
+    ).encode()
+    head, tail = CRM.split(b"Failed Resource Actions:")
+    responses = _all_ok()
+    for n in (C0, C1, C2):
+        responses[(n.address, "pacemaker")] = ok(head + extra + b"Failed Resource Actions:" + tail)
+    a, _ = _cp(responses)
+    pcmk = a.cp_health().pacemaker
+    assert pcmk is not None and pcmk.parsed
+    assert pcmk.truncated is True
+    assert pcmk.failed_actions.items == ()
+
+
+def test_cp_health_pacemaker_fixture_not_truncated():
+    a, _ = _cp(_all_ok())
+    result = a.cp_health()
+    assert result.pacemaker is not None and result.pacemaker.truncated is False
+    assert all(not s.truncated for _, s in result.containers_by_node)
 
 
 def test_cp_health_byte_cap(monkeypatch):
-    monkeypatch.setattr(rhosp, "MAX_CHECK_BYTES", 10)
+    monkeypatch.setattr(rhosp, "MAX_CP_BYTES", 10)
     responses = _all_ok()
     responses[(C0.address, "containers")] = ok(b"a|Up\nb|Up\nccccccccc|Up\n")
     a, _ = _cp(responses)
     status = dict(a.cp_health().containers_by_node)["controller-0"]
     assert status.total == 2
+    assert status.truncated is True
+
+
+def test_cp_caps_are_bounded():
+    assert rhosp.MAX_CP_LINES <= 5000
+    assert rhosp.MAX_CP_BYTES <= 1024 * 1024
 
 
 def test_cp_health_parsers_only_get_cleaned_lines(monkeypatch):

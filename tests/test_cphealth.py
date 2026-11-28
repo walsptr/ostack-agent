@@ -162,6 +162,78 @@ def test_crm_mon_node_state_lines():
     assert status.standby.items == ("c-3",)
 
 
+@pytest.mark.parametrize(
+    "garbled, shown",
+    [
+        ("* galera-bundle-2 FAILED something weird", "galera-bundle-2"),
+        ("* galera-bundle-2", "galera-bundle-2"),
+        ("galera-bundle-2 (ocf:heartbeat:galera) Promoted c-2", "galera-bundle-2"),
+        ("* galera-bundle-2;x (ocf:heartbeat:galera): Promoted c-2", "galera-bundle-?"),
+    ],
+)
+def test_crm_mon_garbled_replica_counts_unhealthy(garbled, shown):
+    lines = [
+        "Node List:",
+        "* Online: [ c-0 c-1 c-2 ]",
+        "Full List of Resources:",
+        "* Container bundle set: galera-bundle [img]:",
+        "* galera-bundle-0 (ocf:heartbeat:galera): Promoted c-0",
+        garbled,
+        "* galera-bundle-1 (ocf:heartbeat:galera): Promoted c-1",
+        "* ip-198.51.100.10 (ocf:heartbeat:IPaddr2): Started c-0",
+    ]
+    status = parse_crm_mon(lines)
+    (galera,) = [b for b in status.bundles if b.name == "galera-bundle"]
+    assert (galera.total, galera.healthy) == (3, 2)
+    assert galera.unhealthy.items == (f"{shown} {cphealth.UNRECOGNIZED}",)
+    # A line without the bundle prefix still ends the bundle.
+    assert status.stopped_resources.items == ()
+
+
+def test_crm_mon_other_line_still_ends_bundle():
+    lines = [
+        "Node List:",
+        "Full List of Resources:",
+        "* Container bundle set: galera-bundle [img]:",
+        "* galera-bundle-0 (ocf:heartbeat:galera): Promoted c-0",
+        "* something else entirely",
+        "* galera-bundle-1 FAILED weird",
+    ]
+    (galera,) = parse_crm_mon(lines).bundles
+    assert (galera.total, galera.healthy) == (1, 1)
+
+
+def _extra_bundles(count, unhealthy):
+    lines = ["Node List:", "* Online: [ c-0 ]", "Full List of Resources:"]
+    for b in range(count):
+        state = "Stopped" if b in unhealthy else "Started c-0"
+        lines.append(f"* Container bundle set: extra{b}-bundle [img]:")
+        lines.append(f"* extra{b}-bundle-0 (ocf:heartbeat:podman): {state}")
+    return lines
+
+
+@pytest.mark.parametrize(
+    "count, unhealthy, omitted_unhealthy",
+    [
+        (11, {10}, 0),
+        (15, {14}, 0),
+        (30, {0, 29}, 0),
+        (30, set(range(18, 30)), 2),
+        (12, set(range(12)), 2),
+    ],
+)
+def test_crm_mon_unhealthy_bundles_kept_before_cap(count, unhealthy, omitted_unhealthy):
+    status = parse_crm_mon(_extra_bundles(count, unhealthy))
+    assert len(status.bundles) == cphealth.MAX_OTHER_BUNDLES
+    assert status.bundles_omitted == count - cphealth.MAX_OTHER_BUNDLES
+    assert status.bundles_omitted_unhealthy == omitted_unhealthy
+    shown_bad = {b.name for b in status.bundles if b.healthy != b.total}
+    assert len(shown_bad) == min(len(unhealthy), cphealth.MAX_OTHER_BUNDLES)
+    # Stable: unhealthy first, each group in crm_mon order.
+    expected_bad = [f"extra{b}-bundle" for b in sorted(unhealthy)]
+    assert [b.name for b in status.bundles][: len(shown_bad)] == expected_bad[: len(shown_bad)]
+
+
 def test_crm_mon_caps_lists():
     names = " ".join(f"c-{i}" for i in range(50))
     lines = ["Node List:", f"* Online: [ {names} ]", "Full List of Resources:"]

@@ -46,6 +46,8 @@ UNHEALTHY_MARKERS = ("(blocked)", "(unmanaged)", "(failed)", "(disabled)", "FAIL
 MAX_OTHER_NODES = 32
 MAX_STOPPED_RESOURCES = 20
 MAINTENANCE_BANNER = "Resource management is DISABLED"
+# Status recorded for a bundle replica line that does not parse.
+UNRECOGNIZED = "unrecognized"
 
 _NODE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _RESOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}")
@@ -91,6 +93,10 @@ class PacemakerStatus:
     ``other`` lists nodes in any other state as ``"<node> <state>"``
     (maintenance, pending, ...). ``stopped_resources`` lists unhealthy
     top-level (non-bundle) resources as ``"<name> <status>"``.
+    Non-key bundles beyond the cap are counted in ``bundles_omitted``
+    (unhealthy ones are kept first; ``bundles_omitted_unhealthy`` counts
+    unhealthy bundles that still did not fit). ``truncated`` is set by the
+    caller when the output was cut before parsing (never set by the parser).
     """
 
     parsed: bool = False
@@ -103,9 +109,11 @@ class PacemakerStatus:
     other: Capped = Capped()
     bundles: Tuple[BundleSummary, ...] = ()
     bundles_omitted: int = 0
+    bundles_omitted_unhealthy: int = 0
     missing_bundles: Tuple[str, ...] = ()
     stopped_resources: Capped = Capped()
     failed_actions: Capped = Capped()
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,6 +122,7 @@ class ContainerStatus:
 
     ``other`` lists containers neither ``Up`` nor ``Exited (N)`` as
     ``"<name> <status>"`` (Created, Paused, Stopping, Restarting ...).
+    ``truncated`` is set by the caller when the output was cut before parsing.
     """
 
     total: int = 0
@@ -122,6 +131,7 @@ class ContainerStatus:
     exited_nonzero: Capped = Capped()
     other: Capped = Capped()
     malformed: int = 0
+    truncated: bool = False
 
 
 def _cap(items: Sequence[str], limit: int) -> Capped:
@@ -171,6 +181,19 @@ class _Bundle:
             healthy=self.healthy,
             unhealthy=_cap(self.issues, MAX_BUNDLE_ISSUES),
         )
+
+
+def _replica_name(line: str, bundle: str) -> Optional[str]:
+    """Instance name if ``line`` names a replica of ``bundle``, else None.
+
+    A first token that is not a valid resource name is shown as
+    ``<bundle>-?`` so no unexpected text reaches the result.
+    """
+    words = (line[2:] if line.startswith("* ") else line).split()
+    if not words or not words[0].startswith(bundle + "-"):
+        return None
+    token = words[0]
+    return token if _RESOURCE_RE.fullmatch(token) else f"{bundle}-?"
 
 
 def _quorum(rest: str) -> Optional[bool]:
@@ -258,11 +281,23 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
                 continue
             if section == "Full List of Resources:" and not is_healthy(status):
                 stopped.append(f"{instance} {_shorten(status)}")
+        elif current is not None:
+            # A replica line in a shape we do not understand still counts as
+            # an (unhealthy) instance, so the bundle cannot look healthy.
+            replica = _replica_name(line, current.name)
+            if replica is not None:
+                current.add(replica, UNRECOGNIZED)
+                continue
         current = None
 
     by_name = {b.name: b for b in bundles}
     key = [by_name[name].summary() for name in KEY_BUNDLES if name in by_name]
-    others = [b.summary() for b in bundles if b.name not in KEY_BUNDLES]
+    # Unhealthy bundles first (stable sort) so the cap drops healthy ones.
+    others = sorted(
+        (b.summary() for b in bundles if b.name not in KEY_BUNDLES),
+        key=lambda b: b.healthy == b.total,
+    )
+    hidden = others[MAX_OTHER_BUNDLES:]
     return PacemakerStatus(
         parsed=True,
         quorum=quorum,
@@ -273,7 +308,8 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
         standby=_cap(nodes["standby"], MAX_NODE_NAMES),
         other=_cap(other_nodes, MAX_OTHER_NODES),
         bundles=tuple(key + others[:MAX_OTHER_BUNDLES]),
-        bundles_omitted=max(len(others) - MAX_OTHER_BUNDLES, 0),
+        bundles_omitted=len(hidden),
+        bundles_omitted_unhealthy=sum(1 for b in hidden if b.healthy != b.total),
         missing_bundles=tuple(name for name in KEY_BUNDLES if name not in by_name),
         stopped_resources=_cap(stopped, MAX_STOPPED_RESOURCES),
         failed_actions=_cap(failed, MAX_FAILED_ACTIONS),

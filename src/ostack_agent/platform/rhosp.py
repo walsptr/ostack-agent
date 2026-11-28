@@ -15,6 +15,7 @@ module or reaches the control plane parsers in :mod:`ostack_agent.cphealth`.
 Raw stdout/stderr are never returned.
 """
 
+import dataclasses
 import datetime
 import re
 import subprocess  # nosec B404  # fixed ssh argv list without a shell
@@ -110,6 +111,12 @@ MAX_ERROR_LEN = 200
 MAX_CHECK_BYTES = 64 * 1024
 MAX_CHECK_LINES = 200
 MAX_CHECK_LINE_LEN = 300
+
+# Control plane check output caps (head kept). Larger than the node check
+# caps because a truncated crm_mon/podman list could hide a problem; the
+# adapter marks such a result ``truncated`` so it is never reported healthy.
+MAX_CP_BYTES = 512 * 1024
+MAX_CP_LINES = 2000
 
 EXIT_OK = 0
 EXIT_NOT_AVAILABLE = 1
@@ -241,6 +248,14 @@ def _cap_lines(stdout: bytes, keep_newest: bool, max_bytes: int, max_lines: int)
     if len(lines) > max_lines:
         lines = lines[-max_lines:] if keep_newest else lines[:max_lines]
     return lines
+
+
+def _exceeds(stdout: bytes, max_bytes: int, max_lines: int) -> bool:
+    """True if :func:`_cap_lines` (head kept) would drop any line."""
+    if len(stdout) > max_bytes:
+        return True
+    lines = stdout.count(b"\n") + (0 if stdout.endswith(b"\n") or not stdout else 1)
+    return lines > max_lines
 
 
 def _run(runner: Runner, argv: List[str]) -> Tuple[Optional[RunResult], Optional[str]]:
@@ -406,17 +421,23 @@ class RhospAdapter(PlatformAdapter):
 
     def _check_lines(self, argv: List[str]) -> Tuple[Optional[List[str]], Optional[str]]:
         """Run one check argv; cleaned + redacted lines, or a short error."""
+        lines, _, error = self._capped_lines(argv, MAX_CHECK_BYTES, MAX_CHECK_LINES)
+        return lines, error
+
+    def _capped_lines(
+        self, argv: List[str], max_bytes: int, max_lines: int
+    ) -> Tuple[Optional[List[str]], bool, Optional[str]]:
+        """Cleaned + redacted head lines, whether any were cut, or an error."""
         result, error = _run(self._runner, argv)
         if result is None:
-            return None, error or "ssh failed"
+            return None, False, error or "ssh failed"
         error = _exit_error(result, "check failed")
         if error is not None:
-            return None, error
-        raw = _cap_lines(
-            result.stdout, keep_newest=False, max_bytes=MAX_CHECK_BYTES, max_lines=MAX_CHECK_LINES
-        )
+            return None, False, error
+        truncated = _exceeds(result.stdout, max_bytes, max_lines)
+        raw = _cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
         cleaned = (clean_line(line, MAX_CHECK_LINE_LEN) for line in raw)
-        return [c for c in cleaned if c], None
+        return [c for c in cleaned if c], truncated, None
 
     def _controllers(self, node: Optional[str]) -> Tuple[Node, ...]:
         if node is not None:
@@ -444,11 +465,13 @@ class RhospAdapter(PlatformAdapter):
         # keep asking and prefer a quorate one; unrecognized output is an
         # error but is kept (last one) when nothing better arrives.
         for target, argv in pcmk_plans:
-            lines, error = self._check_lines(argv)
+            lines, truncated, error = self._capped_lines(argv, MAX_CP_BYTES, MAX_CP_LINES)
             if lines is None:
                 errors.append(NodeError(target.name, f"pacemaker: {error}"))
                 continue
             status = parse_crm_mon(lines)
+            if truncated:
+                status = dataclasses.replace(status, truncated=True)
             if not status.parsed:
                 errors.append(NodeError(target.name, "pacemaker: unrecognized crm_mon output"))
             rank = (2 if status.quorum is True else 1) if status.parsed else 0
@@ -459,11 +482,14 @@ class RhospAdapter(PlatformAdapter):
 
         containers: List[Tuple[str, ContainerStatus]] = []
         for target, argv in ctr_plans:
-            lines, error = self._check_lines(argv)
+            lines, truncated, error = self._capped_lines(argv, MAX_CP_BYTES, MAX_CP_LINES)
             if lines is None:
                 errors.append(NodeError(target.name, f"containers: {error}"))
                 continue
-            containers.append((target.name, parse_podman_ps(lines)))
+            ctr = parse_podman_ps(lines)
+            if truncated:
+                ctr = dataclasses.replace(ctr, truncated=True)
+            containers.append((target.name, ctr))
 
         if pacemaker is None and not containers:
             detail = "; ".join(f"{e.node}: {e.message}" for e in errors)

@@ -46,7 +46,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
-| `ostack cp-health` | control plane health summary (stub) |
+| `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
 
 ### `ostack info server`
@@ -405,6 +405,76 @@ returned nothing. Exit code is 0 on success and 1 when the check fails:
 (ssh exit 255), `check failed (exit N)` (any other non-zero exit), or ssh
 timeout / not found.
 
+### `ostack cp-health`
+
+Summarizes control plane health from the controllers over ssh, through the
+[node wrapper](#node-wrapper) (protocol requests `cp pacemaker` and
+`cp containers` only). Platform rules are the same as for `ostack logs`
+(only `platform: rhosp` for now). The controllers are the nodes with
+`roles: [controller]` in `config.yaml`; without any the command exits 1 with
+`no controller nodes configured`. `--node N` checks only that node (it must
+be in `config.yaml`; an unknown name exits 1 without being echoed). On every
+controller the `ostack-ro` user needs the two sudoers rules from
+[node-wrapper/INSTALL.md](node-wrapper/INSTALL.md) (step 6), one for
+`crm_mon --one-shot --inactive` and one for `podman ps --all --format ...`.
+`--node` also accepts a node without the `controller` role; it then only
+asks that node, and if it has no pacemaker or sudoers rules the checks fail
+and the verdict is `UNKNOWN` or `DEGRADED`, never `OK`. With `--node` the
+container check covers only that node, so `OK` means "cluster-wide pacemaker
+view healthy and this node's containers healthy".
+
+```console
+$ ostack cp-health
+overall: DEGRADED
+pacemaker (from overcloud-controller-0): quorum yes | dc overcloud-controller-1 | maintenance no
+nodes: online overcloud-controller-0,overcloud-controller-1,overcloud-controller-2 | offline - | standby - | other -
+galera-bundle: 3/3 healthy
+rabbitmq-bundle: 2/3 healthy | unhealthy: rabbitmq-bundle-2 Stopped
+redis-bundle: 3/3 healthy
+haproxy-bundle: 3/3 healthy
+ovn-dbs-bundle: 3/3 healthy
+failed actions: rabbitmq-bundle-2_monitor_60000 on overcloud-controller-2 'not running' (7): ...
+containers overcloud-controller-0: running 41/42 | unhealthy nova_scheduler
+containers overcloud-controller-1: running 42/42
+error: overcloud-controller-2: containers: ssh failed: Connection timed out
+
+$ ostack cp-health --json
+{"overall": "DEGRADED", "pacemaker_node": "...", "pacemaker": {"parsed": true, "quorum": true, ..., "failed_actions": {"items": ["..."], "omitted": 0}}, "containers": [{"node": "...", "total": 42, "running": 41, "unhealthy": {"items": ["nova_scheduler"], "omitted": 0}, ...}], "errors": [{"node": "...", "message": "..."}]}
+```
+
+The first line is the verdict:
+
+- `OK` only when the `crm_mon` output was read completely, pacemaker
+  reports quorum and at least one online node, no maintenance mode, no
+  offline, standby or other-state node, all five key bundles (galera,
+  rabbitmq, redis, haproxy, ovn-dbs) present with at least one instance,
+  every bundle healthy (unhealthy bundles are listed first, so a hidden one
+  shows as `bundles: N more not shown (M unhealthy)` with M > 0), no stopped
+  resource and no failed action, every checked controller returned a
+  complete, non-empty container list (`| no containers` otherwise) without
+  unhealthy, non-zero exited, other-state or malformed entries, and no check
+  failed;
+- `UNKNOWN` when no controller returned a usable `crm_mon` view
+  (`pacemaker: unavailable` or `pacemaker (from N): unrecognized output`);
+- `DEGRADED` otherwise.
+
+Then come the pacemaker line, node states, one line per bundle,
+`missing bundles:` / `stopped:` / `failed actions:` (only when not empty), one
+`containers <node>:` line per controller (empty parts omitted) and
+`error: <node>: <check>: <reason>` lines (at most 5, the last one
+`error: N more errors` on overflow). At most 2000 lines / 512 KiB of each
+`crm_mon` / `podman ps` output are read; when more was cut the pacemaker or
+container line ends with `| output truncated` (`"truncated": true` in JSON)
+and the verdict cannot be `OK`. Long lists end with
+`(+N more)`; text output has at most 40 lines. The pacemaker view is read
+from the first controller with quorum: when no controller reports quorum
+(for example during a split or with the cluster stopped), `crm_mon` is asked
+on **every** controller in turn, one ssh call each, before giving up. Exit
+code is 0 for `OK` and `DEGRADED` (and `UNKNOWN` with container results);
+it is 1 (output still printed) for `UNKNOWN` with no container result at
+all, when every check failed (each node's reason on stderr), or on config
+errors.
+
 `ostack --version` prints the installed version.
 
 ## Node wrapper
@@ -448,7 +518,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server`; other commands are not wired to it yet.
+Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`) and by `ostack logs`, `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
 
 ## Read-only guard
 

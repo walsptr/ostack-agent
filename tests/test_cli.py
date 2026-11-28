@@ -12,7 +12,6 @@ COMMANDS = ["detect", "info", "events", "logs", "cp-health", "node"]
 
 STUB_INVOCATIONS = [
     ["detect"],
-    ["cp-health"],
 ]
 
 

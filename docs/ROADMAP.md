@@ -26,6 +26,12 @@ Acceptance: all commands work against fixtures; output ≤ ~40 lines by default.
 - node-wrapper/ostack-node-wrapper.sh (ForceCommand) + install doc + tests (bats or pytest+subprocess)
 - normalize.py for RHOSP log formats
 - detect.py: rhosp detection
+- cp-health parser/verdict hardening (follow-up): cross-check the configured
+  controllers against `pcmk.online` (count-based, crm_mon names may differ from
+  ssh aliases); parser coverage for `Failed Fencing Actions:`, continuation
+  lines, `Inactive Resources:` and clone `Stopped: [ ... ]`; `RemoteOFFLINE` /
+  `GuestOFFLINE` node states; podman `Up ... (starting)` as its own count;
+  the 300-character per-line clip of `cp` output (long failed-action lines)
 Acceptance: fixture-based tests pass; wrapper rejects non-whitelisted input.
 
 ## M3 — Skills (MVP end-to-end)
