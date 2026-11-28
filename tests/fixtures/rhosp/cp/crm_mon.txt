@@ -1,0 +1,40 @@
+Cluster Summary:
+  * Stack: corosync
+  * Current DC: controller-1 (version 2.1.5-9.el9_2.4-a3f44794f94) - partition with quorum
+  * Last updated: Thu Jan 15 10:00:00 2026
+  * Last change:  Thu Jan 15 09:00:00 2026 by root via cibadmin on controller-0
+  * 3 nodes configured
+  * 31 resource instances configured
+
+Node List:
+  * Online: [ controller-0 controller-1 controller-2 ]
+  * GuestOnline: [ galera-bundle-0@controller-0 galera-bundle-1@controller-1 galera-bundle-2@controller-2 rabbitmq-bundle-0@controller-0 rabbitmq-bundle-1@controller-1 rabbitmq-bundle-2@controller-2 redis-bundle-0@controller-0 redis-bundle-1@controller-1 redis-bundle-2@controller-2 ]
+
+Full List of Resources:
+  * ip-198.51.100.10	(ocf:heartbeat:IPaddr2):	 Started controller-0
+  * ip-198.51.100.11	(ocf:heartbeat:IPaddr2):	 Started controller-1
+  * Container bundle set: haproxy-bundle [cluster.common.tag/rhosp17-openstack-haproxy:pcmklatest]:
+    * haproxy-bundle-podman-0	(ocf:heartbeat:podman):	 Started controller-0
+    * haproxy-bundle-podman-1	(ocf:heartbeat:podman):	 Started controller-1
+    * haproxy-bundle-podman-2	(ocf:heartbeat:podman):	 Started controller-2
+  * Container bundle set: galera-bundle [cluster.common.tag/rhosp17-openstack-mariadb:pcmklatest]:
+    * galera-bundle-0	(ocf:heartbeat:galera):	 Promoted controller-0
+    * galera-bundle-1	(ocf:heartbeat:galera):	 Promoted controller-1
+    * galera-bundle-2	(ocf:heartbeat:galera):	 Promoted controller-2
+  * Container bundle set: rabbitmq-bundle [cluster.common.tag/rhosp17-openstack-rabbitmq:pcmklatest]:
+    * rabbitmq-bundle-0	(ocf:heartbeat:rabbitmq-cluster):	 Started controller-0
+    * rabbitmq-bundle-1	(ocf:heartbeat:rabbitmq-cluster):	 Started controller-1
+    * rabbitmq-bundle-2	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+  * Container bundle set: redis-bundle [cluster.common.tag/rhosp17-openstack-redis:pcmklatest]:
+    * redis-bundle-0	(ocf:heartbeat:redis):	 Promoted controller-0
+    * redis-bundle-1	(ocf:heartbeat:redis):	 Unpromoted controller-1
+    * redis-bundle-2	(ocf:heartbeat:redis):	 Unpromoted controller-2
+  * Container bundle set: ovn-dbs-bundle [cluster.common.tag/rhosp17-openstack-ovn-northd:pcmklatest]:
+    * ovn-dbs-bundle-0	(ocf:ovn:ovndb-servers):	 Promoted controller-0
+    * ovn-dbs-bundle-1	(ocf:ovn:ovndb-servers):	 Unpromoted controller-1
+    * ovn-dbs-bundle-2	(ocf:ovn:ovndb-servers):	 Unpromoted controller-2
+  * Container bundle: openstack-cinder-volume [cluster.common.tag/rhosp17-openstack-cinder-volume:pcmklatest]:
+    * openstack-cinder-volume-podman-0	(ocf:heartbeat:podman):	 Started controller-0
+
+Failed Resource Actions:
+  * rabbitmq-bundle-2_monitor_60000 on controller-2 'not running' (7): call=42, status='complete', exitreason='', last-rc-change='Thu Jan 15 09:55:00 2026', queued=0ms, exec=0ms

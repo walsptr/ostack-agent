@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404 - test runs a local script with fixed argv
+import time
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,24 @@ SERVICES = [
 REQ_1 = "req-11111111-aaaa-4bbb-8ccc-000000000001"
 REQ_3 = "req-33333333-cccc-4ddd-8eee-000000000003"
 REQ_NONE = "req-99999999-ffff-4fff-8fff-000000000009"
-KEYWORDS = {"tail", "check", "grep-req", "uptime", "version", "list-services"}
+KEYWORDS = {
+    "tail",
+    "check",
+    "grep-req",
+    "uptime",
+    "version",
+    "list-services",
+    "pacemaker",
+    "containers",
+}
+CP_FIXTURES = ROOT / "tests" / "fixtures" / "rhosp" / "cp"
+CRM_MON_FIXTURE = CP_FIXTURES / "crm_mon.txt"
+PODMAN_FIXTURE = CP_FIXTURES / "podman_ps.txt"
+CRM_MON_LINE = "readonly CRM_MON=/usr/sbin/crm_mon"
+SUDO_LINE = "readonly SUDO=/usr/bin/sudo"
+PODMAN_LINE = "readonly PODMAN=/usr/bin/podman"
+TR_LINE = "readonly TR=/usr/bin/tr"
+PODMAN_FORMAT = "{{.Names}}|{{.Status}}"
 
 
 @pytest.fixture
@@ -457,7 +475,7 @@ def test_directory_instead_of_log_refused(wrapper, log_root):
 def test_version(wrapper):
     result = run(wrapper, "version")
     assert result.returncode == 0
-    assert result.stdout == "ostack-node-wrapper 1\n"
+    assert result.stdout == "ostack-node-wrapper 2\n"
     assert result.stderr == ""
 
 
@@ -511,7 +529,6 @@ def _code_lines():
         r"\beval\b",
         r"bash\s+-c",
         r"\bsh\s+-c",
-        r"\bsudo\b",
         r'exec\s+"\$',
         r"\bsource\b",
         r"^\s*\.\s",
@@ -520,6 +537,48 @@ def _code_lines():
 def test_script_has_no_dangerous_constructs(pattern):
     code = "\n".join(_code_lines())
     assert not re.search(pattern, code, re.MULTILINE), pattern
+
+
+def test_sudo_only_in_constant_and_two_fixed_calls():
+    code_lines = _code_lines()
+    # The literal binary name appears only in the readonly constant ...
+    sudo_lines = [line for line in code_lines if re.search(r"\bsudo\b", line)]
+    assert sudo_lines == [SUDO_LINE]
+    # ... and the constant is used exactly twice (one per cp check), each time
+    # with -n and the exact argv allowed by the matching sudoers rule.
+    code = "\n".join(code_lines)
+    calls = re.findall(r"\$\{?SUDO\b.*", code)
+    assert calls == [
+        '$SUDO" -n "$CRM_MON" --one-shot --inactive \\',
+        '$SUDO" -n "$PODMAN" ps --all --format "$PODMAN_FORMAT" \\',
+    ]
+    assert "readonly PODMAN_FORMAT='{{.Names}}|{{.Status}}'" in code_lines
+    # The binaries are never run without sudo.
+    for var in ("CRM_MON", "PODMAN"):
+        assert code.count(f'"${var}"') == 1, var
+
+
+def test_install_doc_sudoers_rules_match_wrapper_argv():
+    doc = (ROOT / "node-wrapper" / "INSTALL.md").read_text(encoding="utf-8")
+    rules = [line for line in doc.splitlines() if line.startswith("ostack-ro ALL=")]
+    assert rules == [
+        "ostack-ro ALL=(root) NOPASSWD: /usr/sbin/crm_mon --one-shot --inactive",
+        f"ostack-ro ALL=(root) NOPASSWD: /usr/bin/podman ps --all --format {PODMAN_FORMAT}",
+    ]
+
+
+def test_cp_binaries_are_absolute_readonly_constants():
+    lines = _source().splitlines()
+    for line in (CRM_MON_LINE, SUDO_LINE, PODMAN_LINE, TR_LINE):
+        assert lines.count(line) == 1, line
+    code = "\n".join(_code_lines())
+    # Never invoked by bare name (PATH lookup) and never overridable.
+    for name in ("crm_mon", "podman"):
+        bare = re.findall(rf"(?<![/=A-Za-z_]){name}\b", code)
+        assert bare == [], (name, bare)
+    for var in ("CRM_MON", "SUDO", "PODMAN", "TR"):
+        assert f"${{{var}:-" not in code
+        assert f"${{{var}-" not in code
 
 
 def test_ssh_original_command_always_quoted():
@@ -565,3 +624,247 @@ def test_shellcheck_clean():
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# 8. cp pacemaker / cp containers (control plane checks, fake binaries)
+
+
+def _fake_binary(path, record, body):
+    path.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{record}'\n{body}\n",
+        "utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture
+def cp_env(tmp_path, wrapper):
+    """Wrapper copy whose CRM_MON/SUDO/PODMAN point at argv-recording fakes."""
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    rec = tmp_path / "records"
+    rec.mkdir()
+    rc_file = tmp_path / "rc"
+    rc_file.write_text("0", "utf-8")
+    rc = f"exit \"$(cat '{rc_file}')\""
+    crm_mon = _fake_binary(
+        bin_dir / "crm_mon",
+        rec / "crm_mon",
+        f"cat '{CRM_MON_FIXTURE}'\necho crm-stderr-noise >&2\n{rc}",
+    )
+    podman = _fake_binary(
+        bin_dir / "podman",
+        rec / "podman",
+        f"cat '{PODMAN_FIXTURE}'\necho podman-stderr-noise >&2\n{rc}",
+    )
+    # Fake sudo: record argv, require -n, then run the requested binary.
+    sudo = _fake_binary(
+        bin_dir / "sudo",
+        rec / "sudo",
+        '[ "$1" = "-n" ] || exit 99\nshift\nexec "$@"',
+    )
+    text = wrapper.read_text(encoding="utf-8")
+    for line, fake in ((CRM_MON_LINE, crm_mon), (SUDO_LINE, sudo), (PODMAN_LINE, podman)):
+        assert text.count(line) == 1
+        text = text.replace(line, f"{line.split('=', 1)[0]}='{fake}'")
+    wrapper.write_text(text, "utf-8")
+    return {"wrapper": wrapper, "rec": rec, "rc": rc_file, "bin": bin_dir}
+
+
+def _argv(record):
+    return record.read_text(encoding="utf-8").splitlines()
+
+
+def test_cp_pacemaker_runs_sudo_n_crm_mon_with_fixed_argv(cp_env):
+    result = run(cp_env["wrapper"], "cp pacemaker")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == CRM_MON_FIXTURE.read_text(encoding="utf-8")
+    assert result.stderr == ""
+    crm_mon = str(cp_env["bin"] / "crm_mon")
+    assert _argv(cp_env["rec"] / "sudo") == ["-n", crm_mon, "--one-shot", "--inactive"]
+    assert _argv(cp_env["rec"] / "crm_mon") == ["--one-shot", "--inactive"]
+    assert not (cp_env["rec"] / "podman").exists()
+
+
+def test_cp_containers_runs_sudo_n_podman_with_fixed_argv(cp_env):
+    result = run(cp_env["wrapper"], "cp containers")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == PODMAN_FIXTURE.read_text(encoding="utf-8")
+    assert result.stderr == ""
+    podman = str(cp_env["bin"] / "podman")
+    assert _argv(cp_env["rec"] / "sudo") == [
+        "-n",
+        podman,
+        "ps",
+        "--all",
+        "--format",
+        PODMAN_FORMAT,
+    ]
+    assert _argv(cp_env["rec"] / "podman") == ["ps", "--all", "--format", PODMAN_FORMAT]
+    assert not (cp_env["rec"] / "crm_mon").exists()
+
+
+@pytest.mark.parametrize("command", ["cp pacemaker", "cp containers"])
+@pytest.mark.parametrize("code", ["1", "2", "124", "125"])
+def test_cp_failure_is_exit_1_without_output(cp_env, command, code):
+    cp_env["rc"].write_text(code, "utf-8")
+    result = run(cp_env["wrapper"], command)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "ostack-node-wrapper: check failed\n"
+
+
+def test_cp_containers_sudo_refusal_is_check_failed(cp_env):
+    # sudo -n exits 1 when a password would be needed or the rule is missing.
+    sudo = cp_env["bin"] / "sudo"
+    sudo.write_text("#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n", "utf-8")
+    result = run(cp_env["wrapper"], "cp containers")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "ostack-node-wrapper: check failed\n"
+
+
+def test_cp_timeout_is_check_failed(cp_env):
+    crm_mon = cp_env["bin"] / "crm_mon"
+    crm_mon.write_text("#!/bin/sh\necho partial\nexec sleep 30\n", "utf-8")
+    text = cp_env["wrapper"].read_text(encoding="utf-8")
+    cp_env["wrapper"].write_text(
+        text.replace("readonly CP_TIMEOUT=15", "readonly CP_TIMEOUT=1"), "utf-8"
+    )
+    result = run(cp_env["wrapper"], "cp pacemaker")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "ostack-node-wrapper: check failed\n"
+
+
+def test_cp_timeout_kills_tool_that_ignores_sigterm(cp_env):
+    crm_mon = cp_env["bin"] / "crm_mon"
+    crm_mon.write_text("#!/bin/sh\ntrap '' TERM\necho partial\nsleep 25\n", "utf-8")
+    text = cp_env["wrapper"].read_text(encoding="utf-8")
+    cp_env["wrapper"].write_text(
+        text.replace("readonly CP_TIMEOUT=15", "readonly CP_TIMEOUT=1"), "utf-8"
+    )
+    start = time.monotonic()
+    result = run(cp_env["wrapper"], "cp pacemaker")
+    # timeout -k 5: SIGKILL follows 5 s after the ignored SIGTERM.
+    assert time.monotonic() - start < 20
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "ostack-node-wrapper: check failed\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "name"), [("cp pacemaker", "crm_mon"), ("cp containers", "podman")]
+)
+def test_cp_nul_bytes_stripped_without_bash_warning(cp_env, command, name):
+    fake = cp_env["bin"] / name
+    fake.write_text("#!/bin/sh\nprintf 'a\\000b'\n", "utf-8")
+    result = run(cp_env["wrapper"], command)
+    assert result.returncode == 0
+    assert result.stdout == "ab"
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "name"), [("cp pacemaker", "crm_mon"), ("cp containers", "podman")]
+)
+def test_cp_failure_after_nul_output_still_fails(cp_env, command, name):
+    # pipefail must still see the tool's exit status through the tr pipe.
+    fake = cp_env["bin"] / name
+    fake.write_text("#!/bin/sh\nprintf 'a\\000b\\n'\nexit 3\n", "utf-8")
+    result = run(cp_env["wrapper"], command)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "ostack-node-wrapper: check failed\n"
+
+
+def test_cp_output_without_trailing_newline_is_kept(cp_env):
+    crm_mon = cp_env["bin"] / "crm_mon"
+    crm_mon.write_text("#!/bin/sh\nprintf 'a\\n\\nb'\n", "utf-8")
+    result = run(cp_env["wrapper"], "cp pacemaker")
+    assert result.returncode == 0
+    assert result.stdout == "a\n\nb"
+
+
+def test_cp_timeout_constant():
+    assert "readonly CP_TIMEOUT=15" in _source().splitlines()
+    code = "\n".join(_code_lines())
+    # Both cp checks: SIGTERM after CP_TIMEOUT, SIGKILL 5 s later.
+    assert code.count('timeout -k 5 "$CP_TIMEOUT" "$SUDO" -n ') == 2
+    assert code.count("$CP_TIMEOUT") == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp",
+        "cp foo",
+        "cp pacemaker x",
+        "cp containers all",
+        "cp pacemaker containers",
+        "cp -r",
+        "cp ../x",
+        "cp Pacemaker",
+        "cp PACEMAKER",
+        "cp pcs",
+        "cp podman",
+        "cp crm_mon",
+        "cp pacemaker.",
+        "cp containers;id",
+        "cp --one-shot",
+        "pacemaker",
+        "containers",
+    ],
+)
+def test_cp_bad_arguments_rejected(cp_env, command):
+    result = run(cp_env["wrapper"], command)
+    assert result.returncode == 2
+    assert_rejected(result, command)
+    for name in ("crm_mon", "sudo", "podman"):
+        assert not (cp_env["rec"] / name).exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "fixture"),
+    [("cp pacemaker", CRM_MON_FIXTURE), ("cp containers", PODMAN_FIXTURE)],
+)
+def test_cp_direct_exec_ignores_hostile_environment(cp_env, tmp_path, command, fixture):
+    if not Path("/bin/bash").exists():
+        pytest.skip("/bin/bash not available")
+    marker = tmp_path / "hijacked"
+    evil = tmp_path / "evilbin"
+    evil.mkdir()
+    for name in ("timeout", "sudo", "podman", "crm_mon", "printf", "cat", "tr"):
+        _fake_binary(evil / name, tmp_path / f"evil-{name}", f": > '{marker}'\necho HIJACK")
+    bash_env = tmp_path / "bash_env.sh"
+    bash_env.write_text(f"echo HIJACK; : > '{marker}'\n", "utf-8")
+    env = {
+        "HOME": "/nonexistent",
+        "SSH_ORIGINAL_COMMAND": command,
+        "BASH_ENV": str(bash_env),
+        "ENV": str(bash_env),
+        "BASH_FUNC_timeout%%": "() { echo HIJACK; }",
+        "BASH_FUNC_sudo%%": "() { echo HIJACK; }",
+        "BASH_FUNC_printf%%": "() { echo HIJACK; }",
+        "BASH_FUNC_tr%%": "() { echo HIJACK; }",
+        "SHELLOPTS": "xtrace",
+        "PS4": "+ ",
+        "PATH": str(evil),
+        "CRM_MON": str(evil / "crm_mon"),
+        "SUDO": str(evil / "sudo"),
+        "PODMAN": str(evil / "podman"),
+        "TR": str(evil / "tr"),
+        "PODMAN_FORMAT": "{{.Command}}",
+        "CP_TIMEOUT": "0",
+        "LC_ALL": "en_US.UTF-8",
+    }
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(cp_env["wrapper"])], env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == fixture.read_text(encoding="utf-8")
+    assert result.stderr == ""
+    assert "HIJACK" not in result.stdout
+    assert not marker.exists()
+    assert not list(tmp_path.glob("evil-*"))

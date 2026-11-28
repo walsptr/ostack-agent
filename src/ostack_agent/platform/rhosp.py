@@ -57,6 +57,10 @@ SERVICES = (
 # (a test parses the script and compares).
 NODE_CHECKS = ("uptime", "df", "free")
 
+# Must stay identical to the subcommands in the wrapper's ``cp`` case
+# (wrapper protocol v2; a test parses the script and compares).
+CP_CHECKS = ("pacemaker", "containers")
+
 SSH_OPTIONS = (
     "-T",
     "-o",

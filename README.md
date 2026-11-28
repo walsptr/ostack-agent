@@ -411,11 +411,16 @@ timeout / not found.
 
 `node-wrapper/ostack-node-wrapper.sh` is the SSH `ForceCommand` wrapper
 installed on RHOSP nodes for a dedicated read-only user (`ostack-ro`). It
-accepts only a fixed protocol (`version`, `list-services`,
-`tail <service> [N]`, `grep-req <service> <req-id>`, `check <uptime|df|free>`),
-validates every input character, maps services to fixed log paths and never
-runs arbitrary commands or uses sudo. Installation (user, restricted SSH key,
-sshd `Match` block, log ACLs) and the full protocol are in
+accepts only a fixed protocol (v2: `version`, `list-services`,
+`tail <service> [N]`, `grep-req <service> <req-id>`, `check <uptime|df|free>`,
+`cp pacemaker`, `cp containers`), validates every input character, maps
+services to fixed log paths and never runs arbitrary commands. The two `cp`
+checks are the only sudo use, each limited by its own sudoers rule to one
+exact argv: `crm_mon --one-shot --inactive` and
+`podman ps --all --format {{.Names}}|{{.Status}}`. The user is deliberately not
+in `haclient` (without Pacemaker ACLs that group can write the cluster
+configuration). Installation (user, restricted SSH key, sshd `Match` block,
+log ACLs, sudoers) and the full protocol are in
 [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md).
 
 ## Configuration

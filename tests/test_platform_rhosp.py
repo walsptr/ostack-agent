@@ -578,9 +578,9 @@ CHECKS = ROOT / "tests" / "fixtures" / "rhosp" / "checks"
 EVIL = "evil-INPUT-zz9"
 
 
-def _wrapper_checks():
+def _wrapper_case_names(command):
     text = WRAPPER.read_text(encoding="utf-8")
-    match = re.search(r"^    check\)\n(.*?)^        ;;$", text, re.MULTILINE | re.DOTALL)
+    match = re.search(rf"^    {command}\)\n(.*?)^        ;;$", text, re.MULTILINE | re.DOTALL)
     assert match is not None
     names = re.findall(r"^            ([A-Za-z0-9_-]+)\)", match.group(1), re.MULTILINE)
     assert names
@@ -588,7 +588,12 @@ def _wrapper_checks():
 
 
 def test_node_checks_identical_to_wrapper():
-    assert rhosp.NODE_CHECKS == _wrapper_checks()
+    assert rhosp.NODE_CHECKS == _wrapper_case_names("check")
+
+
+def test_cp_checks_identical_to_wrapper():
+    assert rhosp.CP_CHECKS == ("pacemaker", "containers")
+    assert rhosp.CP_CHECKS == _wrapper_case_names("cp")
 
 
 def test_check_command_allowlisted():

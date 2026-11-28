@@ -6,7 +6,10 @@ It never runs arbitrary commands: the requested command comes only from
 `SSH_ORIGINAL_COMMAND`, is checked against a character allowlist, split into
 plain words (no `eval`, no glob, no variable expansion) and dispatched to a
 fixed table. Log files are resolved from a fixed service table, never from a
-path sent by the caller. No root, no sudo.
+path sent by the caller. The wrapper itself does not run as root. Only the
+two control plane checks (`cp pacemaker`, `cp containers`, step 6) use
+`sudo`, and each is limited by its own sudoers rule to one exact, read-only
+argv.
 
 Run every step below as root on each node. Examples use placeholders
 (`192.0.2.10` is a documentation address); replace them with your values.
@@ -29,8 +32,9 @@ chmod 0755 /var/lib/ostack-ro
 ```
 
 The login shell must be a real shell (`/bin/bash`), because sshd runs the
-forced command through it. The account has no password and no sudo rights;
-do not add it to `wheel`, `docker`, `root` or any admin group. The home
+forced command through it. The account has no password and no sudo rights
+other than the two exact-argv rules in step 6; do not add it to `wheel`,
+`docker`, `root`, `haclient` or any other admin or cluster group. The home
 directory is owned by root so the user cannot create its own `~/.ssh` files.
 
 ## 3. Install the SSH key in a root-owned file
@@ -108,19 +112,85 @@ no group read bit, the ACL mask hides the entry; check with `getfacl` after
 the first rotation. If SELinux denies the reads, check
 `ausearch -m avc -ts recent`; do not disable SELinux.
 
-## 6. Verify
+## 6. Control plane status with two sudoers rules (`cp pacemaker`, `cp containers`)
+
+`crm_mon` needs either root or membership of the `haclient` group. Do **not**
+add `ostack-ro` to `haclient`: Pacemaker ACLs are disabled by default, and
+then every `haclient` member has full write access to the cluster
+configuration (CIB) through `cibadmin`, `crm_resource` and friends. The
+overcloud containers run under root's podman, so listing them also needs
+root. Instead, create one file with exactly two rules, each allowing one exact
+argv:
+
+```sh
+cat > /etc/sudoers.d/ostack-ro <<'SUDOERS'
+ostack-ro ALL=(root) NOPASSWD: /usr/sbin/crm_mon --one-shot --inactive
+ostack-ro ALL=(root) NOPASSWD: /usr/bin/podman ps --all --format {{.Names}}|{{.Status}}
+SUDOERS
+chown root:root /etc/sudoers.d/ostack-ro
+chmod 0440 /etc/sudoers.d/ostack-ro
+visudo -cf /etc/sudoers.d/ostack-ro
+```
+
+On compute nodes (no pacemaker) the `crm_mon` rule is harmless; you may
+leave it out.
+
+- Because each rule lists the full argument list, sudo refuses the binary
+  with any other argument (`crm_mon --as-xml`, `podman exec`,
+  `podman ps --format {{.Command}}`, `podman ps` without arguments, and so
+  on). Never shorten a rule to the bare binary path or add `*`.
+- Both argvs are fixed in the wrapper and contain no caller input, and sudo
+  resets the environment (`env_reset`, RHEL default), so the caller cannot
+  influence what runs as root.
+- `NOEXEC` is not used: podman must start helper programs (`conmon`,
+  `crun`/`runc`) and `NOEXEC` (an `LD_PRELOAD` shim) can break it or have no
+  effect on Go binaries. The exact argv is the restriction.
+- The podman format template prints only the container name and status.
+  Columns such as COMMAND, Labels or Mounts are never requested because they
+  can contain secrets.
+- Escaping: in sudoers command arguments `,` `:` `=` `\` must be escaped
+  with `\`, `#` can start a comment, and `*` `?` `[` `]` are wildcards.
+  Neither rule uses any of them (`{`, `}`, `.`, `|`, `-` are literal), so no
+  escaping is needed. If you ever change the template, change the wrapper
+  constant `PODMAN_FORMAT` and this rule together and keep the template free
+  of spaces and of the characters above.
+- The wrapper always calls `sudo -n` (never prompts) under
+  `timeout -k 5 15`; when a rule is missing it reports `check failed`.
+- Make sure `/etc/sudoers` includes `/etc/sudoers.d` (RHEL default
+  `#includedir /etc/sudoers.d`) and that the drop-in name contains no `.` or
+  `~` (sudo skips such files).
+
+## 7. Verify the sudo rules on the node
+
+As root on the node, check that the rules are listed and that both commands
+work exactly as the wrapper runs them:
+
+```sh
+sudo -l -U ostack-ro
+runuser -u ostack-ro -- /usr/bin/sudo -n /usr/sbin/crm_mon --one-shot --inactive
+runuser -u ostack-ro -- /usr/bin/sudo -n /usr/bin/podman ps --all --format '{{.Names}}|{{.Status}}'
+runuser -u ostack-ro -- /usr/bin/sudo -n /usr/bin/podman ps   # must be refused
+```
+
+The first two `runuser` commands must print the cluster status and the
+container list without a password prompt; the last must fail with a sudo
+error.
+
+## 8. Verify
 
 From the agent host:
 
 ```sh
-ssh -i <key> ostack-ro@<node> version          # ostack-node-wrapper 1
+ssh -i <key> ostack-ro@<node> version          # ostack-node-wrapper 2
 ssh -i <key> ostack-ro@<node> list-services
 ssh -i <key> ostack-ro@<node> tail nova-compute 20
+ssh -i <key> ostack-ro@<node> cp pacemaker      # controllers only
+ssh -i <key> ostack-ro@<node> cp containers
 ssh -i <key> ostack-ro@<node> 'cat /etc/passwd' # must be rejected (exit 2)
 ssh -t -i <key> ostack-ro@<node>                # must not give a shell
 ```
 
-## Protocol (version 1)
+## Protocol (version 2)
 
 The SSH command string must be at most 256 characters, contain only
 `[A-Za-z0-9._ -]`, use single spaces between words, no leading or trailing
@@ -128,11 +198,18 @@ space, no `..` and no word starting with `-`.
 
 | Command | Action |
 | --- | --- |
-| `version` | prints `ostack-node-wrapper 1` |
+| `version` | prints `ostack-node-wrapper 2` |
 | `list-services` | allowlisted service names, one per line |
 | `tail <service> [N]` | last N lines of the service log; N defaults to 500, `1..5000`, no leading zeros |
 | `grep-req <service> <req-id>` | lines containing `req-<uuid>` (case-insensitive), at most 2000 lines |
 | `check <uptime\|df\|free>` | `uptime`, `df -hPl` (local file systems, 10 s timeout), `free -m` |
+| `cp pacemaker` | `sudo -n crm_mon --one-shot --inactive`, 15 s timeout |
+| `cp containers` | `sudo -n podman ps --all --format {{.Names}}\|{{.Status}}`, 15 s timeout |
+
+`cp` checks print nothing on stdout when they fail; the tool's own stderr is
+discarded, NUL bytes are removed from the output, and only the one-line
+wrapper message is shown. The timeout sends SIGTERM after 15 s and SIGKILL
+5 s later.
 
 Services and log files (current file only, no rotated or compressed files;
 symlinks are refused):
@@ -152,14 +229,16 @@ symlinks are refused):
 | `cinder-volume` | `cinder/volume.log` |
 
 Exit codes: `0` success (also `grep-req` with no match, empty output), `1`
-log not available or read failure, `2` request rejected. Error messages go to
+log not available, read failure or failed check, `2` request rejected. Error messages go to
 stderr, are one line, and never repeat the caller's input or a file path.
 
-Output is raw log text: it is not redacted and is capped only by line count,
-not by bytes. Treat it as sensitive. The `ostack-agent` client
-(`platform/rhosp.py`) must always pass it through `normalize` (redaction and
-per-line truncation) before showing it.
+Output is raw text (log lines, `crm_mon` and `podman ps` output): it is not
+redacted and log output is capped only by line count, not by bytes. Treat it
+as sensitive. The `ostack-agent` client (`platform/rhosp.py`) must always
+pass it through `normalize` / redaction (and per-line truncation) before
+showing it.
 
-Out of scope for now: `pcs status`, `podman ps`, galera and rabbitmq checks
-(they need root and a separate sudoers policy) and time filtering (done by
-the client).
+Not provided: `pcs status` (needs root or `hacluster` auth; `crm_mon` is used
+instead), direct galera/rabbitmq queries such as `clustercheck` or
+`rabbitmqctl` (need credentials or root; their state comes from the pacemaker
+bundle status) and time filtering (done by the client).

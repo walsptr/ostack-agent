@@ -5,14 +5,20 @@
 # It is validated against a strict character allowlist, split into plain
 # words (no eval, no glob, no variable expansion) and dispatched to a fixed
 # set of read-only commands. Log files are resolved from a fixed service
-# table, never from a path supplied by the caller.
+# table, never from a path supplied by the caller. External binaries used by
+# the control plane checks are absolute readonly constants with fixed argv.
 #
-# Protocol (version 1):
-#   version                       print "ostack-node-wrapper 1"
+# Protocol (version 2):
+#   version                       print "ostack-node-wrapper 2"
 #   list-services                 print allowlisted service names, one per line
 #   tail <service> [N]            last N lines of the service log (default 500, 1..5000)
 #   grep-req <service> <req-id>   lines containing req-id (case-insensitive), max 2000
 #   check <uptime|df|free>        uptime, df -hPl (10 s timeout), free -m
+#   cp pacemaker                  sudo -n crm_mon --one-shot --inactive
+#   cp containers                 sudo -n podman ps --all --format '{{.Names}}|{{.Status}}'
+#                                 (one exact-argv sudoers rule per cp check, nothing else)
+#   (both cp checks run under timeout -k 5 15; their stderr is discarded and
+#   NUL bytes are stripped from their output)
 #
 # Exit codes: 0 ok, 1 log not available or command failed, 2 rejected request.
 set -euo pipefail
@@ -22,7 +28,14 @@ export LC_ALL=C
 umask 077
 
 readonly LOG_ROOT=/var/log/containers
-readonly VERSION=1
+readonly VERSION=2
+readonly CRM_MON=/usr/sbin/crm_mon
+readonly SUDO=/usr/bin/sudo
+readonly PODMAN=/usr/bin/podman
+readonly TR=/usr/bin/tr
+# Names and status only: COMMAND, Labels and Mounts may carry secrets.
+readonly PODMAN_FORMAT='{{.Names}}|{{.Status}}'
+readonly CP_TIMEOUT=15
 readonly MAX_INPUT=256
 readonly DEFAULT_LINES=500
 readonly MAX_LINES=5000
@@ -51,6 +64,12 @@ reject() {
 fail() {
     echo "ostack-node-wrapper: $1" >&2
     exit 1
+}
+
+# Print captured output unchanged (it was read with one sentinel character
+# appended so trailing newlines survive command substitution).
+emit() {
+    printf '%s' "${1%x}"
 }
 
 # Fixed service -> log file table. Only the current file, no rotations.
@@ -147,6 +166,25 @@ case "$cmd" in
             uptime) uptime ;;
             df) timeout 10 df -hPl || fail "check failed" ;;
             free) free -m ;;
+            *) reject "unknown check" ;;
+        esac
+        ;;
+    cp)
+        (( argc == 1 )) || reject "usage: cp <pacemaker|containers>"
+        # Output is buffered so a failed check prints nothing on stdout.
+        # NUL bytes are stripped inside the substitution (bash would warn
+        # about them on stderr); pipefail still reports a tool failure.
+        case "${args[1]}" in
+            pacemaker)
+                out="$(timeout -k 5 "$CP_TIMEOUT" "$SUDO" -n "$CRM_MON" --one-shot --inactive \
+                    2>/dev/null | "$TR" -d '\000' && printf x)" || fail "check failed"
+                emit "$out"
+                ;;
+            containers)
+                out="$(timeout -k 5 "$CP_TIMEOUT" "$SUDO" -n "$PODMAN" ps --all --format "$PODMAN_FORMAT" \
+                    2>/dev/null | "$TR" -d '\000' && printf x)" || fail "check failed"
+                emit "$out"
+                ;;
             *) reject "unknown check" ;;
         esac
         ;;

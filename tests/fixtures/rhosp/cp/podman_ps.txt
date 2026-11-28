@@ -1,0 +1,17 @@
+haproxy-bundle-podman-0|Up 3 days ago
+galera-bundle-podman-0|Up 3 days ago
+rabbitmq-bundle-podman-0|Up 3 days ago
+redis-bundle-podman-0|Up 3 days ago
+ovn-dbs-bundle-podman-0|Up 3 days ago
+openstack-cinder-volume-podman-0|Up 3 days ago
+keystone|Up 3 days ago (healthy)
+nova_api|Up 3 days ago (healthy)
+nova_conductor|Up 3 days ago (healthy)
+nova_scheduler|Up 3 days ago (unhealthy)
+placement_api|Up 3 days ago (healthy)
+neutron_api|Up 3 days ago (healthy)
+glance_api|Up 3 days ago (healthy)
+cinder_api|Up 3 days ago (healthy)
+cinder_scheduler|Up 3 days ago (healthy)
+nova_db_sync|Exited (0) 3 days ago
+logrotate_crond|Up 3 days ago (healthy)
