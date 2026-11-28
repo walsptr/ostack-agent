@@ -320,6 +320,17 @@ printed. A server that does not exist (or is not visible) gives
 
 `ostack --version` prints the installed version.
 
+## Node wrapper
+
+`node-wrapper/ostack-node-wrapper.sh` is the SSH `ForceCommand` wrapper
+installed on RHOSP nodes for a dedicated read-only user (`ostack-ro`). It
+accepts only a fixed protocol (`version`, `list-services`,
+`tail <service> [N]`, `grep-req <service> <req-id>`, `check <uptime|df|free>`),
+validates every input character, maps services to fixed log paths and never
+runs arbitrary commands or uses sudo. Installation (user, restricted SSH key,
+sshd `Match` block, log ACLs) and the full protocol are in
+[node-wrapper/INSTALL.md](node-wrapper/INSTALL.md).
+
 ## Configuration
 
 `ostack_agent.config.load_config()` reads the first file found in this order:
