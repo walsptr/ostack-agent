@@ -9,6 +9,7 @@ from ostack_agent.api.client import (
     ApiError,
     CloudNotConfigured,
     NotFound,
+    ReadOnlyBlockStorage,
     ReadOnlyCloud,
     ReadOnlyCompute,
     ReadOnlyNetwork,
@@ -103,7 +104,11 @@ def test_no_generic_passthrough_public_surface() -> None:
         "find_hypervisor",
         "services",
     }
-    assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {"compute", "network"}
+    assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {
+        "compute",
+        "network",
+        "block_storage",
+    }
 
 
 def test_connection_is_lazy() -> None:
@@ -421,3 +426,130 @@ def test_network_factory_errors_wrapped() -> None:
 
     with pytest.raises(ApiError):
         ReadOnlyCloud(factory).network  # noqa: B018
+
+
+# --- block storage ----------------------------------------------------------
+
+VOLUME_ID = "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02"
+
+BLOCK_STORAGE_WRITE_METHODS = [
+    "delete_volume",
+    "create_volume",
+    "extend_volume",
+    "set_volume_status",
+    "reset_volume_status",
+    "retype_volume",
+    "attach_volume",
+    "detach_volume",
+    "unmanage_volume",
+    "migrate_volume",
+    "create_snapshot",
+    "create_backup",
+    "snapshots",
+    "backups",
+    "get_pools",
+    "session",
+    "_proxy2",
+]
+
+
+@pytest.mark.parametrize("name", BLOCK_STORAGE_WRITE_METHODS)
+def test_block_storage_write_methods_rejected(name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        getattr(cloud.block_storage, name)
+    assert conn.block_storage.write_calls == []
+
+
+def test_block_storage_public_surface() -> None:
+    public = {n for n in dir(ReadOnlyBlockStorage) if not n.startswith("_")}
+    assert public == {"volumes", "get_volume", "find_volume"}
+
+
+def test_block_storage_facade_is_immutable() -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        cloud.block_storage = conn.block_storage  # type: ignore[misc]
+    with pytest.raises(ReadOnlyViolation):
+        cloud.block_storage.delete_volume = lambda: None  # type: ignore[attr-defined]
+    with pytest.raises(ReadOnlyViolation):
+        cloud.block_storage._proxy = conn.block_storage  # type: ignore[misc]
+
+
+def test_connection_shared_between_compute_network_and_block_storage() -> None:
+    calls: List[int] = []
+
+    def factory() -> Any:
+        calls.append(1)
+        return FakeConnection()
+
+    cloud = ReadOnlyCloud(factory)
+    assert calls == []
+    cloud.block_storage.volumes()
+    cloud.compute.services()
+    cloud.network.ports()
+    cloud.block_storage.find_volume("data-01")
+    assert calls == [1]
+
+
+def test_block_storage_reads_return_dicts() -> None:
+    cloud, conn = _cloud()
+    volumes = cloud.block_storage.volumes()
+    assert len(volumes) == 3 and all(isinstance(r, dict) for r in volumes)
+    assert cloud.block_storage.get_volume(VOLUME_ID)["name"] == "web-01-root"
+    assert cloud.block_storage.find_volume("web-01-root")["id"] == VOLUME_ID
+    assert cloud.block_storage.find_volume("nope") is None
+    assert conn.block_storage.calls == [
+        "volumes",
+        "get_volume",
+        "find_volume",
+        "find_volume",
+    ]
+    assert conn.block_storage.write_calls == []
+    assert conn.compute.calls == [] and conn.network.calls == []
+
+
+def test_block_storage_not_found_message() -> None:
+    cloud, _ = _cloud()
+    with pytest.raises(NotFound) as info:
+        cloud.block_storage.get_volume("00000000-0000-0000-0000-00000000dead")
+    assert str(info.value) == "volume not found"
+
+
+def test_find_volume_not_found_exception_is_none() -> None:
+    cloud, conn = _cloud()
+    conn.block_storage.error = sdk_exc.NotFoundException("missing")
+    assert cloud.block_storage.find_volume("x") is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda b: b.volumes(),
+        lambda b: b.get_volume(VOLUME_ID),
+        lambda b: b.find_volume(VOLUME_ID),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret9"),
+        ksa_exc.Unauthorized("password=FakeFixtureSecret9 rejected"),
+    ],
+)
+def test_block_storage_read_errors_wrapped_and_redacted(call: Any, error: Exception) -> None:
+    cloud, conn = _cloud()
+    conn.block_storage.error = error
+    with pytest.raises(ApiError) as info:
+        call(cloud.block_storage)
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret9" not in str(info.value)
+    assert str(info.value).startswith(type(error).__name__)
+
+
+def test_block_storage_factory_errors_wrapped() -> None:
+    def factory() -> Any:
+        raise sdk_exc.ConfigException("cloud not found in clouds.yaml")
+
+    with pytest.raises(ApiError):
+        ReadOnlyCloud(factory).block_storage  # noqa: B018

@@ -30,14 +30,19 @@ deprecation openstacksdk diredam. `find_*` tanpa `id` kini `not found` (exit 1).
 `ostack info agent [ID]` dan `ostack info port [ID|nama]` berfungsi: facade `ReadOnlyNetwork`
 (hanya `agents`/`get_agent`/`ports`/`get_port`/`find_port`), satu koneksi lazy dipakai bersama
 compute; `configurations` agent dan `binding:profile`/`binding:vif_details` port tidak pernah
-tampil; `fixed_ips` ringkas `subnet_id=ip`. 1109 test total.
-Resource `info` lain (volume, quota) belum.
+tampil; `fixed_ips` ringkas `subnet_id=ip`.
+`ostack info volume [ID|nama]` berfungsi: facade `ReadOnlyBlockStorage` (hanya `volumes`/
+`get_volume`/`find_volume`, koneksi lazy bersama), kolom `id | name | status | size | volume_type |
+attached_to | host`; `metadata`, `volume_image_metadata`, `encryption_key_id`, `connection_info`
+tidak pernah tampil. 1168 test total.
+Resource `info` yang tersisa: quota (task terakhir M1).
 Follow-up: guard HTTP-level `check_http_method` pada session; limit paging `servers()`;
 strip sekuens CSI utuh di output; helper `set_actions` di fake cloud; persempit `_quiet_sdk`
 ke `RemovedFieldWarning`; pindahkan `pick` ke modul bersama (mis. `api/fields.py`); tipe
 `Sequence[str]` di `_show_list`/`_show_record`; `ReadOnlyCloud._conn` menyimpan koneksi SDK
 utuh (simpan hanya proxy terbungkus + test larangan akses `._conn`/`._proxy` di luar `client.py`);
-setter fixture di `FakeNetwork` (ganti tulis langsung `_ports`).
+setter fixture di `FakeNetwork` (ganti tulis langsung `_ports`); limit paging `volumes()` sebelum
+`all_projects`; `_bool()` volume menerima integer 0/1; dedup `attached_to` untuk multiattach.
 Ditunda (lihat DECISIONS.md): kunci YAML duplikat; kepercayaan `./config.yaml`; format path
 error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 
@@ -54,6 +59,7 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 - M1: `ostack events server <ID>` (instance actions with request_id)
 - M1: `ostack info hypervisor [ID]` dan `ostack info service [ID]` (compute)
 - M1: `ostack info agent [ID]` dan `ostack info port [ID|nama]` (network)
+- M1: `ostack info volume [ID|nama]` (block storage)
 
 ## Blocked
 -
@@ -69,3 +75,4 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 2026-11-28 | M1: ostack events server <ID> | sukses tanpa putaran perbaikan (tester PASS, 970 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW/Info jadi follow-up) | M1: ostack events server <ID> (instance actions with request_id)
 2026-11-28 | M1: info hypervisor + info service (compute) | sukses tanpa putaran perbaikan (tester PASS, 1033 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW jadi follow-up) | M1: ostack info hypervisor and ostack info service (compute)
 2026-11-28 | M1: info agent + info port (network) | sukses tanpa putaran perbaikan (tester PASS, 1109 test, ruff/bandit bersih; reviewer APPROVE dengan 2 temuan LOW + 2 Info; contoh README diperbaiki, sisanya follow-up) | M1: ostack info agent and ostack info port (network)
+2026-11-28 | M1: info volume (block storage) | sukses tanpa putaran perbaikan (tester PASS, 1168 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW + 2 Info jadi follow-up) | M1: ostack info volume (block storage)

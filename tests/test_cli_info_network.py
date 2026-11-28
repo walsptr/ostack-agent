@@ -233,7 +233,7 @@ def test_errors_are_short_and_redacted(
     assert len(result.stderr.splitlines()) == 1
 
 
-@pytest.mark.parametrize("resource", ["volume", "quota"])
+@pytest.mark.parametrize("resource", ["quota"])
 def test_remaining_resources_still_stubs(conn: FakeConnection, resource: str) -> None:
     result = _invoke(["info", resource])
     assert result.exit_code == NOT_IMPLEMENTED_EXIT

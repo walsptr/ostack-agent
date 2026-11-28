@@ -42,7 +42,8 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info service [id]` | compute service list, or one compute service by exact ID |
 | `ostack info agent [id]` | network agent list, or one network agent by exact ID |
 | `ostack info port [id]` | port list (current project), or details of one port by ID or name |
-| `ostack info <resource> [id]` | volume, quota (stub) |
+| `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
+| `ostack info <resource> [id]` | quota (stub) |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
@@ -191,6 +192,47 @@ agent or port prints `agent not found` / `port not found` and exits with
 code 1. Agent `configurations` (bridge mappings, internal paths) and port
 `binding:profile` / `binding:vif_details` are never printed.
 
+### `ostack info volume`
+
+Cinder volumes of the current project. Same `cloud` requirement and ID rules
+as `ostack info server`. `attached_to` lists the server IDs of the
+attachments; `host` is the backend host (`host@backend#pool`, admin-only
+field, `-` when hidden by policy).
+
+```console
+$ ostack info volume
+id                                    name         status     size  volume_type  attached_to                           host
+4b5c6d7e-8f9a-4b0c-9d1e-2f3a4b5c6d01  data-01      available  10    tripleo      -                                     hostgroup@tripleo_ceph#tripleo_ceph
+5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02  web-01-root  in-use     20    tripleo      8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515  hostgroup@tripleo_ceph#tripleo_ceph
+6d7e8f9a-0b1c-4d2e-9f3a-4b5c6d7e8f03  -            error      5     -            -                                     -
+
+$ ostack info volume web-01-root
+id: 5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02
+name: web-01-root
+status: in-use
+...
+availability_zone: nova
+bootable: true
+multiattach: false
+encrypted: true
+attachments: 8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515:/dev/vda
+migration_status: success
+replication_status: disabled
+project_id: 0123456789abcdef0123456789abcdef
+created_at: 2026-01-12T09:00:00.000000
+updated_at: 2026-01-12T09:01:30.000000
+
+$ ostack info volume web-01-root --json
+{"id": "5c6d7e8f-...", "name": "web-01-root", ..., "updated_at": "2026-01-12T09:01:30.000000"}
+```
+
+A volume can be given by ID or name. A missing volume prints
+`volume not found` and exits with code 1. Volume `metadata`,
+`volume_image_metadata`, `encryption_key_id`, `connection_info`, the
+migration `name_id` and raw attachment records (`host_name`,
+`attachment_id`) are never printed; attachments are shown only as
+`server_id:device`.
+
 ### `ostack events server`
 
 Lists the instance actions of one server (ID or name, current project),
@@ -243,7 +285,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port` and `ostack events server`; other commands are not wired to it yet.
+Used by `ostack info server|hypervisor|service|agent|port|volume` and `ostack events server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

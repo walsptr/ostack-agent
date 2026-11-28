@@ -17,6 +17,7 @@ from ostack_agent.api import hypervisors as hypervisor_fields
 from ostack_agent.api import ports as port_fields
 from ostack_agent.api import servers as server_fields
 from ostack_agent.api import services as service_fields
+from ostack_agent.api import volumes as volume_fields
 from ostack_agent.api.client import (
     ApiError,
     ReadOnlyCloud,
@@ -168,12 +169,24 @@ def _info_port(port_id: Optional[str], json_out: bool) -> None:
     _show_record(detail, port_fields.DETAIL_FIELDS, json_out)
 
 
+def _info_volume(volume_id: Optional[str], json_out: bool) -> None:
+    block_storage = _open_cloud().block_storage
+    if volume_id is None:
+        rows = [volume_fields.volume_summary(item) for item in block_storage.volumes()]
+        _show_list(rows, volume_fields.LIST_COLUMNS, "(no volumes)", json_out)
+        return
+    found_id = _found_id(block_storage.find_volume(volume_id), "volume")
+    detail = volume_fields.volume_detail(block_storage.get_volume(found_id))
+    _show_record(detail, volume_fields.DETAIL_FIELDS, json_out)
+
+
 _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "server": _info_server,
     "hypervisor": _info_hypervisor,
     "service": _info_service,
     "agent": _info_agent,
     "port": _info_port,
+    "volume": _info_volume,
 }
 
 

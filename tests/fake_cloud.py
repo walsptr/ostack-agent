@@ -234,6 +234,91 @@ class FakeNetwork:
         return self._write("delete_port")
 
 
+class FakeBlockStorage:
+    """Mimics the block storage proxy; write methods only record that they were hit."""
+
+    def __init__(self, volumes: List[Dict[str, Any]]) -> None:
+        self._volumes = volumes
+        # Optional override for find_volume results (e.g. a record without an ID).
+        self.find_result: Optional[Dict[str, Any]] = None
+        # Optional error raised by get_volume only (find_volume still works).
+        self.get_error: Optional[Exception] = None
+        self.calls: List[str] = []
+        self.write_calls: List[str] = []
+        self.error: Optional[Exception] = None
+
+    def _maybe_fail(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    def volumes(self, details: bool = False, **_: Any) -> Any:
+        self.calls.append("volumes")
+        self._maybe_fail()
+        assert details is True
+        return iter(copy.deepcopy(self._volumes))
+
+    def get_volume(self, volume: str) -> Dict[str, Any]:
+        self.calls.append("get_volume")
+        self._maybe_fail()
+        if self.get_error is not None:
+            raise self.get_error
+        for item in self._volumes:
+            if item["id"] == volume:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException("No Volume found for " + volume)
+
+    def find_volume(self, name_or_id: str, ignore_missing: bool = True, **_: Any) -> Any:
+        self.calls.append("find_volume")
+        self._maybe_fail()
+        assert ignore_missing is True
+        if self.find_result is not None:
+            return copy.deepcopy(self.find_result)
+        for item in self._volumes:
+            if name_or_id in (item["id"], item["name"]):
+                return {"id": item["id"], "name": item["name"]}
+        return None
+
+    def _write(self, name: str) -> Any:
+        self.write_calls.append(name)
+        return None
+
+    def create_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_volume")
+
+    def delete_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_volume")
+
+    def extend_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("extend_volume")
+
+    def set_volume_status(self, *a: Any, **k: Any) -> Any:
+        return self._write("set_volume_status")
+
+    def reset_volume_status(self, *a: Any, **k: Any) -> Any:
+        return self._write("reset_volume_status")
+
+    def retype_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("retype_volume")
+
+    def attach_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("attach_volume")
+
+    def detach_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("detach_volume")
+
+    def unmanage_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("unmanage_volume")
+
+    def migrate_volume(self, *a: Any, **k: Any) -> Any:
+        return self._write("migrate_volume")
+
+    def create_snapshot(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_snapshot")
+
+    def create_backup(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_backup")
+
+
 class FakeConnection:
     def __init__(self) -> None:
         self.compute = FakeCompute(
@@ -247,6 +332,7 @@ class FakeConnection:
             load_fixture("network_agents.json"),
             load_fixture("ports_list.json"),
         )
+        self.block_storage = FakeBlockStorage(load_fixture("volumes_list.json"))
         self.session = object()
 
     def put(self, *a: Any, **k: Any) -> Any:

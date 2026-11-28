@@ -22,6 +22,7 @@ __all__ = [
     "ApiError",
     "CloudNotConfigured",
     "NotFound",
+    "ReadOnlyBlockStorage",
     "ReadOnlyCloud",
     "ReadOnlyCompute",
     "ReadOnlyNetwork",
@@ -226,19 +227,62 @@ class ReadOnlyNetwork:
         return None if found is None else to_dict(found)
 
 
-class ReadOnlyCloud:
-    """Read-only entry point exposing the ``compute`` and ``network`` facades.
+class ReadOnlyBlockStorage:
+    """Allowlisted read methods of the block storage (Cinder) proxy."""
 
-    One connection is opened lazily on first use and shared by both facades.
+    __slots__ = ("_proxy",)
+
+    def __init__(self, proxy: Any) -> None:
+        object.__setattr__(self, "_proxy", proxy)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("block_storage", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("block_storage: facade is immutable")
+
+    def volumes(self) -> List[Dict[str, Any]]:
+        """List volumes with details (current project)."""
+        try:
+            return [to_dict(item) for item in self._proxy.volumes(details=True)]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_volume(self, volume_id: str) -> Dict[str, Any]:
+        """Show one volume by ID; raises :class:`NotFound` if missing."""
+        try:
+            return to_dict(self._proxy.get_volume(volume_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("volume not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def find_volume(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        """Find a volume by name or ID; ``None`` if missing."""
+        try:
+            found = self._proxy.find_volume(name_or_id, ignore_missing=True)
+        except sdk_exc.NotFoundException:
+            return None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return None if found is None else to_dict(found)
+
+
+class ReadOnlyCloud:
+    """Read-only entry point exposing the ``compute``, ``network`` and
+    ``block_storage`` facades.
+
+    One connection is opened lazily on first use and shared by all facades.
     """
 
-    __slots__ = ("_factory", "_conn", "_compute", "_network")
+    __slots__ = ("_factory", "_conn", "_compute", "_network", "_block_storage")
 
     def __init__(self, connection_factory: ConnectionFactory) -> None:
         object.__setattr__(self, "_factory", connection_factory)
         object.__setattr__(self, "_conn", None)
         object.__setattr__(self, "_compute", None)
         object.__setattr__(self, "_network", None)
+        object.__setattr__(self, "_block_storage", None)
 
     def __getattr__(self, name: str) -> NoReturn:
         _deny("cloud", name)
@@ -268,6 +312,13 @@ class ReadOnlyCloud:
             proxy = self._connection().network
             object.__setattr__(self, "_network", ReadOnlyNetwork(proxy))
         return self._network
+
+    @property
+    def block_storage(self) -> ReadOnlyBlockStorage:
+        if self._block_storage is None:
+            proxy = self._connection().block_storage
+            object.__setattr__(self, "_block_storage", ReadOnlyBlockStorage(proxy))
+        return self._block_storage
 
 
 def require_cloud(cfg: Config) -> str:
