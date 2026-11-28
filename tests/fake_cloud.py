@@ -18,9 +18,17 @@ def load_fixture(name: str) -> Any:
 class FakeCompute:
     """Mimics the compute proxy; write methods only record that they were hit."""
 
-    def __init__(self, servers: List[Dict[str, Any]], detail: Dict[str, Any]) -> None:
+    def __init__(
+        self,
+        servers: List[Dict[str, Any]],
+        detail: Dict[str, Any],
+        actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         self._servers = servers
         self._detail = detail
+        # Instance actions per server ID (only the detail server has some).
+        self._actions: Dict[str, List[Dict[str, Any]]] = {detail["id"]: actions or []}
+        self.action_server_ids: List[str] = []
         self.calls: List[str] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
@@ -54,6 +62,15 @@ class FakeCompute:
             return None
         raise sdk_exc.NotFoundException("No Server found for " + name_or_id)
 
+    def server_actions(self, server: str, **_: Any) -> Any:
+        self.calls.append("server_actions")
+        self.action_server_ids.append(server)
+        self._maybe_fail()
+        known = {self._detail["id"]} | {s["id"] for s in self._servers}
+        if server not in known:
+            raise sdk_exc.NotFoundException("No Server found for " + server)
+        return iter(copy.deepcopy(self._actions.get(server, [])))
+
     def _write(self, name: str) -> Any:
         self.write_calls.append(name)
         return None
@@ -76,11 +93,16 @@ class FakeCompute:
     def live_migrate_server(self, *a: Any, **k: Any) -> Any:
         return self._write("live_migrate_server")
 
+    def server_actions_delete(self, *a: Any, **k: Any) -> Any:
+        return self._write("server_actions_delete")
+
 
 class FakeConnection:
     def __init__(self) -> None:
         self.compute = FakeCompute(
-            load_fixture("servers_list.json"), load_fixture("server_show.json")
+            load_fixture("servers_list.json"),
+            load_fixture("server_show.json"),
+            load_fixture("server_actions.json"),
         )
         self.session = object()
 

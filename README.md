@@ -39,7 +39,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack detect` | detect the platform (stub) |
 | `ostack info server [id]` | server list, or details of one server by ID or name |
 | `ostack info <resource> [id]` | hypervisor, service, agent, port, volume, quota (stub) |
-| `ostack events server <id>` | instance actions including request_id (stub) |
+| `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
 | `ostack node <node> <check>` | whitelisted read-only node check (stub) |
@@ -84,6 +84,31 @@ The list covers the current project. Only the fields shown are printed
 names are rejected if they start with `-`, contain whitespace, control
 characters or any of `/ \ ? # %`, or are longer than 255 characters.
 
+### `ostack events server`
+
+Lists the instance actions of one server (ID or name, current project),
+oldest first, so the `request_id` of each action can be followed into the
+service logs. Same `cloud` requirement and ID rules as `ostack info server`.
+
+```console
+$ ostack events server web-01
+start_time                  action  request_id                                user_id                           message
+2026-01-15T10:20:11.000000  create  req-0c9b8a7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d  a1b2c3d4e5f60718293a4b5c6d7e8f90  -
+2026-01-15T10:20:45.000000  stop    req-9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a  b2c3d4e5f60718293a4b5c6d7e8f90a1  Failed via rabbit://nova:***@ctrl-0.example.com:5672/?ssl=1
+2026-01-15T10:20:55.000000  reboot  req-5d0e6c1a-7b2f-4e3d-9a8c-1f2e3d4c5b6a  a1b2c3d4e5f60718293a4b5c6d7e8f90  Error
+
+$ ostack events server web-01 --json
+[{"start_time": "2026-01-15T10:20:11.000000", "action": "create", "request_id": "req-0c9b8a7d-...", "user_id": "...", "project_id": "...", "message": null}, ...]
+```
+
+The `request_id` column is never shortened. When there are more actions than
+fit in 40 lines, the **oldest** actions are dropped and replaced by a
+`... N earlier` line right after the header, so the most recent actions stay
+visible; `--json` always returns every action. `--json` rows also carry
+`project_id`. Per-action events, tracebacks, `details` and hosts are never
+printed. A server that does not exist (or is not visible) gives
+`server not found` and exit code 1.
+
 `ostack --version` prints the installed version.
 
 ## Configuration
@@ -111,7 +136,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server`; other commands are not wired to it yet.
+Used by `ostack info server` and `ostack events server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

@@ -11,6 +11,7 @@ from typing import Any, Callable, NoReturn, Optional
 import typer
 
 from ostack_agent import __version__
+from ostack_agent.api import events as event_fields
 from ostack_agent.api import servers as server_fields
 from ostack_agent.api.client import (
     ApiError,
@@ -111,6 +112,26 @@ def _info_server(server_id: Optional[str], json_out: bool) -> None:
         _emit(render_record(detail, server_fields.DETAIL_FIELDS))
 
 
+def _events_server(server_id: str, json_out: bool) -> None:
+    compute = _open_cloud().compute
+    found = compute.find_server(server_id)
+    if found is None:
+        _fail("server not found")
+    rows = event_fields.action_rows(compute.server_actions(str(found.get("id") or server_id)))
+    if json_out:
+        _emit(render_json(rows))
+    else:
+        _emit(
+            render_list(
+                rows,
+                event_fields.TEXT_COLUMNS,
+                empty="(no actions)",
+                full_columns=event_fields.FULL_COLUMNS,
+                keep_last=True,
+            )
+        )
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"ostack-agent {__version__}")
@@ -160,11 +181,18 @@ def info(
 
 @events_app.command("server")
 def events_server(
-    server_id: str = typer.Argument(..., metavar="ID", help="Server ID."),
+    server_id: str = typer.Argument(..., metavar="ID", help="Server ID or name."),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Show instance actions (including request_id) for a server."""
-    _not_implemented("events server")
+    """Show instance actions (including request_id) for a server, oldest first."""
+    try:
+        validate_id(server_id)
+    except ValueError as exc:
+        _fail(str(exc))
+    try:
+        _events_server(server_id, json_out)
+    except (ConfigError, ApiError, ReadOnlyViolation) as exc:
+        _fail(str(exc))
 
 
 @app.command()

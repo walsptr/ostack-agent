@@ -33,6 +33,11 @@ WRITE_METHODS = [
     "set_server_metadata",
     "create_server_interface",
     "get_server_console_output",
+    "server_actions_delete",
+    "get_server_action",
+    "abort_server_live_migration",
+    "session",
+    "_proxy2",
 ]
 
 
@@ -80,7 +85,7 @@ def test_dunder_lookup_is_attribute_error() -> None:
 
 def test_no_generic_passthrough_public_surface() -> None:
     public = {n for n in dir(ReadOnlyCompute) if not n.startswith("_")}
-    assert public == {"servers", "get_server", "find_server"}
+    assert public == {"servers", "get_server", "find_server", "server_actions"}
     assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {"compute"}
 
 
@@ -183,3 +188,25 @@ def test_default_factory_requires_cloud_and_is_lazy(monkeypatch: pytest.MonkeyPa
 
 def test_module_exports_violation_from_readonly() -> None:
     assert client.ReadOnlyViolation is ReadOnlyViolation
+
+
+def test_server_actions_returns_dicts_and_passes_id() -> None:
+    cloud, conn = _cloud()
+    rows = cloud.compute.server_actions(SHOW_ID)
+    assert len(rows) == 3 and all(isinstance(r, dict) for r in rows)
+    assert conn.compute.action_server_ids == [SHOW_ID]
+    assert conn.compute.write_calls == []
+
+
+def test_server_actions_not_found() -> None:
+    cloud, _ = _cloud()
+    with pytest.raises(NotFound):
+        cloud.compute.server_actions("00000000-0000-0000-0000-00000000dead")
+
+
+def test_server_actions_errors_wrapped_and_redacted() -> None:
+    cloud, conn = _cloud()
+    conn.compute.error = ksa_exc.Unauthorized("password=FakeFixtureSecret9 rejected")
+    with pytest.raises(ApiError) as info:
+        cloud.compute.server_actions(SHOW_ID)
+    assert "FakeFixtureSecret9" not in str(info.value)

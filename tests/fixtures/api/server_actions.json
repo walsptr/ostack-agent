@@ -1,0 +1,45 @@
+[
+  {
+    "action": "reboot",
+    "instance_uuid": "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515",
+    "message": "Error",
+    "project_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "request_id": "req-5d0e6c1a-7b2f-4e3d-9a8c-1f2e3d4c5b6a",
+    "start_time": "2026-01-15T10:20:55.000000",
+    "user_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "updated_at": "2026-01-15T10:21:03.000000",
+    "events": [
+      {
+        "event": "compute_reboot_instance",
+        "start_time": "2026-01-15T10:20:56.000000",
+        "finish_time": "2026-01-15T10:21:03.000000",
+        "result": "Error",
+        "host": "compute-0.example.com",
+        "hostId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "traceback": "Traceback (most recent call last):\n  File \"/usr/lib/python3.9/site-packages/nova/compute/manager.py\", line 1, in reboot\noslo_messaging.exceptions.MessagingTimeout: rabbit://nova:FakeFixtureEvtPw7@ctrl-0.example.com:5672/",
+        "details": "FakeFixtureDetailsMarker"
+      }
+    ]
+  },
+  {
+    "action": "create",
+    "instance_uuid": "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515",
+    "message": null,
+    "project_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "request_id": "req-0c9b8a7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+    "start_time": "2026-01-15T10:20:11.000000",
+    "user_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "updated_at": "2026-01-15T10:20:40.000000"
+  },
+  {
+    "action": "stop",
+    "instance_uuid": "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515",
+    "message": "Failed via rabbit://nova:FakeFixtureMsgPw5@ctrl-0.example.com:5672/?ssl=1",
+    "project_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "request_id": "req-9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a",
+    "start_time": "2026-01-15T10:20:45.000000",
+    "user_id": "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+    "updated_at": "2026-01-15T10:20:50.000000",
+    "adminPass": "FakeFixtureActPass6"
+  }
+]

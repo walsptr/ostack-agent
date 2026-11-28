@@ -109,6 +109,15 @@ class ReadOnlyCompute:
             raise _api_error(exc) from None
         return None if found is None else to_dict(found)
 
+    def server_actions(self, server_id: str) -> List[Dict[str, Any]]:
+        """List instance actions of one server; raises :class:`NotFound`."""
+        try:
+            return [to_dict(item) for item in self._proxy.server_actions(server_id)]
+        except sdk_exc.NotFoundException:
+            raise NotFound("server not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
 
 class ReadOnlyCloud:
     """Read-only entry point. Only ``compute`` is exposed for now."""

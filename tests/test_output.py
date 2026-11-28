@@ -119,3 +119,33 @@ def test_render_json_redacts_non_json_objects() -> None:
     parsed = json.loads(out)
     assert "FakeFixtureObjPw" not in out
     assert "nova:***@ctrl.example.com" in parsed["obj"]
+
+
+def test_render_list_keep_last_drops_oldest() -> None:
+    records = [{"n": str(i)} for i in range(50)]
+    out = render_list(records, ["n"], max_lines=10, keep_last=True).splitlines()
+    assert len(out) == 10
+    assert out[0] == "n"
+    assert out[1] == "... 42 earlier"
+    assert out[2:] == [str(i) for i in range(42, 50)]
+
+
+def test_render_list_keep_last_no_truncation_when_short() -> None:
+    out = render_list([{"n": "1"}, {"n": "2"}], ["n"], keep_last=True).splitlines()
+    assert out == ["n", "1", "2"]
+
+
+def test_render_list_full_columns_not_cut_at_cell_len() -> None:
+    long_value = "req-" + "b" * 80
+    out = render_list([{"r": long_value, "m": "m" * 80}], ["r", "m"], full_columns=("r",))
+    assert long_value in out
+    assert "m" * 80 not in out
+    huge = "x" * (MAX_VALUE_LEN + 50)
+    assert huge not in render_list([{"r": huge}], ["r"], full_columns=("r",))
+
+
+def test_render_list_full_columns_still_redacted() -> None:
+    out = render_list(
+        [{"r": "rabbit://nova:FakeFixturePw42@ctrl.example.com:5672/"}], ["r"], full_columns=("r",)
+    )
+    assert "FakeFixturePw42" not in out

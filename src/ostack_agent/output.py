@@ -8,7 +8,7 @@ could cut a secret out of reach of the patterns) and runs
 """
 
 import json
-from typing import Any, List, Mapping, Sequence
+from typing import Any, Collection, List, Mapping, Sequence
 
 from ostack_agent.redact import redact_obj, redact_text
 
@@ -59,6 +59,17 @@ def _limit_lines(lines: List[str], max_lines: int, keep_head: int = 0) -> List[s
     return lines[:shown] + [f"... {hidden} more"]
 
 
+def _limit_lines_keep_tail(lines: List[str], max_lines: int, keep_head: int = 0) -> List[str]:
+    """Like :func:`_limit_lines` but drops the oldest items (right after the
+    ``keep_head`` lines) and keeps the last ones, with ``... N earlier``."""
+    if max_lines <= 0 or len(lines) <= max_lines:
+        return lines
+    tail = max(max_lines - keep_head - 1, 0)
+    hidden = len(lines) - keep_head - tail
+    kept_tail = lines[len(lines) - tail :] if tail else []
+    return lines[:keep_head] + [f"... {hidden} earlier"] + kept_tail
+
+
 def render_record(
     record: Mapping[str, Any],
     fields: Sequence[str],
@@ -75,13 +86,29 @@ def render_list(
     columns: Sequence[str],
     max_lines: int = DEFAULT_MAX_LINES,
     empty: str = "(none)",
+    full_columns: Collection[str] = (),
+    keep_last: bool = False,
 ) -> str:
-    """Records as an aligned table with a header row, only for ``columns``."""
+    """Records as an aligned table with a header row, only for ``columns``.
+
+    Cells are cut at :data:`MAX_CELL_LEN`; ``full_columns`` (e.g. request
+    IDs that must stay greppable) use the larger :data:`MAX_VALUE_LEN`.
+    When the table is too long the last rows are dropped, or with
+    ``keep_last`` the first rows are dropped instead (``... N earlier``
+    follows the header).
+    """
     if not records:
         return empty
     safe = redact_obj([{column: record.get(column) for column in columns} for record in records])
     rows = [
-        [_truncate(format_value(row[column]), MAX_CELL_LEN) for column in columns] for row in safe
+        [
+            _truncate(
+                format_value(row[column]),
+                MAX_VALUE_LEN if column in full_columns else MAX_CELL_LEN,
+            )
+            for column in columns
+        ]
+        for row in safe
     ]
     widths = [
         max([len(column)] + [len(row[i]) for row in rows]) for i, column in enumerate(columns)
@@ -91,7 +118,8 @@ def render_list(
         return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)).rstrip()
 
     lines = [_line(columns)] + [_line(row) for row in rows]
-    return redact_text("\n".join(_limit_lines(lines, max_lines, keep_head=1)))
+    limit = _limit_lines_keep_tail if keep_last else _limit_lines
+    return redact_text("\n".join(limit(lines, max_lines, keep_head=1)))
 
 
 def _json_default(obj: Any) -> str:
