@@ -29,16 +29,27 @@ _KEY_CORE = (
     r"|fernet[_\-]?keys?|(?:tls|ssl)[_.\-]key)"
 )
 _KEY = r"[\w.\-]*" + _KEY_CORE
-# KNOWN GAP: structured data (``redact_obj``, hence ``--json``) still uses the
-# old form where a prefix must end in ``_``, ``-`` or ``.``, so glued dict keys
-# such as ``NovaPassword``, ``DbRootPassword``, ``MetadataSecret``,
-# ``HeatAuthEncryptionKey`` or ``dbpassword`` are NOT redacted there yet
-# (high-priority follow-up, see docs/DECISIONS.md).
-_KEY_FULL_RE = re.compile(r"(?:[A-Za-z0-9_.\-]*[_.\-])?" + _KEY_CORE, re.IGNORECASE)
+# Structured data (``redact_obj``, hence every ``--json``): a dict key is
+# sensitive when it *ends* with a key core, whatever comes before it (no
+# separator needed, any character incl. Unicode letters, ``:`` and ``/``), so
+# ``NovaPassword``, ``DbRootPassword``, ``MetadataSecret``, ``OS-EXT:password``
+# and ``example.com/password`` are redacted, while ``password_expires_at`` or
+# ``key_name`` are not. ``authorization`` is sensitive here too (the text form
+# is handled by the header regex, which keeps the auth scheme visible). Used
+# with ``search`` on the key: each start position tries a bounded alternation
+# and fails fast, so the cost is linear in the key length.
+_KEY_END_RE = re.compile(r"(?:" + _KEY_CORE + r"|authorization)\Z", re.IGNORECASE)
 
-# Extra sensitive keys for structured data only (text form is handled by the
-# header regex, which keeps the auth scheme visible).
-_OBJ_EXTRA_KEYS = frozenset({"authorization", "proxy_authorization"})
+# Intentional exceptions: exact key names (lower-cased, ``-`` read as ``_``)
+# that end with a key core but are known non-secret boolean flags. They are
+# exempt ONLY when the value is a bool or None; any other value under these
+# names is still redacted (fail-closed). Keep this list short and explicit.
+NON_SENSITIVE_FLAG_KEYS = frozenset(
+    {
+        "automountserviceaccounttoken",  # Kubernetes PodSpec / ServiceAccount
+        "lock_password",  # Keystone user option
+    }
+)
 _TLS_PARENTS = frozenset({"tls", "ssl"})
 
 # Unquoted value: a run of characters up to whitespace or common delimiters.
@@ -283,12 +294,18 @@ def mask_text(text: str) -> str:
 
 
 def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
-    lowered = key.lower()
-    if _KEY_FULL_RE.fullmatch(lowered):
-        return True
-    if lowered.replace("-", "_") in _OBJ_EXTRA_KEYS:
+    """True when values under dict key ``key`` must be redacted (linear time)."""
+    lowered = key.rstrip().lower()
+    if _KEY_END_RE.search(lowered):
         return True
     return lowered == "key" and parent is not None and parent.lower() in _TLS_PARENTS
+
+
+def _is_exempt_flag(key: str, value: Any) -> bool:
+    """Allowlisted non-secret flag (see NON_SENSITIVE_FLAG_KEYS) with a bool/None value."""
+    if value is not None and not isinstance(value, bool):
+        return False
+    return key.strip().lower().replace("-", "_") in NON_SENSITIVE_FLAG_KEYS
 
 
 def _is_secret_env_pair(obj: Dict[Any, Any]) -> bool:
@@ -310,7 +327,8 @@ def redact_obj(obj: Any, _parent: Optional[str] = None) -> Any:
         env_secret = _is_secret_env_pair(obj)
         for key, value in obj.items():
             if isinstance(key, str) and (
-                _is_sensitive_key(key, _parent) or (env_secret and key == "value")
+                (_is_sensitive_key(key, _parent) and not _is_exempt_flag(key, value))
+                or (env_secret and key == "value")
             ):
                 result[key] = REDACTED
             else:

@@ -480,9 +480,14 @@ and `redact_obj(obj)` for parsed JSON/YAML (returns a redacted copy).
 - Values of sensitive keys become `***` while the key name stays visible:
   `password`, `*_password`, `adminPass`, `passphrase`, `secret`, `token`,
   `api_key`, `private_key`, `*_secret_key`, `*encryption_key`, `kek`,
-  `tls.key`, fernet keys, ... In free text a key glued to any prefix is
-  sensitive too (`dbpassword=***`, `xtoken=***`), while names that only
-  start with such a word stay visible (`password_expires_at`, `key_name`).
+  `tls.key`, fernet keys, ... A key glued to any prefix is sensitive too,
+  both in free text (`dbpassword=***`, `xtoken=***`) and in parsed data /
+  `--json` (`NovaPassword`, `DbRootPassword`, `MetadataSecret`,
+  `OS-EXT:password`, `example.com/password`, `*Authorization`), while names
+  that only start with such a word stay visible (`password_expires_at`,
+  `key_name`). The only exceptions are the boolean flags
+  `automountServiceAccountToken` and `lock_password` (kept only when the
+  value is `true`/`false`/`null`).
 - Log messages are also cleaned of escape sequences (including 8-bit C1
   CSI/OSC/DCS/...), control and invisible characters; a line holding a non-colour
   escape or a backspace is cut with `[withheld: ...]` from the token that

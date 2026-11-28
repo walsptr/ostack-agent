@@ -677,3 +677,212 @@ def test_alphanumeric_prefixed_key_is_redacted(text, expected):
 def test_alphanumeric_prefix_negatives_kept(text):
     assert redact_text(text) == text
     assert redact.mask_text(text) == text
+
+
+# --------------------------------------------------------------------------
+# redact_obj: dict keys glued to any prefix (no separator)
+# --------------------------------------------------------------------------
+
+GLUED_SENSITIVE_KEYS = [
+    "NovaPassword",
+    "DbRootPassword",
+    "MetadataSecret",
+    "HeatAuthEncryptionKey",
+    "dbpassword",
+    "RabbitPasswd",
+    "KeystoneFernetKeys",
+    "CephClientSecretKey",
+    "AdminToken",
+    "BarbicanSimpleCryptoKek",
+    "xpassphrase",
+    "épassword",
+    "db_password",
+    "os-password",
+    "foo.secret",
+    "api_key",
+    "adminPass",
+    # prefixes with ':' and '/' (API extensions, Kubernetes annotations)
+    "OS-EXT:password",
+    "example.com/password",
+    "nova:DbPassword",
+    # authorization suffix (object path only)
+    "XAuthorization",
+    "proxy-authorization",
+    "Proxy_Authorization",
+    "Authorization",
+]
+
+
+@pytest.mark.parametrize("key", GLUED_SENSITIVE_KEYS)
+@pytest.mark.parametrize("value", ["s3cr3t", 12345, ["a", "b"], {"nested": "x"}, None, True])
+def test_glued_prefix_dict_key_redacted(key, value):
+    data = {key: value, "outer": [{key: value}]}
+    assert redact_obj(data) == {key: REDACTED, "outer": [{key: REDACTED}]}
+
+
+@pytest.mark.parametrize("key", ["novapassword", "NOVAPASSWORD", "NovaPassword "])
+def test_glued_prefix_dict_key_case_and_trailing_space(key):
+    assert redact_obj({key: "v"}) == {key: REDACTED}
+
+
+def test_tls_ssl_parent_key_still_redacted():
+    assert redact_obj({"tls": {"key": "k"}, "SSL": {"key": "k"}, "x": {"key": "k"}}) == {
+        "tls": {"key": REDACTED},
+        "SSL": {"key": REDACTED},
+        "x": {"key": "k"},
+    }
+
+
+GLUED_NEGATIVE_KEYS = [
+    "password_expires_at",
+    "token_expires_at",
+    "key_name",
+    "public_key",
+    "publickey",
+    "encryption_key_id",
+    "secret_ref",
+    "kekx",
+    "keypair",
+    "tokens_issued_count",
+    "id",
+    "name",
+    "host",
+    "status",
+    "user_id",
+    "project_id",
+    "authorization_url",
+    "secretKeyRef",
+]
+
+
+@pytest.mark.parametrize("key", GLUED_NEGATIVE_KEYS)
+def test_glued_prefix_negatives_kept(key):
+    data = {key: "plain-value", "n": {key: 7}}
+    assert redact_obj(data) == data
+
+
+def _api_field_names():
+    """Every column/field name exported by the api/ modules (dict keys of --json)."""
+    import importlib
+    import pkgutil
+
+    from ostack_agent import api
+
+    names = set()
+    for info in pkgutil.iter_modules(api.__path__):
+        module = importlib.import_module(f"ostack_agent.api.{info.name}")
+        for attr, value in vars(module).items():
+            if not (attr.endswith(("COLUMNS", "FIELDS", "FIELD", "_KEYS", "_SOURCES"))):
+                continue
+            if isinstance(value, str):
+                names.add(value)
+            elif isinstance(value, (tuple, list, frozenset, set)):
+                names.update(v for v in value if isinstance(v, str))
+            elif isinstance(value, dict):
+                for k, v in value.items():
+                    names.add(k)
+                    if isinstance(v, str):
+                        names.add(v)
+                    elif isinstance(v, tuple):
+                        names.update(x for x in v if isinstance(x, str))
+    return names
+
+
+# Field names in api/ that are deliberately treated as sensitive (none today).
+INTENTIONALLY_SENSITIVE_API_FIELDS = frozenset()
+
+
+def test_no_api_field_name_is_sensitive():
+    names = _api_field_names()
+    assert len(names) > 40  # sanity: the scan really found the field lists
+    sensitive = {n for n in names if redact._is_sensitive_key(n, None)}
+    assert sensitive == INTENTIONALLY_SENSITIVE_API_FIELDS
+
+
+def test_k8s_env_obj_glued_names():
+    env = [
+        {"name": "NovaPassword", "value": "x"},
+        {"name": "DB_ROOT_PASSWORD", "value": "x"},
+        {"name": "DB_HOST", "value": "db"},
+    ]
+    assert redact_obj(env) == [
+        {"name": "NovaPassword", "value": REDACTED},
+        {"name": "DB_ROOT_PASSWORD", "value": REDACTED},
+        {"name": "DB_HOST", "value": "db"},
+    ]
+
+
+def test_non_string_keys_untouched_and_input_not_mutated():
+    data = {1: "password=x", (1, 2): {"NovaPassword": "p"}, None: [{"AdminToken": 1}], 2.5: "ok"}
+    snapshot = copy.deepcopy(data)
+    out = redact_obj(data)
+    assert data == snapshot
+    assert out == {
+        1: "password=***",
+        (1, 2): {"NovaPassword": REDACTED},
+        None: [{"AdminToken": REDACTED}],
+        2.5: "ok",
+    }
+
+
+# --------------------------------------------------------------------------
+# intentional exceptions: allowlisted boolean flags
+# --------------------------------------------------------------------------
+
+
+def test_non_sensitive_flag_allowlist_is_pinned():
+    assert redact.NON_SENSITIVE_FLAG_KEYS == frozenset(
+        {"automountserviceaccounttoken", "lock_password"}
+    )
+    # Every allowlisted name really would be sensitive without the allowlist.
+    for name in redact.NON_SENSITIVE_FLAG_KEYS:
+        assert redact._is_sensitive_key(name, None)
+
+
+@pytest.mark.parametrize(
+    "key", ["automountServiceAccountToken", "lock_password", "lock-password", "LOCK_PASSWORD"]
+)
+@pytest.mark.parametrize("value", [True, False, None])
+def test_allowlisted_flag_with_bool_value_kept(key, value):
+    assert redact_obj({key: value}) == {key: value}
+
+
+@pytest.mark.parametrize("key", ["automountServiceAccountToken", "lock_password"])
+@pytest.mark.parametrize("value", ["hunter2", 1, ["x"], {"a": "b"}])
+def test_allowlisted_flag_with_other_value_redacted(key, value):
+    assert redact_obj({key: value}) == {key: REDACTED}
+
+
+@pytest.mark.parametrize("key", ["xlock_password", "nova_lock_password", "OS-EXT:lock_password"])
+def test_allowlist_is_exact_match(key):
+    assert redact_obj({key: True}) == {key: REDACTED}
+
+
+def test_allowlist_does_not_apply_to_env_pairs():
+    env = {"name": "lock_password", "value": "x"}
+    assert redact_obj(env) == {"name": "lock_password", "value": REDACTED}
+
+
+# --------------------------------------------------------------------------
+# linear time on huge keys
+# --------------------------------------------------------------------------
+
+
+def test_is_sensitive_key_linear_on_huge_keys():
+    keys = [
+        "a" * 100000,
+        "_" * 100000 + "x",
+        "pass" * 25000,
+        "passwor" * 14285,
+        "secret_" * 14285,
+        "authorizatio" * 8333,
+        "é" * 100000,
+        ":/" * 50000,
+        "a" * 100000 + "password",
+    ]
+    start = time.perf_counter()
+    results = [redact._is_sensitive_key(k, None) for k in keys]
+    redact_obj({k: "v" for k in keys})
+    elapsed = time.perf_counter() - start
+    assert results == [False] * 8 + [True]
+    assert elapsed < 1.0
