@@ -1,0 +1,36 @@
+[
+  {
+    "id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d01",
+    "hypervisor_hostname": "compute-0.example.com",
+    "hypervisor_type": "QEMU",
+    "hypervisor_version": 6002000,
+    "state": "down",
+    "status": "enabled",
+    "host_ip": "192.0.2.30",
+    "vcpus": 48,
+    "vcpus_used": 8,
+    "memory_mb": 191844,
+    "memory_mb_used": 20480,
+    "local_gb": 446,
+    "local_gb_used": 80,
+    "running_vms": 4,
+    "service": {"host": "compute-0.example.com", "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c01", "disabled_reason": null}
+  },
+  {
+    "id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d02",
+    "hypervisor_hostname": "compute-1.example.com",
+    "hypervisor_type": "QEMU",
+    "hypervisor_version": 6002000,
+    "state": "up",
+    "status": "disabled",
+    "host_ip": "192.0.2.31",
+    "vcpus": 48,
+    "vcpus_used": 0,
+    "memory_mb": 191844,
+    "memory_mb_used": 2048,
+    "local_gb": 446,
+    "local_gb_used": 0,
+    "running_vms": 0,
+    "service": {"host": "compute-1.example.com", "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c02", "disabled_reason": "maintenance: kernel update CHG-0042"}
+  }
+]

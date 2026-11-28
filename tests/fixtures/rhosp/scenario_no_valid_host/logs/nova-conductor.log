@@ -1,0 +1,5 @@
+2026-01-20 08:11:02.010 19 INFO nova.conductor.manager [req-0d0d0d0d-1111-4222-8333-444455556666 - - - - -] Unrelated periodic line for another request
+2026-01-20 08:12:04.512 19 ERROR nova.conductor.manager [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] Failed to schedule instances: nova.exception_Remote.NoValidHost_Remote: No valid host was found. There are not enough hosts available.
+2026-01-20 08:12:04.512 19 ERROR nova.conductor.manager Traceback (most recent call last):
+2026-01-20 08:12:04.512 19 ERROR nova.conductor.manager   File "/usr/lib/python3.9/site-packages/nova/conductor/manager.py", line 1580, in schedule_and_build_instances
+2026-01-20 08:12:04.530 19 WARNING nova.scheduler.utils [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] [instance: 4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b] Setting instance to ERROR state.: nova.exception_Remote.NoValidHost_Remote: No valid host was found. There are not enough hosts available.

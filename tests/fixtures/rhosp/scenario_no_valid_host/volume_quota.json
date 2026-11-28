@@ -1,0 +1,8 @@
+{
+  "id": "6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d",
+  "volumes": {"limit": 10, "in_use": 2, "reserved": 0, "allocated": 0},
+  "gigabytes": {"limit": 1000, "in_use": 80, "reserved": 0, "allocated": 0},
+  "snapshots": {"limit": 10, "in_use": 0, "reserved": 0, "allocated": 0},
+  "backups": {"limit": 10, "in_use": 0, "reserved": 0, "allocated": 0},
+  "backup_gigabytes": {"limit": 1000, "in_use": 0, "reserved": 0, "allocated": 0}
+}

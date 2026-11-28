@@ -1,0 +1,9 @@
+{
+  "network": {"limit": 100, "used": 2, "reserved": 0},
+  "subnet": {"limit": 100, "used": 2, "reserved": 0},
+  "port": {"limit": 500, "used": 9, "reserved": 0},
+  "router": {"limit": 10, "used": 1, "reserved": 0},
+  "floatingip": {"limit": 50, "used": 3, "reserved": 0},
+  "security_group": {"limit": 10, "used": 1, "reserved": 0},
+  "security_group_rule": {"limit": 100, "used": 6, "reserved": 0}
+}

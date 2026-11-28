@@ -1,0 +1,38 @@
+{
+  "id": "4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b",
+  "name": "app-db-01",
+  "status": "ERROR",
+  "OS-EXT-STS:task_state": null,
+  "OS-EXT-STS:vm_state": "error",
+  "OS-EXT-STS:power_state": 0,
+  "OS-EXT-SRV-ATTR:host": null,
+  "OS-EXT-SRV-ATTR:hypervisor_hostname": null,
+  "OS-EXT-SRV-ATTR:instance_name": "instance-00000077",
+  "OS-EXT-AZ:availability_zone": "nova",
+  "flavor": {
+    "original_name": "m1.medium",
+    "vcpus": 2,
+    "ram": 4096,
+    "disk": 40,
+    "ephemeral": 0,
+    "swap": 0,
+    "extra_specs": {}
+  },
+  "image": {
+    "id": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+  },
+  "addresses": {},
+  "fault": {
+    "code": 500,
+    "message": "No valid host was found. There are not enough hosts available.",
+    "details": "Traceback (most recent call last):\n  File \"/usr/lib/python3.9/site-packages/nova/conductor/manager.py\", line 1580, in schedule_and_build_instances\nnova.exception.NoValidHost: No valid host was found. There are not enough hosts available.\n",
+    "created": "2026-01-20T08:12:04Z"
+  },
+  "created": "2026-01-20T08:12:03Z",
+  "updated": "2026-01-20T08:12:04Z",
+  "tenant_id": "6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d",
+  "user_id": "1f2e3d4c5b6a47988a9b0c1d2e3f4a5b",
+  "key_name": "ops-key",
+  "security_groups": [{"name": "default"}],
+  "os-extended-volumes:volumes_attached": []
+}

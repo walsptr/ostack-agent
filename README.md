@@ -556,6 +556,12 @@ as `references/*.md`) validated against the real CLI (subcommands, `info`
 resources, `logs` services, `node` checks, options), and no real IP addresses
 or secrets.
 
+A worked example: [docs/scenarios/no-valid-host.md](docs/scenarios/no-valid-host.md)
+walks `openstack-rca` end to end for an instance in ERROR with "No valid
+host" (commands, expected output, filled RCA report). It runs from scrubbed
+fixtures; `tests/test_scenario_no_valid_host.py` drives the same commands
+through the CLI and checks the document against the real output.
+
 ## Node wrapper
 
 `node-wrapper/ostack-node-wrapper.sh` is the SSH `ForceCommand` wrapper

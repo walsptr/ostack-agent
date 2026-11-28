@@ -89,6 +89,8 @@ Follow-up skills (reviewer Info): pembungkus `time`/`nice`/`ionice`/`command`/`s
 
 Skill `openstack-rca` selesai: alur RCA bernomor (Platform → Symptoms → Timeline → Hypotheses → Evidence → Conclusion) hanya dengan perintah `ostack`, delegasi ke `trace-request-id`/`check-control-plane`, aturan bukti (klaim mengutip baris output, `not proven`/`confirmed`/`ruled out`, celah dicatat sebagai Unknowns); `report-template.md` dengan 8 heading tetap; `references/rhosp.md` memuat 11 service log, 5 bundle pacemaker kunci dan tabel pola kegagalan (No valid host, VIF plugging/network-vif-plugged, MessagingTimeout, DB, volume attach, disk penuh) → perintah `ostack`. 4199 test (1 skip). Berikutnya: skenario uji "instance ERROR / No valid host" berbasis fixture, lalu README setup director/bastion.
 
+Skenario M3 "instance ERROR / No valid host" selesai: fixture fiktif `tests/fixtures/rhosp/scenario_no_valid_host/` (server ERROR, action `create` dengan req-id, compute-0 enabled/down + compute-1 disabled, quota belum habis, log nova-api/conductor/scheduler), `tests/test_scenario_no_valid_host.py` menjalankan `detect → info server → events server → logs (req-id diparse dari output events) → info service → info hypervisor → info quota` lewat CLI nyata dengan fake ssh ketat (hanya argv `grep-req` persis); `docs/scenarios/no-valid-host.md` (Inggris) ikut di-lint skill dan disinkronkan dua arah dengan test (perintah, baris output, kutipan Evidence, 8 heading laporan, hipotesis `confirmed`). `src/` tidak berubah. 4219 test (1 skip). Follow-up reviewer: satukan helper scrub (`IPV4_RE`/`SECRET_RE`) test_skills vs skenario; hapus test lint duplikat; perbaiki format satu baris Evidence (placement) agar memakai perintah nyata; perintah di blok `text` Operator actions tidak di-lint. Sisa M3: README setup director/bastion + app credential reader + wrapper ssh.
+
 ## Next task
 -
 
@@ -123,6 +125,7 @@ Skill `openstack-rca` selesai: alur RCA bernomor (Platform → Symptoms → Time
 - M3: skill `openstack-info` + `check-control-plane` + lint skill `tests/test_skills.py`
 - M3: skill `trace-request-id` + pelonggaran lint contoh output + "unsupported fence"
 - M3: skill `openstack-rca` + `report-template.md` + `references/rhosp.md`
+- M3: skenario uji manual "instance ERROR / No valid host" berbasis fixture (`docs/scenarios/no-valid-host.md` + `tests/test_scenario_no_valid_host.py`)
 
 ## Blocked
 -
@@ -159,3 +162,4 @@ Skill `openstack-rca` selesai: alur RCA bernomor (Platform → Symptoms → Time
 2026-11-28 | M3: skill `openstack-info` + `check-control-plane` + test lint skill | sukses setelah 1 putaran perbaikan (tester PASS dengan catatan celah lint; reviewer REJECT: blok `shell`/`console`/bahasa lain tidak divalidasi, pagar `~~~` tidak dikenali, `/usr/bin/openstack` lolos, keterangan exit 1 cp-health salah, daftar lookup nama tidak lengkap; semua diperbaiki + follow-up opsional), 4142 test (1 skip), ruff/bandit bersih, tester PASS, reviewer APPROVE (4 follow-up) | M3: skills openstack-info + check-control-plane + skill lint test
 2026-11-28 | M3: skill `trace-request-id` + pelonggaran lint contoh output | sukses setelah 1 putaran perbaikan (tester PASS; reviewer APPROVE dengan 3 LOW: lint melewatkan prompt director `[stack@undercloud-0 ~]$`/`(overcloud) $`/`>`/tab/pembungkus `env`/`timeout`, saran `--json` "semua baris" tidak akurat, log berotasi tidak dicari; semua diperbaiki), 4177 test (1 skip), ruff/bandit bersih, reviewer APPROVE ulang (2 Info jadi follow-up) | M3: skill trace-request-id + loosen skill lint for sample output
 2026-11-29 | M3: skill `openstack-rca` + report template + `references/rhosp.md` | sukses setelah 1 putaran perbaikan (tester PASS; reviewer APPROVE dengan 2 temuan akurasi: `vif_plugging_timeout` bukan pesan log neutron-server (pola dialihkan ke nova-compute `network-vif-plugged`), quota biasanya 403 di nova-api bukan NoValidHost; plus celah test aturan bukti/baris README, ID test, pesan gagal template, wrap README; semua diperbaiki), 4199 test (1 skip), ruff/bandit bersih | M3: skill openstack-rca + report template + references/rhosp.md
+2026-11-29 | M3: skenario uji manual "instance ERROR / No valid host" berbasis fixture | sukses tanpa putaran perbaikan (tester PASS, 4219 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up) | M3: fixture-based No valid host scenario

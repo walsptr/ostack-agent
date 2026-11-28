@@ -16,6 +16,8 @@ from ostack_agent import cli, cphealth
 from ostack_agent.platform import rhosp
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / ".claude" / "skills"
+# Manual test scenarios walk the skills; their commands follow the same rules.
+SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "docs" / "scenarios"
 MAX_SKILL_LINES = 150
 MAX_DESCRIPTION = 1024
 
@@ -181,6 +183,15 @@ def _markdown_files() -> List[Path]:
     return sorted(p for d in _skill_dirs() for p in d.rglob("*.md"))
 
 
+def _linted_files() -> List[Path]:
+    """Skill Markdown files plus the scenario documents in docs/scenarios/."""
+    return _markdown_files() + sorted(SCENARIOS_DIR.glob("*.md"))
+
+
+def _md_id(path: Path) -> str:
+    return path.parent.name + "/" + path.name
+
+
 def _split_frontmatter(text: str) -> Tuple[str, str]:
     lines = text.splitlines()
     assert lines and lines[0] == "---", "SKILL.md must start with a '---' frontmatter line"
@@ -322,7 +333,7 @@ def test_skill_length(skill_dir: Path) -> None:
     assert len(lines) <= MAX_SKILL_LINES
 
 
-@pytest.mark.parametrize("md", _markdown_files(), ids=lambda p: p.parent.name + "/" + p.name)
+@pytest.mark.parametrize("md", _linted_files(), ids=_md_id)
 def test_skill_code_only_valid_ostack(md: Path) -> None:
     assert code_errors(md.read_text(encoding="utf-8")) == []
 
@@ -332,12 +343,16 @@ DOC_NETS = ("192.0.2.", "198.51.100.", "203.0.113.")
 SECRET_RE = re.compile(r"(password|token)\s*=", re.IGNORECASE)
 
 
-@pytest.mark.parametrize("md", _markdown_files(), ids=lambda p: p.parent.name + "/" + p.name)
+@pytest.mark.parametrize("md", _linted_files(), ids=_md_id)
 def test_skill_has_no_real_addresses_or_secrets(md: Path) -> None:
     text = md.read_text(encoding="utf-8")
     for match in IPV4_RE.finditer(text):
         assert match.group(0).startswith(DOC_NETS), match.group(0)
     assert not SECRET_RE.search(text)
+
+
+def test_scenarios_are_linted() -> None:
+    assert SCENARIOS_DIR / "no-valid-host.md" in _linted_files()
 
 
 def test_skills_use_real_cli_values() -> None:

@@ -10,8 +10,9 @@ from openstack import exceptions as sdk_exc
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "api")
 
 
-def load_fixture(name: str) -> Any:
-    with open(os.path.join(FIXTURES, name), encoding="utf-8") as handle:
+def load_fixture(name: str, directory: str = FIXTURES) -> Any:
+    """Load a JSON fixture from ``directory`` (default: tests/fixtures/api)."""
+    with open(os.path.join(directory, name), encoding="utf-8") as handle:
         return json.load(handle)
 
 
