@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ostack-agent"
+dynamic = ["version"]
+description = "Strictly read-only AI operations agent for OpenStack (RHOSP, RHOSO, kolla)."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "typer>=0.9",
+    "pyyaml>=5.4",
+    "openstacksdk>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "ruff>=0.4",
+    "bandit>=1.7",
+]
+
+[project.scripts]
+ostack-agent = "ostack_agent.cli:app"
+ostack = "ostack_agent.cli:app"
+
+[tool.setuptools.dynamic]
+version = { attr = "ostack_agent.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+# Project convention: typing.List/Optional for Python 3.9 and typer runtime introspection.
+ignore = ["UP006", "UP035"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
