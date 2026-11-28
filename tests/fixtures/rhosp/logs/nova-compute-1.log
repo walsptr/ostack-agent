@@ -1,0 +1,4 @@
+2026-01-15 10:00:03.000 9 INFO nova.compute.manager [req-55555555-eeee-4fff-8aaa-000000000005 0a1b2c3d4e5f40718293a4b5c6d7e8f9 f9e8d7c6b5a4438291706f5e4d3c2b1a - default default] [instance: 00000000-0000-4000-8000-0000000000cc] Starting instance...
+2026-01-15 10:00:08.000 9 ERROR nova.compute.manager [req-33333333-cccc-4ddd-8eee-000000000003 0a1b2c3d4e5f40718293a4b5c6d7e8f9 f9e8d7c6b5a4438291706f5e4d3c2b1a - default default] Fictional second-node error for the same request
+    continuation of the second-node error
+2026-01-15 10:00:09.500 9 WARNING nova.compute.manager [-] Fictional heartbeat from 192.0.2.21 with auth_token=FAKEtoken0000 and identical timestamp
