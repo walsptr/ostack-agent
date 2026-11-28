@@ -1,0 +1,135 @@
+---
+name: check-control-plane
+description: >-
+  Check OpenStack control plane health (RHOSP 17.1: pacemaker cluster, key
+  bundles such as galera, rabbitmq, redis, haproxy and ovn-dbs, and the
+  containers on each controller) with the read-only ostack CLI. Use when the
+  operator asks whether the control plane or controllers are healthy, about
+  pacemaker, quorum, galera or rabbitmq status, or as the first step when many
+  API calls fail at once.
+---
+
+# check-control-plane
+
+Run `ostack cp-health`, interpret the verdict and the key lines, then do
+read-only follow-up checks. This agent is strictly read-only: never suggest
+that you will restart, clean up, enable or fence anything. Recommend such
+actions to the operator only as their own decision, clearly marked.
+
+Only run the `ostack` commands shown here. Never ssh to nodes or call any
+other command line client.
+
+## 1. Run the check
+
+```bash
+ostack cp-health
+```
+
+To look at one controller only (cluster-wide pacemaker view plus that node's
+containers; the controller count check is skipped):
+
+```bash
+ostack cp-health --node <node>
+```
+
+Add `--json` only if a list ends with `(+N more)`: JSON shows more items, with
+an `omitted` count.
+
+## 2. Read the verdict (first line)
+
+- `overall: OK` - only when everything was read completely and is healthy:
+  pacemaker quorum, all five key bundles present and healthy, no stopped
+  resource, no failed action or fencing problem, no maintenance mode, every
+  configured controller online and every checked controller's containers
+  healthy, and no check failed.
+- `overall: DEGRADED` - at least one problem was found, or a check failed, or
+  the output was truncated. Name every problem line you see.
+- `overall: UNKNOWN` - not enough data: no usable pacemaker view, shown as
+  `pacemaker: unavailable` or `pacemaker (from <node>): unrecognized output`.
+  Never conclude "healthy" from UNKNOWN. Say the state is unknown and report
+  the `error:` lines that explain why (ssh, wrapper, sudoers).
+
+Exit code 1 happens in two ways:
+
+- No `overall:` line at all, stderr shows `ostack: all nodes failed` and
+  `error: <node>: ...` lines: every check failed. Report those lines.
+- `overall: UNKNOWN` on stdout with `error:` lines and no `containers` line:
+  no pacemaker view and no container result. Report it as unknown.
+
+A config error (no controllers configured, unknown node) is one `ostack:`
+line on stderr; pass it on as is.
+
+## 3. Key lines
+
+- `pacemaker (from <node>): quorum yes|no | dc <node> | maintenance yes|no`:
+  `quorum no` means the cluster cannot run resources safely (split or
+  stopped cluster). `maintenance yes` means pacemaker is not managing
+  resources; health of resources is then not guaranteed.
+- `nodes: online ... | offline ... | standby ... | other ...`: any node outside
+  `online` is a problem. `node-?` is a node name that could not be shown.
+- `controllers: M online < N configured`: fewer pacemaker nodes online than
+  controllers in `config.yaml`. A controller is down or not in the cluster.
+- `<bundle>: H/T healthy | unhealthy: ...` for `galera-bundle`,
+  `rabbitmq-bundle`, `redis-bundle`, `haproxy-bundle`, `ovn-dbs-bundle`:
+  galera = database, rabbitmq = RPC messaging, redis = cache/coordination,
+  haproxy = API load balancer, ovn-dbs = OVN northbound/southbound DB.
+  `missing bundles:` lists key bundles not found at all.
+- `bundles: N more not shown (M unhealthy)`: hidden bundles; M > 0 is bad.
+- `stopped:` stopped or unmanaged resources, including
+  `<clone> stopped on N node(s)`.
+- `failed actions:` failed resource operations (monitor, start, stop) with
+  node and reason; usually the best pointer to the broken service.
+- `fencing:` failed fencing actions; items prefixed `pending: ` are fencing
+  actions in progress. A node may have been or may be about to be
+  power-cycled by the cluster.
+- `containers <node>: running R/T | unhealthy ... | exited ... | starting ...`:
+  `unhealthy` = failing container health check, `exited` = stopped with a
+  non-zero code, `starting` = still in its first health check (re-check
+  later before drawing conclusions), `other ...` = any other container state
+  (created, paused, ...), `malformed N` = N lines of the container list could
+  not be parsed, `no containers` = nothing listed. Each of these blocks OK.
+- `output truncated`: the source output was cut; the verdict cannot be OK and
+  something may be hidden. Say so.
+- `error: <node>: <check>: <reason>`: a check could not run on that node
+  (ssh failure, wrapper rejection, missing sudoers rule). That part of the
+  picture is missing.
+
+Known false positive: on deployments with Instance HA, the clone
+`compute-unfence-trigger-clone` is often Stopped on controllers by design.
+It shows under `stopped:` and makes the verdict DEGRADED. If it is the only
+problem, say the control plane looks healthy apart from this expected item,
+and tell the operator to confirm Instance HA is in use.
+
+## 4. Read-only follow-up
+
+Pick only what the findings point to:
+
+```bash
+ostack info service
+ostack info agent
+ostack node <node> df
+ostack node <node> free
+ostack node <node> uptime
+ostack logs <service> --since 1h
+ostack logs <service> --since 30m --node <node>
+```
+
+- Compute services down or network agents not alive: the API view of the
+  same problem; list the affected hosts.
+- Full disk (`df`) is a common cause of galera and rabbitmq failures; low
+  memory (`free`) or a recent reboot (`uptime`) explain restarts.
+- `logs` services: `nova-api`, `nova-conductor`, `nova-scheduler`,
+  `placement-api`, `neutron-server`, `keystone`, `glance-api`, `cinder-api`,
+  `cinder-scheduler`, `cinder-volume` (and `nova-compute` on computes).
+  Pacemaker and galera/rabbitmq logs are not available through `ostack`.
+
+## 5. Answer
+
+1. Verdict line, quoted.
+2. Problems, most severe first (quorum, offline controllers, fencing, key
+   bundles, failed actions, containers), each with the line it came from.
+3. What is unknown (errors, truncation).
+4. Follow-up results and a short likely-cause statement, marked as a
+   hypothesis when the data does not prove it.
+5. Suggested operator actions, if any, clearly labelled as for the operator
+   to perform (this agent changes nothing).

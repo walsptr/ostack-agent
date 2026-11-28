@@ -532,6 +532,27 @@ errors.
 
 `ostack --version` prints the installed version.
 
+## Skills
+
+The runtime agent is Claude Code started in this repository (or a copy of
+`.claude/skills/` in the operator's project). Skills live in
+`.claude/skills/<name>/SKILL.md`; Claude Code picks one by its `description`
+when a question matches, or the operator names it (for example
+`/check-control-plane`).
+
+| Skill | Use |
+| --- | --- |
+| `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform |
+| `check-control-plane` | control plane health: runs `ostack cp-health`, explains the `OK` / `DEGRADED` / `UNKNOWN` verdict and the key lines, then read-only follow-up checks |
+
+Skills only ever call `ostack` commands (never `openstack`, ssh, `oc`, `pcs`,
+`podman` or a shell pipeline) and refuse change requests: the operator
+performs any change. `tests/test_skills.py` enforces this: frontmatter
+(`name` equals the directory, `description` says when to use it), at most 150
+lines, every command in code blocks and inline code validated against the
+real CLI (subcommands, `info` resources, `logs` services, `node` checks,
+options), and no real IP addresses or secrets.
+
 ## Node wrapper
 
 `node-wrapper/ostack-node-wrapper.sh` is the SSH `ForceCommand` wrapper
