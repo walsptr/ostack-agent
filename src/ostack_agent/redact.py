@@ -10,6 +10,7 @@ module import.
 """
 
 import re
+import unicodedata
 from typing import Any, Dict, Optional
 
 REDACTED = "***"
@@ -38,7 +39,19 @@ _KEY = r"[\w.\-]*" + _KEY_CORE
 # is handled by the header regex, which keeps the auth scheme visible). Used
 # with ``search`` on the key: each start position tries a bounded alternation
 # and fails fast, so the cost is linear in the key length.
-_KEY_END_RE = re.compile(r"(?:" + _KEY_CORE + r"|authorization)\Z", re.IGNORECASE)
+# ``credential(s)`` and ``cookie(s)`` (``Set-Cookie``, ``sessionCookie``) are
+# object-path only: the text path keeps its narrower core.
+_KEY_END_RE = re.compile(
+    r"(?:" + _KEY_CORE + r"|authorization|credentials?|cookies?)\Z", re.IGNORECASE
+)
+
+# Characters dropped from dict key names before matching, so invisible or
+# control characters cannot split a key core (``pass\u200bword``): Unicode
+# control/format/surrogate/separator/space/combining-mark categories plus the
+# Hangul and Khmer fillers and the Braille blank (U+2800), which are letters or
+# symbols (``Lo``/``So``) that render as nothing.
+_KEY_DROP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp", "Zs", "Mn", "Me"})
+_KEY_DROP_CHARS = frozenset("\u115f\u1160\u3164\uffa0\u17b4\u17b5\u2800")
 
 # Intentional exceptions: exact key names (lower-cased, ``-`` read as ``_``)
 # that end with a key core but are known non-secret boolean flags. They are
@@ -293,19 +306,28 @@ def mask_text(text: str) -> str:
     return text
 
 
+def _norm_key(key: str) -> str:
+    """Key name for matching: invisible/control/space/mark chars dropped, casefolded."""
+    return "".join(
+        ch
+        for ch in key
+        if ch not in _KEY_DROP_CHARS and unicodedata.category(ch) not in _KEY_DROP_CATEGORIES
+    ).casefold()
+
+
 def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
     """True when values under dict key ``key`` must be redacted (linear time)."""
-    lowered = key.rstrip().lower()
-    if _KEY_END_RE.search(lowered):
+    normed = _norm_key(key)
+    if _KEY_END_RE.search(normed):
         return True
-    return lowered == "key" and parent is not None and parent.lower() in _TLS_PARENTS
+    return normed == "key" and parent is not None and _norm_key(parent) in _TLS_PARENTS
 
 
 def _is_exempt_flag(key: str, value: Any) -> bool:
     """Allowlisted non-secret flag (see NON_SENSITIVE_FLAG_KEYS) with a bool/None value."""
     if value is not None and not isinstance(value, bool):
         return False
-    return key.strip().lower().replace("-", "_") in NON_SENSITIVE_FLAG_KEYS
+    return _norm_key(key).replace("-", "_") in NON_SENSITIVE_FLAG_KEYS
 
 
 def _is_secret_env_pair(obj: Dict[Any, Any]) -> bool:

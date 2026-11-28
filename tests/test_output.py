@@ -149,3 +149,9 @@ def test_render_list_full_columns_still_redacted() -> None:
         [{"r": "rabbit://nova:FakeFixturePw42@ctrl.example.com:5672/"}], ["r"], full_columns=("r",)
     )
     assert "FakeFixturePw42" not in out
+
+
+def test_render_json_redacts_invisible_char_and_cookie_keys() -> None:
+    data = {"pass\u200bword": "s3cret", "Set-Cookie": "sid=abc", "cookie_name": "sid"}
+    out = json.loads(render_json(data))
+    assert out == {"pass\u200bword": "***", "Set-Cookie": "***", "cookie_name": "sid"}

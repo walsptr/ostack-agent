@@ -762,7 +762,13 @@ def test_glued_prefix_negatives_kept(key):
 
 
 def _api_field_names():
-    """Every column/field name exported by the api/ modules (dict keys of --json)."""
+    """Every string held by a module-level container in the api/ modules.
+
+    Not tied to constant naming conventions: every tuple/list/set/frozenset
+    of strings and every dict (keys, string values and tuples of strings)
+    defined at module level counts, plus module-level strings whose name
+    marks them as a field. Over-collecting is harmless (more names checked).
+    """
     import importlib
     import pkgutil
 
@@ -772,18 +778,20 @@ def _api_field_names():
     for info in pkgutil.iter_modules(api.__path__):
         module = importlib.import_module(f"ostack_agent.api.{info.name}")
         for attr, value in vars(module).items():
-            if not (attr.endswith(("COLUMNS", "FIELDS", "FIELD", "_KEYS", "_SOURCES"))):
+            if attr.startswith("__"):
                 continue
             if isinstance(value, str):
-                names.add(value)
+                if attr.endswith(("COLUMNS", "FIELDS", "FIELD", "_KEYS", "_SOURCES")):
+                    names.add(value)
             elif isinstance(value, (tuple, list, frozenset, set)):
                 names.update(v for v in value if isinstance(v, str))
             elif isinstance(value, dict):
                 for k, v in value.items():
-                    names.add(k)
+                    if isinstance(k, str):
+                        names.add(k)
                     if isinstance(v, str):
                         names.add(v)
-                    elif isinstance(v, tuple):
+                    elif isinstance(v, (tuple, list)):
                         names.update(x for x in v if isinstance(x, str))
     return names
 
@@ -886,3 +894,144 @@ def test_is_sensitive_key_linear_on_huge_keys():
     elapsed = time.perf_counter() - start
     assert results == [False] * 8 + [True]
     assert elapsed < 1.0
+
+
+# --------------------------------------------------------------------------
+# key-name normalization (invisible/control chars) + credential(s)/cookie
+# --------------------------------------------------------------------------
+
+INVISIBLE_KEYS = [
+    "os-password\u200b",
+    "password\x00",
+    "pass\u200bword",
+    "pass\u00adword",
+    "\ufeffpassword",
+    "pass\u034fword",
+    "pass word",
+    "pass\u3164word",
+    "pas\u0301sword",
+    "PASSWORD\u200d",
+    "token\t",
+    "Nova\u2060Password",
+    "pass\u115fword",
+    "pass\u1160word",
+    "pass\uffa0word",
+    "pass\u17b4word",
+    "pass\u17b5word",
+    "pass\u3000word",
+    "pass\u2028word",
+    "pass\u2029word",
+    "pass\u20ddword",  # Me (enclosing mark)
+    "pass\ud800word",  # Cs (lone surrogate)
+    "pass\u2800word",  # Braille blank (So)
+]
+
+
+@pytest.mark.parametrize("key", INVISIBLE_KEYS)
+def test_invisible_chars_in_key_redacted(key):
+    out = redact_obj({key: "s3cret", "other": "visible"})
+    assert out == {key: REDACTED, "other": "visible"}
+    assert key in out  # original key name kept as is
+
+
+def test_invisible_chars_in_env_pair_name_redacted():
+    env = {"name": "pass\u200bword", "value": "x"}
+    assert redact_obj(env) == {"name": "pass\u200bword", "value": REDACTED}
+
+
+def test_norm_key_helper():
+    assert redact._norm_key("\ufeffPass\u200b W\u0301ord\x00\u3164") == "password"
+    assert redact._norm_key("OS-Password") == "os-password"  # '-' kept here
+
+
+def test_norm_key_used_by_tls_parent():
+    assert redact_obj({"tls\u200b": {"key": "k"}}) == {"tls\u200b": {"key": REDACTED}}
+    assert redact_obj({"SSL ": {"KEY\u200b": "k"}}) == {"SSL ": {"KEY\u200b": REDACTED}}
+    assert redact_obj({"other": {"key": "k"}}) == {"other": {"key": "k"}}
+
+
+def test_exempt_flag_normalized_but_not_a_bypass():
+    assert redact_obj({"lock_password\u200b": True}) == {"lock_password\u200b": True}
+    assert redact_obj({"lock_password\u200b": "x"}) == {"lock_password\u200b": REDACTED}
+    assert redact_obj({"lock\u200b_password": "x"}) == {"lock\u200b_password": REDACTED}
+    assert redact_obj({"lock\u200b_password": None}) == {"lock\u200b_password": None}
+
+
+@pytest.mark.parametrize("key", [" lock_password", "lock_password ", " lock-password\t"])
+def test_exempt_flag_and_sensitive_key_agree_on_surrounding_space(key):
+    assert redact._is_sensitive_key(key, None)
+    assert redact._is_exempt_flag(key, False)
+    assert redact_obj({key: False}) == {key: False}
+    assert redact_obj({key: "x"}) == {key: REDACTED}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "credential",
+        "Credentials",
+        "os_credential",
+        "Set-Cookie",
+        "cookie",
+        "sessionCookie",
+        "cookies",
+        "Cookies",
+    ],
+)
+def test_credential_and_cookie_keys_redacted(key):
+    assert redact_obj({key: "v"}) == {key: REDACTED}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "credential_id",
+        "credentials_type",
+        "cookie_name",
+        "password_expires_at",
+        "key_name",
+        "public_key",
+        "credential_count",
+    ],
+)
+def test_credential_and_cookie_negatives_visible(key):
+    assert redact_obj({key: "v"}) == {key: "v"}
+
+
+def test_credential_and_cookie_object_path_only():
+    # the text path is unchanged: these words alone are not a key core there
+    assert redact_text("cookie=abc credential=def") == "cookie=abc credential=def"
+
+
+def test_norm_key_linear_on_huge_invisible_key():
+    key = "\u200b\x00\u3164 \u034f" * 20000 + "password"
+    assert len(key) == 100008
+    start = time.perf_counter()
+    assert redact._is_sensitive_key(key, None)
+    assert redact_obj({key: "x"}) == {key: REDACTED}
+    assert time.perf_counter() - start < 1.0
+
+
+FUZZ_BASE_KEYS = ["password", "token", "secret", "api_key", "NovaPassword", "authorization"]
+FUZZ_CHARS = [
+    "\x00",
+    "\x0b",
+    "\u200b",
+    "\u00ad",
+    "\ufeff",
+    "\u034f",
+    "\u3164",
+    "\u2060",
+    " ",
+    "\xa0",
+    "\ud800",
+    "\u2800",
+]
+
+
+@pytest.mark.parametrize("base", FUZZ_BASE_KEYS)
+def test_fuzz_invisible_char_insertion_always_redacted(base):
+    for ch in FUZZ_CHARS:
+        for pos in range(len(base) + 1):
+            key = base[:pos] + ch + base[pos:]
+            assert redact_obj({key: "x"}) == {key: REDACTED}, repr(key)
