@@ -8,13 +8,15 @@ import datetime
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import cli
 from ostack_agent.cli import ERROR_EXIT, LOG_MAX_LINES, app
+from ostack_agent.normalize import LogRecord
+from ostack_agent.platform.base import LogResult, NodeError
 from ostack_agent.platform.rhosp import SERVICES, RhospAdapter, RunResult
 
 runner = CliRunner()
@@ -189,6 +191,72 @@ def test_exactly_max_lines_not_truncated(tmp_path: Path, monkeypatch: pytest.Mon
     assert "omitted" not in lines[0]
 
 
+def _records(count: int) -> Tuple[LogRecord, ...]:
+    base = datetime.datetime(2026, 1, 15, tzinfo=datetime.timezone.utc)
+    return tuple(
+        LogRecord(base + datetime.timedelta(seconds=i), "compute-0", SVC, "INFO", f"line {i:04d}")
+        for i in range(count)
+    )
+
+
+def test_logs_text_formats_only_kept_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: List[LogRecord] = []
+    real = cli.format_record
+
+    def counting(record: LogRecord) -> str:
+        calls.append(record)
+        return real(record)
+
+    monkeypatch.setattr(cli, "format_record", counting)
+    records = _records(5000)
+    text = cli._logs_text(LogResult(records=records))
+    lines = text.splitlines()
+    keep = LOG_MAX_LINES - 1
+    assert len(calls) <= LOG_MAX_LINES
+    assert calls == list(records[-keep:])
+    assert lines[0] == f"... {5000 - keep} earlier lines omitted"
+    assert lines[1].endswith("line 4961")
+    assert lines[-1].endswith("line 4999")
+    assert len(lines) == LOG_MAX_LINES
+
+
+@pytest.mark.parametrize("count", [0, 1, LOG_MAX_LINES - 1, LOG_MAX_LINES, LOG_MAX_LINES + 1])
+def test_logs_text_line_counts(count: int) -> None:
+    lines = cli._logs_text(LogResult(records=_records(count))).splitlines()
+    if count == 0:
+        assert lines == ["(no matching log lines)"]
+    elif count <= LOG_MAX_LINES:
+        assert len(lines) == count and "omitted" not in lines[0]
+    else:
+        assert lines[0] == "... 2 earlier lines omitted"
+        assert len(lines) == LOG_MAX_LINES
+    if count:
+        assert lines[-1].endswith(f"line {count - 1:04d}")
+
+
+def test_log_limits_at_least_two() -> None:
+    assert LOG_MAX_LINES >= 2
+    assert cli.LOG_MAX_NODE_LINES >= 2
+    cli._check_log_limits(2, 2)
+    for bad in ((1, 5), (40, 1), (0, 0), (40, -3)):
+        with pytest.raises(ValueError):
+            cli._check_log_limits(*bad)
+
+
+def test_logs_text_rejects_too_small_node_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "LOG_MAX_NODE_LINES", 1)
+    with pytest.raises(ValueError):
+        cli._logs_text(LogResult(records=_records(1)))
+
+
+def test_node_lines_bounded_with_skipped_and_errors() -> None:
+    errors = tuple(NodeError(f"node-{i}", "ssh failed") for i in range(10))
+    lines = cli._node_lines(("node-x",), errors)
+    assert len(lines) == cli.LOG_MAX_NODE_LINES
+    assert lines[0] == "skipped (no log): node-x"
+    assert lines[-1] == f"error: {10 - (cli.LOG_MAX_NODE_LINES - 2)} more nodes failed"
+
+
 def test_skipped_and_error_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _config(tmp_path, monkeypatch)
     bad = RunResult(255, b"", b"Permission denied password=hunter2 for user")
@@ -344,7 +412,7 @@ def test_secrets_in_log_lines_never_leak(
     text_out = _invoke([SVC])
     assert text_out.exit_code == 0, text_out.output
     assert secret not in text_out.output
-    assert "done" in text_out.stdout
+    assert "done" in text_out.stdout or "[withheld: " in text_out.stdout
     json_out = _invoke([SVC, "--json"])
     assert json_out.exit_code == 0
     assert secret not in json_out.output

@@ -8,6 +8,7 @@ import pytest
 
 from ostack_agent import normalize
 from ostack_agent.normalize import (
+    WITHHELD,
     LogRecord,
     format_record,
     matches_req_id,
@@ -186,11 +187,16 @@ CTRL_CHARS = [
 def test_control_char_inside_password_is_fully_masked(ctrl):
     line = f"2026-01-01 10:00:00.000 1 INFO x [-] password=ab{ctrl}cd next"
     rec = _p(line)
-    assert "password=*** next" in rec.message
-    assert "cd" not in rec.message.replace("next", "")
     out = format_record(rec)
-    assert "password=*** next" in out
     unrec = _p(f"    password=ab{ctrl}cd next")
+    assert "cd" not in rec.message.replace("next", "")
+    assert "cd" not in unrec.message.replace("next", "")
+    if ctrl == "\x1b":
+        # ESC c is a two-byte escape (RIS): the line is withheld, fail closed.
+        assert rec.message.endswith(WITHHELD) and unrec.message.endswith(WITHHELD)
+        return
+    assert "password=*** next" in rec.message
+    assert "password=*** next" in out
     assert unrec.message.startswith("password=***")
     assert "cd" not in unrec.message
 
@@ -248,7 +254,8 @@ def test_leading_control_char_any_kind_is_masked(ctrl):
     rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] a{ctrl}password=zz9 next")
     assert "zz9" not in rec.message
     assert "zz9" not in format_record(rec)
-    assert rec.message.endswith("password=*** next")
+    # Escape sequences near a key fragment withhold the rest of the line.
+    assert rec.message.endswith(("password=*** next", WITHHELD))
 
 
 @pytest.mark.parametrize("text, secret", LEADING_CTRL_CASES)
@@ -256,7 +263,7 @@ def test_leading_control_char_before_secret_is_masked(text, secret):
     rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] {text} done")
     assert secret not in rec.message
     assert secret not in format_record(rec)
-    assert rec.message.endswith("done")
+    assert rec.message.endswith(("done", WITHHELD))
     unrec = _p(f"   {text} done")
     assert secret not in unrec.message
     assert secret not in format_record(unrec)
@@ -272,8 +279,9 @@ def test_control_char_inside_key_is_masked(ctrl):
 @pytest.mark.parametrize("ctrl", CTRL_CHARS)
 def test_several_control_chars_inside_value_are_masked(ctrl):
     rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] password=ab{ctrl}cd{ctrl}ef next")
-    assert "password=*** next" in rec.message
     assert "cd" not in rec.message and "ef" not in rec.message
+    # ESC c / ESC e are two-byte escapes: the line is withheld, fail closed.
+    assert rec.message.endswith(("password=*** next", WITHHELD))
 
 
 @pytest.mark.parametrize("ctrl", CTRL_CHARS)
@@ -281,7 +289,7 @@ def test_control_char_inside_fernet_token_is_masked(ctrl):
     token = "gAAAAA" + "B" * 45 + ctrl + "D" * 30
     rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] tok {token} next")
     assert "B" * 10 not in rec.message and "D" * 10 not in rec.message
-    assert rec.message.endswith("*** next")
+    assert rec.message.endswith(("*** next", WITHHELD))
 
 
 def test_quoted_mask_followed_by_control_char_keeps_text():
@@ -312,7 +320,151 @@ def _fuzz_leaks(text):
     return [piece for piece in FUZZ_PIECES if piece in text]
 
 
-@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+# Escape sequences whose final byte (CSI/nF) can be the next character of
+# the line, e.g. the first letter of a key: ``a\x1b[1password`` must not
+# become ``aassword``, ``\x1b(Bpassword`` must not become ``(Bpassword``.
+ESC_SEQUENCES = [
+    "\x1b[1",  # CSI whose final byte is the next char
+    "\x1b[38;5;1",
+    "\x1b[1;31\x1b",  # unterminated CSI then a lone ESC
+    "\x1b(",  # nF whose final byte is the next char
+    "\x1b)",
+    "\x1b#",
+    "\x1b(B",  # complete nF sequences
+    "\x1b)0",
+    "\x1b#8",
+    "\x1b(\x1b[0m",  # nF intro without final byte, then another escape
+    "\x1b)\x1b[1m",
+    "\x1b#\x1b[0m",
+    "\x1b[0m",  # complete CSI
+    # Two-byte Fp/Fe/Fs escapes, and the same intro whose second byte is
+    # the next char of the line when it is a letter (ESC c, ESC n).
+    "\x1b7",
+    "\x1b8",
+    "\x1b=",
+    "\x1b>",
+    "\x1bc",
+    "\x1b`",
+    "\x1b~",
+    "\x1b|",
+    "\x1bn",
+    "\x1bM",
+]
+
+ESC_KEY_CASES = [
+    "a\x1b[1password=zz9q",
+    "\x1b(Bpassword=zz9q",
+    "a\x1b[1;31\x1bpassword=zz9q",
+    "\x1b[38;5;1password=zz9q",
+    "\x1b)0password=zz9q",
+    "\x1b#8password=zz9q",
+    "a\x1b(password=zz9q",
+    "a\x1b(ppassword=zz9q",
+    "\x1b7password=zz9q",
+    "p\x1b8assword=zz9q",
+    "\x1bcpassword=zz9q",
+    "pa\x1b=ssword=zz9q",
+    "\x1b>password=zz9q",
+    "\x1b`password=zz9q",
+    "\x1b~password=zz9q",
+    "\x1b|password=zz9q",
+    "\x1bnpassword=zz9q",
+    "a\x1bpassword=zz9q",  # ESC p: final byte is the first letter of the key
+]
+
+
+@pytest.mark.parametrize(
+    "seq",
+    ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b`", "\x1b~", "\x1b|", "\x1bn"]
+    + ["\x1bM", "\x1b_", "\x1b0"],
+)
+def test_ansi_re_matches_two_byte_escapes(seq):
+    match = normalize._ANSI_RE.match(seq + "rest")
+    assert match is not None and match.group(0) == seq
+
+
+def test_ansi_re_csi_and_osc_take_precedence():
+    assert normalize._ANSI_RE.match("\x1b[31mx").group(0) == "\x1b[31m"
+    assert normalize._ANSI_RE.match("\x1b]0;t\x07x").group(0) == "\x1b]0;t\x07"
+
+
+@pytest.mark.parametrize("text", ESC_KEY_CASES)
+def test_escape_final_byte_cannot_hide_key(text):
+    for line in (
+        f"2026-01-01 10:00:00.000 1 INFO x [-] {text} done",
+        f"2026-01-01 10:00:00.000 1 INFO x [-] a {text} done",
+        text,
+        f"   {text} done",
+    ):
+        rec = _p(line)
+        assert "zz9q" not in rec.message, (repr(line), rec.message)
+        assert "zz9q" not in format_record(rec), repr(line)
+        assert "\x1b" not in rec.message
+    assert "zz9q" not in normalize._clean(text)
+
+
+@pytest.mark.parametrize("seq", ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b(0", "\x1b%G", "\x1b ~"])
+def test_ansi_re_matches_nf_escapes(seq):
+    match = normalize._ANSI_RE.match(seq + "rest")
+    assert match is not None and match.group(0) == seq
+
+
+@pytest.mark.parametrize("seq", ["\x1b(", "\x1b)", "\x1b#", "\x1b%", "\x1b ("])
+def test_ansi_re_matches_unfinished_nf_escapes(seq):
+    # An nF intro followed by another ESC or the end of the line is still
+    # one (non-SGR) escape sequence.
+    for after in ("\x1b[0m", ""):
+        match = normalize._ANSI_RE.match(seq + after)
+        assert match is not None and match.group(0) == seq
+
+
+UNFINISHED_NF_CASES = [
+    ("password\x1b(\x1b[0m=zz9q", "zz9q"),
+    ("password=\x1b(\x1b[0mzz9q", "zz9q"),
+    ("--os-password \x1b(\x1b[0mQZXZXQXQZ", "QZXZXQXQZ"),
+    ("Authorization\x1b(\x1b[0m: QZXZXQXQZ", "QZXZXQXQZ"),
+    ('"token": \x1b(\x1b[0m"QZXZXQXQZ"', "QZXZXQXQZ"),
+    ("transport_url=rabbit:\x1b(\x1b[0m//user:QZXZXQXQZ@h:5672/", "QZXZXQXQZ"),
+    ("password\x1b)\x1b[1m=zz9q", "zz9q"),
+    ("password\x1b#\x1b[0m=zz9q", "zz9q"),
+]
+
+
+@pytest.mark.parametrize("text, secret", UNFINISHED_NF_CASES)
+def test_unfinished_nf_escape_cannot_glue_key(text, secret):
+    assert secret not in normalize._clean(text)
+    for line in (
+        f"2026-01-01 10:00:00.000 1 INFO x [-] {text}",
+        f"2026-01-01 10:00:00.000 1 INFO x [-] a {text} done",
+    ):
+        rec = _p(line)
+        out = format_record(rec)
+        assert secret not in rec.message, (repr(line), rec.message)
+        assert secret not in out, (repr(line), out)
+        assert rec.message.endswith(WITHHELD)
+        assert "\x1b" not in out
+
+
+def test_unfinished_nf_escape_at_end_of_line_is_withheld():
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] ok password=zz9q\x1b(")
+    assert rec.message == "x [-] ok " + WITHHELD
+    assert normalize._clean("ok done\x1b(") == "ok " + WITHHELD
+
+
+def test_non_sgr_escape_withholds_rest_of_line():
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] ok \x1b(Bplain\x1b)0 text\x1b#8")
+    assert rec.message == "x [-] ok " + WITHHELD
+    assert "\x1b" not in format_record(rec)
+
+
+def test_colored_line_keeps_plain_text():
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] \x1b[0;32mINFO\x1b[0m service started ok")
+    assert rec.message == "x [-] INFO service started ok"
+    assert "\x1b" not in format_record(rec)
+    assert normalize._clean("\x1b[0;32mINFO\x1b[0m ready") == "INFO ready"
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS + ESC_SEQUENCES)
 @pytest.mark.parametrize("secret_line", FUZZ_LINES)
 def test_fuzz_control_char_at_every_position(ctrl, secret_line):
     for pos in range(len(secret_line) + 1):
@@ -330,6 +482,67 @@ def test_fuzz_control_char_at_every_position(ctrl, secret_line):
             out = format_record(rec)
             assert not _fuzz_leaks(rec.message), (repr(line), rec.message)
             assert not _fuzz_leaks(out), (repr(line), out)
+
+
+# A hidden character between ESC and the rest of an escape must not stop
+# the escape from being recognised: removed, it would glue the tail of the
+# escape to the key (``\x1b\x0b7password=v`` -> ``7password=v``).
+ESC_FILLERS = ["\x00", "\x0b", "\r", "\u200b", "\xa0", "\x1b", "\t", "\x1b\x0b"]
+
+ESC_FILLER_CASES = [
+    ("\x1b\x0b7password=zz9q", "zz9q"),
+    ("\x1b\x007password=zz9q", "zz9q"),
+    ("x \x1b\u200b7password=zz9q", "zz9q"),
+    ("\x1b\x0b(Bpassword=zz9q", "zz9q"),
+    ("\x1b\x0b[1password=zz9q", "zz9q"),
+    ("\x1b\x0b[38;5;1password=zz9q", "zz9q"),
+    ("\x1b\x0b#8password=zz9q", "zz9q"),
+    ("a\x1b\x00[1token=zz9q", "zz9q"),
+    ("\x1b\x0b7Authorization: Bearer tok123", "tok123"),
+    ("\x1b\r7password=zz9q", "zz9q"),
+    ("\x1b\xa07password=zz9q", "zz9q"),
+    ("\x1b\x1b\x0b7password=zz9q", "zz9q"),
+    ("\x1b\t7password=zz9q", "zz9q"),
+    ("\x1b\x0b7token=zz9q", "zz9q"),
+    ("\x1b\x0b7secret=zz9q", "zz9q"),
+    ("\x1b\x0b7password: zz9q", "zz9q"),
+    ('\x1b\x0b7"password": zz9q', "zz9q"),
+    ("\x1b\u200b[1;31\x1b\x0bpassword=zz9q", "zz9q"),
+]
+
+
+@pytest.mark.parametrize("text, secret", ESC_FILLER_CASES)
+def test_hidden_char_inside_escape_cannot_hide_key(text, secret):
+    for line in (
+        f"2026-01-01 10:00:00.000 1 INFO x [-] {text} done",
+        f"2026-01-01 10:00:00.000 1 INFO x [-] a{text} done",
+        text,
+        f"   {text} done",
+    ):
+        rec = _p(line)
+        assert secret not in rec.message, (repr(line), rec.message)
+        assert secret not in format_record(rec), repr(line)
+    assert secret not in normalize._clean(text)
+
+
+def test_colored_line_with_hidden_char_inside_sgr_stays_readable():
+    assert normalize._clean("\x1b\x0b[0;32mINFO\x1b\u200b[0m nova started") == "INFO nova started"
+
+
+@pytest.mark.parametrize("filler", ESC_FILLERS)
+@pytest.mark.parametrize("seq", ESC_SEQUENCES)
+def test_fuzz_escape_with_filler_at_every_position(seq, filler):
+    ctrl = seq[0] + filler + seq[1:]
+    for secret_line in FUZZ_LINES[:2] + FUZZ_LINES[7:9]:
+        for pos in range(len(secret_line) + 1):
+            text = secret_line[:pos] + ctrl + secret_line[pos:]
+            lines = [f"2026-01-01 10:00:00.000 1 INFO x [-] a {text} done", f"  {text}"]
+            if pos == 0:
+                lines.append(f"2026-01-01 10:00:00.000 1 INFO x [-] a{text} done")
+            for line in lines:
+                rec = _p(line)
+                assert not _fuzz_leaks(rec.message), (repr(line), rec.message)
+                assert not _fuzz_leaks(format_record(rec)), repr(line)
 
 
 @pytest.mark.parametrize("secret_line", FUZZ_LINES)
@@ -722,6 +935,9 @@ def test_fixture_secrets_never_in_output(records):
         "password=" + "a\x0b" * 50_000,
         "***" + "\x0b***" * 30_000,
         "\x0bpassword=" * 20_000,
+        "\x1b[1" * 30_000,
+        "\x1b(" * 50_000,
+        "password\x1b[1=" * 10_000,
     ],
 )
 def test_pathological_input_is_fast(line):
@@ -730,6 +946,21 @@ def test_pathological_input_is_fast(line):
     format_record(rec)
     assert time.monotonic() - start < 2.0
     assert len(rec.message) <= MAX_VALUE_LEN
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["\x1b[1", "\x1b(", "\x1b[1;31\x1b", "\x1b#8", "\x1b[0m", "\x1b]x\x07", "\x1b"]
+    + ["\x1b\x0b7", "\x1b\x00[1", "\x1b\u200b(", "\x1b\x0b\x0b\x0b"],
+)
+def test_hostile_escape_line_4096_is_fast(unit):
+    line = ("password=" + unit) * (4096 // (9 + len(unit)) + 1)
+    line = line[:4096]
+    assert len(line) == 4096
+    start = time.monotonic()
+    out = normalize._clean(line)
+    assert time.monotonic() - start < 1.0
+    assert "\x1b" not in out
 
 
 @pytest.mark.parametrize("value", ["req-" * 100_000, "1" * 100_000 + "h"])

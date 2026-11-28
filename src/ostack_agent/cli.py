@@ -62,9 +62,21 @@ rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
 
 # `ostack logs` text output: at most LOG_MAX_LINES log lines (including the
 # "earlier lines omitted" marker), then at most LOG_MAX_NODE_LINES lines about
-# skipped/failed nodes.
+# skipped/failed nodes. Both must be >= 2: the text output keeps
+# LOG_MAX_LINES - 1 records next to the "omitted" marker, and _node_lines
+# keeps `room - 1` error lines next to the "more nodes failed" line, where
+# room >= LOG_MAX_NODE_LINES - 1 (a negative slice would keep the wrong lines).
 LOG_MAX_LINES = 40
 LOG_MAX_NODE_LINES = 5
+
+
+def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
+    """Raise ValueError unless both output limits are at least 2."""
+    if max_lines < 2 or max_node_lines < 2:
+        raise ValueError("LOG_MAX_LINES and LOG_MAX_NODE_LINES must be >= 2")
+
+
+_check_log_limits(LOG_MAX_LINES, LOG_MAX_NODE_LINES)
 
 app = typer.Typer(
     name="ostack",
@@ -420,10 +432,15 @@ def _fail_nodes(summary: str, errors: Sequence[NodeError]) -> NoReturn:
 
 
 def _logs_text(result: LogResult) -> str:
-    lines = [format_record(record) for record in result.records]
-    if len(lines) > LOG_MAX_LINES:
+    _check_log_limits(LOG_MAX_LINES, LOG_MAX_NODE_LINES)
+    records = result.records
+    omitted: List[str] = []
+    if len(records) > LOG_MAX_LINES:
+        # Cut before formatting: format_record is the expensive step.
         keep = LOG_MAX_LINES - 1
-        lines = [f"... {len(lines) - keep} earlier lines omitted"] + lines[-keep:]
+        omitted = [f"... {len(records) - keep} earlier lines omitted"]
+        records = records[-keep:]
+    lines = omitted + [format_record(record) for record in records]
     if not lines:
         lines = ["(no matching log lines)"]
     lines.extend(_node_lines(result.skipped, result.errors))

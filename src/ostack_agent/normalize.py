@@ -53,12 +53,52 @@ _OSLO_RE = re.compile(
 # ``logger [context]`` at the start of the rest of an oslo.log line.
 _CTX_RE = re.compile(r"[^\s\[\]]+[ \t]+\[(?P<ctx>[^\[\]\n]*)\]")
 
-# ANSI / terminal escape sequences (CSI, OSC, and two-byte escapes).
+# ANSI / terminal escape sequences (CSI, OSC, nF, and two-byte escapes).
+# Alternation order matters: CSI (ESC [) and OSC (ESC ]) are tried before
+# the generic two-byte branch, which covers every final byte 0x30-0x7E.
+# An unterminated CSI or nF (no final byte, e.g. ``ESC (`` followed by
+# another ESC or the end of the line) is still one non-SGR sequence, so
+# its parameters cannot glue the text around it together and the line is
+# withheld (see _withhold_from).
 _ANSI_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI ... final byte
+    r"\x1b\[[0-?]*[ -/]*[@-~]?"  # CSI ... final byte
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC ... BEL or ST
-    r"|\x1b[@-_]"  # other two-byte escapes
+    r"|\x1b[ -/]+[0-~]?"  # nF: intermediates then final byte, e.g. ESC ( B
+    r"|\x1b[0-~]"  # other two-byte escapes: Fp (ESC 7), Fe (ESC M), Fs (ESC c)
 )
+
+# A plain SGR (colour) sequence. It can only swallow the letter ``m`` and
+# numeric parameters, so lines with nothing but SGR escapes stay readable
+# unless they could hide a secret key (see _withhold_from).
+_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# Lower-case, letters-only fragments of the sensitive key names in
+# ``redact.py`` (and of the auth/credential words around them), none of
+# them containing ``m``.
+_KEY_FRAGMENTS = (
+    "pass",
+    "word",
+    "phrase",
+    "secr",
+    "cret",
+    "toke",
+    "oken",
+    "kek",
+    "auth",
+    "bearer",
+    "basic",
+    "cred",
+    "apikey",
+    "privatekey",
+    "encryptionkey",
+    "accesskey",
+    "fernet",
+    "tlskey",
+    "sslkey",
+    "transport",
+)
+
+WITHHELD = "[withheld: escape sequences near possible secret]"
 
 _SINCE_RE = re.compile(r"(?P<n>[1-9][0-9]{0,3})(?P<unit>[smhd])")
 
@@ -84,17 +124,52 @@ MAX_HOLE_VARIANTS = 16
 MAX_HOLE_VARIANT_LEN = 4096
 
 
-def _hole_runs(text: str, strip_ansi: bool) -> List[int]:
+def _is_hole(ch: str) -> bool:
+    """True for a character that is never shown (see :func:`_hole_runs`)."""
+    return not (ch in _SEPARATORS or ch.isprintable())
+
+
+def _escapes(text: str) -> List[Tuple[int, int, str]]:
+    """``(start, end, sequence)`` of each escape sequence in ``text``.
+
+    Matching runs on the text without its other hidden characters, tabs and
+    newlines (terminals act on control characters inside an escape and go
+    on with it), so ``\x1b\x0b7`` or ``\x1b\u200b[1`` is still one escape
+    whose tail cannot end up glued to a key once the filler is removed.
+    ``start``/``end`` are indices in ``text``; ``sequence`` is the escape
+    without the filler.
+    """
+    if "\x1b" not in text:
+        return []
+    kept = [
+        index for index, ch in enumerate(text) if ch == "\x1b" or not (ch in "\t\n" or _is_hole(ch))
+    ]
+    squeezed = "".join(text[index] for index in kept)
+    return [
+        (kept[match.start()], kept[match.end() - 1] + 1, match.group(0))
+        for match in _ANSI_RE.finditer(squeezed)
+    ]
+
+
+def _hole_runs(text: str, strip_ansi: bool, keep_final: bool = False) -> List[int]:
     """Run id per character: -1 for a kept character, else the id of its
     run of consecutive removed characters (escape sequences when
     ``strip_ansi``, and every non-printable character other than space,
     tab and newline: Unicode Cc, Cf, Zl, Zp, and Zs other than the plain
     space, e.g. NUL, BEL, \\x0b, \\x0c, a lone \\r, \\x85, NBSP,
-    U+2028/U+2029, U+3000)."""
-    hole = [not (ch in _SEPARATORS or ch.isprintable()) for ch in text]
+    U+2028/U+2029, U+3000).
+
+    With ``keep_final`` only the introducer and parameters of each escape
+    sequence are removed and its last character stays as text, so a final
+    byte that is really the first letter of a key (``\\x1b[1password``) is
+    seen by the redaction."""
+    hole = [_is_hole(ch) for ch in text]
     if strip_ansi:
-        for match in _ANSI_RE.finditer(text):
-            hole[match.start() : match.end()] = [True] * (match.end() - match.start())
+        for start, end, _ in _escapes(text):
+            if keep_final:
+                # The final byte is the last non-hidden char of the escape.
+                end = max(start + 1, end - 1)
+            hole[start:end] = [True] * (end - start)
     runs: List[int] = []
     count = -1
     for index, is_hole in enumerate(hole):
@@ -150,6 +225,47 @@ def _mark_secrets(
             secret[positions[i]] = True
 
 
+def _withhold_from(text: str) -> Optional[int]:
+    """Index from which the text must be withheld, or None.
+
+    Escape sequences can swallow any part of a key or separator, in more
+    combinations than redaction variants can try (``a \\x1b[1pass\\x1b[0mword=v``
+    shows as ``a assword=v``). Fail closed instead: when the line has an
+    escape sequence other than a plain SGR, or SGR escapes only (which can
+    swallow just ``m``) but a key fragment in its letters-only, ``m``-free
+    projection that ends at or after the first escape, everything from the
+    start of the whitespace-delimited token holding the first escape is
+    withheld. Text before it cannot be affected by a later escape (they
+    only swallow what follows), and that token is dropped whole so a secret
+    whose pattern needs a character after the escape (``u:pw\\x1b(@h``) is
+    not shown either. Hidden characters inside an escape are skipped (see
+    :func:`_escapes`). A lone ESC that starts no sequence is an ordinary
+    control character.
+    """
+    matches = _escapes(text)
+    if not matches:
+        return None
+    first = matches[0][0]
+    cut = first
+    while cut > 0 and text[cut - 1] not in _SEPARATORS:
+        cut -= 1
+    if any(_SGR_RE.fullmatch(sequence) is None for _, _, sequence in matches):
+        return cut
+    letters: List[str] = []
+    positions: List[int] = []
+    for index, ch in enumerate(text):
+        low = ch.lower()
+        if "a" <= low <= "z" and low != "m":
+            letters.append(low)
+            positions.append(index)
+    projection = "".join(letters)
+    for fragment in _KEY_FRAGMENTS:
+        found = projection.rfind(fragment)
+        if found >= 0 and positions[found + len(fragment) - 1] >= first:
+            return cut
+    return None
+
+
 def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     """Single line, no escapes/control chars, redacted, at most ``limit`` chars.
 
@@ -161,21 +277,32 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     when ANY variant marks it as secret (fail closed):
 
     - every hole removed / every hole a space, with escape sequences
-      removed, and the same two with escape sequences left as text (a lone
-      ESC must not swallow the first letter of a key);
+      removed, the same two with escape sequences left as text (a lone
+      ESC must not swallow the first letter of a key), and the same two
+      with only the introducer and parameters of each escape removed and
+      its final byte kept as text (``a\\x1b[1password``);
     - for short lines with few holes: each hole run alone as a space (the
       rest removed) and each hole run alone removed (the rest spaces).
 
     The output drops escapes and control characters and shows each run of
     hidden characters as one ``***``. A final :func:`redact_text` runs over
     the result, and redaction runs before truncation so a cut cannot hide
-    part of a secret.
+    part of a secret. Lines where escape sequences could hide a key are
+    cut and end with :data:`WITHHELD` (see :func:`_withhold_from`).
     """
+    cut = _withhold_from(text)
     secret = [False] * len(text)
     shown = _hole_runs(text, strip_ansi=True)
     raw = _hole_runs(text, strip_ansi=False)
     # Identical variants are skipped: a line without holes is redacted once.
-    for runs in (shown,) if raw == shown else (shown, raw):
+    variants = [shown]
+    candidates = [raw]
+    if "\x1b" in text:
+        candidates.append(_hole_runs(text, strip_ansi=True, keep_final=True))
+    for runs in candidates:
+        if all(runs != seen for seen in variants):
+            variants.append(runs)
+    for runs in variants:
         _mark_secrets(text, runs, lambda run: True, secret)
         if max(runs, default=-1) >= 0:
             _mark_secrets(text, runs, lambda run: False, secret)
@@ -187,6 +314,8 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     out: List[str] = []
     in_secret = False
     for index, ch in enumerate(text):
+        if cut is not None and index >= cut:
+            break
         if shown[index] >= 0:
             continue
         if secret[index]:
@@ -196,7 +325,13 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
             continue
         in_secret = False
         out.append(ch)
-    return truncate(redact_text(" ".join("".join(out).split())), limit)
+    body = redact_text(" ".join("".join(out).split()))
+    if cut is None:
+        return truncate(body, limit)
+    if limit <= len(WITHHELD) + 1:
+        return truncate(WITHHELD, limit)
+    body = truncate(body, limit - len(WITHHELD) - 1)
+    return f"{body} {WITHHELD}" if body else WITHHELD
 
 
 def _request_ids(text: str) -> Tuple[str, ...]:
