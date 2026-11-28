@@ -19,6 +19,11 @@ make check   # pytest, ruff check, ruff format --check, bandit
 
 `make fmt` formats the code with ruff.
 
+CI (`.github/workflows/ci.yml`, GitHub Actions) runs `make check` on every
+push and pull request on Python 3.9 (`ubuntu-22.04`) and the latest stable
+Python 3.13 (`ubuntu-latest`). The workflow has read-only repository
+permissions and uses no secrets or cloud credentials.
+
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
