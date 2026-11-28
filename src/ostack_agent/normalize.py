@@ -1,0 +1,225 @@
+"""One normalized log record format for all platforms.
+
+Normalized line: ``timestamp | node | service | level | message`` with the
+timestamp as ISO 8601 UTC (``YYYY-MM-DDTHH:MM:SS.mmmZ``) or ``-``.
+
+This module only parses text it is given (pure functions: no I/O, no process
+spawning). Currently it understands the default oslo.log format used by
+RHOSP 17.1 services::
+
+    2026-01-15 10:00:01.101 7 INFO nova.compute.manager [req-<uuid> user project - - -] msg
+
+Lines that do not match are never dropped: they come back with
+``timestamp=None`` and level ``-`` so no evidence is lost.
+
+All regexes are anchored or use disjoint character classes so matching is
+linear in the line length (log lines are untrusted input).
+"""
+
+import datetime
+import re
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+from ostack_agent.output import EMPTY, MAX_VALUE_LEN, truncate
+from ostack_agent.redact import redact_text
+
+LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "TRACE"})
+_LEVEL_ALIASES = {"WARN": "WARNING"}
+
+MAX_NAME_LEN = 64
+
+MAX_SINCE = datetime.timedelta(days=30)
+_SINCE_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
+
+_HEX = "[0-9a-fA-F]"
+_UUID = f"{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}"
+
+# ``req-<uuid>`` (any case, IDs are lower-cased) not glued to other identifier
+# characters on either side.
+_REQ_ID_RE = re.compile(r"(?<![A-Za-z0-9_\-])[Rr][Ee][Qq]-" + _UUID + r"(?![A-Za-z0-9_\-])")
+_REQ_ID_FULL_RE = re.compile(r"req-" + _UUID)
+
+# oslo.log prefix: timestamp, pid, level, then the rest (logger, context, message).
+_OSLO_RE = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ T]"
+    r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:[.,](?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>Z|[+\-][0-9]{2}:?[0-9]{2})?"
+    r"[ \t]+[0-9]+[ \t]+(?P<level>[A-Za-z]+)(?:[ \t]+(?P<rest>.*))?",
+    re.DOTALL,
+)
+
+# ``logger [context]`` at the start of the rest of an oslo.log line.
+_CTX_RE = re.compile(r"[^\s\[\]]+[ \t]+\[(?P<ctx>[^\[\]\n]*)\]")
+
+# ANSI / terminal escape sequences (CSI, OSC, and two-byte escapes).
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI ... final byte
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC ... BEL or ST
+    r"|\x1b[@-_]"  # other two-byte escapes
+)
+
+_SINCE_RE = re.compile(r"(?P<n>[1-9][0-9]{0,3})(?P<unit>[smhd])")
+
+
+@dataclass(frozen=True)
+class LogRecord:
+    """One parsed log line (message already cleaned, redacted and cut)."""
+
+    timestamp: Optional[datetime.datetime]
+    node: str
+    service: str
+    level: str
+    message: str
+    request_ids: Tuple[str, ...] = ()
+
+
+_SEPARATORS = frozenset(" \t\n")
+
+
+def _flatten(text: str) -> str:
+    """Drop terminal escapes and invisible characters, collapse whitespace.
+
+    Only space, tab and newline act as separators. Every other non-printable
+    character (Unicode Cc, Cf, Zl, Zp, and Zs other than the plain space,
+    e.g. NUL, BEL, \\x0b, \\x0c, a lone \\r, \\x1c-\\x1f, \\x85, NBSP,
+    U+2028/U+2029, U+3000) is removed, not turned into a space, so a secret
+    with such a character inside stays one token and is fully masked.
+    """
+    text = _ANSI_RE.sub("", text)
+    kept = "".join(ch for ch in text if ch in _SEPARATORS or ch.isprintable())
+    return " ".join(kept.split())
+
+
+def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
+    """Single line, no escapes/control chars, redacted, at most ``limit`` chars.
+
+    Redaction runs before truncation so a cut cannot hide part of a secret
+    (e.g. a URL password whose ``@`` falls past the limit).
+    """
+    return truncate(redact_text(_flatten(text)), limit)
+
+
+def _request_ids(text: str) -> Tuple[str, ...]:
+    seen = []
+    for match in _REQ_ID_RE.finditer(text):
+        req_id = match.group(0).lower()
+        if req_id not in seen:
+            seen.append(req_id)
+    return tuple(seen)
+
+
+def _parse_tz(tz: Optional[str]) -> datetime.timezone:
+    if not tz or tz == "Z":
+        return datetime.timezone.utc
+    sign = -1 if tz[0] == "-" else 1
+    digits = tz[1:].replace(":", "")
+    offset = datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+    # timezone() raises ValueError for offsets of 24h or more.
+    return datetime.timezone(sign * offset)
+
+
+def _parse_timestamp(
+    date: str, time: str, frac: Optional[str], tz: Optional[str]
+) -> datetime.datetime:
+    """Build an aware UTC datetime; raises ValueError for impossible values."""
+    year, month, day = (int(part) for part in date.split("-"))
+    hour, minute, second = (int(part) for part in time.split(":"))
+    micro = int((frac or "0")[:6].ljust(6, "0"))
+    stamp = datetime.datetime(year, month, day, hour, minute, second, micro, tzinfo=_parse_tz(tz))
+    return stamp.astimezone(datetime.timezone.utc)
+
+
+def _unrecognized(raw: str, node: str, service: str) -> LogRecord:
+    return LogRecord(
+        timestamp=None,
+        node=node,
+        service=service,
+        level=EMPTY,
+        message=_clean(raw),
+        request_ids=_request_ids(raw),
+    )
+
+
+def parse_line(line: str, node: str, service: str) -> LogRecord:
+    """Parse one oslo.log line; unknown lines are kept with level ``-``.
+
+    Timestamps without a zone are taken as UTC; explicit offsets are
+    converted to UTC. ``request_ids`` come from the context bracket of an
+    oslo.log line, or from anywhere in an unrecognized line.
+    """
+    raw = line.rstrip("\r\n")
+    match = _OSLO_RE.fullmatch(raw)
+    if match is None:
+        return _unrecognized(raw, node, service)
+    level = match.group("level").upper()
+    level = _LEVEL_ALIASES.get(level, level)
+    if level not in LEVELS:
+        return _unrecognized(raw, node, service)
+    try:
+        timestamp = _parse_timestamp(
+            match.group("date"), match.group("time"), match.group("frac"), match.group("tz")
+        )
+    except (ValueError, OverflowError):
+        return _unrecognized(raw, node, service)
+    rest = match.group("rest") or ""
+    ctx = _CTX_RE.match(rest)
+    return LogRecord(
+        timestamp=timestamp,
+        node=node,
+        service=service,
+        level=level,
+        message=_clean(rest),
+        request_ids=_request_ids(ctx.group("ctx")) if ctx else (),
+    )
+
+
+def _format_timestamp(stamp: Optional[datetime.datetime]) -> str:
+    if stamp is None:
+        return EMPTY
+    utc = stamp.astimezone(datetime.timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+
+
+def format_record(record: LogRecord) -> str:
+    """``timestamp | node | service | level | message`` as one redacted line.
+
+    Fields are cleaned and cut again (node/service/level to MAX_NAME_LEN,
+    message to MAX_VALUE_LEN) so directly constructed records are safe too.
+    """
+    fields = (
+        (record.node, MAX_NAME_LEN),
+        (record.service, MAX_NAME_LEN),
+        (record.level, MAX_NAME_LEN),
+        (record.message, MAX_VALUE_LEN),
+    )
+    cleaned = [_clean(str(value), limit) or EMPTY for value, limit in fields]
+    return redact_text(" | ".join([_format_timestamp(record.timestamp)] + cleaned))
+
+
+def matches_req_id(record: LogRecord, req_id: str) -> bool:
+    """True when ``req_id`` is one of the record's request IDs (any case)."""
+    return req_id.lower() in record.request_ids
+
+
+def validate_req_id(value: str) -> str:
+    """Return ``value`` lower-cased if it is exactly ``req-<uuid>``.
+
+    Rejects anything else (wildcards, regex, whitespace, option-like values)
+    with ValueError; the message never echoes the input.
+    """
+    if not isinstance(value, str) or _REQ_ID_FULL_RE.fullmatch(value) is None:
+        raise ValueError("invalid request id; expected req-<uuid> (8-4-4-4-12 hex)")
+    return value.lower()
+
+
+def parse_since(value: str) -> datetime.timedelta:
+    """Parse ``<n>(s|m|h|d)`` with n in 1..9999, at most 30 days."""
+    match = _SINCE_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("invalid --since; expected <n>(s|m|h|d) with n in 1..9999, e.g. 1h")
+    delta = datetime.timedelta(**{_SINCE_UNITS[match.group("unit")]: int(match.group("n"))})
+    if delta > MAX_SINCE:
+        raise ValueError("invalid --since; maximum is 30d")
+    return delta

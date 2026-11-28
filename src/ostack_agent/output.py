@@ -18,14 +18,14 @@ MAX_CELL_LEN = 60
 EMPTY = "-"
 
 
-def _one_line(text: str) -> str:
+def one_line(text: str) -> str:
     # Collapses newlines, tabs and other whitespace; drops control characters
     # so a value can never start a new output line or inject terminal escapes.
     cleaned = "".join(ch if ch.isprintable() or ch.isspace() else " " for ch in text)
     return " ".join(cleaned.split())
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(limit - 3, 0)] + "..."
@@ -43,7 +43,7 @@ def format_value(value: Any) -> str:
         text = ",".join(format_value(item) for item in value)
     else:
         text = str(value)
-    return _one_line(text)
+    return one_line(text)
 
 
 def _limit_lines(lines: List[str], max_lines: int, keep_head: int = 0) -> List[str]:
@@ -77,7 +77,7 @@ def render_record(
 ) -> str:
     """One record as ``key: value`` lines, only for ``fields``."""
     safe = redact_obj({field: record.get(field) for field in fields})
-    lines = [f"{field}: {_truncate(format_value(safe[field]), MAX_VALUE_LEN)}" for field in fields]
+    lines = [f"{field}: {truncate(format_value(safe[field]), MAX_VALUE_LEN)}" for field in fields]
     return redact_text("\n".join(_limit_lines(lines, max_lines)))
 
 
@@ -102,7 +102,7 @@ def render_list(
     safe = redact_obj([{column: record.get(column) for column in columns} for record in records])
     rows = [
         [
-            _truncate(
+            truncate(
                 format_value(row[column]),
                 MAX_VALUE_LEN if column in full_columns else MAX_CELL_LEN,
             )

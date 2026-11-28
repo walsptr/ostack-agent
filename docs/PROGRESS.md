@@ -42,6 +42,8 @@ gagal tampil sebagai baris `(unavailable)` dengan error teredaksi di baris terpi
 (exit 1 hanya bila ketiganya gagal); `--json` menambah field `error`. Koneksi `ReadOnlyCloud` kini
 di slot privat (name-mangled) sehingga `_conn`/`connection` memicu `ReadOnlyViolation`. 1258 test total.
 **M1 selesai.** Berikutnya: M2 (adapter RHOSP 17.1).
+M2 dimulai: `normalize.py` (fungsi murni, tanpa I/O) mem-parse baris oslo.log RHOSP 17.1 ke `LogRecord` beku (timestamp UTC, node, service, level, message, request_ids); baris tak dikenali tetap dikembalikan dengan level `-`; pesan dibersihkan (escape ANSI dan semua karakter tak tercetak dihapus sebelum redaksi, lalu dipotong 300 karakter); `format_record` menghasilkan baris ternormalisasi `timestamp | node | service | level | message` yang diredaksi; `validate_req_id` dan `parse_since` (maks 30 hari) siap untuk `ostack logs`. Helper `output.one_line`/`truncate` kini publik; `.gitignore` `logs/` → `/logs/` agar fixture `tests/fixtures/rhosp/logs/` ikut di-commit. 1429 test total.
+Follow-up M2: validasi pola nama node/service (mis. `[A-Za-z0-9._-]+`) atau ganti `|` saat `ostack logs` dihubungkan; `ostack logs` wajib memanggil `validate_req_id` sebelum `matches_req_id`; `redact.py` tidak mengenali `＝` (U+FF1D) sebagai pemisah kunci; offset menit tidak valid (`+0260`) diterima; redaksi `transport_url` hanya menutup password (user/host tetap tampil).
 Follow-up: guard HTTP-level `check_http_method` pada session; limit paging `servers()`;
 strip sekuens CSI utuh di output; helper `set_actions` di fake cloud; persempit `_quiet_sdk`
 ke `RemovedFieldWarning`; pindahkan `pick` ke modul bersama (mis. `api/fields.py`); tipe
@@ -70,6 +72,7 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 - M1: `ostack info agent [ID]` dan `ostack info port [ID|nama]` (network)
 - M1: `ostack info volume [ID|nama]` (block storage)
 - M1: `ostack info quota [PROJECT_ID]` (compute + network + block storage)
+- M2: `normalize.py` — parser log oslo.log RHOSP + validasi `--req-id`/`--since`
 
 ## Blocked
 -
@@ -87,3 +90,4 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 2026-11-28 | M1: info agent + info port (network) | sukses tanpa putaran perbaikan (tester PASS, 1109 test, ruff/bandit bersih; reviewer APPROVE dengan 2 temuan LOW + 2 Info; contoh README diperbaiki, sisanya follow-up) | M1: ostack info agent and ostack info port (network)
 2026-11-28 | M1: info volume (block storage) | sukses tanpa putaran perbaikan (tester PASS, 1168 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW + 2 Info jadi follow-up) | M1: ostack info volume (block storage)
 2026-11-28 | M1: info quota (compute + network + block storage) | sukses setelah 1 putaran perbaikan (reviewer APPROVE dengan 2 temuan MEDIUM: tabel melebar oleh pesan error panjang, project ID tidak diverifikasi; keduanya diperbaiki/didokumentasikan), 1258 test, ruff/bandit bersih, reviewer APPROVE ulang (1 LOW jadi follow-up) | M1: ostack info quota
+2026-11-28 | M2: normalize.py parser oslo.log RHOSP + validasi --req-id/--since | sukses setelah 2 putaran perbaikan (reviewer APPROVE dengan temuan LOW: karakter kontrol memecah rahasia sehingga sebagian bocor, helper privat diimpor, format_record tanpa pemotongan; tester FAIL: karakter pemisah Unicode/kontrol yang dianggap whitespace masih memecah rahasia; semua diperbaiki), 1429 test, ruff/bandit bersih, reviewer APPROVE ulang (2 LOW + 1 Info jadi follow-up) | M2: normalize.py — RHOSP oslo.log parser + --req-id/--since validation
