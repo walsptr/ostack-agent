@@ -1,0 +1,95 @@
+# AGENTS.md — ostack-agent
+
+Single source of truth for every coding agent working on this repo
+(Claude Code, Codex, etc.). `CLAUDE.md` only points here.
+
+## 1. Product
+`ostack-agent` (brand: OStack Agent) is a kagent-like, **strictly read-only** AI operations
+agent for OpenStack. It helps operators analyze, search and produce root cause
+analysis (RCA) for incidents, and answer information questions.
+
+Supported platforms (in this order of implementation):
+1. RHOSP 17.1 (TripleO/director, Wallaby, podman, pacemaker)
+2. RHOSO 18 (OpenStack on OpenShift, operators, EDPM data plane)
+3. Upstream — kolla-ansible first; other deployers later
+
+## 2. Architecture (do not deviate without writing a decision in docs/DECISIONS.md)
+```
+.claude/skills/            Markdown skills used by the runtime agent (Claude Code)
+  openstack-info/          info questions
+  trace-request-id/        follow req-xxx across services
+  check-control-plane/     control plane health
+  openstack-rca/           RCA workflow + references/<platform>.md
+src/ostack_agent/          Python package, CLI entrypoints `ostack-agent` and alias `ostack`
+  cli.py                   typer app; subcommands below
+  config.py                loads config.yaml (platform, endpoints, nodes)
+  detect.py                platform auto-detection (config always wins)
+  readonly.py              guard: refuses any non-read operation
+  api/                     OpenStack API reads (openstacksdk / openstack CLI)
+  platform/base.py         abstract adapter interface
+  platform/rhosp.py        ssh + pcs + /var/log/containers
+  platform/rhoso.py        oc + CR status + EDPM ssh
+  platform/kolla.py        ssh + /var/log/kolla
+  normalize.py             one log record format for all platforms
+node-wrapper/              Bash ForceCommand wrapper installed on nodes (whitelist)
+tests/fixtures/<platform>/ captured sample outputs/logs, scrubbed
+```
+CLI surface (skills only ever call these):
+- `ostack detect`
+- `ostack info <resource> [id]` (server, hypervisor, service, agent, port, volume, quota ...)
+- `ostack events server <id>` (instance actions incl. request_id)
+- `ostack logs <service> [--req-id ID] [--since 1h] [--node N]`
+- `ostack cp-health`
+- `ostack node <node> <whitelisted-check>`
+
+Normalized log line: `timestamp(ISO8601 UTC) | node | service | level | message`.
+All commands: compact text by default, `--json` optional. Keep output short —
+it is fed to an LLM.
+
+## 3. Hard rules
+- **Read-only, enforced in code.** `readonly.py` must allowlist operations.
+  No create/update/delete/set/unset/migrate/reboot/exec paths, ever. Tests must
+  prove forbidden commands are rejected.
+- No generic "run arbitrary command" feature anywhere (CLI or node wrapper).
+- RHOSO: never use `pods/exec` / `oc rsh`; run openstack CLI locally with
+  app credentials. Kolla: do not require docker group; read /var/log/kolla.
+- Redact secrets in any output (passwords, transport_url, tokens, keys).
+- Never commit real hostnames, IPs, credentials. Fixtures must be scrubbed.
+- Python 3.9 compatible (RHEL 9). Minimal deps: openstacksdk, pyyaml, typer.
+  `oc`/`ssh` via subprocess with argument lists (no shell=True).
+- The development environment must NOT hold production credentials.
+  Integration tests against a lab use reader-only credentials from env vars and
+  are skipped when env vars are absent.
+
+## 4. Definition of done (per task)
+1. Code + unit tests (fixtures-based) pass: `pytest -q`
+2. `ruff check .` and `ruff format --check .` clean
+3. `bandit -q -r src` no medium/high findings
+4. reviewer agent approved (code quality + security checklist)
+5. docs updated (README usage, skill docs if CLI changed)
+6. one git commit: `<milestone>: <task>` with a short body
+
+## 5. Multi-agent loop protocol
+State lives in files, not in chat memory:
+- `docs/ROADMAP.md` — milestones and tasks with acceptance criteria
+- `docs/PROGRESS.md` — current status, done list, next task, iteration log
+- `docs/DECISIONS.md` — decisions made autonomously + open questions for the human
+
+One iteration = one task:
+1. **planner** reads ROADMAP/PROGRESS/code, picks the next smallest valuable task
+   (or splits one), writes it to PROGRESS "Next task" with acceptance criteria.
+2. **coder** implements it with tests.
+3. **tester** runs the DoD checks, reports failures.
+4. **reviewer** reviews the diff (quality + security + read-only rules).
+5. Fix loop: coder ↔ tester/reviewer, max 3 rounds. If still failing, mark the
+   task blocked in PROGRESS with reason and move on to another task.
+6. Commit, update PROGRESS (done list + iteration log line).
+7. When every milestone up to the configured target is done, set
+   `STATUS: DONE`. If nothing can proceed without the human, set
+   `STATUS: BLOCKED` and explain in DECISIONS.md.
+
+When an ambiguous choice arises, do not stop: choose the safest reasonable
+option, record it in DECISIONS.md, continue.
+
+Language: code, comments and commit messages in English. Human-facing summaries
+in PROGRESS.md and DECISIONS.md in Bahasa Indonesia.
