@@ -169,6 +169,15 @@ class ReadOnlyCompute:
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 
+    def get_quota_set(self, project_id: str) -> Dict[str, Any]:
+        """Compute quota of one project, with usage; raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_quota_set(project_id, usage=True))
+        except sdk_exc.NotFoundException:
+            raise NotFound("compute quota not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
 
 class ReadOnlyNetwork:
     """Allowlisted read methods of the network proxy."""
@@ -226,6 +235,15 @@ class ReadOnlyNetwork:
             raise _api_error(exc) from None
         return None if found is None else to_dict(found)
 
+    def get_quota(self, project_id: str) -> Dict[str, Any]:
+        """Network quota of one project, with usage; raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_quota(project_id, details=True))
+        except sdk_exc.NotFoundException:
+            raise NotFound("network quota not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
 
 class ReadOnlyBlockStorage:
     """Allowlisted read methods of the block storage (Cinder) proxy."""
@@ -267,19 +285,31 @@ class ReadOnlyBlockStorage:
             raise _api_error(exc) from None
         return None if found is None else to_dict(found)
 
+    def get_quota_set(self, project_id: str) -> Dict[str, Any]:
+        """Block storage quota of one project, with usage; raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_quota_set(project_id, usage=True))
+        except sdk_exc.NotFoundException:
+            raise NotFound("volume quota not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
 
 class ReadOnlyCloud:
     """Read-only entry point exposing the ``compute``, ``network`` and
     ``block_storage`` facades.
 
     One connection is opened lazily on first use and shared by all facades.
+    The factory and the connection live in name-mangled slots, so the usual
+    names (``_conn``, ``connection``, ``session``, ...) hit the deny path;
+    only ID strings (:meth:`current_project_id`) leave the facade.
     """
 
-    __slots__ = ("_factory", "_conn", "_compute", "_network", "_block_storage")
+    __slots__ = ("__factory", "__conn", "_compute", "_network", "_block_storage")
 
     def __init__(self, connection_factory: ConnectionFactory) -> None:
-        object.__setattr__(self, "_factory", connection_factory)
-        object.__setattr__(self, "_conn", None)
+        object.__setattr__(self, "_ReadOnlyCloud__factory", connection_factory)
+        object.__setattr__(self, "_ReadOnlyCloud__conn", None)
         object.__setattr__(self, "_compute", None)
         object.__setattr__(self, "_network", None)
         object.__setattr__(self, "_block_storage", None)
@@ -290,33 +320,47 @@ class ReadOnlyCloud:
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise ReadOnlyViolation("cloud: facade is immutable")
 
-    def _connection(self) -> Any:
-        if self._conn is None:
+    def __connect(self) -> Any:
+        if self.__conn is None:
             try:
-                connection = self._factory()
+                connection = self.__factory()
             except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
                 raise _api_error(exc) from None
-            object.__setattr__(self, "_conn", connection)
-        return self._conn
+            object.__setattr__(self, "_ReadOnlyCloud__conn", connection)
+        return self.__conn
+
+    def current_project_id(self) -> Optional[str]:
+        """ID of the project the connection is scoped to (``None`` if unknown).
+
+        Only the ID string is returned; the connection itself is never exposed.
+        """
+        try:
+            project_id = self.__connect().current_project_id
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        if project_id is None:
+            return None
+        text = str(project_id).strip()
+        return text or None
 
     @property
     def compute(self) -> ReadOnlyCompute:
         if self._compute is None:
-            proxy = self._connection().compute
+            proxy = self.__connect().compute
             object.__setattr__(self, "_compute", ReadOnlyCompute(proxy))
         return self._compute
 
     @property
     def network(self) -> ReadOnlyNetwork:
         if self._network is None:
-            proxy = self._connection().network
+            proxy = self.__connect().network
             object.__setattr__(self, "_network", ReadOnlyNetwork(proxy))
         return self._network
 
     @property
     def block_storage(self) -> ReadOnlyBlockStorage:
         if self._block_storage is None:
-            proxy = self._connection().block_storage
+            proxy = self.__connect().block_storage
             object.__setattr__(self, "_block_storage", ReadOnlyBlockStorage(proxy))
         return self._block_storage
 

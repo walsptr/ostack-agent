@@ -6,7 +6,7 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
-from typing import Any, Callable, Dict, Mapping, NoReturn, Optional
+from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional
 
 import typer
 
@@ -15,6 +15,7 @@ from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
 from ostack_agent.api import ports as port_fields
+from ostack_agent.api import quotas as quota_fields
 from ostack_agent.api import servers as server_fields
 from ostack_agent.api import services as service_fields
 from ostack_agent.api import volumes as volume_fields
@@ -25,7 +26,7 @@ from ostack_agent.api.client import (
     require_cloud,
 )
 from ostack_agent.config import Config, ConfigError, load_config
-from ostack_agent.output import render_json, render_list, render_record
+from ostack_agent.output import format_value, render_json, render_list, render_record
 from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
 
@@ -180,6 +181,48 @@ def _info_volume(volume_id: Optional[str], json_out: bool) -> None:
     _show_record(detail, volume_fields.DETAIL_FIELDS, json_out)
 
 
+def _quota_project_id(cloud: ReadOnlyCloud, project_id: Optional[str]) -> str:
+    if project_id is not None:
+        return project_id
+    current = cloud.current_project_id()
+    if not current:
+        _fail("current project ID is not available; pass PROJECT_ID")
+    try:
+        return validate_id(current)
+    except ValueError:
+        _fail("current project ID from the connection is not a valid ID")
+
+
+def _info_quota(project_id: Optional[str], json_out: bool) -> None:
+    cloud = _open_cloud()
+    target = _quota_project_id(cloud, project_id)
+    readers: Dict[str, Callable[[], Mapping[str, Any]]] = {
+        "compute": lambda: cloud.compute.get_quota_set(target),
+        "network": lambda: cloud.network.get_quota(target),
+        "volume": lambda: cloud.block_storage.get_quota_set(target),
+    }
+    rows: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for service, resources in quota_fields.SERVICES:
+        try:
+            record = readers[service]()
+        except ApiError as exc:
+            # One failing service (no endpoint, policy denied, not found)
+            # must not hide the others.
+            errors.append(f"{service}: {exc}")
+            rows.append(quota_fields.unavailable_row(service, str(exc)))
+            continue
+        rows.extend(quota_fields.quota_rows(service, resources, record))
+    if len(errors) == len(quota_fields.SERVICES):
+        _fail(quota_fields.short_error("quota unavailable; " + "; ".join(errors)))
+    if json_out:
+        _emit(render_json(rows))
+    else:
+        lines = [render_list(rows, quota_fields.COLUMNS)]
+        lines.extend(redact_text(format_value(line)) for line in quota_fields.error_lines(rows))
+        _emit("\n".join(lines))
+
+
 _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "server": _info_server,
     "hypervisor": _info_hypervisor,
@@ -187,6 +230,7 @@ _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "agent": _info_agent,
     "port": _info_port,
     "volume": _info_volume,
+    "quota": _info_quota,
 }
 
 
@@ -236,7 +280,14 @@ def detect(json_out: bool = JsonOpt) -> None:
 @app.command()
 def info(
     resource: str = typer.Argument(..., help="Resource type, e.g. server, hypervisor, port."),
-    resource_id: Optional[str] = typer.Argument(None, metavar="[ID]", help="Resource ID."),
+    resource_id: Optional[str] = typer.Argument(
+        None,
+        metavar="[ID]",
+        help=(
+            "Resource ID. For quota: a project ID (default: current project); "
+            "the project is not verified, an unknown ID shows default quotas."
+        ),
+    ),
     json_out: bool = JsonOpt,
 ) -> None:
     """Show read-only information about an OpenStack resource."""

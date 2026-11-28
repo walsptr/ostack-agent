@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import cli
 from ostack_agent.api import volumes as vl
-from ostack_agent.cli import ERROR_EXIT, NOT_IMPLEMENTED_EXIT, app
+from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
 from tests.fake_cloud import FakeConnection
 
@@ -212,10 +212,3 @@ def test_errors_are_short_and_redacted(
     assert "FakeFixtureTok5" not in result.output
     assert result.stderr.startswith(f"ostack: {type(error).__name__}")
     assert len(result.stderr.splitlines()) == 1
-
-
-def test_quota_still_stub(conn: FakeConnection) -> None:
-    result = _invoke(["info", "quota"])
-    assert result.exit_code == NOT_IMPLEMENTED_EXIT
-    assert "not implemented yet" in result.stderr
-    assert conn.block_storage.calls == []

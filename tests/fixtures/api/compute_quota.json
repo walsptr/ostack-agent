@@ -1,0 +1,15 @@
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "instances": {"limit": 10, "in_use": 4, "reserved": 0},
+  "cores": {"limit": 20, "in_use": 18, "reserved": 2},
+  "ram": {"limit": 51200, "in_use": 40960, "reserved": 0},
+  "server_groups": {"limit": 10, "in_use": 1, "reserved": 0},
+  "server_group_members": {"limit": -1, "in_use": 0, "reserved": 0},
+  "key_pairs": {"limit": 100, "in_use": 2, "reserved": 0},
+  "injected_files": {"limit": 5, "in_use": 0, "reserved": 0},
+  "injected_file_content_bytes": {"limit": 10240, "in_use": 0, "reserved": 0},
+  "injected_file_path_bytes": {"limit": 255, "in_use": 0, "reserved": 0},
+  "metadata_items": {"limit": 128, "in_use": 0, "reserved": 0},
+  "fixed_ips": {"limit": -1, "in_use": 0, "reserved": 0},
+  "location": "FakeFixtureLocation1"
+}

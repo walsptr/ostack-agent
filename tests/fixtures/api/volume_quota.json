@@ -1,0 +1,12 @@
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "volumes": {"limit": 10, "in_use": 3, "reserved": 0, "allocated": 0},
+  "gigabytes": {"limit": 1000, "in_use": 35, "reserved": 0, "allocated": 0},
+  "snapshots": {"limit": 10, "in_use": 0, "reserved": 0, "allocated": 0},
+  "backups": {"limit": 10, "in_use": 1, "reserved": 0, "allocated": 0},
+  "backup_gigabytes": {"limit": 1000, "in_use": 20, "reserved": 0, "allocated": 0},
+  "per_volume_gigabytes": {"limit": -1, "in_use": 0, "reserved": 0, "allocated": 0},
+  "gigabytes_tripleo": {"limit": -1, "in_use": 35, "reserved": 0, "allocated": 0},
+  "volumes_tripleo": {"limit": -1, "in_use": 3, "reserved": 0, "allocated": 0},
+  "groups": {"limit": 10, "in_use": 0, "reserved": 0, "allocated": 0}
+}

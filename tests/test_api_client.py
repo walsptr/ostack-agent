@@ -103,11 +103,13 @@ def test_no_generic_passthrough_public_surface() -> None:
         "get_hypervisor",
         "find_hypervisor",
         "services",
+        "get_quota_set",
     }
     assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {
         "compute",
         "network",
         "block_storage",
+        "current_project_id",
     }
 
 
@@ -343,7 +345,7 @@ def test_network_write_methods_rejected(name: str) -> None:
 
 def test_network_public_surface() -> None:
     public = {n for n in dir(ReadOnlyNetwork) if not n.startswith("_")}
-    assert public == {"agents", "get_agent", "ports", "get_port", "find_port"}
+    assert public == {"agents", "get_agent", "ports", "get_port", "find_port", "get_quota"}
 
 
 def test_network_facade_is_immutable() -> None:
@@ -463,7 +465,7 @@ def test_block_storage_write_methods_rejected(name: str) -> None:
 
 def test_block_storage_public_surface() -> None:
     public = {n for n in dir(ReadOnlyBlockStorage) if not n.startswith("_")}
-    assert public == {"volumes", "get_volume", "find_volume"}
+    assert public == {"volumes", "get_volume", "find_volume", "get_quota_set"}
 
 
 def test_block_storage_facade_is_immutable() -> None:
@@ -553,3 +555,138 @@ def test_block_storage_factory_errors_wrapped() -> None:
 
     with pytest.raises(ApiError):
         ReadOnlyCloud(factory).block_storage  # noqa: B018
+
+
+# --- quotas -----------------------------------------------------------------
+
+PROJECT_ID = "0123456789abcdef0123456789abcdef"
+
+QUOTA_WRITE_METHODS = [
+    ("compute", "update_quota_set"),
+    ("compute", "revert_quota_set"),
+    ("compute", "set_quota_set"),
+    ("compute", "set_quotas"),
+    ("compute", "get_quota_set_defaults"),
+    ("network", "update_quota"),
+    ("network", "delete_quota"),
+    ("network", "set_quota"),
+    ("network", "quotas"),
+    ("network", "get_quota_default"),
+    ("block_storage", "update_quota_set"),
+    ("block_storage", "revert_quota_set"),
+    ("block_storage", "delete_quota_set"),
+    ("block_storage", "set_quota_set"),
+    ("block_storage", "get_quota_set_defaults"),
+]
+
+
+@pytest.mark.parametrize("facade,name", QUOTA_WRITE_METHODS)
+def test_quota_write_methods_rejected(facade: str, name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        getattr(getattr(cloud, facade), name)
+    assert conn.compute.write_calls == []
+    assert conn.network.write_calls == []
+    assert conn.block_storage.write_calls == []
+
+
+@pytest.mark.parametrize(
+    "name", ["connection", "_conn", "_connection", "_factory", "conn", "project_id"]
+)
+def test_cloud_connection_not_exposed(name: str) -> None:
+    # The mangled slot `_ReadOnlyCloud__conn` stays reachable by design:
+    # Python has no true privacy; this guards against accidental access only.
+    cloud, _ = _cloud()
+    cloud.current_project_id()
+    with pytest.raises(ReadOnlyViolation):
+        getattr(cloud, name)
+
+
+def test_quota_reads_return_dicts_and_pass_project() -> None:
+    cloud, conn = _cloud()
+    compute = cloud.compute.get_quota_set(PROJECT_ID)
+    network = cloud.network.get_quota(PROJECT_ID)
+    volume = cloud.block_storage.get_quota_set(PROJECT_ID)
+    assert compute["cores"]["limit"] == 20
+    assert network["port"]["used"] == 37
+    assert volume["gigabytes"]["in_use"] == 35
+    assert conn.compute.quota_project_ids == [PROJECT_ID]
+    assert conn.network.quota_project_ids == [PROJECT_ID]
+    assert conn.block_storage.quota_project_ids == [PROJECT_ID]
+    assert conn.compute.write_calls == []
+    assert conn.network.write_calls == []
+    assert conn.block_storage.write_calls == []
+
+
+@pytest.mark.parametrize(
+    "facade,call,message",
+    [
+        ("compute", lambda f: f.get_quota_set(PROJECT_ID), "compute quota not found"),
+        ("network", lambda f: f.get_quota(PROJECT_ID), "network quota not found"),
+        ("block_storage", lambda f: f.get_quota_set(PROJECT_ID), "volume quota not found"),
+    ],
+)
+def test_quota_not_found(facade: str, call: Any, message: str) -> None:
+    cloud, conn = _cloud()
+    getattr(conn, facade).error = sdk_exc.NotFoundException("token=FakeFixtureSecret8")
+    with pytest.raises(NotFound) as info:
+        call(getattr(cloud, facade))
+    assert str(info.value) == message
+
+
+@pytest.mark.parametrize(
+    "facade,call",
+    [
+        ("compute", lambda f: f.get_quota_set(PROJECT_ID)),
+        ("network", lambda f: f.get_quota(PROJECT_ID)),
+        ("block_storage", lambda f: f.get_quota_set(PROJECT_ID)),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret8"),
+        ksa_exc.EndpointNotFound("no endpoint password=FakeFixtureSecret8"),
+    ],
+)
+def test_quota_errors_wrapped_and_redacted(facade: str, call: Any, error: Exception) -> None:
+    cloud, conn = _cloud()
+    getattr(conn, facade).error = error
+    with pytest.raises(ApiError) as info:
+        call(getattr(cloud, facade))
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret8" not in str(info.value)
+    assert str(info.value).startswith(type(error).__name__)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (PROJECT_ID, PROJECT_ID),
+        (" " + PROJECT_ID + " ", PROJECT_ID),
+        (None, None),
+        ("", None),
+        ("  ", None),
+    ],
+)
+def test_current_project_id(value: Any, expected: Any) -> None:
+    cloud, conn = _cloud()
+    conn.current_project_id = value
+    assert cloud.current_project_id() == expected
+
+
+def test_current_project_id_errors_wrapped_and_redacted() -> None:
+    class FailingConnection(FakeConnection):
+        @property  # type: ignore[override]
+        def current_project_id(self) -> Any:
+            raise ksa_exc.Unauthorized("password=FakeFixtureSecret8 rejected")
+
+        @current_project_id.setter
+        def current_project_id(self, value: Any) -> None:
+            pass
+
+    conn = FailingConnection()
+    cloud = ReadOnlyCloud(lambda: conn)
+    with pytest.raises(ApiError) as info:
+        cloud.current_project_id()
+    assert "FakeFixtureSecret8" not in str(info.value)

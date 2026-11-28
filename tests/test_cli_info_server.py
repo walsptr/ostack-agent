@@ -198,11 +198,3 @@ def test_unknown_resource_rejected(conn: FakeConnection) -> None:
     assert result.exit_code == ERROR_EXIT
     assert "unknown resource" in result.stderr
     assert conn.compute.calls == []
-
-
-@pytest.mark.parametrize("resource", ["quota"])
-def test_other_resources_still_stubs(conn: FakeConnection, resource: str) -> None:
-    result = runner.invoke(app, ["info", resource])
-    assert result.exit_code == NOT_IMPLEMENTED_EXIT
-    assert "not implemented yet" in result.stderr
-    assert conn.compute.calls == []

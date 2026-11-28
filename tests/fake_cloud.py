@@ -35,6 +35,8 @@ class FakeCompute:
         # Instance actions per server ID (only the detail server has some).
         self._actions: Dict[str, List[Dict[str, Any]]] = {detail["id"]: actions or []}
         self.action_server_ids: List[str] = []
+        self.quota: Dict[str, Any] = load_fixture("compute_quota.json")
+        self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
@@ -110,6 +112,13 @@ class FakeCompute:
         self._maybe_fail()
         return iter(copy.deepcopy(self._services))
 
+    def get_quota_set(self, project: str, usage: bool = False, **_: Any) -> Dict[str, Any]:
+        self.calls.append("get_quota_set")
+        self.quota_project_ids.append(project)
+        self._maybe_fail()
+        assert usage is True
+        return copy.deepcopy(self.quota)
+
     def _write(self, name: str) -> Any:
         self.write_calls.append(name)
         return None
@@ -147,6 +156,12 @@ class FakeCompute:
     def delete_service(self, *a: Any, **k: Any) -> Any:
         return self._write("delete_service")
 
+    def update_quota_set(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_quota_set")
+
+    def revert_quota_set(self, *a: Any, **k: Any) -> Any:
+        return self._write("revert_quota_set")
+
 
 class FakeNetwork:
     """Mimics the network proxy; write methods only record that they were hit."""
@@ -156,6 +171,8 @@ class FakeNetwork:
         self._ports = ports
         # Optional override for find_port results (e.g. a record without an ID).
         self.find_result: Optional[Dict[str, Any]] = None
+        self.quota: Dict[str, Any] = load_fixture("network_quota.json")
+        self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
@@ -202,6 +219,13 @@ class FakeNetwork:
             return None
         raise sdk_exc.NotFoundException("No Port found for " + name_or_id)
 
+    def get_quota(self, quota: str, details: bool = False) -> Dict[str, Any]:
+        self.calls.append("get_quota")
+        self.quota_project_ids.append(quota)
+        self._maybe_fail()
+        assert details is True
+        return copy.deepcopy(self.quota)
+
     def _write(self, name: str) -> Any:
         self.write_calls.append(name)
         return None
@@ -233,6 +257,12 @@ class FakeNetwork:
     def delete_port(self, *a: Any, **k: Any) -> Any:
         return self._write("delete_port")
 
+    def update_quota(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_quota")
+
+    def delete_quota(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_quota")
+
 
 class FakeBlockStorage:
     """Mimics the block storage proxy; write methods only record that they were hit."""
@@ -243,6 +273,8 @@ class FakeBlockStorage:
         self.find_result: Optional[Dict[str, Any]] = None
         # Optional error raised by get_volume only (find_volume still works).
         self.get_error: Optional[Exception] = None
+        self.quota: Dict[str, Any] = load_fixture("volume_quota.json")
+        self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
@@ -277,6 +309,13 @@ class FakeBlockStorage:
             if name_or_id in (item["id"], item["name"]):
                 return {"id": item["id"], "name": item["name"]}
         return None
+
+    def get_quota_set(self, project: str, usage: bool = False, **_: Any) -> Dict[str, Any]:
+        self.calls.append("get_quota_set")
+        self.quota_project_ids.append(project)
+        self._maybe_fail()
+        assert usage is True
+        return copy.deepcopy(self.quota)
 
     def _write(self, name: str) -> Any:
         self.write_calls.append(name)
@@ -318,6 +357,15 @@ class FakeBlockStorage:
     def create_backup(self, *a: Any, **k: Any) -> Any:
         return self._write("create_backup")
 
+    def update_quota_set(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_quota_set")
+
+    def revert_quota_set(self, *a: Any, **k: Any) -> Any:
+        return self._write("revert_quota_set")
+
+    def delete_quota_set(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_quota_set")
+
 
 class FakeConnection:
     def __init__(self) -> None:
@@ -334,6 +382,8 @@ class FakeConnection:
         )
         self.block_storage = FakeBlockStorage(load_fixture("volumes_list.json"))
         self.session = object()
+        # Project the (fake) token is scoped to.
+        self.current_project_id: Any = "0123456789abcdef0123456789abcdef"
 
     def put(self, *a: Any, **k: Any) -> Any:
         raise AssertionError("put must never be reachable")

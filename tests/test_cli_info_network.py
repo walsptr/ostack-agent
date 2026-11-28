@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from ostack_agent import cli
 from ostack_agent.api import agents as ag
 from ostack_agent.api import ports as pt
-from ostack_agent.cli import ERROR_EXIT, NOT_IMPLEMENTED_EXIT, app
+from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
 from tests.fake_cloud import FakeConnection
 
@@ -231,9 +231,3 @@ def test_errors_are_short_and_redacted(
     assert "FakeFixtureTok5" not in result.output
     assert result.stderr.startswith(f"ostack: {type(error).__name__}")
     assert len(result.stderr.splitlines()) == 1
-
-
-@pytest.mark.parametrize("resource", ["quota"])
-def test_remaining_resources_still_stubs(conn: FakeConnection, resource: str) -> None:
-    result = _invoke(["info", resource])
-    assert result.exit_code == NOT_IMPLEMENTED_EXIT

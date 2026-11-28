@@ -34,15 +34,24 @@ tampil; `fixed_ips` ringkas `subnet_id=ip`.
 `ostack info volume [ID|nama]` berfungsi: facade `ReadOnlyBlockStorage` (hanya `volumes`/
 `get_volume`/`find_volume`, koneksi lazy bersama), kolom `id | name | status | size | volume_type |
 attached_to | host`; `metadata`, `volume_image_metadata`, `encryption_key_id`, `connection_info`
-tidak pernah tampil. 1168 test total.
-Resource `info` yang tersisa: quota (task terakhir M1).
+tidak pernah tampil.
+`ostack info quota [PROJECT_ID]` berfungsi: default project saat ini (`current_project_id`), ID
+divalidasi; tabel `service | resource | limit | in_use | reserved` dari allowlist tetap 18 resource
+(compute → network → volume), menerima bentuk mentah API dan `to_dict()` openstacksdk; layanan yang
+gagal tampil sebagai baris `(unavailable)` dengan error teredaksi di baris terpisah setelah tabel
+(exit 1 hanya bila ketiganya gagal); `--json` menambah field `error`. Koneksi `ReadOnlyCloud` kini
+di slot privat (name-mangled) sehingga `_conn`/`connection` memicu `ReadOnlyViolation`. 1258 test total.
+**M1 selesai.** Berikutnya: M2 (adapter RHOSP 17.1).
 Follow-up: guard HTTP-level `check_http_method` pada session; limit paging `servers()`;
 strip sekuens CSI utuh di output; helper `set_actions` di fake cloud; persempit `_quiet_sdk`
 ke `RemovedFieldWarning`; pindahkan `pick` ke modul bersama (mis. `api/fields.py`); tipe
-`Sequence[str]` di `_show_list`/`_show_record`; `ReadOnlyCloud._conn` menyimpan koneksi SDK
-utuh (simpan hanya proxy terbungkus + test larangan akses `._conn`/`._proxy` di luar `client.py`);
-setter fixture di `FakeNetwork` (ganti tulis langsung `_ports`); limit paging `volumes()` sebelum
-`all_projects`; `_bool()` volume menerima integer 0/1; dedup `attached_to` untuk multiattach.
+`Sequence[str]` di `_show_list`/`_show_record`; setter fixture di `FakeNetwork` (ganti tulis langsung `_ports`); limit paging `volumes()` sebelum
+`all_projects`; `_bool()` volume menerima integer 0/1; dedup `attached_to` untuk multiattach;
+`info quota <PROJECT_ID>` tidak memverifikasi project (Nova/Cinder mengembalikan quota default untuk
+ID yang tidak dikenal) — tambah lookup project ketat lewat identity (Keystone) sebagai task terpisah;
+verifikasi `network.get_quota(..., details=True)` pada versi openstacksdk RHEL 9/RHOSP 17.1 (TypeError
+tidak tertangkap) saat integrasi lab, atau catat versi minimum openstacksdk; tolak float NaN/Infinity di
+`_scalar` quota (JSON tidak valid).
 Ditunda (lihat DECISIONS.md): kunci YAML duplikat; kepercayaan `./config.yaml`; format path
 error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 
@@ -60,6 +69,7 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 - M1: `ostack info hypervisor [ID]` dan `ostack info service [ID]` (compute)
 - M1: `ostack info agent [ID]` dan `ostack info port [ID|nama]` (network)
 - M1: `ostack info volume [ID|nama]` (block storage)
+- M1: `ostack info quota [PROJECT_ID]` (compute + network + block storage)
 
 ## Blocked
 -
@@ -76,3 +86,4 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 2026-11-28 | M1: info hypervisor + info service (compute) | sukses tanpa putaran perbaikan (tester PASS, 1033 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW jadi follow-up) | M1: ostack info hypervisor and ostack info service (compute)
 2026-11-28 | M1: info agent + info port (network) | sukses tanpa putaran perbaikan (tester PASS, 1109 test, ruff/bandit bersih; reviewer APPROVE dengan 2 temuan LOW + 2 Info; contoh README diperbaiki, sisanya follow-up) | M1: ostack info agent and ostack info port (network)
 2026-11-28 | M1: info volume (block storage) | sukses tanpa putaran perbaikan (tester PASS, 1168 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW + 2 Info jadi follow-up) | M1: ostack info volume (block storage)
+2026-11-28 | M1: info quota (compute + network + block storage) | sukses setelah 1 putaran perbaikan (reviewer APPROVE dengan 2 temuan MEDIUM: tabel melebar oleh pesan error panjang, project ID tidak diverifikasi; keduanya diperbaiki/didokumentasikan), 1258 test, ruff/bandit bersih, reviewer APPROVE ulang (1 LOW jadi follow-up) | M1: ostack info quota

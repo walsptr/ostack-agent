@@ -43,7 +43,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info agent [id]` | network agent list, or one network agent by exact ID |
 | `ostack info port [id]` | port list (current project), or details of one port by ID or name |
 | `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
-| `ostack info <resource> [id]` | quota (stub) |
+| `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
@@ -233,6 +233,66 @@ migration `name_id` and raw attachment records (`host_name`,
 `attachment_id`) are never printed; attachments are shown only as
 `server_id:device`.
 
+### `ostack info quota`
+
+Quota of one project across compute (Nova), network (Neutron) and volume
+(Cinder) in a single table, one row per resource from a fixed allowlist, in
+the order compute -> network -> volume. Without an argument the project the
+connection is scoped to is used; otherwise pass a project ID (names are not
+looked up). Same `cloud` requirement and ID rules as `ostack info server`.
+A limit of `-1` means unlimited; a value the API did not return is `-`.
+The project is not verified: Nova and Cinder (and usually Neutron) answer an
+unknown project ID with the default quotas, so a typo silently shows defaults.
+
+```console
+$ ostack info quota
+service  resource              limit  in_use  reserved
+compute  instances             10     4       0
+compute  cores                 20     18      2
+compute  ram                   51200  40960   0
+compute  server_groups         10     1       0
+compute  server_group_members  -1     0       0
+compute  key_pairs             100    2       0
+network  networks              100    3       0
+network  subnets               100    4       0
+network  ports                 500    37      1
+network  routers               10     1       0
+network  floating_ips          50     50      0
+network  security_groups       10     2       0
+network  security_group_rules  -1     12      0
+volume   volumes               10     3       0
+volume   gigabytes             1000   35      0
+volume   snapshots             10     0       0
+volume   backups               10     1       0
+volume   backup_gigabytes      1000   20      0
+
+$ ostack info quota 0123456789abcdef0123456789abcdef --json
+[{"service": "compute", "resource": "instances", "limit": 10, "in_use": 4, "reserved": 0}, ...]
+```
+
+If one service fails (no endpoint, denied by policy, not found), the others
+are still shown and the failed service becomes one row with resource
+`(unavailable)` and `-` in every value column; its short redacted error is
+printed on its own line after the table (`<service>: <error>`, at most 200
+characters) so the table stays narrow. In `--json` the row has an extra
+`error` field instead. The exit code stays 0. Only when all
+three services fail does the command exit with code 1 and one stderr line.
+
+```console
+$ ostack info quota
+...
+network  security_group_rules  -1     12      0
+volume   (unavailable)         -      -       -
+volume: EndpointNotFound: Could not find requested endpoint for volumev3
+```
+
+Only `instances`, `cores`, `ram`, `server_groups`, `server_group_members`,
+`key_pairs`, `networks`, `subnets`, `ports`, `routers`, `floating_ips`,
+`security_groups`, `security_group_rules`, `volumes`, `gigabytes`,
+`snapshots`, `backups` and `backup_gigabytes` are printed; other quota fields
+(`injected_file*`, `metadata_items`, `fixed_ips`, `per_volume_gigabytes`,
+per-volume-type `gigabytes_<type>`) never are.
+
 ### `ostack events server`
 
 Lists the instance actions of one server (ID or name, current project),
@@ -285,7 +345,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume` and `ostack events server`; other commands are not wired to it yet.
+Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

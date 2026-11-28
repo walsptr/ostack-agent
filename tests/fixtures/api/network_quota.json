@@ -1,0 +1,12 @@
+{
+  "network": {"limit": 100, "used": 3, "reserved": 0},
+  "subnet": {"limit": 100, "used": 4, "reserved": 0},
+  "port": {"limit": 500, "used": 37, "reserved": 1},
+  "router": {"limit": 10, "used": 1, "reserved": 0},
+  "floatingip": {"limit": 50, "used": 50, "reserved": 0},
+  "security_group": {"limit": 10, "used": 2, "reserved": 0},
+  "security_group_rule": {"limit": -1, "used": 12, "reserved": 0},
+  "rbac_policy": {"limit": 10, "used": 0, "reserved": 0},
+  "subnetpool": {"limit": -1, "used": 0, "reserved": 0},
+  "name": "FakeFixtureQuotaName2"
+}
