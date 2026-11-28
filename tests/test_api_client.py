@@ -35,6 +35,13 @@ WRITE_METHODS = [
     "get_server_console_output",
     "server_actions_delete",
     "get_server_action",
+    "enable_service",
+    "disable_service",
+    "update_service_forced_down",
+    "delete_service",
+    "get_hypervisor_uptime",
+    "find_service",
+    "get_service",
     "abort_server_live_migration",
     "session",
     "_proxy2",
@@ -85,7 +92,16 @@ def test_dunder_lookup_is_attribute_error() -> None:
 
 def test_no_generic_passthrough_public_surface() -> None:
     public = {n for n in dir(ReadOnlyCompute) if not n.startswith("_")}
-    assert public == {"servers", "get_server", "find_server", "server_actions"}
+    assert public == {
+        "servers",
+        "get_server",
+        "find_server",
+        "server_actions",
+        "hypervisors",
+        "get_hypervisor",
+        "find_hypervisor",
+        "services",
+    }
     assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {"compute"}
 
 
@@ -210,3 +226,80 @@ def test_server_actions_errors_wrapped_and_redacted() -> None:
     with pytest.raises(ApiError) as info:
         cloud.compute.server_actions(SHOW_ID)
     assert "FakeFixtureSecret9" not in str(info.value)
+
+
+HV_ID = "a3d9e7c2-6b4f-4e1a-9d8c-2b3a4c5d6e71"
+
+
+def test_hypervisors_returns_dicts_with_details() -> None:
+    cloud, conn = _cloud()
+    rows = cloud.compute.hypervisors()
+    assert len(rows) == 3 and all(isinstance(r, dict) for r in rows)
+    assert conn.compute.calls == ["hypervisors"]
+
+
+def test_get_and_find_hypervisor() -> None:
+    cloud, _ = _cloud()
+    assert cloud.compute.get_hypervisor(HV_ID)["hypervisor_hostname"] == "compute-0.example.com"
+    assert cloud.compute.find_hypervisor("compute-0.example.com")["id"] == HV_ID
+    assert cloud.compute.find_hypervisor("nope") is None
+    with pytest.raises(NotFound) as info:
+        cloud.compute.get_hypervisor("00000000-0000-0000-0000-00000000dead")
+    assert str(info.value) == "hypervisor not found"
+
+
+def test_services_returns_dicts() -> None:
+    cloud, conn = _cloud()
+    rows = cloud.compute.services()
+    assert len(rows) == 5 and all(isinstance(r, dict) for r in rows)
+    assert conn.compute.calls == ["services"]
+    assert conn.compute.write_calls == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.hypervisors(),
+        lambda c: c.get_hypervisor(HV_ID),
+        lambda c: c.find_hypervisor(HV_ID),
+        lambda c: c.services(),
+    ],
+)
+def test_compute_read_errors_wrapped_and_redacted(call: Any) -> None:
+    cloud, conn = _cloud()
+    conn.compute.error = sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret9")
+    with pytest.raises(ApiError) as info:
+        call(cloud.compute)
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret9" not in str(info.value)
+    assert str(info.value).startswith("ForbiddenException")
+
+
+def test_to_dict_silences_sdk_deprecated_field_warnings() -> None:
+    import warnings
+
+    from openstack.compute.v2.hypervisor import Hypervisor
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resource = Hypervisor(id=HV_ID, vcpus=4, memory_mb=1024)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        data = to_dict(resource)
+    assert data["vcpus"] == 4 and data["memory_size"] == 1024
+
+
+def test_hypervisor_proxy_calls_silence_sdk_deprecation_warnings() -> None:
+    import warnings
+
+    cloud, conn = _cloud()
+    original = conn.compute.hypervisors
+
+    def noisy(details: bool = False) -> Any:
+        warnings.warn("field deprecated", DeprecationWarning, stacklevel=1)
+        return original(details=details)
+
+    conn.compute.hypervisors = noisy  # type: ignore[method-assign]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(cloud.compute.hypervisors()) == 3

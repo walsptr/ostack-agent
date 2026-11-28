@@ -21,11 +21,17 @@ dan `ostack info server [ID]` berfungsi end-to-end dengan validasi ID; `keystone
 dideklarasikan eksplisit. `ostack events server <ID|nama>` berfungsi: facade
 `server_actions` (hanya baca), kolom `start_time | action | request_id | user_id | message`
 urut kronologis, request_id utuh, pemotongan membuang action terlama, `--json` teredaksi,
-tanpa event per action (traceback/details tidak pernah diambil). 970 test total.
-Resource `info` lain (hypervisor, service, agent, port, volume, quota) belum.
+tanpa event per action (traceback/details tidak pernah diambil).
+`ostack info hypervisor [ID|nama]` dan `ostack info service [ID]` berfungsi: facade menambah
+`hypervisors`/`find_hypervisor`/`get_hypervisor`/`services` (hanya baca; enable/disable/
+forced_down/delete service ditolak), `cpu_info` tidak pernah tampil, field yang hilang di
+microversion ≥ 2.88 tampil `-`, lookup service = pencocokan ID persis sisi klien, warning
+deprecation openstacksdk diredam. `find_*` tanpa `id` kini `not found` (exit 1). 1033 test total.
+Resource `info` lain (agent, port, volume, quota) belum.
 Follow-up: guard HTTP-level `check_http_method` pada session; limit paging `servers()`;
-fallback ID saat `find_server` tanpa `id` (sebaiknya `server not found`); strip sekuens CSI
-utuh di output; helper `set_actions` di fake cloud.
+strip sekuens CSI utuh di output; helper `set_actions` di fake cloud; persempit `_quiet_sdk`
+ke `RemovedFieldWarning`; pindahkan `pick` ke modul bersama (mis. `api/fields.py`); tipe
+`Sequence[str]` di `_show_list`/`_show_record`.
 Ditunda (lihat DECISIONS.md): kunci YAML duplikat; kepercayaan `./config.yaml`; format path
 error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 
@@ -40,6 +46,7 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 - M0: GitHub Actions workflow running make check (Python 3.9 + latest)
 - M1: read-only API client facade + output renderer + `ostack info server [ID]`
 - M1: `ostack events server <ID>` (instance actions with request_id)
+- M1: `ostack info hypervisor [ID]` dan `ostack info service [ID]` (compute)
 
 ## Blocked
 -
@@ -53,3 +60,4 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 2026-11-28 | M0: GitHub Actions workflow (make check, Python 3.9 + 3.13) | sukses tanpa putaran perbaikan (tester PASS, 843 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW di test + 1 catatan docs, dicatat sebagai follow-up) | M0: GitHub Actions workflow running make check (Python 3.9 + latest)
 2026-11-28 | M1: read-only API client facade + output renderer + info server | sukses setelah 1 putaran perbaikan (reviewer REJECT: keystoneauth1 tidak dideklarasikan; juga ID '.'/'..' dan fallback JSON tanpa redaksi; diperbaiki), 931 test, ruff/bandit bersih, reviewer APPROVE (2 temuan LOW jadi follow-up) | M1: read-only API client facade + output renderer + ostack info server
 2026-11-28 | M1: ostack events server <ID> | sukses tanpa putaran perbaikan (tester PASS, 970 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW/Info jadi follow-up) | M1: ostack events server <ID> (instance actions with request_id)
+2026-11-28 | M1: info hypervisor + info service (compute) | sukses tanpa putaran perbaikan (tester PASS, 1033 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW jadi follow-up) | M1: ostack info hypervisor and ostack info service (compute)

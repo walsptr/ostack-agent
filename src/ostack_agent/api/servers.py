@@ -59,7 +59,7 @@ _POWER_STATES = {
 }
 
 
-def _pick(record: Mapping[str, Any], keys: Sequence[str]) -> Any:
+def pick(record: Mapping[str, Any], keys: Sequence[str]) -> Any:
     for key in keys:
         value = record.get(key)
         if value not in (None, "", [], {}):
@@ -116,7 +116,7 @@ def _fault(value: Any) -> Optional[Dict[str, Any]]:
 
 
 def _field(record: Mapping[str, Any], name: str) -> Any:
-    value = _pick(record, _SOURCES[name])
+    value = pick(record, _SOURCES[name])
     if name == "flavor":
         return _ref_name(value)
     if name == "image":

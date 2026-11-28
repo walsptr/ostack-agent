@@ -1,0 +1,48 @@
+[
+  {
+    "id": "5f0c2a1e-9b8d-4c7a-8e6f-1a2b3c4d5e60",
+    "hypervisor_hostname": "compute-1.example.com",
+    "hypervisor_type": "QEMU",
+    "hypervisor_version": 6002000,
+    "state": "up",
+    "status": "enabled",
+    "host_ip": "192.0.2.21",
+    "vcpus": 48,
+    "vcpus_used": 12,
+    "memory_mb": 191844,
+    "memory_mb_used": 34304,
+    "local_gb": 446,
+    "local_gb_used": 60,
+    "running_vms": 3,
+    "cpu_info": "{\"arch\": \"x86_64\", \"model\": \"FakeFixtureCpuModel\"}",
+    "service": {"host": "compute-1.example.com", "id": "0b7d3c51-2f4e-4a6b-9c8d-7e6f5a4b3c21", "disabled_reason": null}
+  },
+  {
+    "id": "a3d9e7c2-6b4f-4e1a-9d8c-2b3a4c5d6e71",
+    "hypervisor_hostname": "compute-0.example.com",
+    "hypervisor_type": "QEMU",
+    "hypervisor_version": 6002000,
+    "state": "down",
+    "status": "disabled",
+    "host_ip": "192.0.2.20",
+    "vcpus": 48,
+    "vcpus_used": 48,
+    "memory_mb": 191844,
+    "memory_mb_used": 190000,
+    "local_gb": 446,
+    "local_gb_used": 440,
+    "running_vms": 9,
+    "cpu_info": "{\"arch\": \"x86_64\", \"model\": \"FakeFixtureCpuModel\"}",
+    "service": {"host": "compute-0.example.com", "id": "c4e8f2a6-1d3b-4f5a-8b7c-9d0e1f2a3b42", "disabled_reason": "maintenance: transport_url=rabbit://nova:FakeFixtureRabbitPw7@ctrl-0.example.com:5672/"}
+  },
+  {
+    "id": "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a83",
+    "hypervisor_hostname": "compute-2.example.com",
+    "hypervisor_type": "QEMU",
+    "state": "up",
+    "status": "enabled",
+    "host_ip": "192.0.2.22",
+    "cpu_info": "{\"arch\": \"x86_64\", \"model\": \"FakeFixtureCpuModel\"}",
+    "service": {"host": "compute-2.example.com", "id": "d5f9a3b7-2e4c-4a6b-9c8d-0e1f2a3b4c53", "disabled_reason": null}
+  }
+]

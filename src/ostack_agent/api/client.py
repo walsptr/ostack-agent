@@ -7,7 +7,9 @@ lazily by an injectable factory, so tests use fixture-backed fakes and never
 touch the network or ``clouds.yaml``.
 """
 
-from typing import Any, Callable, Dict, List, NoReturn, Optional
+import contextlib
+import warnings
+from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional
 
 from keystoneauth1 import exceptions as ksa_exc
 from openstack import exceptions as sdk_exc
@@ -59,13 +61,24 @@ def _api_error(exc: Exception) -> ApiError:
     return ApiError(message)
 
 
+@contextlib.contextmanager
+def _quiet_sdk() -> Iterator[None]:
+    """Silence SDK deprecation warnings (``RemovedFieldWarning`` is emitted for
+    every deprecated hypervisor field it builds or serializes) so stderr stays
+    one short line."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        yield
+
+
 def to_dict(resource: Any) -> Dict[str, Any]:
     """Convert an SDK resource (or a plain mapping) to a dict."""
     if isinstance(resource, dict):
         return dict(resource)
     to_dict_method = getattr(resource, "to_dict", None)
     if callable(to_dict_method):
-        return dict(to_dict_method())
+        with _quiet_sdk():
+            return dict(to_dict_method())
     raise ApiError("unexpected API result type")
 
 
@@ -115,6 +128,42 @@ class ReadOnlyCompute:
             return [to_dict(item) for item in self._proxy.server_actions(server_id)]
         except sdk_exc.NotFoundException:
             raise NotFound("server not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def hypervisors(self) -> List[Dict[str, Any]]:
+        """List hypervisors with details."""
+        try:
+            with _quiet_sdk():
+                return [to_dict(item) for item in self._proxy.hypervisors(details=True)]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_hypervisor(self, hypervisor_id: str) -> Dict[str, Any]:
+        """Show one hypervisor by ID; raises :class:`NotFound` if missing."""
+        try:
+            with _quiet_sdk():
+                return to_dict(self._proxy.get_hypervisor(hypervisor_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("hypervisor not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def find_hypervisor(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        """Find a hypervisor by hostname or ID; ``None`` if missing."""
+        try:
+            with _quiet_sdk():
+                found = self._proxy.find_hypervisor(name_or_id, ignore_missing=True)
+        except sdk_exc.NotFoundException:
+            return None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return None if found is None else to_dict(found)
+
+    def services(self) -> List[Dict[str, Any]]:
+        """List compute services."""
+        try:
+            return [to_dict(item) for item in self._proxy.services()]
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 

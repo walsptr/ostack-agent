@@ -6,13 +6,15 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
-from typing import Any, Callable, NoReturn, Optional
+from typing import Any, Callable, Dict, Mapping, NoReturn, Optional
 
 import typer
 
 from ostack_agent import __version__
 from ostack_agent.api import events as event_fields
+from ostack_agent.api import hypervisors as hypervisor_fields
 from ostack_agent.api import servers as server_fields
+from ostack_agent.api import services as service_fields
 from ostack_agent.api.client import (
     ApiError,
     ReadOnlyCloud,
@@ -27,7 +29,7 @@ from ostack_agent.redact import redact_text
 NOT_IMPLEMENTED_EXIT = 2
 ERROR_EXIT = 1
 
-# Resource types accepted by `ostack info`; only "server" is implemented so far.
+# Resource types accepted by `ostack info`; see _INFO_HANDLERS for implemented ones.
 INFO_RESOURCES = ("server", "hypervisor", "service", "agent", "port", "volume", "quota")
 MAX_ID_LEN = 255
 # Characters that could change the request path or query when the ID ends up
@@ -93,31 +95,67 @@ def _open_cloud() -> ReadOnlyCloud:
     return ReadOnlyCloud(connection_factory(cfg))
 
 
+def _found_id(found: Optional[Mapping[str, Any]], kind: str) -> str:
+    """ID of a ``find_*`` result; a missing result or ID means not found."""
+    found_id = None if found is None else found.get("id")
+    if found_id in (None, ""):
+        _fail(f"{kind} not found")
+    return str(found_id)
+
+
+def _show_list(rows: Any, columns: Any, empty: str, json_out: bool) -> None:
+    _emit(render_json(rows) if json_out else render_list(rows, columns, empty=empty))
+
+
+def _show_record(record: Mapping[str, Any], fields: Any, json_out: bool) -> None:
+    _emit(render_json(record) if json_out else render_record(record, fields))
+
+
 def _info_server(server_id: Optional[str], json_out: bool) -> None:
     compute = _open_cloud().compute
     if server_id is None:
         rows = [server_fields.server_summary(item) for item in compute.servers()]
-        if json_out:
-            _emit(render_json(rows))
-        else:
-            _emit(render_list(rows, server_fields.LIST_COLUMNS, empty="(no servers)"))
+        _show_list(rows, server_fields.LIST_COLUMNS, "(no servers)", json_out)
         return
-    found = compute.find_server(server_id)
-    if found is None:
-        _fail("server not found")
-    detail = server_fields.server_detail(compute.get_server(str(found.get("id") or server_id)))
-    if json_out:
-        _emit(render_json(detail))
-    else:
-        _emit(render_record(detail, server_fields.DETAIL_FIELDS))
+    found_id = _found_id(compute.find_server(server_id), "server")
+    detail = server_fields.server_detail(compute.get_server(found_id))
+    _show_record(detail, server_fields.DETAIL_FIELDS, json_out)
+
+
+def _info_hypervisor(hypervisor_id: Optional[str], json_out: bool) -> None:
+    compute = _open_cloud().compute
+    if hypervisor_id is None:
+        rows = hypervisor_fields.hypervisor_rows(compute.hypervisors())
+        _show_list(rows, hypervisor_fields.LIST_COLUMNS, "(no hypervisors)", json_out)
+        return
+    found_id = _found_id(compute.find_hypervisor(hypervisor_id), "hypervisor")
+    detail = hypervisor_fields.hypervisor_detail(compute.get_hypervisor(found_id))
+    _show_record(detail, hypervisor_fields.DETAIL_FIELDS, json_out)
+
+
+def _info_service(service_id: Optional[str], json_out: bool) -> None:
+    records = _open_cloud().compute.services()
+    if service_id is None:
+        rows = service_fields.service_rows(records)
+        _show_list(rows, service_fields.LIST_COLUMNS, "(no services)", json_out)
+        return
+    detail = service_fields.find_by_id(records, service_id)
+    if detail is None:
+        _fail("service not found")
+    _show_record(detail, service_fields.DETAIL_FIELDS, json_out)
+
+
+_INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
+    "server": _info_server,
+    "hypervisor": _info_hypervisor,
+    "service": _info_service,
+}
 
 
 def _events_server(server_id: str, json_out: bool) -> None:
     compute = _open_cloud().compute
-    found = compute.find_server(server_id)
-    if found is None:
-        _fail("server not found")
-    rows = event_fields.action_rows(compute.server_actions(str(found.get("id") or server_id)))
+    found_id = _found_id(compute.find_server(server_id), "server")
+    rows = event_fields.action_rows(compute.server_actions(found_id))
     if json_out:
         _emit(render_json(rows))
     else:
@@ -171,10 +209,11 @@ def info(
             validate_id(resource_id)
         except ValueError as exc:
             _fail(str(exc))
-    if resource != "server":
+    handler = _INFO_HANDLERS.get(resource)
+    if handler is None:
         _not_implemented(f"info {resource}")
     try:
-        _info_server(resource_id, json_out)
+        handler(resource_id, json_out)
     except (ConfigError, ApiError, ReadOnlyViolation) as exc:
         _fail(str(exc))
 

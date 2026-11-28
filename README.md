@@ -38,7 +38,9 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | --- | --- |
 | `ostack detect` | detect the platform (stub) |
 | `ostack info server [id]` | server list, or details of one server by ID or name |
-| `ostack info <resource> [id]` | hypervisor, service, agent, port, volume, quota (stub) |
+| `ostack info hypervisor [id]` | hypervisor list, or details of one hypervisor by ID or hostname |
+| `ostack info service [id]` | compute service list, or one compute service by exact ID |
+| `ostack info <resource> [id]` | agent, port, volume, quota (stub) |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
@@ -83,6 +85,56 @@ The list covers the current project. Only the fields shown are printed
 (`adminPass`, metadata and the fault traceback are never included). IDs or
 names are rejected if they start with `-`, contain whitespace, control
 characters or any of `/ \ ? # %`, or are longer than 255 characters.
+
+### `ostack info hypervisor` and `ostack info service`
+
+Compute hypervisors and compute services (nova-compute, nova-scheduler,
+nova-conductor, ...): the first place to look for "No valid host" errors.
+Same `cloud` requirement and ID rules as `ostack info server`. Both APIs are
+admin-only under the default Nova policy, so the reader application
+credential usually needs a reader role with system scope (or the
+deployment's admin-read role); otherwise the command prints one short
+redacted line such as `ostack: ForbiddenException: ...` and exits with code 1.
+
+```console
+$ ostack info hypervisor
+id                                    name                   state  status    type  host_ip     running_vms
+a3d9e7c2-6b4f-4e1a-9d8c-2b3a4c5d6e71  compute-0.example.com  down   disabled  QEMU  192.0.2.20  9
+5f0c2a1e-9b8d-4c7a-8e6f-1a2b3c4d5e60  compute-1.example.com  up     enabled   QEMU  192.0.2.21  3
+
+$ ostack info hypervisor compute-0.example.com
+id: a3d9e7c2-6b4f-4e1a-9d8c-2b3a4c5d6e71
+name: compute-0.example.com
+state: down
+status: disabled
+type: QEMU
+host_ip: 192.0.2.20
+vcpus: 48
+vcpus_used: 48
+memory_mb: 191844
+memory_mb_used: 190000
+local_gb: 446
+local_gb_used: 440
+running_vms: 9
+service_host: compute-0.example.com
+disabled_reason: maintenance
+
+$ ostack info service
+id                                    binary          host                   zone      status    state  updated_at                  disabled_reason
+c4e8f2a6-1d3b-4f5a-8b7c-9d0e1f2a3b42  nova-compute    compute-0.example.com  nova      disabled  down   2026-01-15T09:12:44.000000  maintenance
+0b7d3c51-2f4e-4a6b-9c8d-7e6f5a4b3c21  nova-compute    compute-1.example.com  nova      enabled   up     2026-01-15T10:30:01.000000  -
+7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c64  nova-scheduler  ctrl-0.example.com     internal  enabled   up     2026-01-15T10:30:05.000000  -
+
+$ ostack info service c4e8f2a6-1d3b-4f5a-8b7c-9d0e1f2a3b42 --json
+{"id": "c4e8f2a6-...", "binary": "nova-compute", ..., "forced_down": true}
+```
+
+Hypervisors are sorted by name, services by host then binary. A hypervisor
+can be given by ID or hypervisor hostname; a service only by its exact ID
+(use the list to find it). `cpu_info` and other fields not shown are never
+printed. On newer microversions (2.88+) Nova no longer reports
+vcpus/memory/disk/running_vms; those fields then show `-` (`null` in JSON).
+The service record and `--json` rows also carry `forced_down`.
 
 ### `ostack events server`
 
@@ -136,7 +188,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server` and `ostack events server`; other commands are not wired to it yet.
+Used by `ostack info server|hypervisor|service` and `ostack events server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

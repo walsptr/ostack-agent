@@ -1,0 +1,7 @@
+[
+  {"id": "0b7d3c51-2f4e-4a6b-9c8d-7e6f5a4b3c21", "binary": "nova-compute", "host": "compute-1.example.com", "zone": "nova", "status": "enabled", "state": "up", "updated_at": "2026-01-15T10:30:01.000000", "disabled_reason": null, "forced_down": false},
+  {"id": "c4e8f2a6-1d3b-4f5a-8b7c-9d0e1f2a3b42", "binary": "nova-compute", "host": "compute-0.example.com", "zone": "nova", "status": "disabled", "state": "down", "updated_at": "2026-01-15T09:12:44.000000", "disabled_reason": "maintenance: password=FakeFixtureSvcPw8", "forced_down": true},
+  {"id": "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c64", "binary": "nova-scheduler", "host": "ctrl-0.example.com", "zone": "internal", "status": "enabled", "state": "up", "updated_at": "2026-01-15T10:30:05.000000", "disabled_reason": null, "forced_down": false},
+  {"id": "8b7c6d5e-4f3a-4b2c-9d0e-1f2a3b4c5d75", "binary": "nova-conductor", "host": "ctrl-0.example.com", "zone": "internal", "status": "enabled", "state": "up", "updated_at": "2026-01-15T10:30:04.000000", "disabled_reason": null, "forced_down": false},
+  {"id": "d5f9a3b7-2e4c-4a6b-9c8d-0e1f2a3b4c53", "binary": "nova-compute", "host": "compute-2.example.com", "zone": "nova", "status": "enabled", "state": "up", "updated_at": "2026-01-15T10:30:02.000000", "disabled_reason": null, "forced_down": false}
+]

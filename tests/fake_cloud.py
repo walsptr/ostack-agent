@@ -23,8 +23,14 @@ class FakeCompute:
         servers: List[Dict[str, Any]],
         detail: Dict[str, Any],
         actions: Optional[List[Dict[str, Any]]] = None,
+        hypervisors: Optional[List[Dict[str, Any]]] = None,
+        services: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self._servers = servers
+        self._hypervisors = hypervisors or []
+        self._services = services or []
+        # Optional override for find_* results (e.g. a record without an ID).
+        self.find_result: Optional[Dict[str, Any]] = None
         self._detail = detail
         # Instance actions per server ID (only the detail server has some).
         self._actions: Dict[str, List[Dict[str, Any]]] = {detail["id"]: actions or []}
@@ -55,6 +61,8 @@ class FakeCompute:
     def find_server(self, name_or_id: str, ignore_missing: bool = True) -> Any:
         self.calls.append("find_server")
         self._maybe_fail()
+        if self.find_result is not None:
+            return copy.deepcopy(self.find_result)
         for server in [self._detail] + self._servers:
             if name_or_id in (server["id"], server["name"]):
                 return {"id": server["id"], "name": server["name"]}
@@ -70,6 +78,37 @@ class FakeCompute:
         if server not in known:
             raise sdk_exc.NotFoundException("No Server found for " + server)
         return iter(copy.deepcopy(self._actions.get(server, [])))
+
+    def hypervisors(self, details: bool = False, **_: Any) -> Any:
+        self.calls.append("hypervisors")
+        self._maybe_fail()
+        assert details is True
+        return iter(copy.deepcopy(self._hypervisors))
+
+    def get_hypervisor(self, hypervisor: str) -> Dict[str, Any]:
+        self.calls.append("get_hypervisor")
+        self._maybe_fail()
+        for item in self._hypervisors:
+            if item["id"] == hypervisor:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException("No Hypervisor found for " + hypervisor)
+
+    def find_hypervisor(self, name_or_id: str, ignore_missing: bool = True, **_: Any) -> Any:
+        self.calls.append("find_hypervisor")
+        self._maybe_fail()
+        if self.find_result is not None:
+            return copy.deepcopy(self.find_result)
+        for item in self._hypervisors:
+            if name_or_id in (item["id"], item["hypervisor_hostname"]):
+                return {"id": item["id"], "name": item["hypervisor_hostname"]}
+        if ignore_missing:
+            return None
+        raise sdk_exc.NotFoundException("No Hypervisor found for " + name_or_id)
+
+    def services(self, **_: Any) -> Any:
+        self.calls.append("services")
+        self._maybe_fail()
+        return iter(copy.deepcopy(self._services))
 
     def _write(self, name: str) -> Any:
         self.write_calls.append(name)
@@ -96,6 +135,18 @@ class FakeCompute:
     def server_actions_delete(self, *a: Any, **k: Any) -> Any:
         return self._write("server_actions_delete")
 
+    def enable_service(self, *a: Any, **k: Any) -> Any:
+        return self._write("enable_service")
+
+    def disable_service(self, *a: Any, **k: Any) -> Any:
+        return self._write("disable_service")
+
+    def update_service_forced_down(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_service_forced_down")
+
+    def delete_service(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_service")
+
 
 class FakeConnection:
     def __init__(self) -> None:
@@ -103,6 +154,8 @@ class FakeConnection:
             load_fixture("servers_list.json"),
             load_fixture("server_show.json"),
             load_fixture("server_actions.json"),
+            load_fixture("hypervisors_list.json"),
+            load_fixture("compute_services.json"),
         )
         self.session = object()
 
