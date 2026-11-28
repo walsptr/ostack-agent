@@ -59,10 +59,15 @@ _CTX_RE = re.compile(r"[^\s\[\]]+[ \t]+\[(?P<ctx>[^\[\]\n]*)\]")
 # An unterminated CSI or nF (no final byte, e.g. ``ESC (`` followed by
 # another ESC or the end of the line) is still one non-SGR sequence, so
 # its parameters cannot glue the text around it together and the line is
-# withheld (see _withhold_from).
+# withheld (see _withhold_from). The 8-bit C1 introducers are recognized
+# too: CSI (0x9B), and the string controls DCS (0x90), SOS (0x98), OSC
+# (0x9D), PM (0x9E) and APC (0x9F), whose body runs to BEL or ST. They never
+# form a plain SGR, so a line holding one is always withheld from its token on.
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]?"  # CSI ... final byte
+    r"|\x9b[0-?]*[ -/]*[@-~]?"  # 8-bit CSI
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC ... BEL or ST
+    r"|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"  # 8-bit DCS/SOS/OSC/PM/APC
     r"|\x1b[ -/]+[0-~]?"  # nF: intermediates then final byte, e.g. ESC ( B
     r"|\x1b[0-~]"  # other two-byte escapes: Fp (ESC 7), Fe (ESC M), Fs (ESC c)
 )
@@ -98,7 +103,7 @@ _KEY_FRAGMENTS = (
     "transport",
 )
 
-WITHHELD = "[withheld: escape sequences near possible secret]"
+WITHHELD = "[withheld: escape or control characters near possible secret]"
 
 _SINCE_RE = re.compile(r"(?P<n>[1-9][0-9]{0,3})(?P<unit>[smhd])")
 
@@ -117,6 +122,20 @@ class LogRecord:
 
 _SEPARATORS = frozenset(" \t\n")
 
+# Escape introducers (7-bit ESC; 8-bit CSI, DCS, SOS, OSC, PM, APC).
+_INTRODUCERS = "\x1b\x9b\x90\x98\x9d\x9e\x9f"
+
+# Printable (per ``str.isprintable``) but invisible characters: combining
+# grapheme joiner, Hangul fillers, Khmer inherent vowels, Mongolian
+# variation selectors, variation selectors and their supplement. Treated
+# like Cf (holes) so they cannot split a key or a value unseen.
+_INVISIBLE = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0"
+    + "".join(chr(code) for code in range(0x180B, 0x1810))
+    + "".join(chr(code) for code in range(0xFE00, 0xFE10))
+    + "".join(chr(code) for code in range(0xE0100, 0xE01F0))
+)
+
 # Lines with at most this many hole runs and characters also get one
 # redaction variant per hole run (see _clean); longer or noisier lines only
 # get the base variants so cleaning stays linear.
@@ -126,7 +145,7 @@ MAX_HOLE_VARIANT_LEN = 4096
 
 def _is_hole(ch: str) -> bool:
     """True for a character that is never shown (see :func:`_hole_runs`)."""
-    return not (ch in _SEPARATORS or ch.isprintable())
+    return ch in _INVISIBLE or not (ch in _SEPARATORS or ch.isprintable())
 
 
 def _escapes(text: str) -> List[Tuple[int, int, str]]:
@@ -139,10 +158,12 @@ def _escapes(text: str) -> List[Tuple[int, int, str]]:
     ``start``/``end`` are indices in ``text``; ``sequence`` is the escape
     without the filler.
     """
-    if "\x1b" not in text:
+    if not any(ch in text for ch in _INTRODUCERS):
         return []
     kept = [
-        index for index, ch in enumerate(text) if ch == "\x1b" or not (ch in "\t\n" or _is_hole(ch))
+        index
+        for index, ch in enumerate(text)
+        if ch in _INTRODUCERS or not (ch in "\t\n" or _is_hole(ch))
     ]
     squeezed = "".join(text[index] for index in kept)
     return [
@@ -225,6 +246,13 @@ def _mark_secrets(
             secret[positions[i]] = True
 
 
+def _token_start(text: str, index: int) -> int:
+    """Start of the whitespace-delimited token holding ``text[index]``."""
+    while index > 0 and text[index - 1] not in _SEPARATORS:
+        index -= 1
+    return index
+
+
 def _withhold_from(text: str) -> Optional[int]:
     """Index from which the text must be withheld, or None.
 
@@ -241,14 +269,21 @@ def _withhold_from(text: str) -> Optional[int]:
     not shown either. Hidden characters inside an escape are skipped (see
     :func:`_escapes`). A lone ESC that starts no sequence is an ordinary
     control character.
+
+    A backspace (``\\x08``) can also erase text on a terminal (``pa\\x08assword``
+    shows as ``password``), so a line holding one is withheld from the start
+    of the token holding the first backspace (or the first escape, whichever
+    comes first).
     """
+    backspace = text.find("\x08")
+    bs_cut = None if backspace < 0 else _token_start(text, backspace)
     matches = _escapes(text)
     if not matches:
-        return None
+        return bs_cut
     first = matches[0][0]
-    cut = first
-    while cut > 0 and text[cut - 1] not in _SEPARATORS:
-        cut -= 1
+    cut = _token_start(text, first)
+    if bs_cut is not None and bs_cut < cut:
+        return bs_cut
     if any(_SGR_RE.fullmatch(sequence) is None for _, _, sequence in matches):
         return cut
     letters: List[str] = []
@@ -263,7 +298,7 @@ def _withhold_from(text: str) -> Optional[int]:
         found = projection.rfind(fragment)
         if found >= 0 and positions[found + len(fragment) - 1] >= first:
             return cut
-    return None
+    return bs_cut
 
 
 def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
@@ -297,7 +332,7 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     # Identical variants are skipped: a line without holes is redacted once.
     variants = [shown]
     candidates = [raw]
-    if "\x1b" in text:
+    if any(ch in text for ch in _INTRODUCERS):
         candidates.append(_hole_runs(text, strip_ansi=True, keep_final=True))
     for runs in candidates:
         if all(runs != seen for seen in variants):

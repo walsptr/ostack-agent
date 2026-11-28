@@ -571,6 +571,11 @@ def test_ceph_keyring_key():
         "+" * 30000 + "://",
         "1-" * 30000 + "://",
         "+1" * 30000,
+        "a" * 100000 + "password",
+        "a" * 100000 + "password=",
+        "--" + "a" * 100000 + "token",
+        "é" * 100000 + "password=",
+        "x " + "-".join(["é"] * 50000),
     ],
 )
 def test_no_catastrophic_backtracking(text):
@@ -618,3 +623,57 @@ def test_mask_text_multiline_keeps_newlines():
 
 def test_mask_text_empty():
     assert redact.mask_text("") == ""
+
+
+# --------------------------------------------------------------------------
+# keys glued to an alphanumeric prefix (no separator)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("7password=zz9q", "7password=***"),
+        ("apassword=zz9q", "apassword=***"),
+        ("dbpassword: zz9q", "dbpassword: ***"),
+        ("xtoken=zz9q", "xtoken=***"),
+        ("myapi_key=zz9q", "myapi_key=***"),
+        ("--xpassword zz9q", "--xpassword ***"),
+        ("Apassword = zz9q", "Apassword = ***"),
+        ("log a=1 dbpassword=zz9q b=2", "log a=1 dbpassword=*** b=2"),
+        ('{"dbpassword": "zz9q"}', '{"dbpassword": "***"}'),
+        ("| dbpassword | zz9q |", "| dbpassword | *** |"),
+        ("x --xpassword=zz9q y", "x --xpassword=*** y"),
+        ("épassword=zz9q", "épassword=***"),
+        ("ßtoken=zz9q", "ßtoken=***"),
+        ("x_épassword=zz9q", "x_épassword=***"),
+        ("log a=1 ßtoken: zz9q b", "log a=1 ßtoken: *** b"),
+        ("--épassword zz9q", "--épassword ***"),
+        ("Épassword = zz9q", "Épassword = ***"),
+    ],
+)
+def test_alphanumeric_prefixed_key_is_redacted(text, expected):
+    assert redact_text(text) == expected
+    masked = redact.mask_text(text)
+    assert len(masked) == len(text)
+    assert "zz9q" not in masked
+    assert re.sub(r"\*+", REDACTED, masked) == re.sub(r"\*+", REDACTED, expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password_expires_at=2026",
+        "token_expires_at: 2026",
+        "key_name=ops",
+        "public_key=ssh-ed25519",
+        "dbpassword_expires_at=2026",
+        "xtokens_dir=/tmp",
+        "kekx = v1",
+        "épassword_expires_at=2026",
+        "ßkey_name=ops",
+    ],
+)
+def test_alphanumeric_prefix_negatives_kept(text):
+    assert redact_text(text) == text
+    assert redact.mask_text(text) == text

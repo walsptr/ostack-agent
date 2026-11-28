@@ -441,7 +441,13 @@ and `redact_obj(obj)` for parsed JSON/YAML (returns a redacted copy).
 - Values of sensitive keys become `***` while the key name stays visible:
   `password`, `*_password`, `adminPass`, `passphrase`, `secret`, `token`,
   `api_key`, `private_key`, `*_secret_key`, `*encryption_key`, `kek`,
-  `tls.key`, fernet keys, ...
+  `tls.key`, fernet keys, ... In free text a key glued to any prefix is
+  sensitive too (`dbpassword=***`, `xtoken=***`), while names that only
+  start with such a word stay visible (`password_expires_at`, `key_name`).
+- Log messages are also cleaned of escape sequences (including 8-bit C1
+  CSI/OSC/DCS/...), control and invisible characters; a line holding a non-colour
+  escape or a backspace is cut with `[withheld: ...]` from the token that
+  holds it.
 - Kubernetes env entries whose `name` is such a key are redacted too
   (`name: OS_PASSWORD` / `value: ***`).
 - URL credentials keep user and host (`rabbit://user:***@host:5672/`).

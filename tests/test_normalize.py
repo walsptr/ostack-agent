@@ -464,7 +464,21 @@ def test_colored_line_keeps_plain_text():
     assert normalize._clean("\x1b[0;32mINFO\x1b[0m ready") == "INFO ready"
 
 
-@pytest.mark.parametrize("ctrl", CTRL_CHARS + ESC_SEQUENCES)
+# 8-bit C1 escapes (CSI 0x9B, OSC 0x9D), backspace, and printable but
+# invisible characters that must be treated as holes.
+C1_SEQUENCES = ["\x9b", "\x9b1", "\x9b1;2", "\x9b0m", "\x9d", "\x9d0;t\x9c", "\x9d0;t\x07"] + [
+    intro + body for intro in "\x90\x98\x9e\x9f" for body in ("", "x\x9c")
+]
+INVISIBLE_CHARS = (
+    ["\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u3164", "\uffa0"]
+    + [chr(code) for code in range(0x180B, 0x1810)]
+    + [chr(code) for code in range(0xFE00, 0xFE10)]
+    + ["\U000e0100", "\U000e0150", "\U000e01ef"]  # Variation Selectors Supplement (sample)
+)
+NEW_HIDDEN = C1_SEQUENCES + ["\x08"] + INVISIBLE_CHARS
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS + ESC_SEQUENCES + NEW_HIDDEN)
 @pytest.mark.parametrize("secret_line", FUZZ_LINES)
 def test_fuzz_control_char_at_every_position(ctrl, secret_line):
     for pos in range(len(secret_line) + 1):
@@ -558,6 +572,99 @@ def test_fuzz_two_control_chars(secret_line):
             )
             rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] a\x0c{text} done")
             assert not _fuzz_leaks(rec.message), (repr(text), rec.message)
+
+
+C1_CASES = [
+    "pass\x90x\x9cword=zz9q",
+    "password\x90x\x9c=zz9q",
+    "pass\x98x\x9cword=zz9q",
+    "password\x98x\x9c=zz9q",
+    "pass\x9ex\x9cword=zz9q",
+    "password\x9ex\x9c=zz9q",
+    "pass\x9fx\x9cword=zz9q",
+    "password\x9fx\x9c=zz9q",
+    "\x9fx\x07password=zz9q",
+    "password\x9b1=zz9q",
+    "\x9b1password=zz9q",
+    "pass\x9b1;2word=zz9q",
+    "a\x9b1password=zz9q",
+    "password\x9d1=zz9q",
+    "\x9d0;x\x9cpassword=zz9q",
+    "pass\x9d0;x\x07word=zz9q",
+]
+
+
+@pytest.mark.parametrize("text", C1_CASES)
+def test_8bit_csi_and_osc_are_non_sgr_escapes(text):
+    for line in (text, f"ok {text} done", f"2026-01-01 10:00:00.000 1 INFO x [-] ok {text}"):
+        rec = _p(line)
+        assert "zz9q" not in rec.message, (repr(line), rec.message)
+        assert "zz9q" not in format_record(rec)
+        assert rec.message.endswith(WITHHELD)
+        assert not any(ch in rec.message for ch in "\x90\x98\x9b\x9c\x9d\x9e\x9f")
+        assert "x=" not in rec.message and "xword" not in rec.message
+    assert normalize._clean(f"keep {text}") == "keep " + WITHHELD
+
+
+@pytest.mark.parametrize(
+    "seq",
+    ["\x9b1m", "\x9b38;5;1H", "\x9d0;title\x9c", "\x9d0;t\x1b\\"]
+    + ["\x90x\x9c", "\x98x\x9c", "\x9ex\x07", "\x9fx\x1b\\", "\x9f"],
+)
+def test_ansi_re_matches_8bit_escapes(seq):
+    assert normalize._ANSI_RE.fullmatch(seq)
+
+
+@pytest.mark.parametrize(
+    "text", ["pa\x08assword=zz9q", "password\x08=zz9q", "password=z\x08zz9q", "\x08password=zz9q"]
+)
+def test_backspace_withholds_from_its_token(text):
+    assert normalize._clean(text) == WITHHELD
+    assert normalize._clean(f"keep this {text} tail") == "keep this " + WITHHELD
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] ok {text}")
+    assert rec.message == "x [-] ok " + WITHHELD
+    assert "zz9q" not in format_record(rec)
+
+
+def test_backspace_before_escape_withholds_from_backspace():
+    assert normalize._clean("a b\x08c d \x1b(Bx") == "a " + WITHHELD
+    assert normalize._clean("a \x1b[0mb c\x08d") == "a b " + WITHHELD
+
+
+INVISIBLE_SECRET_LINES = [
+    ("password=zz9q", "zz9q"),
+    ("Authorization: Bearer tok9zz", "tok9zz"),
+    ("rabbit://u:pw9zz@h:5672/", "pw9zz"),
+    ("X-Auth-Token: tok9zz", "tok9zz"),
+]
+
+
+@pytest.mark.parametrize("hidden", INVISIBLE_CHARS)
+@pytest.mark.parametrize("line, secret", INVISIBLE_SECRET_LINES)
+def test_invisible_printable_char_is_a_hole(hidden, line, secret):
+    assert normalize._is_hole(hidden)
+    for pos in range(len(line) + 1):
+        text = line[:pos] + hidden + line[pos:]
+        raws = [text, f"a {text} done"]
+        if pos == 0:
+            # Hidden char glued between a word and the secret line.
+            raws.append(f"a{text} done")
+        for raw in raws:
+            out = normalize._clean(raw)
+            assert secret not in out, (repr(raw), out)
+            assert hidden not in out
+            rec = LogRecord(timestamp=None, node="n", service="s", level="INFO", message=raw)
+            assert secret not in format_record(rec), repr(raw)
+
+
+@pytest.mark.parametrize(
+    "text", ["pass{}word=zz9q", "token{}=zz9q", "Author{}ization: Bearer zz9q", "password=zz{}9q"]
+)
+def test_variation_selectors_supplement_are_holes(text):
+    for code in range(0xE0100, 0xE01F0):
+        assert normalize._is_hole(chr(code))
+        out = normalize._clean(text.format(chr(code)))
+        assert "zz9q" not in out and chr(code) not in out, out
 
 
 def test_plain_lines_unchanged_by_two_variant_cleaning():
@@ -951,7 +1058,9 @@ def test_pathological_input_is_fast(line):
 @pytest.mark.parametrize(
     "unit",
     ["\x1b[1", "\x1b(", "\x1b[1;31\x1b", "\x1b#8", "\x1b[0m", "\x1b]x\x07", "\x1b"]
-    + ["\x1b\x0b7", "\x1b\x00[1", "\x1b\u200b(", "\x1b\x0b\x0b\x0b"],
+    + ["\x1b\x0b7", "\x1b\x00[1", "\x1b\u200b(", "\x1b\x0b\x0b\x0b"]
+    + ["\x9b1", "\x9d0;", "\x08", "\u034f", "\x9b\u3164\x08\ufe0f", "\u180b\x9d\uffa0\x9b1"]
+    + ["\x90x\x9c", "\x98", "\x9ex\x07", "\x9f\x1b\\", "\x90\x98\x9e\x9f\x9c"],
 )
 def test_hostile_escape_line_4096_is_fast(unit):
     line = ("password=" + unit) * (4096 // (9 + len(unit)) + 1)
@@ -961,6 +1070,16 @@ def test_hostile_escape_line_4096_is_fast(unit):
     out = normalize._clean(line)
     assert time.monotonic() - start < 1.0
     assert "\x1b" not in out
+    assert not any(ch in out for ch in "\x08\x90\x98\x9b\x9c\x9d\x9e\x9f")
+
+
+def test_hostile_mixed_new_hidden_chars_4096_is_fast():
+    units = ["pass", "\x9b1", "word", "\u3164", "=", "\x08", "v", "\ufe0f", "\x9d", " ", "\u034f"]
+    line = ("".join(units) * 4096)[:4096]
+    start = time.monotonic()
+    out = normalize._clean(line)
+    assert time.monotonic() - start < 1.0
+    assert out == WITHHELD
 
 
 @pytest.mark.parametrize("value", ["req-" * 100_000, "1" * 100_000 + "h"])

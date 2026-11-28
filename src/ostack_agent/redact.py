@@ -14,18 +14,27 @@ from typing import Any, Dict, Optional
 
 REDACTED = "***"
 
-# Sensitive key names, matched against the *whole* key (optionally with a
-# prefix ending in ``_``, ``-`` or ``.``), never as a substring. So
-# ``os_password`` and ``X-Auth-Token`` match, but ``password_expires_at``,
-# ``token_expires_at`` and ``key_name`` do not. A bare ``*_key`` is NOT
-# sensitive (``public_key``, ``access_key`` id); only the key kinds below are.
+# Sensitive key names, matched against the *end* of the key (any prefix of
+# key characters, i.e. Unicode ``\w``, ``.`` or ``-``, with or without a
+# ``_``/``-``/``.`` separator), never in the middle. So ``os_password``,
+# ``X-Auth-Token``, ``dbpassword`` and ``xtoken`` match, but
+# ``password_expires_at``, ``token_expires_at`` and ``key_name`` do not. A
+# bare ``*_key`` is NOT sensitive (``public_key``, ``access_key`` id); only
+# the key kinds below are. Every unanchored pattern using _KEY has a
+# lookbehind ``(?<![\w.\-])`` over the same character set, so only the start
+# of a key run is tried (linear time) and no prefix can hide a key.
 _KEY_CORE = (
     r"(?:passwords?|passwd|passphrase|admin[_\-]?pass|secrets?|token|kek"
     r"|(?:api|private|secret|encryption|secret[_\-]?access)[_\-]?key"
     r"|fernet[_\-]?keys?|(?:tls|ssl)[_.\-]key)"
 )
-_KEY = r"(?:[A-Za-z0-9_.\-]*[_.\-])?" + _KEY_CORE
-_KEY_FULL_RE = re.compile(_KEY, re.IGNORECASE)
+_KEY = r"[\w.\-]*" + _KEY_CORE
+# KNOWN GAP: structured data (``redact_obj``, hence ``--json``) still uses the
+# old form where a prefix must end in ``_``, ``-`` or ``.``, so glued dict keys
+# such as ``NovaPassword``, ``DbRootPassword``, ``MetadataSecret``,
+# ``HeatAuthEncryptionKey`` or ``dbpassword`` are NOT redacted there yet
+# (high-priority follow-up, see docs/DECISIONS.md).
+_KEY_FULL_RE = re.compile(r"(?:[A-Za-z0-9_.\-]*[_.\-])?" + _KEY_CORE, re.IGNORECASE)
 
 # Extra sensitive keys for structured data only (text form is handled by the
 # header regex, which keeps the auth scheme visible).
