@@ -46,6 +46,15 @@ class LogResult:
     errors: Tuple[NodeError, ...] = ()
 
 
+@dataclass(frozen=True)
+class CheckResult:
+    """Output of one whitelisted node check; every line cleaned and redacted."""
+
+    node: str
+    check: str
+    lines: Tuple[str, ...] = ()
+
+
 class PlatformAdapter(abc.ABC):
     """Read-only access to one deployment's nodes."""
 
@@ -63,3 +72,7 @@ class PlatformAdapter(abc.ABC):
         ``req_id`` (``req-<uuid>``) restricts the result to that request;
         ``node`` restricts it to one configured node (default: all nodes).
         """
+
+    @abc.abstractmethod
+    def node_check(self, node: str, check: str) -> CheckResult:
+        """Run one whitelisted read-only ``check`` on the configured ``node``."""

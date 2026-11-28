@@ -47,7 +47,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
 | `ostack cp-health` | control plane health summary (stub) |
-| `ostack node <node> <check>` | whitelisted read-only node check (stub) |
+| `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
 
 ### `ostack info server`
 
@@ -365,6 +365,45 @@ or `null` for continuation lines. Exit code is 0 when at least one node
 answered (also for an empty result or when every node was skipped) and 1 when
 every node failed (each node's reason is printed to stderr), or on config or
 input errors.
+
+### `ostack node`
+
+Runs one whitelisted read-only check on one node from `config.yaml` over ssh,
+through the [node wrapper](#node-wrapper) (protocol request `check <name>`
+only; there is no way to run any other command). Platform and node rules are
+the same as for `ostack logs`: only `platform: rhosp` for now, and the node
+must be listed in `config.yaml`.
+
+- `<node>`: one node name from `config.yaml`.
+- `<check>`: one of
+  - `uptime` - uptime and load average,
+  - `df` - local filesystem usage (`df -hPl`, 10 s timeout on the node),
+  - `free` - memory usage in MiB (`free -m`).
+
+The check name is validated before the config is read or ssh is started;
+an unknown check or node exits 1 without echoing it. The wrapper output is
+treated as untrusted: at most 64 KiB / 200 lines are read (head kept), each
+line has control and escape characters removed, secrets redacted, runs of
+whitespace collapsed to one space and is cut at 300 characters.
+
+```console
+$ ostack node overcloud-novacompute-0 df
+node: overcloud-novacompute-0 | check: df
+Filesystem Size Used Avail Use% Mounted on
+devtmpfs 4.0M 0 4.0M 0% /dev
+/dev/vda4 96G 61G 36G 63% /
+/dev/vda3 960M 289M 672M 31% /boot
+
+$ ostack node overcloud-novacompute-0 uptime --json
+{"node": "overcloud-novacompute-0", "check": "uptime", "lines": ["10:31:02 up 41 days, 3:12, 0 users, load average: 0.42, 0.51, 0.47"]}
+```
+
+Text output has at most 40 lines including the header; longer output ends
+with `... N more lines omitted`. `(no output)` is printed when the check
+returned nothing. Exit code is 0 on success and 1 when the check fails:
+`request rejected by node wrapper` (wrapper exit 2), `ssh failed: <reason>`
+(ssh exit 255), `check failed (exit N)` (any other non-zero exit), or ssh
+timeout / not found.
 
 `ostack --version` prints the installed version.
 

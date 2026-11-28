@@ -1,14 +1,16 @@
-"""RHOSP 17.1 (TripleO) adapter: logs over ssh through the node wrapper.
+"""RHOSP 17.1 (TripleO) adapter: logs and node checks over ssh via the wrapper.
 
 Every node runs ``node-wrapper/ostack-node-wrapper.sh`` as the ssh
 ``ForceCommand``. This module only ever sends protocol v1 requests
-``tail <service> <N>`` and ``grep-req <service> <req-id>``; the ssh argv is
-built from constants plus validated config values, and is always passed to
-the runner as a list (never through a shell).
+``tail <service> <N>``, ``grep-req <service> <req-id>`` and
+``check <uptime|df|free>``; the ssh argv is built from constants plus
+validated config values, and is always passed to the runner as a list
+(never through a shell).
 
-Wrapper output is raw log text: it is capped, decoded and passed through
-:func:`ostack_agent.normalize.parse_line` (cleaning + redaction) before
-anything leaves this module. Raw stdout/stderr are never returned.
+Wrapper output is untrusted: it is capped, decoded and passed through the
+cleaning + redaction path of :mod:`ostack_agent.normalize` (``parse_line``
+for logs, ``clean_line`` for check output) before anything leaves this
+module. Raw stdout/stderr are never returned.
 """
 
 import datetime
@@ -20,12 +22,19 @@ from ostack_agent.config import Config, ConfigError, Node
 from ostack_agent.normalize import (
     MAX_SINCE,
     LogRecord,
+    clean_line,
     matches_req_id,
     parse_line,
     validate_req_id,
 )
 from ostack_agent.output import one_line, truncate
-from ostack_agent.platform.base import LogResult, NodeError, PlatformAdapter, PlatformError
+from ostack_agent.platform.base import (
+    CheckResult,
+    LogResult,
+    NodeError,
+    PlatformAdapter,
+    PlatformError,
+)
 from ostack_agent.redact import redact_text
 
 # Must stay identical to SERVICES in node-wrapper/ostack-node-wrapper.sh
@@ -43,6 +52,10 @@ SERVICES = (
     "cinder-scheduler",
     "cinder-volume",
 )
+
+# Must stay identical to the checks in the wrapper's ``check`` case
+# (a test parses the script and compares).
+NODE_CHECKS = ("uptime", "df", "free")
 
 SSH_OPTIONS = (
     "-T",
@@ -66,14 +79,19 @@ SSH_OPTIONS = (
 SSH_TIMEOUT = 60  # seconds per node, whole ssh invocation
 
 # Wrapper protocol v1 requests this module may send (see tail_command /
-# grep_req_command); ssh_argv refuses anything else.
-REMOTE_COMMANDS = frozenset({"tail", "grep-req"})
+# grep_req_command / check_command); ssh_argv refuses anything else.
+REMOTE_COMMANDS = frozenset({"tail", "grep-req", "check"})
 
 TAIL_LINES = 5000  # wrapper maximum
 MAX_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_STDOUT_LINES = 5000
 MAX_STDERR_BYTES = 4096
 MAX_ERROR_LEN = 200
+
+# Node check output caps (head kept): bytes, lines, characters per line.
+MAX_CHECK_BYTES = 64 * 1024
+MAX_CHECK_LINES = 200
+MAX_CHECK_LINE_LEN = 300
 
 EXIT_OK = 0
 EXIT_NOT_AVAILABLE = 1
@@ -141,6 +159,13 @@ def grep_req_command(service: str, req_id: str) -> str:
     return _remote("grep-req", _service(service), validate_req_id(req_id))
 
 
+def check_command(check: str) -> str:
+    """Wrapper request ``check <uptime|df|free>`` (input never echoed)."""
+    if not isinstance(check, str) or check not in NODE_CHECKS:
+        raise ValueError("unknown check; expected one of: " + ", ".join(NODE_CHECKS))
+    return _remote("check", check)
+
+
 def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[str]:
     """Full ssh argv for one wrapper request on ``node``."""
     if _ARG_RE.fullmatch(node.address or "") is None:
@@ -150,6 +175,9 @@ def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[s
         or _REMOTE_RE.fullmatch(remote_command) is None
         or remote_command.split(" ", 1)[0] not in REMOTE_COMMANDS
     ):
+        raise ValueError("invalid remote request")
+    words = remote_command.split(" ")
+    if words[0] == "check" and (len(words) != 2 or words[1] not in NODE_CHECKS):
         raise ValueError("invalid remote request")
     argv = ["ssh", *SSH_OPTIONS]
     if ssh_user is not None:
@@ -167,14 +195,14 @@ def _stderr_hint(stderr: bytes) -> str:
     return _short(stderr[:MAX_STDERR_BYTES].decode("utf-8", errors="replace"))
 
 
-def _cap_lines(stdout: bytes, keep_newest: bool) -> List[str]:
-    """Decode at most MAX_STDOUT_BYTES / MAX_STDOUT_LINES; partial lines dropped."""
-    if len(stdout) > MAX_STDOUT_BYTES:
+def _cap_lines(stdout: bytes, keep_newest: bool, max_bytes: int, max_lines: int) -> List[str]:
+    """Decode at most ``max_bytes`` / ``max_lines``; partial lines dropped."""
+    if len(stdout) > max_bytes:
         if keep_newest:
-            chunk = stdout[-MAX_STDOUT_BYTES:]
+            chunk = stdout[-max_bytes:]
             stdout = chunk[chunk.find(b"\n") + 1 :] if b"\n" in chunk else b""
         else:
-            chunk = stdout[:MAX_STDOUT_BYTES]
+            chunk = stdout[:max_bytes]
             stdout = chunk[: chunk.rfind(b"\n") + 1]
     # Split on "\n" only: str.splitlines() also breaks on \r, \x0b, \x0c,
     # \x1c-\x1e, \x85, U+2028/U+2029, which could separate a secret's key
@@ -184,9 +212,34 @@ def _cap_lines(stdout: bytes, keep_newest: bool) -> List[str]:
     lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
     if lines and lines[-1] == "":
         lines.pop()
-    if len(lines) > MAX_STDOUT_LINES:
-        lines = lines[-MAX_STDOUT_LINES:] if keep_newest else lines[:MAX_STDOUT_LINES]
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:] if keep_newest else lines[:max_lines]
     return lines
+
+
+def _run(runner: Runner, argv: List[str]) -> Tuple[Optional[RunResult], Optional[str]]:
+    """Run one ssh argv; a start/timeout failure becomes a short message."""
+    try:
+        return runner(argv), None
+    except subprocess.TimeoutExpired:
+        return None, f"ssh timed out after {SSH_TIMEOUT}s"
+    except FileNotFoundError:
+        return None, "ssh client not found"
+    except OSError:
+        return None, "ssh could not be started"
+
+
+def _exit_error(result: RunResult, failure: str) -> Optional[str]:
+    """Short redacted message for a non-zero exit (``failure`` for 1/other)."""
+    code = result.returncode
+    if code == EXIT_OK:
+        return None
+    if code == EXIT_REJECTED:
+        return "request rejected by node wrapper"
+    if code == EXIT_SSH:
+        hint = _stderr_hint(result.stderr)
+        return _short("ssh failed" + (f": {hint}" if hint else ""))
+    return f"{failure} (exit {code})"
 
 
 def _filter(
@@ -256,25 +309,20 @@ class RhospAdapter(PlatformAdapter):
         cutoff: datetime.datetime,
         req_id: Optional[str],
     ) -> _NodeOutcome:
-        try:
-            result = self._runner(argv)
-        except subprocess.TimeoutExpired:
-            return _NodeOutcome([], False, f"ssh timed out after {SSH_TIMEOUT}s")
-        except FileNotFoundError:
-            return _NodeOutcome([], False, "ssh client not found")
-        except OSError:
-            return _NodeOutcome([], False, "ssh could not be started")
-        code = result.returncode
-        if code == EXIT_NOT_AVAILABLE:
+        result, error = _run(self._runner, argv)
+        if result is None:
+            return _NodeOutcome([], False, error)
+        if result.returncode == EXIT_NOT_AVAILABLE:
             return _NodeOutcome([], True, None)
-        if code == EXIT_REJECTED:
-            return _NodeOutcome([], False, "request rejected by node wrapper")
-        if code == EXIT_SSH:
-            hint = _stderr_hint(result.stderr)
-            return _NodeOutcome([], False, _short("ssh failed" + (f": {hint}" if hint else "")))
-        if code != EXIT_OK:
-            return _NodeOutcome([], False, f"node request failed (exit {code})")
-        lines = _cap_lines(result.stdout, keep_newest=req_id is None)
+        error = _exit_error(result, "node request failed")
+        if error is not None:
+            return _NodeOutcome([], False, error)
+        lines = _cap_lines(
+            result.stdout,
+            keep_newest=req_id is None,
+            max_bytes=MAX_STDOUT_BYTES,
+            max_lines=MAX_STDOUT_LINES,
+        )
         records = [parse_line(line, node.name, service) for line in lines]
         return _NodeOutcome(_filter(records, cutoff, req_id), False, None)
 
@@ -316,3 +364,23 @@ class RhospAdapter(PlatformAdapter):
         groups.sort(key=lambda group: group[0].timestamp)  # type: ignore[arg-type, return-value]
         records = tuple(record for group in groups for record in group)
         return LogResult(records=records, skipped=tuple(skipped), errors=tuple(errors))
+
+    def node_check(self, node: str, check: str) -> CheckResult:
+        # Validate everything and build the argv before running anything.
+        remote = check_command(check)
+        if not isinstance(node, str):
+            raise ValueError("invalid node name")
+        (target,) = self._nodes(node)
+        argv = ssh_argv(target, self._config.ssh_user, remote)
+
+        result, error = _run(self._runner, argv)
+        if result is None:
+            raise PlatformError(error or "ssh failed")
+        error = _exit_error(result, "check failed")
+        if error is not None:
+            raise PlatformError(error)
+        raw = _cap_lines(
+            result.stdout, keep_newest=False, max_bytes=MAX_CHECK_BYTES, max_lines=MAX_CHECK_LINES
+        )
+        cleaned = (clean_line(line, MAX_CHECK_LINE_LEN) for line in raw)
+        return CheckResult(node=target.name, check=check, lines=tuple(c for c in cleaned if c))

@@ -37,7 +37,13 @@ from ostack_agent.output import (
     truncate,
 )
 from ostack_agent.platform import rhosp
-from ostack_agent.platform.base import LogResult, NodeError, PlatformAdapter, PlatformError
+from ostack_agent.platform.base import (
+    CheckResult,
+    LogResult,
+    NodeError,
+    PlatformAdapter,
+    PlatformError,
+)
 from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
 
@@ -68,6 +74,10 @@ rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
 # room >= LOG_MAX_NODE_LINES - 1 (a negative slice would keep the wrong lines).
 LOG_MAX_LINES = 40
 LOG_MAX_NODE_LINES = 5
+
+# `ostack node` text output: at most NODE_MAX_LINES lines in total, including
+# the header line and the "more lines omitted" marker (must be >= 3).
+NODE_MAX_LINES = 40
 
 
 def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
@@ -387,7 +397,7 @@ def logs(
             raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
         valid_req_id = None if req_id is None else validate_req_id(req_id)
         window = parse_since(since)
-        adapter = _logs_adapter(load_config(), node)
+        adapter = _rhosp_adapter(load_config(), node, "logs")
         result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
     except PlatformError as exc:
         _fail_nodes(str(exc), exc.errors)
@@ -396,13 +406,14 @@ def logs(
     _emit(render_json(_logs_json(result)) if json_out else _logs_text(result))
 
 
-def _logs_adapter(cfg: Config, node: Optional[str]) -> PlatformAdapter:
+def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAdapter:
+    """RHOSP adapter after platform, nodes and ``node`` checks (names not echoed)."""
     if cfg.platform == "auto":
         raise ConfigError(
             "platform detection is not available yet; set 'platform: rhosp' in config.yaml"
         )
     if cfg.platform != "rhosp":
-        raise ConfigError("ostack logs: platform not supported yet (only rhosp)")
+        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp)")
     if not cfg.nodes:
         raise ConfigError("no nodes configured; add nodes to config.yaml")
     if node is not None:
@@ -464,8 +475,40 @@ def cp_health(json_out: bool = JsonOpt) -> None:
 @app.command()
 def node(
     node_name: str = typer.Argument(..., metavar="NODE", help="Node name from config."),
-    check: str = typer.Argument(..., metavar="CHECK", help="Whitelisted check name."),
+    check: str = typer.Argument(
+        ...,
+        metavar="CHECK",
+        help="Whitelisted check, one of: " + ", ".join(rhosp.NODE_CHECKS) + ".",
+    ),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Run a whitelisted read-only check on a node."""
-    _not_implemented("node")
+    """Run a whitelisted read-only check on a node (RHOSP: via the node wrapper).
+
+    Output: a "node: <name> | check: <check>" line, then the check output
+    with control characters removed and secrets redacted.
+    """
+    try:
+        # Validate the check before any config, ssh or adapter work.
+        if check not in rhosp.NODE_CHECKS:
+            raise ValueError("unknown check; expected one of: " + ", ".join(rhosp.NODE_CHECKS))
+        adapter = _rhosp_adapter(load_config(), node_name, "node")
+        result = adapter.node_check(node_name, check)
+    except (PlatformError, ConfigError, ValueError, ReadOnlyViolation) as exc:
+        _fail(str(exc))
+    _emit(render_json(_node_json(result)) if json_out else _node_text(result))
+
+
+def _node_text(result: CheckResult) -> str:
+    if NODE_MAX_LINES < 3:
+        raise ValueError("NODE_MAX_LINES must be >= 3")
+    header = f"node: {result.node} | check: {result.check}"
+    body = list(result.lines) or ["(no output)"]
+    room = NODE_MAX_LINES - 1
+    if len(body) > room:
+        keep = room - 1
+        body = body[:keep] + [f"... {len(body) - keep} more lines omitted"]
+    return redact_text("\n".join([header] + body))
+
+
+def _node_json(result: CheckResult) -> Dict[str, Any]:
+    return {"node": result.node, "check": result.check, "lines": list(result.lines)}

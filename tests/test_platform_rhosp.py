@@ -96,7 +96,7 @@ def adapter(responses, cfg=CFG, now=NOW):
 
 def test_platform_adapter_is_abstract_with_fetch_logs():
     assert inspect.isabstract(PlatformAdapter)
-    assert PlatformAdapter.__abstractmethods__ == frozenset({"fetch_logs"})
+    assert PlatformAdapter.__abstractmethods__ == frozenset({"fetch_logs", "node_check"})
     params = inspect.signature(PlatformAdapter.fetch_logs).parameters
     assert list(params) == ["self", "service", "since", "req_id", "node"]
     assert params["since"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -110,7 +110,7 @@ def test_platform_adapter_is_abstract_with_fetch_logs():
 def test_no_generic_command_method(module):
     for cls in (PlatformAdapter, RhospAdapter):
         public = {n for n in dir(cls) if not n.startswith("_")}
-        assert public == {"fetch_logs"}
+        assert public == {"fetch_logs", "node_check"}
     source = inspect.getsource(module)
     for word in ("shell=True", "os.system", "Popen", "def run_command", "def exec"):
         assert word not in source
@@ -547,7 +547,10 @@ def test_crlf_and_missing_final_newline():
         "cat etc",
         "version",
         "list-services",
-        "check df",
+        "check",
+        "check cat",
+        "check df -h",
+        "check Uptime",
         "bash",
         "tailx keystone 1",
         "",
@@ -565,3 +568,224 @@ def test_ssh_argv_rejects_other_remote_commands(remote):
 def test_ssh_argv_accepts_protocol_requests():
     for remote in (tail_command("keystone", 1), grep_req_command("keystone", REQ1)):
         assert ssh_argv(N0, None, remote)[-1] == remote
+
+
+# --------------------------------------------------------------------------
+# Node checks: allowlist, argv, output handling, exit codes
+# --------------------------------------------------------------------------
+
+CHECKS = ROOT / "tests" / "fixtures" / "rhosp" / "checks"
+EVIL = "evil-INPUT-zz9"
+
+
+def _wrapper_checks():
+    text = WRAPPER.read_text(encoding="utf-8")
+    match = re.search(r"^    check\)\n(.*?)^        ;;$", text, re.MULTILINE | re.DOTALL)
+    assert match is not None
+    names = re.findall(r"^            ([A-Za-z0-9_-]+)\)", match.group(1), re.MULTILINE)
+    assert names
+    return tuple(names)
+
+
+def test_node_checks_identical_to_wrapper():
+    assert rhosp.NODE_CHECKS == _wrapper_checks()
+
+
+def test_check_command_allowlisted():
+    for check in rhosp.NODE_CHECKS:
+        assert rhosp.check_command(check) == f"check {check}"
+        assert ssh_argv(N0, None, rhosp.check_command(check))[-1] == f"check {check}"
+
+
+@pytest.mark.parametrize(
+    "check",
+    ["Uptime", "df -h", "../x", "-x", "", " df", "df ", "ps", EVIL, None, 1, b"df", ["df"]],
+)
+def test_check_command_rejects_other_checks(check):
+    with pytest.raises(ValueError) as info:
+        rhosp.check_command(check)
+    assert EVIL not in str(info.value)
+    assert "uptime, df, free" in str(info.value)
+
+
+def _check_runner(result):
+    return FakeRunner({N0.address: result, N1.address: result})
+
+
+@pytest.mark.parametrize("check", rhosp.NODE_CHECKS)
+def test_node_check_runs_once_with_fixed_argv(check):
+    data = (CHECKS / f"{check}.txt").read_bytes()
+    fake = _check_runner(RunResult(0, data, b""))
+    result = RhospAdapter(CFG, runner=fake).node_check("compute-1", check)
+    assert fake.calls == [
+        ["ssh", *EXPECTED_OPTS, "-l", "ostack-ro", "--", N1.address, f"check {check}"]
+    ]
+    assert isinstance(result, base.CheckResult)
+    assert result.node == "compute-1"
+    assert result.check == check
+    expected = [" ".join(line.split()) for line in data.decode().splitlines()]
+    assert list(result.lines) == expected
+
+
+def test_node_check_uses_same_ssh_options_as_logs():
+    fake = _check_runner(RunResult(0, b"", b""))
+    adapter = RhospAdapter(CFG, runner=fake, now=lambda: NOW)
+    adapter.node_check("compute-0", "free")
+    adapter.fetch_logs(SVC, since=HOUR, node="compute-0")
+    assert fake.calls[0][:-1] == fake.calls[1][:-1]
+
+
+@pytest.mark.parametrize("check", ["Uptime", "df -h", "../x", "-x", "", EVIL, None])
+def test_node_check_validates_before_runner(check):
+    fake = _check_runner(RunResult(0, b"x\n", b""))
+    with pytest.raises(ValueError) as info:
+        RhospAdapter(CFG, runner=fake).node_check("compute-0", check)
+    assert fake.calls == []
+    assert EVIL not in str(info.value)
+
+
+@pytest.mark.parametrize("node", ["compute-9", EVIL, "-oProxyCommand=x", ""])
+def test_node_check_unknown_node(node):
+    fake = _check_runner(RunResult(0, b"x\n", b""))
+    with pytest.raises(PlatformError) as info:
+        RhospAdapter(CFG, runner=fake).node_check(node, "df")
+    assert fake.calls == []
+    assert "unknown node" in str(info.value)
+    if node:
+        assert node not in str(info.value)
+
+
+@pytest.mark.parametrize("node", [None, 1, ["compute-0"]])
+def test_node_check_rejects_non_str_node(node):
+    fake = _check_runner(RunResult(0, b"x\n", b""))
+    with pytest.raises(ValueError):
+        RhospAdapter(CFG, runner=fake).node_check(node, "df")
+    assert fake.calls == []
+
+
+def test_node_check_no_nodes():
+    fake = _check_runner(RunResult(0, b"x\n", b""))
+    with pytest.raises(PlatformError):
+        RhospAdapter(Config(platform="rhosp"), runner=fake).node_check("compute-0", "df")
+    assert fake.calls == []
+
+
+def test_node_check_output_cleaned_and_redacted():
+    data = (
+        b"Filesystem Size\n"
+        b"\x1b[31m/dev/vda4 96G\x1b[0m\n"
+        b"a\x0bpassword=FAKEpass123 tail\n"
+        b"token: FAKEtoken0000\r\n"
+        b"bell\x07here \x9b31m done\n"
+    )
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    joined = "\n".join(result.lines)
+    assert "FAKEpass123" not in joined
+    assert "FAKEtoken0000" not in joined
+    assert "***" in joined
+    for line in result.lines:
+        assert line.isprintable(), repr(line)
+        assert "\x1b" not in line and "\x0b" not in line and "\r" not in line
+    assert result.lines[0] == "Filesystem Size"
+    assert "/dev/vda4 96G" in result.lines[1]
+
+
+def test_node_check_split_only_on_newline():
+    data = b"pass\x1cword=FAKEpass123\n"
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    assert len(result.lines) == 1
+    assert "FAKEpass123" not in result.lines[0]
+
+
+def test_node_check_line_length_capped():
+    data = b"x" * 5000 + b"\n"
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    assert len(result.lines) == 1
+    assert len(result.lines[0]) <= rhosp.MAX_CHECK_LINE_LEN
+
+
+def test_node_check_line_count_capped_keeps_head():
+    data = "".join(f"line {i}\n" for i in range(1000)).encode()
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    assert len(result.lines) == rhosp.MAX_CHECK_LINES
+    assert result.lines[0] == "line 0"
+    assert result.lines[-1] == f"line {rhosp.MAX_CHECK_LINES - 1}"
+
+
+def test_node_check_byte_cap_keeps_head_and_drops_partial_line():
+    line = b"y" * 99 + b"\n"
+    data = line * 2000  # 200 KB > 64 KiB
+    assert rhosp.MAX_CHECK_BYTES == 64 * 1024
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    assert len(result.lines) == min(rhosp.MAX_CHECK_BYTES // 100, rhosp.MAX_CHECK_LINES)
+    assert all(text == "y" * 99 for text in result.lines)
+
+
+def test_node_check_byte_cap_applies_before_line_cap(monkeypatch):
+    monkeypatch.setattr(rhosp, "MAX_CHECK_BYTES", 250)
+    data = b"y" * 99 + b"\n" + b"z" * 99 + b"\n" + b"w" * 99 + b"\n"
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, data, b""))).node_check(
+        "compute-0", "df"
+    )
+    assert result.lines == ("y" * 99, "z" * 99)
+
+
+def test_node_check_empty_output():
+    result = RhospAdapter(CFG, runner=_check_runner(RunResult(0, b"", b""))).node_check(
+        "compute-0", "uptime"
+    )
+    assert result.lines == ()
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        (2, "request rejected by node wrapper"),
+        (1, "check failed (exit 1)"),
+        (3, "check failed (exit 3)"),
+        (124, "check failed (exit 124)"),
+    ],
+)
+def test_node_check_exit_codes(code, message):
+    fake = _check_runner(RunResult(code, b"partial password=FAKEpass123\n", b"stderr x"))
+    with pytest.raises(PlatformError) as info:
+        RhospAdapter(CFG, runner=fake).node_check("compute-0", "df")
+    assert str(info.value) == message
+    assert len(fake.calls) == 1
+
+
+def test_node_check_ssh_failure_redacted():
+    stderr = b"Permission denied password=FAKEpass123\n" + b"z" * 9000
+    fake = _check_runner(RunResult(255, b"", stderr))
+    with pytest.raises(PlatformError) as info:
+        RhospAdapter(CFG, runner=fake).node_check("compute-0", "df")
+    message = str(info.value)
+    assert message.startswith("ssh failed: Permission denied")
+    assert "FAKEpass123" not in message
+    assert len(message) <= rhosp.MAX_ERROR_LEN
+
+
+@pytest.mark.parametrize(
+    "exc, message",
+    [
+        (subprocess.TimeoutExpired(["ssh"], 60), "ssh timed out after 60s"),
+        (FileNotFoundError("ssh"), "ssh client not found"),
+        (PermissionError("ssh"), "ssh could not be started"),
+        (OSError("boom"), "ssh could not be started"),
+    ],
+)
+def test_node_check_runner_exceptions(exc, message):
+    fake = _check_runner(exc)
+    with pytest.raises(PlatformError) as info:
+        RhospAdapter(CFG, runner=fake).node_check("compute-0", "df")
+    assert str(info.value) == message

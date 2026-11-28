@@ -369,6 +369,15 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     return f"{body} {WITHHELD}" if body else WITHHELD
 
 
+def clean_line(text: str, limit: int = MAX_VALUE_LEN) -> str:
+    """Public entry to the log cleaning path for other untrusted text lines.
+
+    Same guarantees as log messages: one line, no escape or control
+    characters, secrets redacted, at most ``limit`` characters.
+    """
+    return _clean(text, limit)
+
+
 def _request_ids(text: str) -> Tuple[str, ...]:
     seen = []
     for match in _REQ_ID_RE.finditer(text):
