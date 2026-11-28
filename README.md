@@ -35,3 +35,29 @@ accepts `--json`. All commands below are **stubs** for now: they print
 | `ostack node <node> <check>` | whitelisted read-only node check (stub) |
 
 `ostack --version` prints the installed version.
+
+## Read-only guard
+
+`ostack_agent.readonly` is the single enforcement point for the read-only
+rule. It is default-deny and has no bypass switch:
+
+- `check_openstack_argv(argv)` allows only allowlisted `openstack` commands
+  ending in `list` or `show` (e.g. `server show`, `server event list`,
+  `compute service list`). Write verbs, `token issue`, credentials, consoles,
+  `--private-key` and secret-bearing options such as `--os-password` are
+  rejected. Global options must use the `--opt=value` form.
+- `check_oc_argv(argv)` allows only `get`, `describe`, `logs`, `api-resources`
+  and `version` as the first token. `exec`, `rsh`, `debug`, `apply`, ... and
+  any read of secrets (`get secret`, `secret/x`, `pods,secrets`, `--raw`, `-f`)
+  are rejected.
+- `check_http_method(method)` allows only `GET` and `HEAD`.
+
+Denied option groups include: file-based output (`-o *-file`, `go-template`,
+`--template`, `-f`), kubeconfig/context switching (`--kubeconfig`, `--context`,
+`--cluster`, `--user`, `--server`, `--as`), auth-url/endpoint override
+(`--os-auth-url`, `--os-endpoint`, `--os-url`), log-file/debug (`--log-file`,
+`--debug`) and watch/follow (`-w`, `--watch`, `-f`, `--follow`). `oc -o` accepts only
+`wide`, `name`, `json`, `yaml`, `jsonpath=...` and `custom-columns=...`.
+
+Every violation raises `ReadOnlyViolation` with a short message that never
+echoes argv values.
