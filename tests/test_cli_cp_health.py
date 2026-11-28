@@ -453,7 +453,14 @@ def test_json_shape(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
     result = _invoke("--json")
     assert result.exit_code == 0
     data: Dict[str, Any] = json.loads(result.output)
-    assert list(data) == ["overall", "pacemaker_node", "pacemaker", "containers", "errors"]
+    assert list(data) == [
+        "overall",
+        "controllers",
+        "pacemaker_node",
+        "pacemaker",
+        "containers",
+        "errors",
+    ]
     assert data["overall"] == "DEGRADED"
     assert data["pacemaker_node"] == "controller-0"
     pcmk = data["pacemaker"]
@@ -492,10 +499,13 @@ def test_json_shape(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
         "unhealthy": {"items": [], "omitted": 0},
         "exited_nonzero": {"items": [], "omitted": 0},
         "other": {"items": [], "omitted": 0},
+        "starting": {"items": [], "omitted": 0},
         "malformed": 0,
         "truncated": False,
     }
     assert data["errors"] == [{"node": "controller-1", "message": "containers: ssh failed"}]
+    # online counts the omitted names too: 1 shown + 2 omitted.
+    assert data["controllers"] == {"configured": 2, "online": 3}
 
 
 def test_json_null_pacemaker(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -504,6 +514,7 @@ def test_json_null_pacemaker(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None
     assert data["overall"] == "UNKNOWN"
     assert data["pacemaker"] is None
     assert data["pacemaker_node"] is None
+    assert data["controllers"] == {"configured": 2, "online": None}
 
 
 # ---------------------------------------------------------------------------
@@ -1068,3 +1079,234 @@ def test_clone_fail_closed_is_degraded(
     lines = _run_crm(monkeypatch, _hardening_crm(*extra)).output.splitlines()
     assert lines[0] == "overall: DEGRADED", lines
     assert expected in lines
+
+
+# ---------------------------------------------------------------------------
+# Hardening part 2: podman (starting), controller count, long cp lines,
+# continuation lines, invalid node names, fixture regression
+# ---------------------------------------------------------------------------
+
+THREE_CONTROLLERS = """\
+platform: rhosp
+ssh_user: ostack-ro
+nodes:
+  - name: controller-0
+    address: 192.0.2.10
+    roles: [controller]
+  - name: controller-1
+    address: 192.0.2.11
+    roles: [controller]
+  - name: controller-2
+    address: 192.0.2.12
+    roles: [controller]
+"""
+
+
+def _responses(crm: bytes, podman: bytes) -> Dict[Tuple[str, str], bytes]:
+    return {
+        (addr, check): crm if check == "pacemaker" else podman
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+
+
+def _real(monkeypatch: pytest.MonkeyPatch, crm: bytes, podman: bytes) -> CpRunner:
+    fake = CpRunner(_responses(crm, podman))
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    return fake
+
+
+def test_starting_container_is_degraded(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _ctr(starting=Capped(("nova_api", "keystone"))))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "containers controller-1: running 10/10 | starting nova_api,keystone" in lines
+    assert "containers controller-0: running 10/10" in lines
+
+
+def test_starting_omitted_only_is_degraded(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _ctr(starting=Capped((), 3)))
+    assert _invoke().output.splitlines()[0] == "overall: DEGRADED"
+
+
+def test_starting_json(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(monkeypatch, _ctr(starting=Capped(("nova_api",), 2)))
+    data = json.loads(_invoke("--json").output)
+    assert data["overall"] == "DEGRADED"
+    assert data["containers"][1]["starting"] == {"items": ["nova_api"], "omitted": 2}
+
+
+def test_starting_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    podman = _healthy_podman() + b"neutron_api|Up 4 seconds (starting)\n"
+    _real(monkeypatch, _crm_with_extra_bundles(0, bad=-1), podman)
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "containers controller-0: running 3/3 | starting neutron_api" in lines
+
+
+def test_fewer_online_than_configured_is_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, THREE_CONTROLLERS)
+    outcome = _ok_result(
+        containers_by_node=tuple((f"controller-{i}", _healthy_containers()) for i in range(3))
+    )
+    _fake(monkeypatch, outcome)
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert lines[2].startswith("nodes: ")
+    assert lines[3] == "controllers: 2 online < 3 configured"
+    assert len(lines) <= CP_MAX_LINES
+    data = json.loads(_invoke("--json").output)
+    assert data["overall"] == "DEGRADED"
+    assert data["controllers"] == {"configured": 3, "online": 2}
+
+
+def test_omitted_online_names_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch, THREE_CONTROLLERS)
+    pcmk = dataclasses.replace(_healthy_pacemaker(), online=Capped(("controller-0",), 2))
+    outcome = _ok_result(
+        pacemaker=pcmk,
+        containers_by_node=tuple((f"controller-{i}", _healthy_containers()) for i in range(3)),
+    )
+    _fake(monkeypatch, outcome)
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert not any(line.startswith("controllers:") for line in lines)
+
+
+def test_more_online_than_configured_is_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    pcmk = dataclasses.replace(
+        _healthy_pacemaker(), online=Capped(("controller-0", "controller-1", "controller-2"))
+    )
+    _fake(monkeypatch, _ok_result(pacemaker=pcmk))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert not any(line.startswith("controllers:") for line in lines)
+    data = json.loads(_invoke("--json").output)
+    assert data["controllers"] == {"configured": 2, "online": 3}
+
+
+def test_controller_count_skipped_with_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, THREE_CONTROLLERS)
+    pcmk = dataclasses.replace(_healthy_pacemaker(), online=Capped(("controller-0",)))
+    outcome = _ok_result(
+        pacemaker=pcmk, containers_by_node=(("controller-1", _healthy_containers()),)
+    )
+    _fake(monkeypatch, outcome)
+    lines = _invoke("--node", "controller-1").output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert not any(line.startswith("controllers:") for line in lines)
+    data = json.loads(_invoke("--node", "controller-1", "--json").output)
+    assert data["controllers"] == {"configured": 1, "online": 1}
+
+
+def test_long_clone_stopped_list_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    names = " ".join(f"compute-{i:03d}" for i in range(90))
+    crm = (
+        _crm_with_extra_bundles(0, bad=-1)
+        + (
+            f"  * Clone Set: compute-unfence-trigger-clone [compute-unfence-trigger]:\n"
+            f"    * Stopped: [ {names} ]\n"
+        ).encode()
+    )
+    _real(monkeypatch, crm, _healthy_podman())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "stopped: compute-unfence-trigger-clone stopped on 90 node(s)" in lines
+    assert "output truncated" not in lines[1]
+
+
+def test_line_over_cp_cap_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    names = " ".join(f"compute-{i:03d}" for i in range(200))
+    crm = (
+        _crm_with_extra_bundles(0, bad=-1)
+        + (f"  * Clone Set: x-clone [x]:\n    * Started: [ {names} ]\n").encode()
+    )
+    _real(monkeypatch, crm, _healthy_podman())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert lines[1].endswith(" | output truncated")
+    assert all(len(line) <= MAX_VALUE_LEN for line in lines)
+
+
+def test_pacemaker20_fixture_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _real(monkeypatch, (CP / "crm_mon_pcmk20.txt").read_bytes(), _healthy_podman())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    failed = next(line for line in lines if line.startswith("failed actions: "))
+    assert "rabbitmq-bundle-2_monitor_60000" in failed
+    assert "last-rc-change" not in failed
+    fencing = next(line for line in lines if line.startswith("fencing: "))
+    assert "pending: reboot of controller-2" in fencing
+    assert len(lines) <= CP_MAX_LINES
+
+
+def test_action_text_before_first_item_end_to_end(
+    cfg: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = _crm_with_extra_bundles(0, bad=-1) + b"Failed Fencing Actions:\n  odd text\n"
+    _real(monkeypatch, crm, _healthy_podman())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "fencing: unrecognized" in lines
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "  * OFFLINE: [ bad;name ]",
+        "  * Standby: [ bad;name ]",
+        "  * RemoteOFFLINE: [ bad;name ]",
+        "  * Node bad;name: maintenance",
+    ],
+)
+def test_invalid_node_name_end_to_end(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    crm = _crm_with_extra_bundles(0, bad=-1).replace(
+        b"Full List of Resources:\n", line.encode() + b"\nFull List of Resources:\n"
+    )
+    _real(monkeypatch, crm, _healthy_podman())
+    output = _invoke().output
+    assert output.splitlines()[0] == "overall: DEGRADED"
+    assert "node-?" in output
+    assert "bad;name" not in output
+
+
+def test_invalid_online_name_alone_stays_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = _crm_with_extra_bundles(0, bad=-1).replace(
+        b"  * Online: [ controller-0 controller-1 ]",
+        b"  * Online: [ controller-0 controller-1 bad;name ]",
+    )
+    _real(monkeypatch, crm, _healthy_podman())
+    output = _invoke().output
+    assert output.splitlines()[0] == "overall: OK"
+    assert "bad;name" not in output
+
+
+@pytest.mark.parametrize(
+    "crm, podman, verdict",
+    [
+        # Unchanged by this task: each fixture keeps its earlier verdict.
+        ("crm_mon.txt", "podman_ps.txt", "DEGRADED"),
+        ("crm_mon_degraded.txt", "podman_ps.txt", "DEGRADED"),
+        ("crm_mon_hardening.txt", "podman_ps.txt", "DEGRADED"),
+        ("crm_mon_pcmk20.txt", "podman_ps.txt", "DEGRADED"),
+    ],
+)
+def test_fixture_verdict_regression(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, crm: str, podman: str, verdict: str
+) -> None:
+    _real(monkeypatch, (CP / crm).read_bytes(), (CP / podman).read_bytes())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == f"overall: {verdict}"
+    assert len(lines) <= CP_MAX_LINES
+    # Two controllers configured; every fixture has >= 1 online, and only a
+    # shortfall prints the controllers line.
+    data = json.loads(_invoke("--json").output)
+    online = data["controllers"]["online"]
+    assert data["controllers"]["configured"] == 2
+    assert any(line.startswith("controllers:") for line in lines) is (online < 2)

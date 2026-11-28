@@ -55,6 +55,11 @@ FAILED_ACTIONS_SECTION = "Failed Resource Actions:"
 FAILED_FENCING_SECTION = "Failed Fencing Actions:"
 PENDING_FENCING_SECTION = "Pending Fencing Actions:"
 PENDING_PREFIX = "pending: "
+ACTION_SECTIONS = frozenset(
+    {FAILED_ACTIONS_SECTION, FAILED_FENCING_SECTION, PENDING_FENCING_SECTION}
+)
+# Shown instead of a node name that is not valid (once per node category).
+UNKNOWN_NODE = "node-?"
 # Shown instead of a clone name that is not a valid resource name, or for
 # a clone list line outside any recognized clone.
 UNKNOWN_CLONE = "clone-?"
@@ -66,6 +71,8 @@ _RESOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}")
 # Remote node name, or guest node ``<resource>@<host>`` (bundle replicas).
 _GUEST_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?")
 _CONTAINER_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# Accepts every name already checked by a stricter pattern plus UNKNOWN_NODE.
+_ANY_NODE = re.compile(r".+")
 
 _PREFIX = r"(?:\* )?"
 _DC_RE = re.compile(_PREFIX + r"Current DC: (?P<dc>\S+)(?P<rest>.*)")
@@ -125,11 +132,15 @@ class PacemakerStatus:
     is set by the ``*** Resource management is DISABLED ***`` banner.
     ``other`` lists nodes in any other state as ``"<node> <state>"``
     (maintenance, pending, ...). Remote and guest nodes are only listed
-    when offline. ``stopped_resources`` lists unhealthy top-level
+    when offline. A node name that is not valid is shown as ``node-?``
+    (once per category) in ``offline``, ``standby`` and ``other``; in
+    ``online`` it is dropped. ``stopped_resources`` lists unhealthy top-level
     (non-bundle) resources and clone instances as ``"<name> <status>"``, and
     clones with stopped instances as ``"<clone> stopped on N node(s)"``.
     ``failed_fencing`` lists failed fencing actions and pending ones
-    (prefixed ``pending: ``).
+    (prefixed ``pending: ``). In the action sections a line that does not
+    start with ``* `` continues the previous item; before the first item it
+    adds one ``unrecognized`` item.
     Non-key bundles beyond the cap are counted in ``bundles_omitted``
     (unhealthy ones are kept first; ``bundles_omitted_unhealthy`` counts
     unhealthy bundles that still did not fit). ``truncated`` is set by the
@@ -160,6 +171,8 @@ class ContainerStatus:
 
     ``other`` lists containers neither ``Up`` nor ``Exited (N)`` as
     ``"<name> <status>"`` (Created, Paused, Stopping, Restarting ...).
+    ``starting`` lists containers that are ``Up`` but whose health check is
+    still ``(starting)``; they are counted in ``running`` too.
     ``truncated`` is set by the caller when the output was cut before parsing.
     """
 
@@ -168,6 +181,7 @@ class ContainerStatus:
     unhealthy: Capped = Capped()
     exited_nonzero: Capped = Capped()
     other: Capped = Capped()
+    starting: Capped = Capped()
     malformed: int = 0
     truncated: bool = False
 
@@ -196,6 +210,15 @@ def is_healthy(status: str) -> bool:
 def _add_unique(target: List[str], name: str, pattern: "re.Pattern[str]" = _NODE_NAME_RE) -> None:
     if pattern.fullmatch(name) is not None and name not in target:
         target.append(name)
+
+
+def _add_node(target: List[str], name: str, pattern: "re.Pattern[str]" = _NODE_NAME_RE) -> None:
+    """Like :func:`_add_unique`, but an invalid name becomes ``node-?``.
+
+    Used for unhealthy node categories, so a name we cannot show still
+    makes the cluster look unhealthy (the original text is never kept).
+    """
+    _add_unique(target, name if pattern.fullmatch(name) is not None else UNKNOWN_NODE, _ANY_NODE)
 
 
 def _action_text(text: str) -> str:
@@ -288,6 +311,9 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
     fencing: List[str] = []
     clone: Optional[str] = None
     section = ""
+    # Items seen in the current Failed/Pending action section, so a line
+    # that does not start with "* " is a continuation of the last item.
+    section_items = 0
 
     for line in usable:
         if line.strip("* ") == MAINTENANCE_BANNER:
@@ -295,17 +321,26 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
             continue
         if _SECTION_RE.fullmatch(line):
             section = line
+            section_items = 0
             current = None
             clone = None
             continue
-        if section == FAILED_ACTIONS_SECTION:
+        if section in ACTION_SECTIONS:
             if line.startswith("* "):
-                failed.append(_action_text(line[2:]))
-            continue
-        if section in (FAILED_FENCING_SECTION, PENDING_FENCING_SECTION):
-            if line.startswith("* "):
+                text = line[2:]
+            elif section_items:
+                # Continuation of the previous item (pacemaker 2.0 puts
+                # ``last-rc-change=...`` on its own line): nothing to add.
+                continue
+            else:
+                # Text before the first item: fail closed, one item.
+                text = UNRECOGNIZED
+            section_items += 1
+            if section == FAILED_ACTIONS_SECTION:
+                failed.append(_action_text(text))
+            else:
                 prefix = PENDING_PREFIX if section == PENDING_FENCING_SECTION else ""
-                fencing.append(_action_text(prefix + line[2:]))
+                fencing.append(_action_text(prefix + text))
             continue
 
         match = _DC_RE.fullmatch(line)
@@ -323,8 +358,11 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
                 continue
             target = {"Online": "online", "Standby": "standby"}.get(kind, "offline")
             pattern = _NODE_NAME_RE if kind in ("Online", "OFFLINE", "Standby") else _GUEST_NAME_RE
+            # Online is checked against the configured controller count, so
+            # an invalid name there may be dropped; elsewhere it is kept.
+            add = _add_unique if target == "online" else _add_node
             for name in match.group("names").split():
-                _add_unique(nodes[target], name, pattern)
+                add(nodes[target], name, pattern)
             continue
         match = _NODE_STATE_RE.fullmatch(line)
         if match:
@@ -335,14 +373,16 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
             remote = match.group("kind") is not None or state.startswith(("remote", "guest"))
             pattern = _GUEST_NAME_RE if remote else _NODE_NAME_RE
             if "standby" in state:
-                _add_unique(nodes["standby"], name, pattern)
+                _add_node(nodes["standby"], name, pattern)
             elif "offline" in state or "unclean" in state:
-                _add_unique(nodes["offline"], name, pattern)
+                _add_node(nodes["offline"], name, pattern)
             elif state in ("online", "remoteonline", "guestonline"):
                 if not remote:
                     _add_unique(nodes["online"], name)
             elif pattern.fullmatch(name) is not None:
                 other_nodes.append(f"{name} {_shorten(match.group('state'))}")
+            elif UNKNOWN_NODE not in other_nodes:
+                other_nodes.append(UNKNOWN_NODE)
             continue
         if line.startswith(_CLONE_HEADER_START):
             current = None
@@ -437,6 +477,7 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
     unhealthy: List[str] = []
     exited: List[str] = []
     other: List[str] = []
+    starting: List[str] = []
     for line in lines:
         if isinstance(line, str) and line == "":
             continue
@@ -452,6 +493,8 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
             running += 1
             if "(unhealthy)" in status:
                 unhealthy.append(name)
+            elif "(starting)" in status:
+                starting.append(name)
             continue
         match = _EXITED_RE.match(status)
         if match is None:
@@ -464,5 +507,6 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
         unhealthy=_cap(unhealthy, MAX_CONTAINER_NAMES),
         exited_nonzero=_cap(exited, MAX_CONTAINER_NAMES),
         other=_cap(other, MAX_CONTAINER_NAMES),
+        starting=_cap(starting, MAX_CONTAINER_NAMES),
         malformed=malformed,
     )

@@ -715,7 +715,8 @@ def test_node_check_line_length_capped():
         "compute-0", "df"
     )
     assert len(result.lines) == 1
-    assert len(result.lines[0]) <= rhosp.MAX_CHECK_LINE_LEN
+    assert len(result.lines[0]) == rhosp.MAX_CHECK_LINE_LEN == 300
+    assert result.lines[0].endswith("...")
 
 
 def test_node_check_line_count_capped_keeps_head():
@@ -1130,7 +1131,7 @@ def test_cp_health_parsers_only_get_cleaned_lines(monkeypatch):
         assert isinstance(line, str) and line
         assert line.isprintable(), repr(line)
         assert "FAKEsec456" not in line
-        assert len(line) <= rhosp.MAX_CHECK_LINE_LEN
+        assert len(line) <= rhosp.MAX_CP_LINE_LEN
 
 
 def _all_strings(obj):
@@ -1248,3 +1249,94 @@ def test_cp_health_unrecognized_counts_as_answer_for_all_failed():
     result = a.cp_health()
     assert result.pacemaker is not None and result.pacemaker.parsed is False
     assert len(result.errors) == 6
+
+
+# --------------------------------------------------------------------------
+# cp line cap (MAX_CP_LINE_LEN), separate from the node check cap
+# --------------------------------------------------------------------------
+
+
+def _long_clone_crm(count):
+    names = " ".join(f"compute-{i:03d}" for i in range(count))
+    clone = (
+        "  * Clone Set: compute-unfence-trigger-clone [compute-unfence-trigger]:\n"
+        f"    * Stopped: [ {names} ]\n"
+    ).encode()
+    head, tail = CRM.split(b"Failed Resource Actions:")
+    return head + clone + b"\nFailed Resource Actions:" + tail, len(names)
+
+
+def test_cp_line_cap_bounds():
+    assert 1000 <= rhosp.MAX_CP_LINE_LEN <= 5000
+    assert rhosp.MAX_CHECK_LINE_LEN == 300
+
+
+def test_cp_health_long_clone_list_is_read_not_dropped():
+    crm, length = _long_clone_crm(90)
+    assert 1000 < length < rhosp.MAX_CP_LINE_LEN
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(crm)
+    a, _ = _cp(responses)
+    pcmk = a.cp_health().pacemaker
+    assert pcmk is not None and pcmk.parsed
+    assert pcmk.truncated is False
+    assert "compute-unfence-trigger-clone stopped on 90 node(s)" in pcmk.stopped_resources.items
+
+
+def test_cp_health_line_over_cap_marks_pacemaker_truncated():
+    crm, length = _long_clone_crm(200)
+    assert length > rhosp.MAX_CP_LINE_LEN
+    responses = _all_ok()
+    for n in (C0, C1, C2):
+        responses[(n.address, "pacemaker")] = ok(crm)
+    a, _ = _cp(responses)
+    pcmk = a.cp_health().pacemaker
+    assert pcmk is not None and pcmk.parsed
+    assert pcmk.truncated is True
+
+
+def test_cp_health_line_over_cap_marks_containers_truncated():
+    responses = _all_ok()
+    long_line = b"nova_api|Up 3 days ago " + b"x" * rhosp.MAX_CP_LINE_LEN + b"\n"
+    responses[(C1.address, "containers")] = ok(PODMAN + long_line)
+    a, _ = _cp(responses)
+    by_node = dict(a.cp_health().containers_by_node)
+    assert by_node["controller-1"].truncated is True
+    assert by_node["controller-0"].truncated is False
+
+
+@pytest.mark.parametrize("extra, truncated", [(0, False), (1, True)])
+def test_cp_health_line_cap_boundary(extra, truncated):
+    prefix = b"nova_api|Up "
+    line = prefix + b"x" * (rhosp.MAX_CP_LINE_LEN - len(prefix) + extra) + b"\n"
+    responses = _all_ok()
+    responses[(C0.address, "containers")] = ok(line)
+    a, _ = _cp(responses)
+    status = dict(a.cp_health().containers_by_node)["controller-0"]
+    assert status.truncated is truncated
+    assert status.total == 1
+
+
+def test_cp_health_long_line_redacted_before_cut(monkeypatch):
+    seen = []
+    real = rhosp.parse_crm_mon
+
+    def spy(lines):
+        lines = list(lines)
+        seen.extend(lines)
+        return real(lines)
+
+    monkeypatch.setattr(rhosp, "parse_crm_mon", spy)
+    # The secret straddles the cap: it must be masked before the cut.
+    pad = b"y " * (rhosp.MAX_CP_LINE_LEN // 2 - 2)
+    crm = CRM + b"  * " + pad + b"password=FAKEpass123 more\n"
+    responses = _all_ok()
+    for n in (C0, C1, C2):
+        responses[(n.address, "pacemaker")] = ok(crm)
+    a, _ = _cp(responses)
+    result = a.cp_health()
+    assert result.pacemaker is not None and result.pacemaker.truncated is True
+    assert seen
+    for line in seen:
+        assert "FAKEpass" not in line
+        assert len(line) <= rhosp.MAX_CP_LINE_LEN

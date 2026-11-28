@@ -6,7 +6,18 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
-from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import typer
 
@@ -558,7 +569,8 @@ def cp_health(
     means no usable pacemaker view. Then pacemaker quorum/DC/maintenance,
     node states, key bundles (galera, rabbitmq, ...), containers per
     controller and per-node errors. Without a quorate controller, crm_mon is
-    asked on every controller in turn (one ssh call each).
+    asked on every controller in turn (one ssh call each). Without --node,
+    fewer pacemaker online nodes than configured controllers is DEGRADED.
     """
     try:
         cfg = load_config()
@@ -568,8 +580,15 @@ def cp_health(
         _fail_nodes(str(exc), exc.errors)
     except (ConfigError, ValueError, ReadOnlyViolation) as exc:
         _fail(str(exc))
-    verdict = _cp_verdict(result, _cp_targets(cfg, node))
-    _emit(render_json(_cp_json(result, verdict)) if json_out else _cp_text(result, verdict))
+    targets = _cp_targets(cfg, node)
+    # The controller count check only makes sense for the whole cluster.
+    count = _ControllerCount(len(targets), _pcmk_online(result), node is None)
+    verdict = _cp_verdict(result, targets, count)
+    _emit(
+        render_json(_cp_json(result, verdict, count))
+        if json_out
+        else _cp_text(result, verdict, count)
+    )
     if verdict == CP_UNKNOWN and not result.containers_by_node:
         raise typer.Exit(code=ERROR_EXIT)
 
@@ -579,6 +598,28 @@ def _cp_targets(cfg: Config, node: Optional[str]) -> Tuple[str, ...]:
     if node is not None:
         return (node,)
     return tuple(n.name for n in cfg.nodes if rhosp.CONTROLLER_ROLE in n.roles)
+
+
+class _ControllerCount(NamedTuple):
+    """Configured controllers vs pacemaker online nodes (``None``: no view).
+
+    Count based only: crm_mon node names may differ from ssh aliases.
+    """
+
+    configured: int
+    online: Optional[int]
+    checked: bool
+
+    @property
+    def short(self) -> bool:
+        return self.checked and self.online is not None and self.online < self.configured
+
+
+def _pcmk_online(result: CpHealthResult) -> Optional[int]:
+    pcmk = result.pacemaker
+    if pcmk is None or not pcmk.parsed:
+        return None
+    return len(pcmk.online.items) + pcmk.online.omitted
 
 
 def _pacemaker_ok(pcmk: PacemakerStatus) -> bool:
@@ -608,11 +649,13 @@ def _containers_ok(status: ContainerStatus) -> bool:
         or status.unhealthy.items
         or status.exited_nonzero.items
         or status.other.items
+        or status.starting.items
+        or status.starting.omitted
         or status.malformed
     )
 
 
-def _cp_verdict(result: CpHealthResult, targets: Sequence[str]) -> str:
+def _cp_verdict(result: CpHealthResult, targets: Sequence[str], count: _ControllerCount) -> str:
     """OK only if every check passed on every target; UNKNOWN without pacemaker view."""
     pcmk = result.pacemaker
     if pcmk is None or not pcmk.parsed:
@@ -622,6 +665,7 @@ def _cp_verdict(result: CpHealthResult, targets: Sequence[str]) -> str:
         _pacemaker_ok(pcmk)
         and not result.errors
         and bool(targets)
+        and not count.short
         and all(name in containers and _containers_ok(containers[name]) for name in targets)
     )
     return CP_OK if ok else CP_DEGRADED
@@ -699,6 +743,7 @@ def _container_line(name: str, status: ContainerStatus) -> str:
         ("unhealthy", status.unhealthy),
         ("exited", status.exited_nonzero),
         ("other", status.other),
+        ("starting", status.starting),
     ):
         if capped.items or capped.omitted:
             sep = "; " if label == "other" else ","
@@ -712,8 +757,11 @@ def _container_line(name: str, status: ContainerStatus) -> str:
     return " | ".join(parts)
 
 
-def _cp_text(result: CpHealthResult, verdict: str) -> str:
+def _cp_text(result: CpHealthResult, verdict: str, count: _ControllerCount) -> str:
     lines = [f"overall: {verdict}"] + _pacemaker_lines(result)
+    if count.short:
+        # Right after the node states line (count.short implies a parsed view).
+        lines.insert(3, f"controllers: {count.online} online < {count.configured} configured")
     containers = list(result.containers_by_node)
     if len(containers) > CP_MAX_CONTAINER_LINES:
         keep = CP_MAX_CONTAINER_LINES - 1
@@ -764,9 +812,10 @@ def _pacemaker_json(pcmk: PacemakerStatus) -> Dict[str, Any]:
     }
 
 
-def _cp_json(result: CpHealthResult, verdict: str) -> Dict[str, Any]:
+def _cp_json(result: CpHealthResult, verdict: str, count: _ControllerCount) -> Dict[str, Any]:
     return {
         "overall": verdict,
+        "controllers": {"configured": count.configured, "online": count.online},
         "pacemaker_node": result.pacemaker_node,
         "pacemaker": None if result.pacemaker is None else _pacemaker_json(result.pacemaker),
         "containers": [
@@ -777,6 +826,7 @@ def _cp_json(result: CpHealthResult, verdict: str) -> Dict[str, Any]:
                 "unhealthy": _capped_json(status.unhealthy),
                 "exited_nonzero": _capped_json(status.exited_nonzero),
                 "other": _capped_json(status.other),
+                "starting": _capped_json(status.starting),
                 "malformed": status.malformed,
                 "truncated": status.truncated,
             }

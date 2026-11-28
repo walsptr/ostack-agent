@@ -117,6 +117,11 @@ MAX_CHECK_LINE_LEN = 300
 # adapter marks such a result ``truncated`` so it is never reported healthy.
 MAX_CP_BYTES = 512 * 1024
 MAX_CP_LINES = 2000
+# Characters per cleaned cp line. crm_mon puts a whole clone instance list
+# (``* Stopped: [ n1 n2 ... ]``) on one line; cutting it would lose the
+# closing ``]`` and hide the list, so a longer line marks the result
+# ``truncated`` instead.
+MAX_CP_LINE_LEN = 2000
 
 EXIT_OK = 0
 EXIT_NOT_AVAILABLE = 1
@@ -421,13 +426,19 @@ class RhospAdapter(PlatformAdapter):
 
     def _check_lines(self, argv: List[str]) -> Tuple[Optional[List[str]], Optional[str]]:
         """Run one check argv; cleaned + redacted lines, or a short error."""
-        lines, _, error = self._capped_lines(argv, MAX_CHECK_BYTES, MAX_CHECK_LINES)
+        lines, _, error = self._capped_lines(
+            argv, MAX_CHECK_BYTES, MAX_CHECK_LINES, MAX_CHECK_LINE_LEN
+        )
         return lines, error
 
     def _capped_lines(
-        self, argv: List[str], max_bytes: int, max_lines: int
+        self, argv: List[str], max_bytes: int, max_lines: int, max_line_len: int
     ) -> Tuple[Optional[List[str]], bool, Optional[str]]:
-        """Cleaned + redacted head lines, whether any were cut, or an error."""
+        """Cleaned + redacted head lines, whether any were cut, or an error.
+
+        A line longer than ``max_line_len`` after cleaning is cut to that
+        length and also counts as cut output.
+        """
         result, error = _run(self._runner, argv)
         if result is None:
             return None, False, error or "ssh failed"
@@ -436,8 +447,18 @@ class RhospAdapter(PlatformAdapter):
             return None, False, error
         truncated = _exceeds(result.stdout, max_bytes, max_lines)
         raw = _cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
-        cleaned = (clean_line(line, MAX_CHECK_LINE_LEN) for line in raw)
-        return [c for c in cleaned if c], truncated, None
+        lines: List[str] = []
+        for line in raw:
+            # One character over the cap tells a long line from one at the cap;
+            # a long line is cleaned again at the cap (redaction runs inside
+            # clean_line before any cut, and a withheld marker stays whole).
+            cleaned = clean_line(line, max_line_len + 1)
+            if len(cleaned) > max_line_len:
+                truncated = True
+                cleaned = clean_line(line, max_line_len)
+            if cleaned:
+                lines.append(cleaned)
+        return lines, truncated, None
 
     def _controllers(self, node: Optional[str]) -> Tuple[Node, ...]:
         if node is not None:
@@ -465,7 +486,9 @@ class RhospAdapter(PlatformAdapter):
         # keep asking and prefer a quorate one; unrecognized output is an
         # error but is kept (last one) when nothing better arrives.
         for target, argv in pcmk_plans:
-            lines, truncated, error = self._capped_lines(argv, MAX_CP_BYTES, MAX_CP_LINES)
+            lines, truncated, error = self._capped_lines(
+                argv, MAX_CP_BYTES, MAX_CP_LINES, MAX_CP_LINE_LEN
+            )
             if lines is None:
                 errors.append(NodeError(target.name, f"pacemaker: {error}"))
                 continue
@@ -482,7 +505,9 @@ class RhospAdapter(PlatformAdapter):
 
         containers: List[Tuple[str, ContainerStatus]] = []
         for target, argv in ctr_plans:
-            lines, truncated, error = self._capped_lines(argv, MAX_CP_BYTES, MAX_CP_LINES)
+            lines, truncated, error = self._capped_lines(
+                argv, MAX_CP_BYTES, MAX_CP_LINES, MAX_CP_LINE_LEN
+            )
             if lines is None:
                 errors.append(NodeError(target.name, f"containers: {error}"))
                 continue

@@ -452,7 +452,8 @@ controller the `ostack-ro` user needs the two sudoers rules from
 asks that node, and if it has no pacemaker or sudoers rules the checks fail
 and the verdict is `UNKNOWN` or `DEGRADED`, never `OK`. With `--node` the
 container check covers only that node, so `OK` means "cluster-wide pacemaker
-view healthy and this node's containers healthy".
+view healthy and this node's containers healthy", and the controller count
+check below is skipped.
 
 ```console
 $ ostack cp-health
@@ -470,14 +471,18 @@ containers overcloud-controller-1: running 42/42
 error: overcloud-controller-2: containers: ssh failed: Connection timed out
 
 $ ostack cp-health --json
-{"overall": "DEGRADED", "pacemaker_node": "...", "pacemaker": {"parsed": true, "quorum": true, ..., "failed_actions": {"items": ["..."], "omitted": 0}, "failed_fencing": {"items": [], "omitted": 0}, "truncated": false}, "containers": [{"node": "...", "total": 42, "running": 41, "unhealthy": {"items": ["nova_scheduler"], "omitted": 0}, ...}], "errors": [{"node": "...", "message": "..."}]}
+{"overall": "DEGRADED", "controllers": {"configured": 3, "online": 3}, "pacemaker_node": "...", "pacemaker": {"parsed": true, "quorum": true, ..., "failed_actions": {"items": ["..."], "omitted": 0}, "failed_fencing": {"items": [], "omitted": 0}, "truncated": false}, "containers": [{"node": "...", "total": 42, "running": 41, "unhealthy": {"items": ["nova_scheduler"], "omitted": 0}, "starting": {"items": [], "omitted": 0}, ...}], "errors": [{"node": "...", "message": "..."}]}
 ```
 
 The first line is the verdict:
 
-- `OK` only when the `crm_mon` output was read completely, pacemaker
-  reports quorum and at least one online node, no maintenance mode, no
-  offline, standby or other-state node, all five key bundles (galera,
+- `OK` only when the `crm_mon` output was read completely (no line cut
+  either), pacemaker reports quorum and at least one online node, without
+  `--node` at least as many online nodes as controllers in `config.yaml`
+  (count only: `crm_mon` names may differ from the ssh aliases; more online
+  is fine), no maintenance mode, no offline, standby or other-state node (a
+  node name that is not valid there is shown as `node-?`; an invalid name in
+  the `Online` list is dropped), all five key bundles (galera,
   rabbitmq, redis, haproxy, ovn-dbs) present with at least one instance,
   every bundle healthy (unhealthy bundles are listed first, so a hidden one
   shows as `bundles: N more not shown (M unhealthy)` with M > 0), no stopped
@@ -490,21 +495,30 @@ The first line is the verdict:
   counts), no offline remote or guest node
   (`RemoteOFFLINE` / `GuestOFFLINE`; online ones are not listed and do not
   count as cluster nodes), no failed action and no failed or pending fencing
-  action, every checked controller returned a
-  complete, non-empty container list (`| no containers` otherwise) without
-  unhealthy, non-zero exited, other-state or malformed entries, and no check
-  failed;
+  action (in those sections a line not starting with `* ` continues the
+  previous item, as with pacemaker 2.0 `last-rc-change=...` lines; before
+  the first item it counts as one `unrecognized` item), every checked
+  controller returned a complete, non-empty container list (`| no containers`
+  otherwise) without unhealthy, `(starting)`, non-zero exited, other-state or
+  malformed entries, and no check failed;
 - `UNKNOWN` when no controller returned a usable `crm_mon` view
   (`pacemaker: unavailable` or `pacemaker (from N): unrecognized output`);
 - `DEGRADED` otherwise.
 
-Then come the pacemaker line, node states, one line per bundle,
+Then come the pacemaker line, node states,
+`controllers: M online < N configured` (only on a shortfall; JSON always has
+`"controllers": {"configured": N, "online": M}`, with `configured` the
+number of checked nodes with `--node` and `online` null without a pacemaker
+view), one line per bundle,
 `missing bundles:` / `stopped:` / `failed actions:` / `fencing:` (only when
 not empty; pending fencing actions start with `pending: `), one
-`containers <node>:` line per controller (empty parts omitted) and
+`containers <node>:` line per controller (empty parts omitted; containers
+still in their first health check show as `starting a,b`, JSON `starting`) and
 `error: <node>: <check>: <reason>` lines (at most 5, the last one
 `error: N more errors` on overflow). At most 2000 lines / 512 KiB of each
-`crm_mon` / `podman ps` output are read; when more was cut the pacemaker or
+`crm_mon` / `podman ps` output are read, each line up to 2000 characters
+after cleaning (so a long clone list such as `* Stopped: [ ... ]` is still
+read); when more was cut, or a line was longer, the pacemaker or
 container line ends with `| output truncated` (`"truncated": true` in JSON)
 and the verdict cannot be `OK`. Long lists end with
 `(+N more)`; text output has at most 40 lines. The pacemaker view is read

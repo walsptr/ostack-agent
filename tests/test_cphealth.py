@@ -159,7 +159,8 @@ def test_crm_mon_node_state_lines():
     )
     assert status.offline.items == ("c-0", "c-1")
     assert status.online.items == ("c-2",)
-    assert status.standby.items == ("c-3",)
+    # Invalid name: kept as a placeholder (criterion: never dropped silently).
+    assert status.standby.items == ("c-3", "node-?")
 
 
 @pytest.mark.parametrize(
@@ -440,9 +441,10 @@ def test_other_nodes_capped_and_validated():
     lines = ["Node List:", "* Node bad;name: maintenance", "* Node c-x: online (weird)"]
     lines += [f"* Node c-{i}: pending" for i in range(40)]
     status = parse_crm_mon(lines)
-    assert status.other.items[0] == "c-x online (weird)"
+    # The invalid name becomes one placeholder, its text is never shown.
+    assert status.other.items[:2] == ("node-?", "c-x online (weird)")
     assert len(status.other.items) == cphealth.MAX_OTHER_NODES
-    assert status.other.omitted == 41 - cphealth.MAX_OTHER_NODES
+    assert status.other.omitted == 42 - cphealth.MAX_OTHER_NODES
     assert not any("bad" in i for i in status.other.items)
 
 
@@ -748,8 +750,16 @@ def test_crm_mon_remote_and_guest_nodes():
         ]
     )
     assert status.online == Capped(("c-0",))
+    # Invalid offline names become one ``node-?`` placeholder.
     assert status.offline == Capped(
-        ("compute-1", "galera-bundle-1@c-1", "compute-2", "galera-bundle-2@c-2", "compute-4")
+        (
+            "compute-1",
+            "node-?",
+            "galera-bundle-1@c-1",
+            "compute-2",
+            "galera-bundle-2@c-2",
+            "compute-4",
+        )
     )
     assert status.other == Capped()
 
@@ -801,7 +811,149 @@ def test_crm_mon_plain_node_keeps_strict_name_pattern():
             "* Node c-1: OFFLINE",
         ]
     )
-    assert status.offline == Capped(("c-1",))
-    assert status.standby == Capped()
+    # '@' names are invalid for cluster nodes: placeholders where unhealthy,
+    # dropped from online.
+    assert status.offline == Capped(("node-?", "c-1"))
+    assert status.standby == Capped(("node-?",))
     assert status.online == Capped()
+    assert status.other == Capped(("node-?",))
+
+
+# --------------------------------------------------------------------------
+# Hardening part 2: continuation lines, invalid node names, long lists,
+# podman (starting)
+# --------------------------------------------------------------------------
+
+
+def test_crm_mon_pacemaker20_fixture_continuation_lines():
+    status = parse_crm_mon(_clean("crm_mon_pcmk20.txt"))
+    assert status.parsed is True
+    # Continuation lines (last-rc-change=..., origin=...) add no items.
+    assert len(status.failed_actions.items) == 2
+    assert status.failed_actions.items[0].startswith("rabbitmq-bundle-2_monitor_60000")
+    assert status.failed_actions.items[1].startswith("galera-bundle-1_promote_0")
+    assert status.failed_fencing.items == (
+        "reboot of controller-2 failed: delegate=controller-0, "
+        "client=stonith_admin.12345, origin=controller-0,",
+        "pending: reboot of controller-2 pending: client=pacemaker-controld.6789,",
+    )
+    assert not any("last-rc-change" in a for a in status.failed_actions.items)
+    # Everything else in the fixture is healthy.
+    assert status.stopped_resources == Capped()
+    assert all(b.healthy == b.total for b in status.bundles)
+
+
+@pytest.mark.parametrize(
+    "section, field, item",
+    [
+        ("Failed Resource Actions:", "failed_actions", "unrecognized"),
+        ("Failed Fencing Actions:", "failed_fencing", "unrecognized"),
+        ("Pending Fencing Actions:", "failed_fencing", "pending: unrecognized"),
+    ],
+)
+def test_crm_mon_text_before_first_action_fails_closed(section, field, item):
+    status = parse_crm_mon(
+        _sections(section, "something odd", "more odd text", "* x on c-0", "continued")
+    )
+    # One unrecognized item for the leading text, then the real item; the
+    # second leading line and the trailing one are continuations.
+    assert getattr(status, field).items == (item, (item[: -len("unrecognized")] + "x on c-0"))
+
+
+@pytest.mark.parametrize(
+    "section, field",
+    [
+        ("Failed Resource Actions:", "failed_actions"),
+        ("Failed Fencing Actions:", "failed_fencing"),
+        ("Pending Fencing Actions:", "failed_fencing"),
+    ],
+)
+def test_crm_mon_only_text_in_action_section_is_one_item(section, field):
+    status = parse_crm_mon(_sections(section, "odd 1", "odd 2", "odd 3"))
+    assert len(getattr(status, field).items) == 1
+    assert "odd" not in getattr(status, field).items[0]
+
+
+def test_crm_mon_continuation_state_resets_per_section():
+    status = parse_crm_mon(
+        _sections(
+            "Failed Resource Actions:",
+            "* a on c-0",
+            "continued",
+            "Failed Fencing Actions:",
+            "leading text",
+        )
+    )
+    assert status.failed_actions.items == ("a on c-0",)
+    assert status.failed_fencing.items == ("unrecognized",)
+
+
+def test_crm_mon_continuation_keeps_action_length_capped():
+    long = "* " + "a" * 500
+    status = parse_crm_mon(_sections("Failed Resource Actions:", long, "b" * 500))
+    assert len(status.failed_actions.items) == 1
+    assert len(status.failed_actions.items[0]) == cphealth.MAX_FAILED_ACTION_LEN
+
+
+@pytest.mark.parametrize(
+    "line, field",
+    [
+        ("* OFFLINE: [ c-1 bad;x also;bad ]", "offline"),
+        ("* Standby: [ bad;x ]", "standby"),
+        ("* RemoteOFFLINE: [ bad;x ]", "offline"),
+        ("* GuestOFFLINE: [ a@b@c ]", "offline"),
+        ("* Node bad;x: OFFLINE", "offline"),
+        ("* Node bad;x: UNCLEAN (offline)", "offline"),
+        ("* Node bad;x: standby", "standby"),
+        ("* RemoteNode bad;x: OFFLINE", "offline"),
+        ("* Node bad;x: maintenance", "other"),
+        ("* Node bad;x: pending", "other"),
+    ],
+)
+def test_crm_mon_invalid_node_name_is_placeholder(line, field):
+    status = parse_crm_mon(["Node List:", "* Online: [ c-0 ]", line, line])
+    items = getattr(status, field).items
+    # Exactly one placeholder per category, original text never shown.
+    assert items.count("node-?") == 1
+    assert not any("bad" in i or "@b@" in i for i in _strings(status))
+
+
+def test_crm_mon_invalid_online_name_dropped():
+    status = parse_crm_mon(["Node List:", "* Online: [ c-0 bad;x ]", "* Node a;b: online"])
+    assert status.online == Capped(("c-0",))
+    assert status.offline == status.standby == status.other == Capped()
+
+
+def test_crm_mon_long_clone_stopped_list_read():
+    names = " ".join(f"compute-{i:03d}" for i in range(90))
+    line = f"* Stopped: [ {names} ]"
+    assert len(line) > 1000
+    status = parse_crm_mon(_sections("Full List of Resources:", "* Clone Set: x-clone [x]:", line))
+    assert status.stopped_resources == Capped(("x-clone stopped on 90 node(s)",))
+
+
+def test_podman_starting():
+    status = parse_podman_ps(
+        [
+            "a|Up 5 seconds (starting)",
+            "b|Up 3 days ago (healthy)",
+            "c|Up 3 days ago",
+            "d|Up 1 minute (unhealthy)",
+        ]
+    )
+    assert status.running == 4
+    assert status.starting == Capped(("a",))
+    assert status.unhealthy == Capped(("d",))
     assert status.other == Capped()
+
+
+def test_podman_starting_capped():
+    lines = [f"c{i}|Up 1 second (starting)" for i in range(cphealth.MAX_CONTAINER_NAMES + 3)]
+    status = parse_podman_ps(lines)
+    assert len(status.starting.items) == cphealth.MAX_CONTAINER_NAMES
+    assert status.starting.omitted == 3
+
+
+def test_podman_fixture_has_no_starting():
+    status = parse_podman_ps(_clean("podman_ps.txt"))
+    assert status.starting == Capped()
