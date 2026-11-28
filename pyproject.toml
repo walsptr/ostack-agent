@@ -12,6 +12,8 @@ dependencies = [
     "typer>=0.9",
     "pyyaml>=5.4",
     "openstacksdk>=1.0",
+    # Already required by openstacksdk; declared because api/client.py catches its exceptions.
+    "keystoneauth1>=3.18",
 ]
 
 [project.optional-dependencies]

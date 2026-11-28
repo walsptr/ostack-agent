@@ -12,8 +12,8 @@ COMMANDS = ["detect", "info", "events", "logs", "cp-health", "node"]
 
 STUB_INVOCATIONS = [
     ["detect"],
-    ["info", "server"],
-    ["info", "server", "00000000-0000-0000-0000-000000000001"],
+    ["info", "hypervisor"],
+    ["info", "port", "00000000-0000-0000-0000-000000000001"],
     ["events", "server", "00000000-0000-0000-0000-000000000001"],
     ["logs", "nova-compute"],
     ["logs", "nova-compute", "--req-id", "req-1234", "--since", "2h", "--node", "compute-0"],

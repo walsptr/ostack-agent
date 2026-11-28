@@ -1,22 +1,50 @@
 """Typer CLI for ostack-agent.
 
-All commands are stubs for now. They must stay read-only and must never
-offer a generic "run arbitrary command" path (see AGENTS.md section 3).
+Commands must stay read-only and must never offer a generic "run arbitrary
+command" path (see AGENTS.md section 3). Commands not wired up yet are stubs
+that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
+:data:`ERROR_EXIT`.
 """
 
-from typing import NoReturn, Optional
+from typing import Any, Callable, NoReturn, Optional
 
 import typer
 
 from ostack_agent import __version__
+from ostack_agent.api import servers as server_fields
+from ostack_agent.api.client import (
+    ApiError,
+    ReadOnlyCloud,
+    default_connection_factory,
+    require_cloud,
+)
+from ostack_agent.config import Config, ConfigError, load_config
+from ostack_agent.output import render_json, render_list, render_record
+from ostack_agent.readonly import ReadOnlyViolation
+from ostack_agent.redact import redact_text
 
 NOT_IMPLEMENTED_EXIT = 2
+ERROR_EXIT = 1
+
+# Resource types accepted by `ostack info`; only "server" is implemented so far.
+INFO_RESOURCES = ("server", "hypervisor", "service", "agent", "port", "volume", "quota")
+MAX_ID_LEN = 255
+# Characters that could change the request path or query when the ID ends up
+# in a URL.
+_ID_FORBIDDEN_CHARS = frozenset("/\\?#%")
+
+# Dependency injection point: Config -> zero-argument connection factory.
+# Tests replace it with a fixture-backed fake; nothing else should.
+connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_factory
 
 app = typer.Typer(
     name="ostack",
     help="OStack Agent: strictly read-only OpenStack operations helper.",
     no_args_is_help=True,
     add_completion=False,
+    # No Rich tracebacks: they print local variables, which may hold secrets.
+    pretty_exceptions_enable=False,
+    rich_markup_mode=None,
 )
 
 events_app = typer.Typer(
@@ -31,6 +59,56 @@ JsonOpt = typer.Option(False, "--json", help="Emit JSON instead of compact text.
 def _not_implemented(command: str) -> NoReturn:
     typer.echo(f"ostack {command}: not implemented yet", err=True)
     raise typer.Exit(code=NOT_IMPLEMENTED_EXIT)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"ostack: {redact_text(message)}", err=True, color=False)
+    raise typer.Exit(code=ERROR_EXIT)
+
+
+def _emit(text: str) -> None:
+    typer.echo(text, color=False)
+
+
+def validate_id(value: str) -> str:
+    """Reject IDs that could be read as options or alter a request URL."""
+    if not value or len(value) > MAX_ID_LEN:
+        raise ValueError(f"invalid ID: must be 1-{MAX_ID_LEN} characters")
+    if value.startswith("-"):
+        raise ValueError("invalid ID: must not start with '-'")
+    if value in (".", ".."):
+        raise ValueError("invalid ID: '.' and '..' are not allowed")
+    for ch in value:
+        if ch.isspace() or not ch.isprintable():
+            raise ValueError("invalid ID: whitespace and control characters are not allowed")
+        if ch in _ID_FORBIDDEN_CHARS:
+            raise ValueError("invalid ID: characters / \\ ? # % are not allowed")
+    return value
+
+
+def _open_cloud() -> ReadOnlyCloud:
+    cfg = load_config()
+    require_cloud(cfg)
+    return ReadOnlyCloud(connection_factory(cfg))
+
+
+def _info_server(server_id: Optional[str], json_out: bool) -> None:
+    compute = _open_cloud().compute
+    if server_id is None:
+        rows = [server_fields.server_summary(item) for item in compute.servers()]
+        if json_out:
+            _emit(render_json(rows))
+        else:
+            _emit(render_list(rows, server_fields.LIST_COLUMNS, empty="(no servers)"))
+        return
+    found = compute.find_server(server_id)
+    if found is None:
+        _fail("server not found")
+    detail = server_fields.server_detail(compute.get_server(str(found.get("id") or server_id)))
+    if json_out:
+        _emit(render_json(detail))
+    else:
+        _emit(render_record(detail, server_fields.DETAIL_FIELDS))
 
 
 def _version_callback(value: bool) -> None:
@@ -65,7 +143,19 @@ def info(
     json_out: bool = JsonOpt,
 ) -> None:
     """Show read-only information about an OpenStack resource."""
-    _not_implemented("info")
+    if resource not in INFO_RESOURCES:
+        _fail("unknown resource; choose one of: " + ", ".join(INFO_RESOURCES))
+    if resource_id is not None:
+        try:
+            validate_id(resource_id)
+        except ValueError as exc:
+            _fail(str(exc))
+    if resource != "server":
+        _not_implemented(f"info {resource}")
+    try:
+        _info_server(resource_id, json_out)
+    except (ConfigError, ApiError, ReadOnlyViolation) as exc:
+        _fail(str(exc))
 
 
 @events_app.command("server")

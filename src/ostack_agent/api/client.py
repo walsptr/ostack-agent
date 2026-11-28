@@ -1,0 +1,161 @@
+"""Read-only facade over an openstacksdk connection.
+
+The facade exposes only explicitly allowlisted read methods. There is no
+generic passthrough: any other attribute (``delete_server``, ``session``,
+``put``, ...) raises :class:`ReadOnlyViolation`. The real connection is created
+lazily by an injectable factory, so tests use fixture-backed fakes and never
+touch the network or ``clouds.yaml``.
+"""
+
+from typing import Any, Callable, Dict, List, NoReturn, Optional
+
+from keystoneauth1 import exceptions as ksa_exc
+from openstack import exceptions as sdk_exc
+
+from ostack_agent.config import Config
+from ostack_agent.readonly import ReadOnlyViolation
+from ostack_agent.redact import redact_text
+
+__all__ = [
+    "ApiError",
+    "CloudNotConfigured",
+    "NotFound",
+    "ReadOnlyCloud",
+    "ReadOnlyCompute",
+    "ReadOnlyViolation",
+    "default_connection_factory",
+    "require_cloud",
+    "to_dict",
+]
+
+ConnectionFactory = Callable[[], Any]
+
+_MAX_ERROR_LEN = 200
+
+
+class ApiError(Exception):
+    """An OpenStack API call failed. The message is short and redacted."""
+
+
+class NotFound(ApiError):
+    """The requested resource does not exist (or is not visible)."""
+
+
+class CloudNotConfigured(ApiError):
+    """``cloud`` is not set in config.yaml."""
+
+
+def _deny(owner: str, name: str) -> NoReturn:
+    # Dunder lookups (copy, pickle, hasattr probes) stay plain AttributeErrors.
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(name)
+    raise ReadOnlyViolation(f"{owner}: attribute not on the read-only allowlist")
+
+
+def _api_error(exc: Exception) -> ApiError:
+    detail = " ".join(str(exc).split())
+    detail = redact_text(detail)[:_MAX_ERROR_LEN]
+    message = type(exc).__name__ + (f": {detail}" if detail else "")
+    return ApiError(message)
+
+
+def to_dict(resource: Any) -> Dict[str, Any]:
+    """Convert an SDK resource (or a plain mapping) to a dict."""
+    if isinstance(resource, dict):
+        return dict(resource)
+    to_dict_method = getattr(resource, "to_dict", None)
+    if callable(to_dict_method):
+        return dict(to_dict_method())
+    raise ApiError("unexpected API result type")
+
+
+class ReadOnlyCompute:
+    """Allowlisted read methods of the compute proxy."""
+
+    __slots__ = ("_proxy",)
+
+    def __init__(self, proxy: Any) -> None:
+        object.__setattr__(self, "_proxy", proxy)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("compute", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("compute: facade is immutable")
+
+    def servers(self) -> List[Dict[str, Any]]:
+        """List servers with details (current project)."""
+        try:
+            return [to_dict(item) for item in self._proxy.servers(details=True)]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_server(self, server_id: str) -> Dict[str, Any]:
+        """Show one server by ID; raises :class:`NotFound` if missing."""
+        try:
+            return to_dict(self._proxy.get_server(server_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("server not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def find_server(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        """Find a server by name or ID; ``None`` if missing."""
+        try:
+            found = self._proxy.find_server(name_or_id, ignore_missing=True)
+        except sdk_exc.NotFoundException:
+            return None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return None if found is None else to_dict(found)
+
+
+class ReadOnlyCloud:
+    """Read-only entry point. Only ``compute`` is exposed for now."""
+
+    __slots__ = ("_factory", "_compute")
+
+    def __init__(self, connection_factory: ConnectionFactory) -> None:
+        object.__setattr__(self, "_factory", connection_factory)
+        object.__setattr__(self, "_compute", None)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("cloud", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("cloud: facade is immutable")
+
+    @property
+    def compute(self) -> ReadOnlyCompute:
+        if self._compute is None:
+            try:
+                connection = self._factory()
+            except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+                raise _api_error(exc) from None
+            object.__setattr__(self, "_compute", ReadOnlyCompute(connection.compute))
+        return self._compute
+
+
+def require_cloud(cfg: Config) -> str:
+    """Return ``cfg.cloud`` or raise :class:`CloudNotConfigured`.
+
+    Checked before any connection so the SDK never silently falls back to
+    ``OS_*`` environment defaults.
+    """
+    if not cfg.cloud:
+        raise CloudNotConfigured(
+            "cloud is not set in config.yaml (name of a reader cloud in clouds.yaml)"
+        )
+    return cfg.cloud
+
+
+def default_connection_factory(cfg: Config) -> ConnectionFactory:
+    """Return a zero-argument factory opening the real connection lazily."""
+    require_cloud(cfg)
+
+    def _connect() -> Any:
+        import openstack
+
+        return openstack.connect(cloud=cfg.cloud, region_name=cfg.region)
+
+    return _connect

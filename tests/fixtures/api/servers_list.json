@@ -1,0 +1,143 @@
+[
+  {
+    "id": "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515",
+    "name": "web-01",
+    "status": "ERROR",
+    "OS-EXT-STS:task_state": null,
+    "OS-EXT-STS:vm_state": "error",
+    "OS-EXT-STS:power_state": 0,
+    "OS-EXT-SRV-ATTR:host": "compute-0.example.com",
+    "OS-EXT-SRV-ATTR:hypervisor_hostname": "compute-0.example.com",
+    "OS-EXT-SRV-ATTR:instance_name": "instance-0000002a",
+    "OS-EXT-AZ:availability_zone": "nova",
+    "flavor": {
+      "original_name": "m1.small",
+      "vcpus": 1,
+      "ram": 2048,
+      "disk": 20,
+      "ephemeral": 0,
+      "swap": 0,
+      "extra_specs": {}
+    },
+    "image": {
+      "id": "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2"
+    },
+    "addresses": {
+      "tenant-net": [
+        {
+          "version": 4,
+          "addr": "192.0.2.15",
+          "OS-EXT-IPS:type": "fixed"
+        },
+        {
+          "version": 4,
+          "addr": "198.51.100.25",
+          "OS-EXT-IPS:type": "floating"
+        }
+      ],
+      "storage-net": [
+        {
+          "version": 4,
+          "addr": "192.0.2.115",
+          "OS-EXT-IPS:type": "fixed"
+        }
+      ]
+    },
+    "fault": {
+      "code": 500,
+      "message": "MessagingTimeout: Timed out waiting for a reply via rabbit://nova:FakeFixturePw42@ctrl-0.example.com:5672/?ssl=1",
+      "details": "Traceback (most recent call last):\n  File \"/usr/lib/python3.9/site-packages/nova/conductor/manager.py\", line 1, in fake\nMessagingTimeout\n",
+      "created": "2026-01-15T10:21:03Z"
+    },
+    "created": "2026-01-15T10:20:11Z",
+    "updated": "2026-01-15T10:21:03Z",
+    "tenant_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "user_id": "a7d2e4f6b8c04e1a9c3b5d7f9e1a2c4b",
+    "key_name": "ops-key",
+    "security_groups": [
+      {
+        "name": "default"
+      }
+    ],
+    "os-extended-volumes:volumes_attached": [],
+    "metadata": {}
+  },
+  {
+    "id": "856d90df-eaf4-44c0-abb6-43b2cb86b324",
+    "name": "db-01",
+    "status": "ACTIVE",
+    "OS-EXT-STS:task_state": null,
+    "OS-EXT-STS:vm_state": "active",
+    "OS-EXT-STS:power_state": 1,
+    "OS-EXT-SRV-ATTR:host": "compute-1.example.com",
+    "OS-EXT-SRV-ATTR:hypervisor_hostname": "compute-1.example.com",
+    "flavor": {
+      "original_name": "m1.large"
+    },
+    "image": "",
+    "addresses": {
+      "tenant-net": [
+        {
+          "version": 4,
+          "addr": "192.0.2.20",
+          "OS-EXT-IPS:type": "fixed"
+        }
+      ]
+    },
+    "created": "2026-01-11T08:00:00Z",
+    "updated": "2026-01-11T08:05:00Z",
+    "tenant_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "metadata": {},
+    "adminPass": "FakeFixtureAdminPass3"
+  },
+  {
+    "id": "105ddbe2-5974-4869-a81e-86986fabd8fe",
+    "name": "cache-01",
+    "status": "SHUTOFF",
+    "OS-EXT-STS:task_state": null,
+    "OS-EXT-STS:vm_state": "stopped",
+    "OS-EXT-STS:power_state": 4,
+    "OS-EXT-SRV-ATTR:host": "compute-0.example.com",
+    "OS-EXT-SRV-ATTR:hypervisor_hostname": "compute-0.example.com",
+    "flavor": {
+      "original_name": "m1.medium"
+    },
+    "image": {
+      "id": "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2"
+    },
+    "addresses": {
+      "tenant-net": [
+        {
+          "version": 4,
+          "addr": "192.0.2.21",
+          "OS-EXT-IPS:type": "fixed"
+        }
+      ]
+    },
+    "created": "2026-01-12T08:00:00Z",
+    "updated": "2026-01-12T08:05:00Z",
+    "tenant_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "metadata": {}
+  },
+  {
+    "id": "fe3db324-39a9-4a02-9e21-2e98776208cb",
+    "name": "batch-01",
+    "status": "BUILD",
+    "OS-EXT-STS:task_state": "spawning",
+    "OS-EXT-STS:vm_state": "building",
+    "OS-EXT-STS:power_state": 0,
+    "OS-EXT-SRV-ATTR:host": null,
+    "OS-EXT-SRV-ATTR:hypervisor_hostname": null,
+    "flavor": {
+      "original_name": "m1.small"
+    },
+    "image": {
+      "id": "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2"
+    },
+    "addresses": {},
+    "created": "2026-01-13T08:00:00Z",
+    "updated": "2026-01-13T08:05:00Z",
+    "tenant_id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "metadata": {}
+  }
+]

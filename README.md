@@ -27,17 +27,62 @@ permissions and uses no secrets or cloud credentials.
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
-accepts `--json`. All commands below are **stubs** for now: they print
-"not implemented yet" to stderr and exit with code 2.
+accepts `--json`. Output is plain text without colors, at most 40 lines by
+default (overflow becomes one `... N more` line); `--json` prints valid JSON
+with the same selected fields and no line limit. All output is redacted.
+Commands marked "stub" print "not implemented yet" to stderr and exit with
+code 2; runtime errors (config problems, cloud not set, resource not found,
+invalid ID, API failures) print one short line to stderr and exit with code 1.
 
 | Command | Purpose |
 | --- | --- |
 | `ostack detect` | detect the platform (stub) |
-| `ostack info <resource> [id]` | resource info: server, hypervisor, service, agent, port, volume, quota (stub) |
+| `ostack info server [id]` | server list, or details of one server by ID or name |
+| `ostack info <resource> [id]` | hypervisor, service, agent, port, volume, quota (stub) |
 | `ostack events server <id>` | instance actions including request_id (stub) |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
 | `ostack node <node> <check>` | whitelisted read-only node check (stub) |
+
+### `ostack info server`
+
+Requires `cloud` in `config.yaml` (a `clouds.yaml` cloud backed by a reader
+application credential). The connection is opened lazily with openstacksdk
+through a read-only facade that exposes only allowlisted read methods.
+
+```console
+$ ostack info server
+id                                    name      status   host                   flavor     created
+8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515  web-01    ERROR    compute-0.example.com  m1.small   2026-01-15T10:20:11Z
+856d90df-eaf4-44c0-abb6-43b2cb86b324  db-01     ACTIVE   compute-1.example.com  m1.large   2026-01-11T08:00:00Z
+105ddbe2-5974-4869-a81e-86986fabd8fe  cache-01  SHUTOFF  compute-0.example.com  m1.medium  2026-01-12T08:00:00Z
+fe3db324-39a9-4a02-9e21-2e98776208cb  batch-01  BUILD    -                      m1.small   2026-01-13T08:00:00Z
+
+$ ostack info server 8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515
+id: 8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515
+name: web-01
+status: ERROR
+task_state: -
+vm_state: error
+power_state: NOSTATE
+host: compute-0.example.com
+hypervisor_hostname: compute-0.example.com
+flavor: m1.small
+image: ef2ce75d-5018-4cb6-8239-a6acf1a8eed2
+addresses: storage-net=192.0.2.115; tenant-net=192.0.2.15,198.51.100.25
+fault: code=500 message=MessagingTimeout: Timed out waiting for a reply via rabbit://nova:***@ctrl-0.example.com:5672/?ssl=1
+created: 2026-01-15T10:20:11Z
+updated: 2026-01-15T10:21:03Z
+project_id: 3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e
+
+$ ostack info server web-01 --json
+{"id": "8e4ffc9c-...", "name": "web-01", "status": "ERROR", ...}
+```
+
+The list covers the current project. Only the fields shown are printed
+(`adminPass`, metadata and the fault traceback are never included). IDs or
+names are rejected if they start with `-`, contain whitespace, control
+characters or any of `/ \ ? # %`, or are longer than 255 characters.
 
 `ostack --version` prints the installed version.
 
@@ -66,7 +111,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Not wired into the CLI yet.
+Used by `ostack info server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

@@ -15,12 +15,16 @@ kunci rahasia; error tidak mengulang nilai rahasia. `config.example.yaml` fiktif
 CI GitHub Actions (`.github/workflows/ci.yml`): `make check` pada Python 3.9 (`ubuntu-22.04`)
 dan 3.13 (`ubuntu-latest`), `permissions: contents: read`, tanpa secret; diuji oleh
 `tests/test_ci_workflow.py`. Bukti run hijau di GitHub menunggu repo di-push.
-843 test total. readonly/redact/config belum dihubungkan ke CLI (mulai M1).
+M1 dimulai: facade read-only openstacksdk (`api/client.py`, hanya `servers`/`get_server`/
+`find_server`), renderer output ringkas/JSON yang diredaksi (`output.py`, batas 40 baris),
+dan `ostack info server [ID]` berfungsi end-to-end dengan validasi ID; `keystoneauth1`
+dideklarasikan eksplisit. 931 test total. Resource `info` lain dan `events server` belum.
+Follow-up: guard HTTP-level `check_http_method` pada session; limit paging `servers()`.
 Ditunda (lihat DECISIONS.md): kunci YAML duplikat; kepercayaan `./config.yaml`; format path
 error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 
 ## Next task
-(diisi oleh planner)
+-
 
 ## Selesai
 - M0: pyproject, typer CLI skeleton with stub commands, and `make check` tooling
@@ -28,6 +32,7 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 - M0: redact helper with tests
 - M0: config loader + config.example.yaml (plus `_URL_AUTH_RE` fix)
 - M0: GitHub Actions workflow running make check (Python 3.9 + latest)
+- M1: read-only API client facade + output renderer + `ostack info server [ID]`
 
 ## Blocked
 -
@@ -39,3 +44,4 @@ error; pengetatan test CI (pin `@main`, langkah setup-python, runner 3.9).
 2026-11-28 16:25 | M0: redact helper | sukses setelah 2 putaran perbaikan (tester: *_secret_key, env pair k8s, adminPass, set/bytes; reviewer REJECT: passphrase, kek Barbican, ReDoS regex URL, key Ceph; diperbaiki), 635 test, ruff/bandit bersih, reviewer APPROVE (1 temuan LOW jadi follow-up) | M0: redact helper with tests
 2026-11-28 | M0: config loader + config.example.yaml (+ _URL_AUTH_RE fix) | sukses setelah 3 putaran perbaikan (reviewer REJECT: kunci berisi rahasia ter-echo di error, RecursionError pada anchor rekursif; tester: ValueError lalu KeyError/IndexError/AttributeError dari konstruktor YAML lolos tanpa ConfigError; semua diperbaiki), 832 test, ruff/bandit bersih, reviewer APPROVE | M0: config loader + config.example.yaml
 2026-11-28 | M0: GitHub Actions workflow (make check, Python 3.9 + 3.13) | sukses tanpa putaran perbaikan (tester PASS, 843 test, ruff/bandit bersih; reviewer APPROVE dengan 3 temuan LOW di test + 1 catatan docs, dicatat sebagai follow-up) | M0: GitHub Actions workflow running make check (Python 3.9 + latest)
+2026-11-28 | M1: read-only API client facade + output renderer + info server | sukses setelah 1 putaran perbaikan (reviewer REJECT: keystoneauth1 tidak dideklarasikan; juga ID '.'/'..' dan fallback JSON tanpa redaksi; diperbaiki), 931 test, ruff/bandit bersih, reviewer APPROVE (2 temuan LOW jadi follow-up) | M1: read-only API client facade + output renderer + ostack info server
