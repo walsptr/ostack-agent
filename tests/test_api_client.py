@@ -11,6 +11,7 @@ from ostack_agent.api.client import (
     NotFound,
     ReadOnlyCloud,
     ReadOnlyCompute,
+    ReadOnlyNetwork,
     default_connection_factory,
     require_cloud,
     to_dict,
@@ -62,7 +63,7 @@ def test_compute_write_methods_rejected(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["session", "put", "post", "delete", "patch", "network", "identity", "_factory2"]
+    "name", ["session", "put", "post", "delete", "patch", "identity", "volume", "_factory2"]
 )
 def test_cloud_non_allowlisted_attributes_rejected(name: str) -> None:
     cloud, _ = _cloud()
@@ -102,7 +103,7 @@ def test_no_generic_passthrough_public_surface() -> None:
         "find_hypervisor",
         "services",
     }
-    assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {"compute"}
+    assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {"compute", "network"}
 
 
 def test_connection_is_lazy() -> None:
@@ -303,3 +304,120 @@ def test_hypervisor_proxy_calls_silence_sdk_deprecation_warnings() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert len(cloud.compute.hypervisors()) == 3
+
+
+# --- network ----------------------------------------------------------------
+
+AGENT_ID = "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a51"
+PORT_ID = "6e7f8a9b-0c1d-4e2f-9a3b-5c6d7e8f9a01"
+
+NETWORK_WRITE_METHODS = [
+    "delete_agent",
+    "update_agent",
+    "add_router_to_agent",
+    "remove_router_from_agent",
+    "add_dhcp_agent_to_network",
+    "remove_dhcp_agent_from_network",
+    "create_port",
+    "update_port",
+    "delete_port",
+    "find_agent",
+    "networks",
+    "session",
+    "_proxy2",
+]
+
+
+@pytest.mark.parametrize("name", NETWORK_WRITE_METHODS)
+def test_network_write_methods_rejected(name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        getattr(cloud.network, name)
+    assert conn.network.write_calls == []
+
+
+def test_network_public_surface() -> None:
+    public = {n for n in dir(ReadOnlyNetwork) if not n.startswith("_")}
+    assert public == {"agents", "get_agent", "ports", "get_port", "find_port"}
+
+
+def test_network_facade_is_immutable() -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        cloud.network = conn.network  # type: ignore[misc]
+    with pytest.raises(ReadOnlyViolation):
+        cloud.network.delete_port = lambda: None  # type: ignore[attr-defined]
+
+
+def test_connection_shared_between_compute_and_network() -> None:
+    calls: List[int] = []
+
+    def factory() -> Any:
+        calls.append(1)
+        return FakeConnection()
+
+    cloud = ReadOnlyCloud(factory)
+    assert calls == []
+    cloud.network.agents()
+    cloud.compute.services()
+    cloud.network.ports()
+    assert calls == [1]
+
+
+def test_network_reads_return_dicts() -> None:
+    cloud, conn = _cloud()
+    agents = cloud.network.agents()
+    ports = cloud.network.ports()
+    assert len(agents) == 5 and all(isinstance(r, dict) for r in agents)
+    assert len(ports) == 3 and all(isinstance(r, dict) for r in ports)
+    assert cloud.network.get_agent(AGENT_ID)["host"] == "compute-1.example.com"
+    assert cloud.network.get_port(PORT_ID)["name"] == "web-01-port"
+    assert cloud.network.find_port("web-01-port")["id"] == PORT_ID
+    assert cloud.network.find_port("nope") is None
+    assert conn.network.write_calls == []
+    assert conn.compute.calls == []
+
+
+def test_network_not_found_messages() -> None:
+    cloud, _ = _cloud()
+    with pytest.raises(NotFound) as info:
+        cloud.network.get_agent("00000000-0000-0000-0000-00000000dead")
+    assert str(info.value) == "agent not found"
+    with pytest.raises(NotFound) as info:
+        cloud.network.get_port("00000000-0000-0000-0000-00000000dead")
+    assert str(info.value) == "port not found"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda n: n.agents(),
+        lambda n: n.get_agent(AGENT_ID),
+        lambda n: n.ports(),
+        lambda n: n.get_port(PORT_ID),
+        lambda n: n.find_port(PORT_ID),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret9"),
+        ksa_exc.Unauthorized("password=FakeFixtureSecret9 rejected"),
+    ],
+)
+def test_network_read_errors_wrapped_and_redacted(call: Any, error: Exception) -> None:
+    cloud, conn = _cloud()
+    conn.network.error = error
+    with pytest.raises(ApiError) as info:
+        call(cloud.network)
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret9" not in str(info.value)
+    assert str(info.value).startswith(type(error).__name__)
+
+
+def test_network_factory_errors_wrapped() -> None:
+    def factory() -> Any:
+        raise sdk_exc.ConfigException("cloud not found in clouds.yaml")
+
+    with pytest.raises(ApiError):
+        ReadOnlyCloud(factory).network  # noqa: B018

@@ -148,6 +148,92 @@ class FakeCompute:
         return self._write("delete_service")
 
 
+class FakeNetwork:
+    """Mimics the network proxy; write methods only record that they were hit."""
+
+    def __init__(self, agents: List[Dict[str, Any]], ports: List[Dict[str, Any]]) -> None:
+        self._agents = agents
+        self._ports = ports
+        # Optional override for find_port results (e.g. a record without an ID).
+        self.find_result: Optional[Dict[str, Any]] = None
+        self.calls: List[str] = []
+        self.write_calls: List[str] = []
+        self.error: Optional[Exception] = None
+
+    def _maybe_fail(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    def agents(self, **_: Any) -> Any:
+        self.calls.append("agents")
+        self._maybe_fail()
+        return iter(copy.deepcopy(self._agents))
+
+    def get_agent(self, agent: str) -> Dict[str, Any]:
+        self.calls.append("get_agent")
+        self._maybe_fail()
+        for item in self._agents:
+            if item["id"] == agent:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException("No Agent found for " + agent)
+
+    def ports(self, **_: Any) -> Any:
+        self.calls.append("ports")
+        self._maybe_fail()
+        return iter(copy.deepcopy(self._ports))
+
+    def get_port(self, port: str) -> Dict[str, Any]:
+        self.calls.append("get_port")
+        self._maybe_fail()
+        for item in self._ports:
+            if item["id"] == port:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException("No Port found for " + port)
+
+    def find_port(self, name_or_id: str, ignore_missing: bool = True, **_: Any) -> Any:
+        self.calls.append("find_port")
+        self._maybe_fail()
+        if self.find_result is not None:
+            return copy.deepcopy(self.find_result)
+        for item in self._ports:
+            if name_or_id in (item["id"], item["name"]):
+                return {"id": item["id"], "name": item["name"]}
+        if ignore_missing:
+            return None
+        raise sdk_exc.NotFoundException("No Port found for " + name_or_id)
+
+    def _write(self, name: str) -> Any:
+        self.write_calls.append(name)
+        return None
+
+    def delete_agent(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_agent")
+
+    def update_agent(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_agent")
+
+    def add_router_to_agent(self, *a: Any, **k: Any) -> Any:
+        return self._write("add_router_to_agent")
+
+    def remove_router_from_agent(self, *a: Any, **k: Any) -> Any:
+        return self._write("remove_router_from_agent")
+
+    def add_dhcp_agent_to_network(self, *a: Any, **k: Any) -> Any:
+        return self._write("add_dhcp_agent_to_network")
+
+    def remove_dhcp_agent_from_network(self, *a: Any, **k: Any) -> Any:
+        return self._write("remove_dhcp_agent_from_network")
+
+    def create_port(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_port")
+
+    def update_port(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_port")
+
+    def delete_port(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_port")
+
+
 class FakeConnection:
     def __init__(self) -> None:
         self.compute = FakeCompute(
@@ -156,6 +242,10 @@ class FakeConnection:
             load_fixture("server_actions.json"),
             load_fixture("hypervisors_list.json"),
             load_fixture("compute_services.json"),
+        )
+        self.network = FakeNetwork(
+            load_fixture("network_agents.json"),
+            load_fixture("ports_list.json"),
         )
         self.session = object()
 

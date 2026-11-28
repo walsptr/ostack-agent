@@ -24,6 +24,7 @@ __all__ = [
     "NotFound",
     "ReadOnlyCloud",
     "ReadOnlyCompute",
+    "ReadOnlyNetwork",
     "ReadOnlyViolation",
     "default_connection_factory",
     "require_cloud",
@@ -168,14 +169,76 @@ class ReadOnlyCompute:
             raise _api_error(exc) from None
 
 
-class ReadOnlyCloud:
-    """Read-only entry point. Only ``compute`` is exposed for now."""
+class ReadOnlyNetwork:
+    """Allowlisted read methods of the network proxy."""
 
-    __slots__ = ("_factory", "_compute")
+    __slots__ = ("_proxy",)
+
+    def __init__(self, proxy: Any) -> None:
+        object.__setattr__(self, "_proxy", proxy)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("network", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("network: facade is immutable")
+
+    def agents(self) -> List[Dict[str, Any]]:
+        """List network agents."""
+        try:
+            return [to_dict(item) for item in self._proxy.agents()]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_agent(self, agent_id: str) -> Dict[str, Any]:
+        """Show one network agent by ID; raises :class:`NotFound` if missing."""
+        try:
+            return to_dict(self._proxy.get_agent(agent_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("agent not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def ports(self) -> List[Dict[str, Any]]:
+        """List ports (current project)."""
+        try:
+            return [to_dict(item) for item in self._proxy.ports()]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_port(self, port_id: str) -> Dict[str, Any]:
+        """Show one port by ID; raises :class:`NotFound` if missing."""
+        try:
+            return to_dict(self._proxy.get_port(port_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("port not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def find_port(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        """Find a port by name or ID; ``None`` if missing."""
+        try:
+            found = self._proxy.find_port(name_or_id, ignore_missing=True)
+        except sdk_exc.NotFoundException:
+            return None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return None if found is None else to_dict(found)
+
+
+class ReadOnlyCloud:
+    """Read-only entry point exposing the ``compute`` and ``network`` facades.
+
+    One connection is opened lazily on first use and shared by both facades.
+    """
+
+    __slots__ = ("_factory", "_conn", "_compute", "_network")
 
     def __init__(self, connection_factory: ConnectionFactory) -> None:
         object.__setattr__(self, "_factory", connection_factory)
+        object.__setattr__(self, "_conn", None)
         object.__setattr__(self, "_compute", None)
+        object.__setattr__(self, "_network", None)
 
     def __getattr__(self, name: str) -> NoReturn:
         _deny("cloud", name)
@@ -183,15 +246,28 @@ class ReadOnlyCloud:
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise ReadOnlyViolation("cloud: facade is immutable")
 
-    @property
-    def compute(self) -> ReadOnlyCompute:
-        if self._compute is None:
+    def _connection(self) -> Any:
+        if self._conn is None:
             try:
                 connection = self._factory()
             except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
                 raise _api_error(exc) from None
-            object.__setattr__(self, "_compute", ReadOnlyCompute(connection.compute))
+            object.__setattr__(self, "_conn", connection)
+        return self._conn
+
+    @property
+    def compute(self) -> ReadOnlyCompute:
+        if self._compute is None:
+            proxy = self._connection().compute
+            object.__setattr__(self, "_compute", ReadOnlyCompute(proxy))
         return self._compute
+
+    @property
+    def network(self) -> ReadOnlyNetwork:
+        if self._network is None:
+            proxy = self._connection().network
+            object.__setattr__(self, "_network", ReadOnlyNetwork(proxy))
+        return self._network
 
 
 def require_cloud(cfg: Config) -> str:

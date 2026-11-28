@@ -40,7 +40,9 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info server [id]` | server list, or details of one server by ID or name |
 | `ostack info hypervisor [id]` | hypervisor list, or details of one hypervisor by ID or hostname |
 | `ostack info service [id]` | compute service list, or one compute service by exact ID |
-| `ostack info <resource> [id]` | agent, port, volume, quota (stub) |
+| `ostack info agent [id]` | network agent list, or one network agent by exact ID |
+| `ostack info port [id]` | port list (current project), or details of one port by ID or name |
+| `ostack info <resource> [id]` | volume, quota (stub) |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
 | `ostack cp-health` | control plane health summary (stub) |
@@ -136,6 +138,59 @@ printed. On newer microversions (2.88+) Nova no longer reports
 vcpus/memory/disk/running_vms; those fields then show `-` (`null` in JSON).
 The service record and `--json` rows also carry `forced_down`.
 
+### `ostack info agent` and `ostack info port`
+
+Neutron agents (OVS, DHCP, L3, metadata, ...) and ports. Same `cloud`
+requirement and ID rules as `ostack info server`. Listing agents is
+admin-only under the default Neutron policy; ports are listed for the
+current project only.
+
+```console
+$ ostack info agent
+id                                    agent_type          host                   availability_zone  alive  admin_state_up  binary
+2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c62  Open vSwitch agent  compute-0.example.com  -                  false  true            neutron-openvswitch-agent
+3b4c5d6e-7f8a-4b9c-8d0e-2f3a4b5c6d73  DHCP agent          ctrl-0.example.com     nova               true   false           neutron-dhcp-agent
+
+$ ostack info agent 2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c62
+id: 2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c62
+agent_type: Open vSwitch agent
+host: compute-0.example.com
+availability_zone: -
+alive: false
+admin_state_up: true
+binary: neutron-openvswitch-agent
+topic: N/A
+created_at: 2026-01-10 08:00:02
+heartbeat_timestamp: 2026-01-15 09:12:40
+description: -
+
+$ ostack info port
+id                                    name         status  network_id                            device_owner  device_id                             binding_host_id
+6e7f8a9b-0c1d-4e2f-9a3b-5c6d7e8f9a01  web-01-port  ACTIVE  9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c11  compute:nova  8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515  compute-1.example.com
+
+$ ostack info port web-01-port
+id: 6e7f8a9b-0c1d-4e2f-9a3b-5c6d7e8f9a01
+name: web-01-port
+status: ACTIVE
+...
+mac_address: fa:16:3e:00:00:01
+fixed_ips: b1c2d3e4-f5a6-4b7c-8d9e-0f1a2b3c4d21=192.0.2.101,c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e32=fd00::101
+admin_state_up: true
+binding_vif_type: ovs
+binding_vnic_type: normal
+security_group_ids: d3e4f5a6-b7c8-4d9e-8f0a-2b3c4d5e6f41,e4f5a6b7-c8d9-4e0f-9a1b-3c4d5e6f7a52
+updated_at: 2026-01-15T10:00:00Z
+
+$ ostack info port web-01-port --json
+{"id": "6e7f8a9b-...", "name": "web-01-port", ..., "updated_at": "2026-01-15T10:00:00Z"}
+```
+
+Agents are sorted by host then binary; an agent is shown only by its exact
+ID (use the list to find it). A port can be given by ID or name. A missing
+agent or port prints `agent not found` / `port not found` and exits with
+code 1. Agent `configurations` (bridge mappings, internal paths) and port
+`binding:profile` / `binding:vif_details` are never printed.
+
 ### `ostack events server`
 
 Lists the instance actions of one server (ID or name, current project),
@@ -188,7 +243,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service` and `ostack events server`; other commands are not wired to it yet.
+Used by `ostack info server|hypervisor|service|agent|port` and `ostack events server`; other commands are not wired to it yet.
 
 ## Read-only guard
 

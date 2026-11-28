@@ -11,8 +11,10 @@ from typing import Any, Callable, Dict, Mapping, NoReturn, Optional
 import typer
 
 from ostack_agent import __version__
+from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
+from ostack_agent.api import ports as port_fields
 from ostack_agent.api import servers as server_fields
 from ostack_agent.api import services as service_fields
 from ostack_agent.api.client import (
@@ -145,10 +147,33 @@ def _info_service(service_id: Optional[str], json_out: bool) -> None:
     _show_record(detail, service_fields.DETAIL_FIELDS, json_out)
 
 
+def _info_agent(agent_id: Optional[str], json_out: bool) -> None:
+    network = _open_cloud().network
+    if agent_id is None:
+        rows = agent_fields.agent_rows(network.agents())
+        _show_list(rows, agent_fields.LIST_COLUMNS, "(no agents)", json_out)
+        return
+    detail = agent_fields.agent_detail(network.get_agent(agent_id))
+    _show_record(detail, agent_fields.DETAIL_FIELDS, json_out)
+
+
+def _info_port(port_id: Optional[str], json_out: bool) -> None:
+    network = _open_cloud().network
+    if port_id is None:
+        rows = [port_fields.port_summary(item) for item in network.ports()]
+        _show_list(rows, port_fields.LIST_COLUMNS, "(no ports)", json_out)
+        return
+    found_id = _found_id(network.find_port(port_id), "port")
+    detail = port_fields.port_detail(network.get_port(found_id))
+    _show_record(detail, port_fields.DETAIL_FIELDS, json_out)
+
+
 _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "server": _info_server,
     "hypervisor": _info_hypervisor,
     "service": _info_service,
+    "agent": _info_agent,
+    "port": _info_port,
 }
 
 
