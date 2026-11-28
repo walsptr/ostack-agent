@@ -544,6 +544,7 @@ when a question matches, or the operator names it (for example
 | --- | --- |
 | `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform |
 | `check-control-plane` | control plane health: runs `ostack cp-health`, explains the `OK` / `DEGRADED` / `UNKNOWN` verdict and the key lines, then read-only follow-up checks |
+| `trace-request-id` | follows one `req-<uuid>` (given by the operator or taken from `ostack events server`) through the service logs with `ostack logs --req-id` and answers with a UTC timeline and the first failure point |
 
 Skills only ever call `ostack` commands (never `openstack`, ssh, `oc`, `pcs`,
 `podman` or a shell pipeline) and refuse change requests: the operator

@@ -19,16 +19,30 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent / ".claude" / "skills"
 MAX_SKILL_LINES = 150
 MAX_DESCRIPTION = 1024
 
-FENCE_RE = re.compile(r"^(```|~~~)(\S*)\s*$")
-# Fenced blocks in these languages are output samples, not commands: they are
-# only scanned for forbidden command tokens. Every other language (none, bash,
-# sh, shell, console, zsh, typos, ...) is validated line by line.
+FENCE_RE = re.compile(r"^(```|~~~)(?![`~])(\S*)\s*$")
+# Any other line starting like a fence (four or more backticks/tildes, or text
+# after the language) is rejected: the lint cannot tell what Markdown makes
+# of it, so its content could escape the checks.
+FENCE_START_RE = re.compile(r"^(```|~~~)")
+# Fenced blocks in these languages are output samples, not commands: a line
+# is rejected only when a forbidden command is its first word, or the first
+# word after a prompt (``$``, ``#``, ``>`` or ``%`` plus whitespace), wrapper
+# words such as env or timeout skipped. Every other language (none, bash, sh,
+# shell, console, zsh, typos, ...) is validated line by line.
 SAMPLE_FENCE_LANGS = frozenset(("text", "output", "yaml", "json"))
 CONSOLE_FENCE_LANG = "console"
 INLINE_RE = re.compile(r"`([^`\n]+)`")
 PLACEHOLDER_RE = re.compile(r"^<[a-z0-9-]+>$")
 PLACEHOLDER_ANY_RE = re.compile(r"<[a-z0-9-]+>")
 SHELL_META_RE = re.compile(r"[|;&$`<>()\\*?{}\[\]!]")
+# In sample blocks: a prompt character followed by whitespace starts a
+# command (``$ x``, ``[stack@undercloud-0 ~]$ x``, ``(overcloud) $ x``, ``> x``).
+SAMPLE_PROMPT_RE = re.compile(r"[$#>%]\s+")
+# Words that run another command: skipped to find the real command, with
+# options, numbers/durations (``timeout 5``, ``watch -n 5``) and
+# ``NAME=value`` (after env) following them.
+WRAPPER_WORDS = frozenset(("env", "timeout", "nohup", "exec", "xargs", "watch", "sudo"))
+NUMBER_ARG_RE = re.compile(r"\d+(?:\.\d+)?[smhd]?")
 
 FORBIDDEN_COMMANDS = (
     "openstack",
@@ -56,6 +70,7 @@ FORBIDDEN_RE = re.compile(
     + "|".join(re.escape(c) for c in FORBIDDEN_COMMANDS)
     + r")(?=\s|$)|crm_mon"
 )
+SAMPLE_FORBIDDEN = frozenset(FORBIDDEN_COMMANDS) | {"crm_mon"}
 # First words (basename) that make an inline code span "look like a command".
 COMMAND_WORDS = frozenset(FORBIDDEN_COMMANDS) | frozenset(
     (
@@ -183,7 +198,8 @@ def _command_word(code: str) -> str:
 def extract_code(text: str) -> Tuple[List[str], List[str], List[str]]:
     """Return (command block lines, output sample lines, inline code spans).
 
-    Lines of ``console`` blocks have a leading ``$ `` prompt removed.
+    Lines of ``console`` blocks have a leading ``$ `` prompt removed. Raises
+    ValueError for an unsupported fence line or an unterminated block.
     """
     command_lines: List[str] = []
     sample_lines: List[str] = []
@@ -192,6 +208,8 @@ def extract_code(text: str) -> Tuple[List[str], List[str], List[str]]:
     lang = ""
     for line in text.splitlines():
         match = FENCE_RE.match(line.strip())
+        if match is None and FENCE_START_RE.match(line.strip()):
+            raise ValueError(f"unsupported fence {line.strip()!r}")
         if opener is None:
             if match:
                 opener, lang = match.group(1), match.group(2).lower()
@@ -207,14 +225,45 @@ def extract_code(text: str) -> Tuple[List[str], List[str], List[str]]:
         if lang == CONSOLE_FENCE_LANG and line.lstrip().startswith("$ "):
             line = line.lstrip()[2:]
         command_lines.append(line)
-    assert opener is None, "unterminated code block"
+    if opener is not None:
+        raise ValueError("unterminated code block")
     return command_lines, sample_lines, inline
+
+
+def _starts_with_forbidden(code: str) -> bool:
+    """True when the command starting ``code`` is forbidden (wrappers skipped)."""
+    words = code.split()
+    i = 0
+    while i < len(words):
+        name = words[i].rsplit("/", 1)[-1]
+        if name in SAMPLE_FORBIDDEN:
+            return True
+        if name not in WRAPPER_WORDS:
+            return False
+        i += 1
+        while i < len(words) and (
+            words[i].startswith("-")
+            or (name == "env" and "=" in words[i])
+            or NUMBER_ARG_RE.fullmatch(words[i]) is not None
+        ):
+            i += 1
+    return False
+
+
+def _sample_line_forbidden(line: str) -> bool:
+    """True when a forbidden command starts a sample line or follows a prompt."""
+    stripped = line.strip()
+    starts = [stripped] + [stripped[m.end() :] for m in SAMPLE_PROMPT_RE.finditer(stripped)]
+    return any(_starts_with_forbidden(start) for start in starts)
 
 
 def code_errors(text: str) -> List[str]:
     """All lint errors for the code (fenced and inline) in a skill text."""
     errors: List[str] = []
-    command_lines, sample_lines, inline = extract_code(text)
+    try:
+        command_lines, sample_lines, inline = extract_code(text)
+    except ValueError as exc:
+        return [str(exc)]
     for line in command_lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -232,16 +281,19 @@ def code_errors(text: str) -> List[str]:
                 errors.append(f"inline {span!r}: {problem}")
         elif word in COMMAND_WORDS:
             errors.append(f"inline {span!r}: not an ostack command")
-    for code in command_lines + sample_lines + inline:
+    for code in command_lines + inline:
         if FORBIDDEN_RE.search(code) or _command_word(code) in FORBIDDEN_COMMANDS:
             errors.append(f"forbidden command token in code {code!r}")
+    for line in sample_lines:
+        if _sample_line_forbidden(line):
+            errors.append(f"forbidden command in sample line {line.strip()!r}")
     return errors
 
 
 def test_skills_dir_has_skills() -> None:
     assert SKILLS_DIR.is_dir()
     names = {d.name for d in _skill_dirs()}
-    assert {"openstack-info", "check-control-plane"} <= names
+    assert {"openstack-info", "check-control-plane", "trace-request-id"} <= names
 
 
 @pytest.mark.parametrize("skill_dir", _skill_dirs(), ids=lambda p: p.name)
@@ -387,3 +439,102 @@ def test_check_control_plane_lists_every_log_service() -> None:
     _, _, inline = extract_code(text)
     for service in rhosp.SERVICES:
         assert service in inline, service
+
+
+def test_sample_blocks_allow_forbidden_words_mid_line() -> None:
+    text = (
+        "```text\n"
+        "error: c0: ssh failed\n"
+        "2026-01-01T00:00:00Z | c0 | nova-compute | ERROR | podman container exited\n"
+        "nova-compute ... podman ...\n"
+        "... podman container exited\n"
+        "node | crm_mon failed\n"
+        "```\n"
+    )
+    assert code_errors(text) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ssh c0",
+        "$ openstack server list",
+        "# openstack server list",
+        "/usr/bin/openstack server list",
+        "sudo crm_mon",
+        "  crm_mon --one-shot",
+        "$ /usr/bin/podman ps",
+        "[stack@undercloud-0 ~]$ openstack server list",
+        "(overcloud) $ openstack server list",
+        "$\topenstack server list",
+        "> openstack server list",
+        "% ssh c0",
+        "env openstack x",
+        "env OS_CLOUD=x openstack server list",
+        "timeout 5 ssh c0",
+        "$ nohup sudo -n podman ps",
+        "watch -n 5 crm_mon",
+        "xargs ssh",
+        "exec ssh c0",
+        "sudo ls",
+    ],
+)
+def test_sample_blocks_reject_forbidden_first_word(line: str) -> None:
+    for lang in sorted(SAMPLE_FENCE_LANGS):
+        assert code_errors(f"```{lang}\n{line}\n```\n") != [], (lang, line)
+
+
+def test_command_blocks_and_inline_keep_strict_token_scan() -> None:
+    assert code_errors("```bash\n# error: c0: ssh failed\nostack detect\n```\n") != []
+    assert code_errors("Line `error: c0: ssh failed`.\n") != []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "````\nopenstack server list\n````\n",
+        "````bash\nostack detect\n````\n",
+        "```bash extra\nostack detect\n```\n",
+        "```text more words\nssh c0\n```\n",
+        "~~~~\nssh c0\n~~~~\n",
+        "```bash\nostack detect\n```` \n```\n",
+    ],
+)
+def test_unsupported_fence_is_reported(text: str) -> None:
+    with pytest.raises(ValueError, match="unsupported fence"):
+        extract_code(text)
+    errors = code_errors(text)
+    assert len(errors) == 1
+    assert "unsupported fence" in errors[0]
+    assert "unterminated" not in errors[0]
+
+
+def test_unterminated_block_is_reported() -> None:
+    assert code_errors("```bash\nostack detect\n") == ["unterminated code block"]
+
+
+def _trace_skill_code() -> Tuple[List[str], List[str], List[str]]:
+    text = (SKILLS_DIR / "trace-request-id" / "SKILL.md").read_text(encoding="utf-8")
+    return extract_code(text)
+
+
+def test_trace_request_id_lists_every_log_service() -> None:
+    _, _, inline = _trace_skill_code()
+    for service in rhosp.SERVICES:
+        assert service in inline, service
+
+
+def test_trace_request_id_has_logs_and_events_commands() -> None:
+    blocks, _, _ = _trace_skill_code()
+    logs: List[str] = []
+    events: List[str] = []
+    for line in blocks:
+        words = line.split()
+        if words[:2] == ["ostack", "logs"] and "--req-id" in words[:-1]:
+            if words[words.index("--req-id") + 1] == "<req-id>":
+                logs.append(line.strip())
+        elif words[:3] == ["ostack", "events", "server"]:
+            events.append(line.strip())
+    assert logs and events
+    for command in logs + events:
+        assert validate_ostack_command(command) is None, command

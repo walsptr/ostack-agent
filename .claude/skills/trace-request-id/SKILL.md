@@ -1,0 +1,139 @@
+---
+name: trace-request-id
+description: >-
+  Trace one OpenStack request ID (req-<uuid>) across services (RHOSP 17.1:
+  nova-api, nova-conductor, nova-scheduler, placement, nova-compute, then
+  neutron, cinder, glance or keystone) with the read-only ostack CLI and build
+  a UTC timeline with the first error. Use when the operator gives a req-...
+  ID, or asks why one action on a server (boot, resize, migrate, attach,
+  delete, ...) failed or what happened to it. Not for control plane health or
+  general information questions.
+---
+
+# trace-request-id
+
+Follow one request through the service logs, oldest line first, and find
+where it first went wrong. This agent is strictly read-only: never suggest
+that you will retry, reset, delete or change anything. Recommend such
+actions to the operator only as their own decision, clearly marked.
+
+Only run the `ostack` commands shown here. Never ssh to nodes or call any
+other command line client.
+
+## 1. Get the request ID
+
+If the operator gave one, use it. Otherwise list the server actions:
+
+```bash
+ostack events server <server>
+```
+
+Rows are oldest first. Pick the action the operator asks about, else the
+newest one whose `message` shows a failure (for example `Error`); note its
+`request_id` and `start_time`. A missing `request_id` means it cannot be
+traced through the logs; say so.
+
+The ID must be exactly `req-<uuid>` (`req-` plus 8-4-4-4-12 hex digits). If
+it does not match (truncated, wildcard, a server UUID, extra text), do not
+guess: ask the operator for the full ID.
+
+## 2. Pick the time window
+
+`--since` counts back from now, as `<n>s`, `<n>m`, `<n>h` or `<n>d`, at most
+`30d`. The default `1h` misses older actions: choose a window that covers
+`start_time` with some margin (action 5 hours ago: `--since 6h`; 2 days ago:
+`--since 3d`). Actions older than 30 days cannot be traced; say so.
+
+Only each service's current log file is searched; rotated files are not.
+Lines older than the last rotation cannot be found, whatever `--since` is.
+For an old action (days), an empty result means "not found in the current
+log", not "did not happen".
+
+## 3. Search service by service
+
+Follow the path of the request. Start at the API, then go downstream:
+
+```bash
+ostack logs nova-api --req-id <req-id> --since <window>
+ostack logs nova-conductor --req-id <req-id> --since <window>
+ostack logs nova-scheduler --req-id <req-id> --since <window>
+ostack logs placement-api --req-id <req-id> --since <window>
+ostack logs nova-compute --req-id <req-id> --since <window> --node <node>
+```
+
+Use `--node <node>` once a line shows which node handled the request (for
+`nova-compute`, the compute host of the server). Then search other
+services only when a message points there:
+
+```bash
+ostack logs <service> --req-id <req-id> --since <window>
+```
+
+- `neutron-server`: ports, VIF plugging, `vif_plugging_timeout`, network
+  errors.
+- `cinder-api`, `cinder-scheduler`, `cinder-volume`: volume attach, detach,
+  boot from volume.
+- `glance-api`: image download or image not found.
+- `keystone`: authentication or authorization (401, 403) errors.
+
+Every log service: `nova-api`, `nova-conductor`, `nova-scheduler`,
+`placement-api`, `nova-compute`, `neutron-server`, `keystone`, `glance-api`,
+`cinder-api`, `cinder-scheduler`, `cinder-volume`.
+
+## 4. Read the output
+
+Each line is `timestamp | node | service | level | message`, UTC, oldest
+first, for example:
+
+```text
+2026-01-01T10:00:01Z | controller-0 | nova-api | INFO | POST /v2.1/servers ...
+2026-01-01T10:00:09Z | compute-0 | nova-compute | ERROR | Instance failed to spawn ...
+skipped (no log): controller-1
+error: controller-2: ssh failed
+```
+
+- `... N earlier lines omitted`: only the newest lines are shown, the start
+  of the request is hidden. Narrow `--since` or add `--node` first. Use
+  `--json` only as a last resort: it can be very long (up to 2000 matching
+  lines per node).
+- `(no matching log lines)`: nothing matched in that window.
+- `skipped (no log): ...`: the service does not run on those nodes. Not an
+  error.
+- `error: <node>: ...`: that node could not be searched (ssh, wrapper,
+  sudoers); this part of the picture is missing. Say so.
+- `[withheld: ...]`: the rest of the line was held back (escape or control
+  characters near a possible secret). The content is unknown.
+- `***`: a redacted secret. Never try to recover it.
+- Exit code 1 with `ostack: all nodes failed` on stderr: no node could be
+  searched. Report the `error:` lines; the result is unknown, not empty.
+
+An empty result is not proof that the request never reached a service: the
+window may be wrong, the lines may be in a rotated file (not searched), the
+service may run elsewhere, or the request may have been handled under
+another ID (see below).
+
+## 5. Limits
+
+- Pacemaker, galera and rabbitmq logs are not available through `ostack`.
+  For cluster problems use the `check-control-plane` skill.
+- Request IDs can differ between services: nova calls neutron, cinder and
+  glance with their own request IDs. `--req-id` matches any request ID in
+  the log line's context, so a downstream line is found only when the
+  service logs the global request ID too. Never write "no logs in
+  neutron-server" (or another downstream service) without this caveat.
+- Only one service per search; `--req-id` needs the full ID.
+
+## 6. Build the timeline and answer
+
+Merge the lines of all services, sort by timestamp (UTC), drop repeats and
+mark the first `ERROR` and the first `WARNING`. Then answer with:
+
+1. Summary: what the request was, the outcome, the likely failing service.
+2. Short timeline (5-15 lines): `timestamp | node | service | level | message`,
+   with the first error marked.
+3. First failure point: service, node, and the message quoted.
+4. What is unknown: failed nodes, omitted lines, withheld lines, services
+   not searched, downstream request IDs not found.
+5. Suggested operator actions, if any, marked as hypotheses when the logs
+   do not prove them and clearly labelled as for the operator to perform
+   (this agent changes nothing).
