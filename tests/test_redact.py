@@ -1,0 +1,571 @@
+import ast
+import copy
+import inspect
+import re
+import time
+from pathlib import Path
+
+import pytest
+
+from ostack_agent import redact
+from ostack_agent.redact import REDACTED, redact_obj, redact_text
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SID = "00000000-0000-0000-0000-000000000001"
+FERNET = "gAAAAAB" + "x1Y2z3" * 20
+
+
+def test_marker_is_constant():
+    assert REDACTED == "***"
+
+
+# --------------------------------------------------------------------------
+# 1. sensitive keys in all text forms
+# --------------------------------------------------------------------------
+
+SENSITIVE_KEYS = [
+    "password",
+    "PASSWORD",
+    "Password",
+    "passwd",
+    "admin_password",
+    "os_password",
+    "rabbit_password",
+    "OS_PASSWORD",
+    "secret",
+    "application_credential_secret",
+    "client_secret",
+    "metadata_proxy_shared_secret",
+    "token",
+    "auth_token",
+    "x-auth-token",
+    "X-Subject-Token",
+    "api_key",
+    "private_key",
+    "tls.key",
+    "ssl_key",
+    "spec.tls.key",
+    "fernet_keys",
+    "fernet_key",
+    "memcache_secret_key",
+    "secret_key",
+    "SECRET_KEY",
+    "auth_encryption_key",
+    "encryption_key",
+    "secret_access_key",
+    "aws_secret_access_key",
+    "adminPass",
+    "admin_pass",
+    "passphrase",
+    "server_certs_key_passphrase",
+    "kek",
+    "barbican_kek",
+]
+
+FAKE_VALUE = "S3cr3tV4lue"
+
+
+@pytest.mark.parametrize("key", SENSITIVE_KEYS)
+@pytest.mark.parametrize(
+    "template,expected",
+    [
+        ("{k}={v}", "{k}=***"),
+        ("{k}: {v}", "{k}: ***"),
+        ("{k} = {v}", "{k} = ***"),
+        ('"{k}": "{v}"', '"{k}": "***"'),
+        ("'{k}': '{v}'", "'{k}': '***'"),
+        ("--{k} {v}", "--{k} ***"),
+        ("--{k}={v}", "--{k}=***"),
+        ("log line user=admin {k}={v} status=ok", "log line user=admin {k}=*** status=ok"),
+        ('{{"{k}": "{v}", "id": 1}}', '{{"{k}": "***", "id": 1}}'),
+    ],
+)
+def test_sensitive_key_forms(key, template, expected):
+    text = template.format(k=key, v=FAKE_VALUE)
+    out = redact_text(text)
+    assert out == expected.format(k=key)
+    assert FAKE_VALUE not in out
+
+
+def test_ini_value_with_spaces_redacted_to_end_of_line():
+    out = redact_text("[keystone_authtoken]\npassword = my long pass phrase\nusername = nova\n")
+    assert out == "[keystone_authtoken]\npassword = ***\nusername = nova\n"
+
+
+def test_yaml_block_scalar_under_sensitive_key():
+    text = "data:\n  password: |\n    line-one\n    line-two\n  user: admin\n"
+    out = redact_text(text)
+    assert "line-one" not in out and "line-two" not in out
+    assert "password: ***" in out
+    assert "user: admin" in out
+
+
+def test_cli_table_row():
+    text = (
+        "+--------+-------------+\n"
+        "| Field  | Value       |\n"
+        "| secret | S3cr3tV4lue |\n"
+        "| name   | mycred      |\n"
+    )
+    out = redact_text(text)
+    assert FAKE_VALUE not in out
+    assert "| secret | *** |" in out
+    assert "| name   | mycred      |" in out
+
+
+def test_empty_value_does_not_swallow_next_line():
+    assert redact_text("password=\nname=vm1") == "password=\nname=vm1"
+
+
+# --------------------------------------------------------------------------
+# 2. URL credentials
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("rabbit://user:pass@host:5672/", "rabbit://user:***@host:5672/"),
+        (
+            "connection=mysql+pymysql://nova:pass@host/nova",
+            "connection=mysql+pymysql://nova:***@host/nova",
+        ),
+        ("rabbit://u:p1@h1,u:p2@h2/", "rabbit://u:***@h1,u:***@h2/"),
+        (
+            "transport_url = rabbit://guest:a@h1:5672,guest:b@h2:5672,guest:c@h3:5672/?ssl=1",
+            "transport_url = rabbit://guest:***@h1:5672,guest:***@h2:5672,guest:***@h3:5672/?ssl=1",
+        ),
+        ("rabbit://u:p@ss@host/", "rabbit://u:***@host/"),
+        ("rabbit://u:p,ss@host/", "rabbit://u:***@host/"),
+        ("http://admin@host:5000/v3", "http://admin@host:5000/v3"),
+        ("http://192.0.2.1:5000/v3", "http://192.0.2.1:5000/v3"),
+    ],
+)
+def test_url_credentials(text, expected):
+    assert redact_text(text) == expected
+
+
+# --------------------------------------------------------------------------
+# 3. HTTP headers
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("X-Auth-Token: abc123", "X-Auth-Token: ***"),
+        ('-H "X-Auth-Token: {SHA256}deadbeef"', '-H "X-Auth-Token: ***"'),
+        ("x-subject-token: abc123", "x-subject-token: ***"),
+        ("Authorization: Bearer abc.def.ghi", "Authorization: Bearer ***"),
+        ('-H "Authorization: Basic dXNlcjpwYXNz"', '-H "Authorization: Basic ***"'),
+    ],
+)
+def test_http_headers(text, expected):
+    assert redact_text(text) == expected
+
+
+# --------------------------------------------------------------------------
+# 4. PEM blocks
+# --------------------------------------------------------------------------
+
+PRIVATE_PEM = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIIEpAIBAAKCAQEAfakefakefake\n"
+    "moreFAKEbase64data==\n"
+    "-----END RSA PRIVATE KEY-----"
+)
+CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIDfakecert\n-----END CERTIFICATE-----"
+
+
+def test_private_key_pem_redacted():
+    out = redact_text("before\n" + PRIVATE_PEM + "\nafter")
+    assert out == "before\n***\nafter"
+
+
+def test_pkcs8_and_truncated_private_key():
+    pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
+    assert redact_text(pem) == "***"
+    truncated = "x\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\nBBBB"
+    assert redact_text(truncated) == "x\n***"
+
+
+def test_certificate_left_alone():
+    assert redact_text(CERT_PEM) == CERT_PEM
+
+
+# --------------------------------------------------------------------------
+# 5. fernet tokens and route tls.key
+# --------------------------------------------------------------------------
+
+
+def test_fernet_token_in_text():
+    out = redact_text(f"validated token {FERNET} for user")
+    assert out == "validated token *** for user"
+
+
+def test_route_like_object_tls_key():
+    route = {
+        "kind": "Route",
+        "metadata": {"name": "keystone-public"},
+        "spec": {
+            "host": "keystone-public.apps.example.com",
+            "tls": {
+                "termination": "reencrypt",
+                "key": PRIVATE_PEM,
+                "certificate": CERT_PEM,
+            },
+        },
+    }
+    out = redact_obj(route)
+    assert out["spec"]["tls"]["key"] == REDACTED
+    assert out["spec"]["tls"]["certificate"] == CERT_PEM
+    assert out["spec"]["tls"]["termination"] == "reencrypt"
+    assert out["spec"]["host"] == "keystone-public.apps.example.com"
+
+
+def test_fernet_in_obj_string():
+    assert redact_obj({"msg": f"tok {FERNET}"}) == {"msg": "tok ***"}
+
+
+# --------------------------------------------------------------------------
+# 6. redact_obj
+# --------------------------------------------------------------------------
+
+
+def test_redact_obj_nested_and_non_string_values():
+    data = {
+        "a": [
+            {"b": {"password": 12345}},
+            {"client_secret": {"nested": "x"}},
+            ("tuple", {"token": ["l1", "l2"]}),
+        ],
+        "Authorization": "Bearer abc",
+        "headers": {"X-Auth-Token": None},
+        "transport_url": "rabbit://u:p@h/",
+        "count": 3,
+        "enabled": True,
+    }
+    out = redact_obj(data)
+    assert out["a"][0]["b"]["password"] == REDACTED
+    assert out["a"][1]["client_secret"] == REDACTED
+    assert isinstance(out["a"][2], tuple)
+    assert out["a"][2][0] == "tuple"
+    assert out["a"][2][1]["token"] == REDACTED
+    assert out["Authorization"] == REDACTED
+    assert out["headers"]["X-Auth-Token"] == REDACTED
+    assert out["transport_url"] == "rabbit://u:***@h/"
+    assert out["count"] == 3
+    assert out["enabled"] is True
+
+
+def test_redact_obj_does_not_mutate_input():
+    data = {"x": [{"password": "p", "msg": "token=abc"}], "t": ("password=z",)}
+    snapshot = copy.deepcopy(data)
+    out = redact_obj(data)
+    assert data == snapshot
+    assert out == {"x": [{"password": "***", "msg": "token=***"}], "t": ("password=***",)}
+
+
+def test_redact_obj_plain_string_and_scalars():
+    assert redact_obj("password=x") == "password=***"
+    assert redact_obj(None) is None
+    assert redact_obj(1.5) == 1.5
+
+
+def test_bare_key_without_tls_parent_is_kept():
+    assert redact_obj({"key": "app", "labels": {"key": "v"}}) == {
+        "key": "app",
+        "labels": {"key": "v"},
+    }
+    assert redact_obj({"ssl": {"key": "k"}}) == {"ssl": {"key": "***"}}
+
+
+# --------------------------------------------------------------------------
+# 7. no false positives
+# --------------------------------------------------------------------------
+
+
+SERVER = {
+    "id": SID,
+    "name": "vm-web-1",
+    "status": "ACTIVE",
+    "host": "compute-0.example.com",
+    "OS-EXT-SRV-ATTR:host": "compute-0.example.com",
+    "request_id": "req-11111111-2222-3333-4444-555555555555",
+    "key_name": "ops-keypair",
+    "fingerprint": "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",
+    "token_expires_at": "2026-11-28T12:00:00Z",
+    "password_expires_at": None,
+    "public_key": "ssh-ed25519 AAAAC3NzaFAKE ops@example",
+    "addresses": {"private": [{"addr": "192.0.2.5", "port_id": SID}]},
+    "secret_ref": "https://barbican.example.com/v1/secrets/" + SID,
+}
+
+
+def test_no_false_positive_on_server_dict():
+    assert redact_obj(SERVER) == SERVER
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"id={SID} name=vm-web-1 status=ACTIVE host=compute-0",
+        "request_id=req-11111111-2222-3333-4444-555555555555",
+        "key_name: ops-keypair",
+        "fingerprint=aa:bb:cc:dd",
+        "token_expires_at=2026-11-28T12:00:00Z",
+        "password_expires_at: None",
+        "| password_expires_at | None |",
+        "| key_name | ops-keypair |",
+        "2026-11-28T10:00:00Z | controller-0 | nova-api | INFO | GET /v2.1/servers 200",
+        "Token validation failed for user admin",
+        "nova-compute: Took 2.31 seconds to spawn the instance",
+        "http://192.0.2.30:5000/v3/auth/tokens",
+    ],
+)
+def test_no_false_positive_on_text(line):
+    assert redact_text(line) == line
+
+
+def test_empty_text():
+    assert redact_text("") == ""
+
+
+# --------------------------------------------------------------------------
+# fixtures
+# --------------------------------------------------------------------------
+
+
+def test_fixture_nova_conf():
+    raw = (FIXTURES / "rhosp" / "nova_conf_secrets.ini").read_text()
+    out = redact_text(raw)
+    for secret in (
+        "FakeRabbitPass1",
+        "FakeRabbitPass2",
+        "FakeDbPass3",
+        "Fake Pass With Spaces 4",
+        "Spaces 4",
+        "FakeMetadataSecret5",
+    ):
+        assert secret not in out
+    assert "rabbit://guest:***@controller-0.internalapi.example.com:5672," in out
+    assert "guest:***@controller-1.internalapi.example.com:5672/?ssl=0" in out
+    assert "mysql+pymysql://nova_api:***@192.0.2.20/nova_api" in out
+    assert "password = ***\n" in out
+    assert "username=nova" in out
+    assert "host=compute-0.example.com" in out
+    assert "metadata_proxy_shared_secret=***" in out
+
+
+def test_fixture_keystoneauth_log():
+    raw = (FIXTURES / "rhosp" / "keystoneauth_debug.log").read_text()
+    out = redact_text(raw)
+    assert "FakeTokenValue6" not in out
+    assert "gAAAAAB" not in out
+    assert '-H "X-Auth-Token: ***"' in out
+    assert "X-Subject-Token: ***" in out
+    assert "req-11111111-2222-3333-4444-555555555555" in out
+    assert raw.splitlines()[2] == out.splitlines()[2]
+
+
+# --------------------------------------------------------------------------
+# 8. idempotence
+# --------------------------------------------------------------------------
+
+IDEMPOTENCE_SAMPLES = [
+    "password=abc token: def --os-password ghi",
+    "rabbit://u:p1@h1,u:p2@h2/",
+    "Authorization: Bearer abc",
+    '-H "X-Auth-Token: {SHA256}abc"',
+    PRIVATE_PEM,
+    "a:\n  password: |\n    x\n    y\nb: 1\n",
+    "| secret | abc |",
+    f"tok {FERNET}",
+    '{"password": "a b", "client_secret": "c"}',
+    "password = multi word value",
+]
+
+
+@pytest.mark.parametrize("text", IDEMPOTENCE_SAMPLES)
+def test_idempotent(text):
+    once = redact_text(text)
+    assert redact_text(once) == once
+
+
+def test_idempotent_on_fixtures():
+    for path in sorted(FIXTURES.rglob("*")):
+        if path.is_file():
+            once = redact_text(path.read_text())
+            assert redact_text(once) == once, path
+
+
+# --------------------------------------------------------------------------
+# 9. module hygiene
+# --------------------------------------------------------------------------
+
+
+def test_module_has_no_exec_eval_or_subprocess():
+    tree = ast.parse(inspect.getsource(redact))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.name.split(".")[0])
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names.add(node.module.split(".")[0])
+    assert not names & {"eval", "exec", "subprocess", "os", "system", "Popen"}
+
+
+def test_regexes_compiled_at_module_level():
+    compiled = [v for k, v in vars(redact).items() if k.endswith("_RE")]
+    assert compiled
+    assert all(isinstance(v, re.Pattern) for v in compiled)
+
+
+# --------------------------------------------------------------------------
+# fix round 1: *_key secrets, k8s env pairs, adminPass, sets, bytes
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["memcache_secret_key", "secret_key", "auth_encryption_key", "secret_access_key", "adminPass"],
+)
+def test_key_style_secrets_in_obj(key):
+    assert redact_obj({key: "v", "nested": {key: 1}}) == {key: "***", "nested": {key: "***"}}
+
+
+@pytest.mark.parametrize("key", ["key_name", "public_key", "fingerprint", "access_key", "keys"])
+def test_non_secret_key_names_kept(key):
+    assert redact_obj({key: "v"}) == {key: "v"}
+    assert redact_text(f"{key}=v") == f"{key}=v"
+
+
+def test_ini_memcache_secret_key():
+    text = (
+        "[keystone_authtoken]\n"
+        "memcache_secret_key = abcDEF123\n"
+        "memcache_security_strategy = ENCRYPT\n"
+    )
+    out = redact_text(text)
+    assert "abcDEF123" not in out
+    assert "memcache_secret_key = ***" in out
+    assert "memcache_security_strategy = ENCRYPT" in out
+
+
+def test_k8s_env_yaml_text():
+    text = (
+        "env:\n"
+        "- name: OS_PASSWORD\n"
+        "  value: hunter2\n"
+        "- name: OS_USERNAME\n"
+        "  value: admin\n"
+        "  - name: 'DB_PASSWORD'\n"
+        '    value: "two words"\n'
+        "- name: OS_TOKEN\n"
+        "  valueFrom:\n"
+        "    secretKeyRef: {name: osp-secret}\n"
+    )
+    out = redact_text(text)
+    assert "hunter2" not in out and "two words" not in out
+    assert "- name: OS_PASSWORD\n  value: ***\n" in out
+    assert "  value: admin\n" in out
+    assert "    value: ***\n" in out
+    assert "valueFrom:" in out
+    assert redact_text(out) == out
+
+
+def test_k8s_env_json_text():
+    text = '[{"name": "DB_PASSWORD", "value": "hunter2"}, {"name": "HOST", "value": "db"}]'
+    out = redact_text(text)
+    assert out == '[{"name": "DB_PASSWORD", "value": "***"}, {"name": "HOST", "value": "db"}]'
+
+
+def test_k8s_env_obj():
+    env = [
+        {"name": "DB_PASSWORD", "value": "x"},
+        {"name": "OS_AUTH_URL", "value": "http://192.0.2.1:5000"},
+        {"name": "OS_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "osp-secret"}}},
+    ]
+    out = redact_obj(env)
+    assert out[0] == {"name": "DB_PASSWORD", "value": "***"}
+    assert out[1] == env[1]
+    assert out[2] == env[2]
+
+
+def test_redact_obj_sets():
+    data = {"s": {"password=a", "ok"}, "f": frozenset({"token=b"})}
+    out = redact_obj(data)
+    assert out["s"] == {"password=***", "ok"}
+    assert isinstance(out["f"], frozenset)
+    assert out["f"] == frozenset({"token=***"})
+
+
+def test_redact_obj_bytes():
+    out = redact_obj(
+        {"raw": b"log password=hunter2 ok", "bin": bytearray(b"token=x"), "p": b"plain"}
+    )
+    assert out["raw"] == b"log password=*** ok"
+    assert isinstance(out["bin"], bytearray) and out["bin"] == bytearray(b"token=***")
+    assert out["p"] == b"plain"
+    bad = redact_obj(b"\xff\xfepassword=hunter2")
+    assert isinstance(bad, bytes)
+    assert b"hunter2" not in bad
+
+
+# --------------------------------------------------------------------------
+# fix round 2: passphrase, kek, ReDoS, ceph keys
+# --------------------------------------------------------------------------
+
+# cephx key shape: 28 bytes base64 -> "AQ" + 36 chars + "==" (fake value).
+FAKE_CEPH_KEY = "AQ" + "FakeCephKeyValue0123456789abcdefghij" + "=="
+
+
+def test_ini_passphrase():
+    text = "[certificates]\nserver_certs_key_passphrase = abc\n"
+    assert redact_text(text) == "[certificates]\nserver_certs_key_passphrase = ***\n"
+
+
+def test_kek_whole_name():
+    b64 = "c2l4dGVlbl9ieXRlX2tleV9mYWtlZmFrZWZha2U="
+    assert redact_text(f"kek = '{b64}'") == "kek = ***"
+    assert redact_text(f"log kek='{b64}' x") == "log kek='***' x"
+    assert redact_obj({"kek": b64}) == {"kek": "***"}
+
+
+@pytest.mark.parametrize("name", ["kek_id", "kek_label", "keks_dir", "kekx"])
+def test_kek_like_names_not_redacted(name):
+    assert redact_text(f"{name} = v1") == f"{name} = v1"
+    assert redact_obj({name: "v1"}) == {name: "v1"}
+
+
+def test_ceph_keyring_key():
+    assert len(FAKE_CEPH_KEY) == 40
+    text = f'[client.openstack]\n\tkey = {FAKE_CEPH_KEY}\n\tcaps mon = "profile rbd"\n'
+    out = redact_text(text)
+    assert FAKE_CEPH_KEY not in out
+    assert "\tkey = ***\n" in out
+    assert 'caps mon = "profile rbd"' in out
+    assert redact_obj({"key": FAKE_CEPH_KEY}) == {"key": "***"}
+    assert redact_text("key = AQshort==") == "key = AQshort=="
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x " + "-".join(["ab"] * 30000),
+        "x " + "-".join(["password"] * 30000),
+        "_".join(["ab"] * 30000) + "=1",
+        "| ab " * 20000,
+        "a://" * 20000,
+        "a://" + "b:" * 30000,
+    ],
+)
+def test_no_catastrophic_backtracking(text):
+    start = time.monotonic()
+    redact_text(text)
+    assert time.monotonic() - start < 1.0

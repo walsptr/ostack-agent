@@ -1,0 +1,3 @@
+2026-11-28 10:00:00.123 7 DEBUG keystoneauth.session [req-11111111-2222-3333-4444-555555555555 - - - - -] REQ: curl -g -i -X GET http://192.0.2.30:8774/v2.1/servers -H "Accept: application/json" -H "X-Auth-Token: FakeTokenValue6" -H "User-Agent: python-novaclient" _http_log_request
+2026-11-28 10:00:00.456 7 DEBUG keystoneauth.session [req-11111111-2222-3333-4444-555555555555 - - - - -] RESP: [201] X-Subject-Token: gAAAAABfakefakefakefakefakefakefakefakefakefakefakefakefake7 Content-Type: application/json
+2026-11-28 10:00:01.000 7 INFO nova.compute.manager [req-11111111-2222-3333-4444-555555555555 - - - - -] [instance: 00000000-0000-0000-0000-000000000001] Took 2.31 seconds to spawn the instance on the hypervisor.

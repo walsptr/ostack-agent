@@ -1,0 +1,234 @@
+"""Secret redaction for everything the agent prints.
+
+Every piece of text or parsed data that leaves ``ostack`` (CLI output, log
+lines, API results, CR status) must go through :func:`redact_text` or
+:func:`redact_obj` first. Key names stay visible (``password=***``) so the
+LLM still understands the structure; only the secret values are replaced.
+
+Pure functions: no I/O, no process spawning. All regexes are compiled once at
+module import.
+"""
+
+import re
+from typing import Any, Dict, Optional
+
+REDACTED = "***"
+
+# Sensitive key names, matched against the *whole* key (optionally with a
+# prefix ending in ``_``, ``-`` or ``.``), never as a substring. So
+# ``os_password`` and ``X-Auth-Token`` match, but ``password_expires_at``,
+# ``token_expires_at`` and ``key_name`` do not. A bare ``*_key`` is NOT
+# sensitive (``public_key``, ``access_key`` id); only the key kinds below are.
+_KEY_CORE = (
+    r"(?:passwords?|passwd|passphrase|admin[_\-]?pass|secrets?|token|kek"
+    r"|(?:api|private|secret|encryption|secret[_\-]?access)[_\-]?key"
+    r"|fernet[_\-]?keys?|(?:tls|ssl)[_.\-]key)"
+)
+_KEY = r"(?:[A-Za-z0-9_.\-]*[_.\-])?" + _KEY_CORE
+_KEY_FULL_RE = re.compile(_KEY, re.IGNORECASE)
+
+# Extra sensitive keys for structured data only (text form is handled by the
+# header regex, which keeps the auth scheme visible).
+_OBJ_EXTRA_KEYS = frozenset({"authorization", "proxy_authorization"})
+_TLS_PARENTS = frozenset({"tls", "ssl"})
+
+# Unquoted value: a run of characters up to whitespace or common delimiters.
+_BARE_VALUE = r"[^\s,;&'\"(){}\[\]<>]+"
+_QUOTED_VALUE = r"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
+_VALUE = r"(?P<v>" + _QUOTED_VALUE + "|" + _BARE_VALUE + ")"
+
+# 1. PEM private key blocks (multi-line). A block without END is redacted to
+#    the end of the text. Public certificates are left alone.
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+
+# 2. YAML block scalar under a sensitive key: ``password: |`` + indented lines.
+_YAML_BLOCK_RE = re.compile(
+    r"^(?P<ind>[ \t]*)(?P<k>" + _KEY + r")[ \t]*:[ \t]*[|>][+\-]?[ \t]*\n"
+    r"(?:(?P=ind)[ \t]+[^\n]*(?:\n|\Z)|[ \t]*\n)*",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# 3. Table rows from the openstack CLI: ``| password | value |``.
+_TABLE_RE = re.compile(
+    r"(?P<pre>\|[ \t]*" + _KEY + r"[ \t]*\|[ \t]*)(?P<v>[^|\n]*?\S)(?P<post>[ \t]*\|)",
+    re.IGNORECASE,
+)
+
+# 4. INI / YAML line with an unquoted sensitive key at the start of the line:
+#    the value is the rest of the line (it may contain spaces).
+_LINE_RE = re.compile(
+    r"^(?P<pre>[ \t]*(?:-[ \t]+)?" + _KEY + r"[ \t]*[=:][ \t]*)(?P<v>\S[^\n]*?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# 5. HTTP headers.
+_AUTH_HEADER_RE = re.compile(
+    r"(?P<pre>\b(?:Proxy-)?Authorization[ \t]*[:=][ \t]*"
+    r"(?:(?:Bearer|Basic|Token|Negotiate|Digest|OAuth)[ \t]+)?)(?P<v>[^\s'\",]+)",
+    re.IGNORECASE,
+)
+_TOKEN_HEADER_RE = re.compile(
+    r"(?P<pre>\bX-(?:Auth|Subject|Service)-Token[ \t]*[:=][ \t]*)(?P<v>[^\s'\",;]+)",
+    re.IGNORECASE,
+)
+
+# 6. Credentials in URLs: ``scheme://user:pass@host`` (also several
+#    comma-separated hosts, as used by oslo.messaging transport_url).
+# The scheme must start a run of scheme characters (not ``\b``): with ``\b``
+# every word inside a long ``ab-ab-ab...`` run is a start candidate (O(n^2)).
+_URL_AUTH_RE = re.compile(
+    r"(?P<scheme>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://)"
+    r"(?P<auth>[^\s/?#'\"<>]*@)"
+)
+
+# 7. Inline ``key=value``, ``key: value``, ``"key": "value"``, ``--key=value``.
+_KV_RE = re.compile(
+    r"(?<![\w.\-])(?P<k>(?P<q>[\"']?)" + _KEY + r"(?P=q))"
+    r"(?P<sep>[ \t]*[:=][ \t]*)" + _VALUE,
+    re.IGNORECASE,
+)
+
+# 8. ``--key value`` (space-separated CLI option).
+_OPT_RE = re.compile(
+    r"(?<![\w.\-])(?P<k>--" + _KEY + r")(?P<sep>[ \t]+)" + _VALUE,
+    re.IGNORECASE,
+)
+
+# 8b. Kubernetes env pairs whose ``name`` is a sensitive key:
+#     ``- name: OS_PASSWORD\n  value: x`` and ``{"name": "DB_PASSWORD", "value": "x"}``.
+_ENV_YAML_RE = re.compile(
+    r"(?P<pre>^[ \t]*(?:-[ \t]+)?name[ \t]*:[ \t]*(?P<q>[\"']?)" + _KEY + r"(?P=q)[ \t]*\n"
+    r"[ \t]*value[ \t]*:[ \t]*)(?P<v>\S[^\n]*?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ENV_JSON_RE = re.compile(
+    r"(?P<k>(?P<q>[\"'])name(?P=q)[ \t]*:[ \t]*(?P<q2>[\"'])" + _KEY + r"(?P=q2)[ \t]*,[ \t]*"
+    r"(?P=q)value(?P=q))(?P<sep>[ \t]*:[ \t]*)" + _VALUE,
+    re.IGNORECASE,
+)
+
+# 9. Keystone fernet tokens / fernet keys anywhere in text.
+_FERNET_RE = re.compile(r"\bgAAAAA[A-Za-z0-9_\-]{40,}={0,2}")
+
+# 10. Ceph keyring secrets (``key = AQ...==``): the bare ``key`` name is too
+#     generic, so match the value shape instead. A cephx key is 28 bytes,
+#     i.e. 40 base64 chars: ``AQ`` + 36 chars + ``==``.
+_CEPH_KEY_RE = re.compile(r"(?<![A-Za-z0-9+/])AQ[A-Za-z0-9+/]{36}==")
+
+
+def _mask_value(value: str) -> str:
+    """Replace a value with REDACTED, keeping surrounding quotes."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[0] + REDACTED + value[0]
+    return REDACTED
+
+
+def _sub_kv(match: "re.Match[str]") -> str:
+    return match.group("k") + match.group("sep") + _mask_value(match.group("v"))
+
+
+def _sub_pre_value(match: "re.Match[str]") -> str:
+    return match.group("pre") + REDACTED
+
+
+def _sub_table(match: "re.Match[str]") -> str:
+    return match.group("pre") + REDACTED + match.group("post")
+
+
+def _sub_yaml_block(match: "re.Match[str]") -> str:
+    return match.group("ind") + match.group("k") + ": " + REDACTED + "\n"
+
+
+def _mask_userinfo(segment: str) -> str:
+    """``user:pass@host`` -> ``user:***@host``; ``user@host`` unchanged."""
+    userinfo, _, rest = segment.rpartition("@")
+    if ":" not in userinfo:
+        return segment
+    user = userinfo.split(":", 1)[0]
+    return user + ":" + REDACTED + "@" + rest
+
+
+def _sub_url(match: "re.Match[str]") -> str:
+    out = []
+    buf: Optional[str] = None
+    for piece in match.group("auth").split(","):
+        buf = piece if buf is None else buf + "," + piece
+        if "@" in buf:
+            out.append(_mask_userinfo(buf))
+            buf = None
+    if buf is not None:
+        out.append(buf)
+    return match.group("scheme") + ",".join(out)
+
+
+def redact_text(text: str) -> str:
+    """Return ``text`` with secrets replaced by :data:`REDACTED`.
+
+    Handles free text such as log lines, CLI output, INI and YAML. Idempotent.
+    """
+    if not text:
+        return text
+    text = _PEM_RE.sub(REDACTED, text)
+    text = _YAML_BLOCK_RE.sub(_sub_yaml_block, text)
+    text = _TABLE_RE.sub(_sub_table, text)
+    text = _LINE_RE.sub(_sub_pre_value, text)
+    text = _ENV_YAML_RE.sub(_sub_pre_value, text)
+    text = _ENV_JSON_RE.sub(_sub_kv, text)
+    text = _AUTH_HEADER_RE.sub(_sub_pre_value, text)
+    text = _TOKEN_HEADER_RE.sub(_sub_pre_value, text)
+    text = _URL_AUTH_RE.sub(_sub_url, text)
+    text = _KV_RE.sub(_sub_kv, text)
+    text = _OPT_RE.sub(_sub_kv, text)
+    text = _FERNET_RE.sub(REDACTED, text)
+    text = _CEPH_KEY_RE.sub(REDACTED, text)
+    return text
+
+
+def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
+    lowered = key.lower()
+    if _KEY_FULL_RE.fullmatch(lowered):
+        return True
+    if lowered.replace("-", "_") in _OBJ_EXTRA_KEYS:
+        return True
+    return lowered == "key" and parent is not None and parent.lower() in _TLS_PARENTS
+
+
+def _is_secret_env_pair(obj: Dict[Any, Any]) -> bool:
+    """``{"name": "OS_PASSWORD", "value": ...}`` (Kubernetes env var style)."""
+    name = obj.get("name")
+    return "value" in obj and isinstance(name, str) and _is_sensitive_key(name, None)
+
+
+def redact_obj(obj: Any, _parent: Optional[str] = None) -> Any:
+    """Return a redacted deep copy of parsed data.
+
+    Handles dict/list/tuple/set/frozenset/str/bytes. Values under sensitive
+    keys become :data:`REDACTED` whatever their type; other strings go through
+    :func:`redact_text`; bytes are decoded as UTF-8 (invalid bytes replaced),
+    redacted and re-encoded. The input is not modified.
+    """
+    if isinstance(obj, dict):
+        result: Dict[Any, Any] = {}
+        env_secret = _is_secret_env_pair(obj)
+        for key, value in obj.items():
+            if isinstance(key, str) and (
+                _is_sensitive_key(key, _parent) or (env_secret and key == "value")
+            ):
+                result[key] = REDACTED
+            else:
+                result[key] = redact_obj(value, key if isinstance(key, str) else None)
+        return result
+    if isinstance(obj, list):
+        return [redact_obj(item, _parent) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_obj(item, _parent) for item in obj)
+    if isinstance(obj, (set, frozenset)):
+        return type(obj)(redact_obj(item, _parent) for item in obj)
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return type(obj)(redact_text(bytes(obj).decode("utf-8", "replace")).encode("utf-8"))
+    return obj

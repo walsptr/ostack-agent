@@ -61,3 +61,23 @@ Denied option groups include: file-based output (`-o *-file`, `go-template`,
 
 Every violation raises `ReadOnlyViolation` with a short message that never
 echoes argv values.
+
+## Secret redaction
+
+Every command must pass its output through `ostack_agent.redact` before
+printing: `redact_text(text)` for free text (log lines, CLI output, INI/YAML)
+and `redact_obj(obj)` for parsed JSON/YAML (returns a redacted copy).
+
+- Values of sensitive keys become `***` while the key name stays visible:
+  `password`, `*_password`, `adminPass`, `passphrase`, `secret`, `token`,
+  `api_key`, `private_key`, `*_secret_key`, `*encryption_key`, `kek`,
+  `tls.key`, fernet keys, ...
+- Kubernetes env entries whose `name` is such a key are redacted too
+  (`name: OS_PASSWORD` / `value: ***`).
+- URL credentials keep user and host (`rabbit://user:***@host:5672/`).
+- `X-Auth-Token`, `X-Subject-Token` and `Authorization` headers, PEM private
+  key blocks, Keystone fernet tokens and Ceph keyring keys are redacted.
+- An unquoted `key = value` at the start of a line is redacted to the end of
+  the line.
+
+Hostnames and IPs are kept because they are needed for RCA.
