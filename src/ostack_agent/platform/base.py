@@ -13,16 +13,24 @@ from typing import Optional, Tuple
 from ostack_agent.normalize import LogRecord
 
 
-class PlatformError(Exception):
-    """Adapter failure that is safe to show (message redacted and short)."""
-
-
 @dataclass(frozen=True)
 class NodeError:
     """One node that could not be read; ``message`` is redacted and short."""
 
     node: str
     message: str
+
+
+class PlatformError(Exception):
+    """Adapter failure that is safe to show (message redacted and short).
+
+    ``errors`` holds the per-node failures when every node failed, so a
+    caller can show each one instead of only the shortened summary.
+    """
+
+    def __init__(self, message: str, errors: Tuple[NodeError, ...] = ()) -> None:
+        super().__init__(message)
+        self.errors: Tuple[NodeError, ...] = tuple(errors)
 
 
 @dataclass(frozen=True)

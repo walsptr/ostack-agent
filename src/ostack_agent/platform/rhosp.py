@@ -310,7 +310,7 @@ class RhospAdapter(PlatformAdapter):
 
         if errors and len(errors) == len(plans):
             detail = "; ".join(f"{e.node}: {e.message}" for e in errors)
-            raise PlatformError(_short(f"all nodes failed: {detail}"))
+            raise PlatformError(_short(f"all nodes failed: {detail}"), tuple(errors))
 
         # Stable: equal timestamps keep config node order, then log order.
         groups.sort(key=lambda group: group[0].timestamp)  # type: ignore[arg-type, return-value]

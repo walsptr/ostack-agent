@@ -45,7 +45,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
-| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized log search (stub) |
+| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
 | `ostack cp-health` | control plane health summary (stub) |
 | `ostack node <node> <check>` | whitelisted read-only node check (stub) |
 
@@ -317,6 +317,54 @@ visible; `--json` always returns every action. `--json` rows also carry
 `project_id`. Per-action events, tracebacks, `details` and hosts are never
 printed. A server that does not exist (or is not visible) gives
 `server not found` and exit code 1.
+
+### `ostack logs`
+
+Reads one service's logs from the nodes in `config.yaml` over ssh, through
+the [node wrapper](#node-wrapper) (protocol requests `tail` / `grep-req`
+only), and prints them as normalized lines
+`timestamp | node | service | level | message` (UTC, oldest first, merged
+across nodes, secrets redacted). Only `platform: rhosp` is supported for now:
+`platform: auto` (or no config file) exits 1 asking to set `platform: rhosp`
+until detection exists, and `rhoso`/`kolla` exit 1 with "not supported yet".
+At least one node must be configured. ssh runs with `BatchMode=yes` and
+`StrictHostKeyChecking=yes`, so the node host keys must already be in
+`known_hosts`.
+
+- `<service>`: one of `nova-api`, `nova-compute`, `nova-conductor`,
+  `nova-scheduler`, `placement-api`, `neutron-server`, `keystone`,
+  `glance-api`, `cinder-api`, `cinder-scheduler`, `cinder-volume`.
+- `--req-id`: exactly `req-<uuid>` (case-insensitive); only lines whose
+  oslo.log request context carries that ID, plus their continuation lines.
+- `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
+- `--node`: one node name from `config.yaml` (default: every node).
+
+All arguments are validated before the config is read or ssh is started;
+invalid input exits 1 without echoing it.
+
+```console
+$ ostack logs nova-compute --req-id req-33333333-cccc-4ddd-8eee-000000000003
+2026-01-15T10:00:07.320Z | overcloud-novacompute-0 | nova-compute | WARNING | nova.virt.libvirt.driver [req-33333333-... ] [instance: ...] Timeout waiting for vif plugging callback
+2026-01-15T10:00:08.000Z | overcloud-novacompute-1 | nova-compute | ERROR | nova.compute.manager [req-33333333-... ] Fictional second-node error
+- | overcloud-novacompute-1 | nova-compute | - | continuation of the second-node error
+2026-01-15T10:00:09.500Z | overcloud-novacompute-0 | nova-compute | ERROR | nova.compute.manager [req-33333333-... ] Instance failed to spawn: ...
+skipped (no log): overcloud-controller-0
+error: overcloud-controller-1: ssh failed: Host key verification failed.
+
+$ ostack logs nova-compute --since 30m --json
+{"records": [{"timestamp": "2026-01-15T10:00:07.320Z", "node": "...", "service": "nova-compute", "level": "WARNING", "message": "...", "request_ids": ["req-..."]}, ...], "skipped": ["..."], "errors": [{"node": "...", "message": "..."}]}
+```
+
+Text output keeps the **newest** 39 log lines when there are more, with a
+leading `... N earlier lines omitted` line; `(no matching log lines)` when
+nothing matched. Nodes without that log file are listed on one
+`skipped (no log): ...` line, failed nodes on `error: <node>: <reason>` lines
+(at most 5 such lines in total). `--json` returns every record the adapter
+kept (at most 5000 lines / 2 MiB per node) with `timestamp` as ISO 8601 UTC
+or `null` for continuation lines. Exit code is 0 when at least one node
+answered (also for an empty result or when every node was skipped) and 1 when
+every node failed (each node's reason is printed to stderr), or on config or
+input errors.
 
 `ostack --version` prints the installed version.
 

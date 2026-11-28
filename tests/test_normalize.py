@@ -205,6 +205,155 @@ def test_control_char_inside_transport_url_password_is_masked(ctrl):
     assert "Pw1" not in format_record(rec) and "Pw2" not in format_record(rec)
 
 
+# A control character right BEFORE a sensitive key must not glue the key to
+# the previous word (``a\x0bpassword=zz`` -> ``apassword=zz`` escaped
+# redaction because ``apassword`` is not a sensitive key name).
+LEADING_CTRL_CASES = [
+    ("x\x0bpassword=zz", "zz"),
+    ("x\x00token: abc", "abc"),
+    ("x\u2028secret=abc", "abc"),
+    ("x\x85password=zz", "zz"),
+    ("x\x1b[0mpassword=zz", "zz"),
+    ("x\u200bpassword=zz", "zz"),
+    ("x\x0b--password zz", "zz"),
+    ("x\x0bAuthorization: Bearer abc", "abc"),
+    ("x\x0bX-Auth-Token: abc", "abc"),
+    ("x\x0brabbit://u:abc@h:5672/", "abc"),
+    ("x\x0bgAAAAA" + "B" * 50, "B" * 20),
+    ("x\x0bAQ" + "C" * 36 + "==", "C" * 20),
+    # Control char in or after the auth scheme word (fix round 1).
+    ("Authorization: Bearer \x0bTOKEN9", "TOKEN9"),
+    ("Authorization: Be\x0barer TOKEN9", "TOKEN9"),
+    ("Proxy-Authorization: Basic \x0bTOKEN9", "TOKEN9"),
+    ("Authorization: Token\x00 TOKEN9", "TOKEN9"),
+    ("Authorization: Bearer\u2028TOKEN9", "TOKEN9"),
+    ("Authorization: Bearer \x1b[0mTOKEN9", "TOKEN9"),
+    ("Authorization: Bearer \xa0TOKEN9", "TOKEN9"),
+    ("Authorization: Bearer \u200bTOKEN9", "TOKEN9"),
+    ("Authorization: Bearer \x85TOKEN9", "TOKEN9"),
+    ("X-Auth-Token:\x0b TOKEN9", "TOKEN9"),
+    # Sensitive key inside a URL password right after a control char.
+    ("rabbit://u:Pw1\x0bpassword=Pw2@h:5672/", "Pw1"),
+]
+
+
+def test_leading_control_char_bare_line_is_masked():
+    rec = parse_line("a\x0bpassword=zz", NODE, SVC)
+    assert "zz" not in rec.message
+    assert "zz" not in format_record(rec)
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+def test_leading_control_char_any_kind_is_masked(ctrl):
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] a{ctrl}password=zz9 next")
+    assert "zz9" not in rec.message
+    assert "zz9" not in format_record(rec)
+    assert rec.message.endswith("password=*** next")
+
+
+@pytest.mark.parametrize("text, secret", LEADING_CTRL_CASES)
+def test_leading_control_char_before_secret_is_masked(text, secret):
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] {text} done")
+    assert secret not in rec.message
+    assert secret not in format_record(rec)
+    assert rec.message.endswith("done")
+    unrec = _p(f"   {text} done")
+    assert secret not in unrec.message
+    assert secret not in format_record(unrec)
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+def test_control_char_inside_key_is_masked(ctrl):
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] pass{ctrl}word=abcd next")
+    assert "abcd" not in rec.message
+    assert "abcd" not in format_record(rec)
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+def test_several_control_chars_inside_value_are_masked(ctrl):
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] password=ab{ctrl}cd{ctrl}ef next")
+    assert "password=*** next" in rec.message
+    assert "cd" not in rec.message and "ef" not in rec.message
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+def test_control_char_inside_fernet_token_is_masked(ctrl):
+    token = "gAAAAA" + "B" * 45 + ctrl + "D" * 30
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] tok {token} next")
+    assert "B" * 10 not in rec.message and "D" * 10 not in rec.message
+    assert rec.message.endswith("*** next")
+
+
+def test_quoted_mask_followed_by_control_char_keeps_text():
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] password='ab'\x0bvisible")
+    assert rec.message == "x [-] password='***'visible"
+
+
+# Fuzz: every control-character kind at every position of several secret
+# lines; no 3-character piece of the secret may ever show up.
+FUZZ_VALUE = "QZXQZXQZXQ"
+FUZZ_LINES = [
+    "password=" + FUZZ_VALUE,
+    "Authorization: Bearer " + FUZZ_VALUE,
+    "Proxy-Authorization: Basic " + FUZZ_VALUE,
+    "Authorization: " + FUZZ_VALUE,
+    "X-Auth-Token: " + FUZZ_VALUE,
+    "transport_url=rabbit://user:" + FUZZ_VALUE + "@h:5672/",
+    "--os-password " + FUZZ_VALUE,
+    '"token": "' + FUZZ_VALUE + '"',
+    "auth_token=" + FUZZ_VALUE,
+    "gAAAAA" + "QZX" * 15,
+    "AQ" + "QZX" * 12 + "==",
+]
+FUZZ_PIECES = ("QZX", "ZXQ", "XQZ")
+
+
+def _fuzz_leaks(text):
+    return [piece for piece in FUZZ_PIECES if piece in text]
+
+
+@pytest.mark.parametrize("ctrl", CTRL_CHARS)
+@pytest.mark.parametrize("secret_line", FUZZ_LINES)
+def test_fuzz_control_char_at_every_position(ctrl, secret_line):
+    for pos in range(len(secret_line) + 1):
+        text = secret_line[:pos] + ctrl + secret_line[pos:]
+        lines = [
+            f"2026-01-01 10:00:00.000 1 INFO x [-] a {text} done",
+            f"2026-01-01 10:00:00.000 1 INFO x [-] {text}",
+            f"  a {text} done",
+        ]
+        if pos == 0:
+            # Control char glued between a word and the secret line.
+            lines.append(f"2026-01-01 10:00:00.000 1 INFO x [-] a{text} done")
+        for line in lines:
+            rec = _p(line)
+            out = format_record(rec)
+            assert not _fuzz_leaks(rec.message), (repr(line), rec.message)
+            assert not _fuzz_leaks(out), (repr(line), out)
+
+
+@pytest.mark.parametrize("secret_line", FUZZ_LINES)
+def test_fuzz_two_control_chars(secret_line):
+    for first in range(len(secret_line) + 1):
+        for second in range(first, len(secret_line) + 1):
+            text = (
+                secret_line[:first]
+                + "\x0b"
+                + secret_line[first:second]
+                + "\x00"
+                + secret_line[second:]
+            )
+            rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] a\x0c{text} done")
+            assert not _fuzz_leaks(rec.message), (repr(text), rec.message)
+
+
+def test_plain_lines_unchanged_by_two_variant_cleaning():
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] user=admin  host=h1 a*b token=t1 x")
+    assert rec.message == "x [-] user=admin host=h1 a*b token=*** x"
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] url rabbit://nova:pw@ctrl-0:5672/ ok")
+    assert rec.message == "x [-] url rabbit://nova:***@ctrl-0:5672/ ok"
+
+
 def test_only_space_tab_newline_separate_words():
     rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] a\xa0b\u3000c\x1fd e\tf\ng")
     assert rec.message == "x [-] abcd e f g"
@@ -569,6 +718,10 @@ def test_fixture_secrets_never_in_output(records):
         "\x1b[" + "0" * 100_000,
         "\x1b]" + "x" * 100_000,
         "req-11111111-aaaa-4bbb-8ccc-" + "0" * 100_000,
+        "password=a" + "\x0b" * 100_000 + "b",
+        "password=" + "a\x0b" * 50_000,
+        "***" + "\x0b***" * 30_000,
+        "\x0bpassword=" * 20_000,
     ],
 )
 def test_pathological_input_is_fast(line):

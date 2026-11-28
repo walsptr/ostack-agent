@@ -487,6 +487,14 @@ def test_all_nodes_failed_raises():
     assert text.startswith("all nodes failed")
     assert "compute-0" in text and "hunter2" not in text
     assert len(text) <= 200
+    errors = info.value.errors
+    assert [e.node for e in errors] == ["compute-0", "compute-1"]
+    assert errors[1].message == "request rejected by node wrapper"
+    assert all("hunter2" not in e.message and len(e.message) <= 200 for e in errors)
+
+
+def test_platform_error_defaults_to_no_node_errors():
+    assert PlatformError("x").errors == ()
 
 
 def test_raw_stdout_never_returned():

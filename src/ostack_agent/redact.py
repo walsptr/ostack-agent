@@ -189,6 +189,90 @@ def redact_text(text: str) -> str:
     return text
 
 
+MASK_CHAR = "*"
+
+
+def _stars(text: str) -> str:
+    # Newlines are kept so the masked text keeps its line structure.
+    return "".join("\n" if ch == "\n" else MASK_CHAR for ch in text)
+
+
+def _star_span(match: "re.Match[str]", start: int, end: int) -> str:
+    """The whole match with ``[start, end)`` (absolute offsets) masked."""
+    base = match.start()
+    whole = match.group(0)
+    return whole[: start - base] + _stars(whole[start - base : end - base]) + whole[end - base :]
+
+
+def _star_group(match: "re.Match[str]", name: str = "v") -> str:
+    return _star_span(match, match.start(name), match.end(name))
+
+
+def _star_value(match: "re.Match[str]") -> str:
+    """Like _star_group("v") but keeps surrounding quotes (see _mask_value)."""
+    start, end = match.start("v"), match.end("v")
+    value = match.group("v")
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        start, end = start + 1, end - 1
+    return _star_span(match, start, end)
+
+
+def _star_whole(match: "re.Match[str]") -> str:
+    return _stars(match.group(0))
+
+
+def _star_yaml_block(match: "re.Match[str]") -> str:
+    return _star_span(match, match.end("k"), match.end())
+
+
+def _star_userinfo(segment: str) -> str:
+    userinfo, _, rest = segment.rpartition("@")
+    if ":" not in userinfo:
+        return segment
+    user, _, password = userinfo.partition(":")
+    return user + ":" + _stars(password) + "@" + rest
+
+
+def _star_url(match: "re.Match[str]") -> str:
+    out = []
+    buf: Optional[str] = None
+    for piece in match.group("auth").split(","):
+        buf = piece if buf is None else buf + "," + piece
+        if "@" in buf:
+            out.append(_star_userinfo(buf))
+            buf = None
+    if buf is not None:
+        out.append(buf)
+    return match.group("scheme") + ",".join(out)
+
+
+def mask_text(text: str) -> str:
+    """Length-preserving variant of :func:`redact_text`.
+
+    Applies the same patterns in the same order, but every secret character
+    becomes :data:`MASK_CHAR` (newlines kept), so position ``i`` of the result
+    corresponds to position ``i`` of ``text``. Used to merge the redaction
+    of several variants of one text (fail-closed); never print its result
+    directly (it reveals secret lengths).
+    """
+    if not text:
+        return text
+    text = _PEM_RE.sub(_star_whole, text)
+    text = _YAML_BLOCK_RE.sub(_star_yaml_block, text)
+    text = _TABLE_RE.sub(_star_group, text)
+    text = _LINE_RE.sub(_star_group, text)
+    text = _ENV_YAML_RE.sub(_star_group, text)
+    text = _ENV_JSON_RE.sub(_star_value, text)
+    text = _AUTH_HEADER_RE.sub(_star_group, text)
+    text = _TOKEN_HEADER_RE.sub(_star_group, text)
+    text = _URL_AUTH_RE.sub(_star_url, text)
+    text = _KV_RE.sub(_star_value, text)
+    text = _OPT_RE.sub(_star_value, text)
+    text = _FERNET_RE.sub(_star_whole, text)
+    text = _CEPH_KEY_RE.sub(_star_whole, text)
+    return text
+
+
 def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
     lowered = key.lower()
     if _KEY_FULL_RE.fullmatch(lowered):

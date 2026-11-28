@@ -577,3 +577,44 @@ def test_no_catastrophic_backtracking(text):
     start = time.monotonic()
     redact_text(text)
     assert time.monotonic() - start < 1.0
+
+
+# --------------------------------------------------------------------------
+# mask_text: length-preserving redaction used by normalize
+# --------------------------------------------------------------------------
+
+MASK_SAMPLES = [
+    "password=hunter2 next",
+    "os_password: 'quoted value' x",
+    '{"token": "abc", "name": "OS_PASSWORD", "value": "v"}',
+    "Authorization: Bearer abc.def",
+    "Proxy-Authorization: Basic Zm9vOmJhcg==",
+    "X-Auth-Token: gAAAAAtoken",
+    "transport_url=rabbit://u1:p1@h1:5672,u2:p2@h2:5672/",
+    "--os-password secret1 --other x",
+    "keystone gAAAAA" + "A" * 50 + " end",
+    "key = AQ" + "B" * 36 + "== end",
+    "| password | value |",
+    "plain text without secrets a*b",
+]
+
+
+@pytest.mark.parametrize("text", MASK_SAMPLES)
+def test_mask_text_preserves_length_and_matches_redact_text(text):
+    masked = redact.mask_text(text)
+    assert len(masked) == len(text)
+    for before, after in zip(text, masked):
+        assert after == before or after == redact.MASK_CHAR
+    assert re.sub(r"\*+", REDACTED, masked) == re.sub(r"\*+", REDACTED, redact_text(text))
+
+
+def test_mask_text_multiline_keeps_newlines():
+    text = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\nok\npassword: |\n  s1\n"
+    masked = redact.mask_text(text)
+    assert len(masked) == len(text)
+    assert masked.count("\n") == text.count("\n")
+    assert "abc" not in masked and "s1" not in masked and "ok" in masked
+
+
+def test_mask_text_empty():
+    assert redact.mask_text("") == ""

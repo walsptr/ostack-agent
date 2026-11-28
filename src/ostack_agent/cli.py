@@ -6,7 +6,7 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
-from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional
+from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence
 
 import typer
 
@@ -26,7 +26,18 @@ from ostack_agent.api.client import (
     require_cloud,
 )
 from ostack_agent.config import Config, ConfigError, load_config
-from ostack_agent.output import format_value, render_json, render_list, render_record
+from ostack_agent.normalize import format_record, parse_since, record_to_dict, validate_req_id
+from ostack_agent.output import (
+    MAX_VALUE_LEN,
+    format_value,
+    one_line,
+    render_json,
+    render_list,
+    render_record,
+    truncate,
+)
+from ostack_agent.platform import rhosp
+from ostack_agent.platform.base import LogResult, NodeError, PlatformAdapter, PlatformError
 from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
 
@@ -43,6 +54,17 @@ _ID_FORBIDDEN_CHARS = frozenset("/\\?#%")
 # Dependency injection point: Config -> zero-argument connection factory.
 # Tests replace it with a fixture-backed fake; nothing else should.
 connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_factory
+
+# Dependency injection point: Config -> RHOSP adapter (default: real ssh
+# runner). Tests replace it with an adapter on a fake runner; nothing else
+# should.
+rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
+
+# `ostack logs` text output: at most LOG_MAX_LINES log lines (including the
+# "earlier lines omitted" marker), then at most LOG_MAX_NODE_LINES lines about
+# skipped/failed nodes.
+LOG_MAX_LINES = 40
+LOG_MAX_NODE_LINES = 5
 
 app = typer.Typer(
     name="ostack",
@@ -325,14 +347,95 @@ def events_server(
 
 @app.command()
 def logs(
-    service: str = typer.Argument(..., help="Service name, e.g. nova-compute."),
-    req_id: Optional[str] = typer.Option(None, "--req-id", help="Filter by request ID."),
-    since: str = typer.Option("1h", "--since", help="Time window, e.g. 30m, 1h, 2d."),
-    node: Optional[str] = typer.Option(None, "--node", help="Restrict to one node."),
+    service: str = typer.Argument(
+        ...,
+        help="Service name, one of: " + ", ".join(rhosp.SERVICES) + ".",
+    ),
+    req_id: Optional[str] = typer.Option(
+        None, "--req-id", help="Only lines of this request, exactly req-<uuid>."
+    ),
+    since: str = typer.Option(
+        "1h",
+        "--since",
+        help="Time window <n>(s|m|h|d) with n in 1..9999, at most 30d, e.g. 30m, 1h, 2d.",
+    ),
+    node: Optional[str] = typer.Option(
+        None, "--node", help="Restrict to one node name from config (default: all nodes)."
+    ),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Search normalized service logs."""
-    _not_implemented("logs")
+    """Search normalized service logs (RHOSP: over ssh through the node wrapper).
+
+    Output lines: timestamp | node | service | level | message (UTC, oldest
+    first, secrets redacted). Text output keeps the newest lines.
+    """
+    try:
+        # Validate every argument before any config, ssh or adapter work.
+        if service not in rhosp.SERVICES:
+            raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
+        valid_req_id = None if req_id is None else validate_req_id(req_id)
+        window = parse_since(since)
+        adapter = _logs_adapter(load_config(), node)
+        result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
+    except PlatformError as exc:
+        _fail_nodes(str(exc), exc.errors)
+    except (ConfigError, ValueError, ReadOnlyViolation) as exc:
+        _fail(str(exc))
+    _emit(render_json(_logs_json(result)) if json_out else _logs_text(result))
+
+
+def _logs_adapter(cfg: Config, node: Optional[str]) -> PlatformAdapter:
+    if cfg.platform == "auto":
+        raise ConfigError(
+            "platform detection is not available yet; set 'platform: rhosp' in config.yaml"
+        )
+    if cfg.platform != "rhosp":
+        raise ConfigError("ostack logs: platform not supported yet (only rhosp)")
+    if not cfg.nodes:
+        raise ConfigError("no nodes configured; add nodes to config.yaml")
+    if node is not None:
+        cfg.get_node(node)  # ConfigError for an unknown node (name not echoed)
+    return rhosp_adapter_factory(cfg)
+
+
+def _node_lines(skipped: Sequence[str], errors: Sequence[NodeError]) -> List[str]:
+    """Short, redacted lines about skipped and failed nodes (bounded count)."""
+    lines: List[str] = []
+    if skipped:
+        lines.append("skipped (no log): " + ", ".join(skipped))
+    room = LOG_MAX_NODE_LINES - len(lines)
+    shown = errors if len(errors) <= room else errors[: room - 1]
+    lines.extend(f"error: {e.node}: {e.message}" for e in shown)
+    if len(shown) < len(errors):
+        lines.append(f"error: {len(errors) - len(shown)} more nodes failed")
+    return [redact_text(truncate(one_line(line), MAX_VALUE_LEN)) for line in lines]
+
+
+def _fail_nodes(summary: str, errors: Sequence[NodeError]) -> NoReturn:
+    if errors:
+        summary = "all nodes failed"
+    lines = [f"ostack: {redact_text(one_line(summary))}"] + _node_lines((), errors)
+    typer.echo("\n".join(lines), err=True, color=False)
+    raise typer.Exit(code=ERROR_EXIT)
+
+
+def _logs_text(result: LogResult) -> str:
+    lines = [format_record(record) for record in result.records]
+    if len(lines) > LOG_MAX_LINES:
+        keep = LOG_MAX_LINES - 1
+        lines = [f"... {len(lines) - keep} earlier lines omitted"] + lines[-keep:]
+    if not lines:
+        lines = ["(no matching log lines)"]
+    lines.extend(_node_lines(result.skipped, result.errors))
+    return redact_text("\n".join(lines))
+
+
+def _logs_json(result: LogResult) -> Dict[str, Any]:
+    return {
+        "records": [record_to_dict(record) for record in result.records],
+        "skipped": list(result.skipped),
+        "errors": [{"node": e.node, "message": e.message} for e in result.errors],
+    }
 
 
 @app.command("cp-health")
