@@ -168,6 +168,7 @@ def test_all_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         pytest.param(_pcmk(stopped_resources=Capped(("ip-x Stopped",))), id="stopped"),
         pytest.param(_pcmk(failed_actions=Capped(("x_monitor_0 on c0",))), id="failed-action"),
+        pytest.param(_pcmk(failed_fencing=Capped(("reboot of c1 failed",))), id="fencing"),
         pytest.param(_ctr(unhealthy=Capped(("nova_api",))), id="ctr-unhealthy"),
         pytest.param(_ctr(exited_nonzero=Capped(("nova_api",))), id="ctr-exited"),
         pytest.param(_ctr(other=Capped(("nova_api Created",))), id="ctr-other"),
@@ -481,6 +482,7 @@ def test_json_shape(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
         "missing_bundles",
         "stopped_resources",
         "failed_actions",
+        "failed_fencing",
         "truncated",
     }
     assert data["containers"][0] == {
@@ -794,3 +796,275 @@ def test_auto_rejected_without_adapter(
     assert result.exit_code == ERROR_EXIT
     assert message in result.output
     assert fake.calls == []
+
+
+# ---------------------------------------------------------------------------
+# crm_mon hardening: fencing, inactive resources, clones, remote/guest nodes
+# ---------------------------------------------------------------------------
+
+
+def _hardening_crm(*extra: str, section: str = "Full List of Resources:") -> bytes:
+    """Healthy crm_mon (key bundles, two online controllers) plus ``extra`` lines.
+
+    ``extra`` lines go into the Node List when ``section`` is ``Node List:``,
+    else into a section of that name appended after the resources.
+    """
+    lines = [
+        "Cluster Summary:",
+        "  * Current DC: controller-0 (version 2.1.5) - partition with quorum",
+        "Node List:",
+        "  * Online: [ controller-0 controller-1 ]",
+    ]
+    if section == "Node List:":
+        lines.extend(extra)
+    lines.append("Full List of Resources:")
+    for name in KEY_BUNDLES:
+        lines.append(f"  * Container bundle set: {name} [img]:")
+        lines.append(f"    * {name}-0\t(ocf:heartbeat:podman):\t Started controller-0")
+    if section == "Full List of Resources:":
+        lines.extend(extra)
+    elif section != "Node List:":
+        lines.append("")
+        lines.append(section)
+        lines.extend(extra)
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _run_crm(monkeypatch: pytest.MonkeyPatch, crm: bytes, *args: str) -> Any:
+    responses = {
+        (addr, check): crm if check == "pacemaker" else _healthy_podman()
+        for addr in ("192.0.2.10", "192.0.2.11")
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    return _invoke(*args)
+
+
+HEALTHY_EXTRAS = (
+    "  * Clone Set: healthy-clone [healthy]:",
+    "    * Started: [ controller-0 controller-1 ]",
+    "  * Clone Set: promo-clone [promo] (promotable):",
+    "    * Promoted: [ controller-0 ]",
+    "    * Unpromoted: [ controller-1 ]",
+)
+
+
+def test_hardening_control_is_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Healthy clones and online remote/guest nodes never lower the verdict.
+    crm = _hardening_crm(*HEALTHY_EXTRAS).replace(
+        b"Full List of Resources:",
+        b"  * RemoteOnline: [ compute-0 ]\n"
+        b"  * GuestOnline: [ galera-bundle-0@controller-0 ]\n"
+        b"  * RemoteNode compute-1: online\n"
+        b"  * GuestNode galera-bundle-1@controller-1: online\n"
+        b"Full List of Resources:",
+    )
+    result = _run_crm(monkeypatch, crm)
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: OK", lines
+    assert lines[2] == "nodes: online controller-0,controller-1 | offline - | standby - | other -"
+    assert not any(line.startswith(("stopped:", "fencing:")) for line in lines)
+
+
+@pytest.mark.parametrize(
+    "extra, section, expected",
+    [
+        pytest.param(
+            ("  * reboot of controller-1 failed: delegate=controller-0, origin=controller-0",),
+            "Failed Fencing Actions:",
+            "fencing: reboot of controller-1 failed: delegate=controller-0, origin=controller-0",
+            id="failed-fencing",
+        ),
+        pytest.param(
+            ("  * reboot of controller-1 pending: client=stonith_admin.1, origin=controller-0",),
+            "Pending Fencing Actions:",
+            "fencing: pending: reboot of controller-1 pending: client=stonith_admin.1,"
+            " origin=controller-0",
+            id="pending-fencing",
+        ),
+        pytest.param(
+            ("  * ip-198.51.100.20\t(ocf:heartbeat:IPaddr2):\t Stopped",),
+            "Inactive Resources:",
+            "stopped: ip-198.51.100.20 Stopped",
+            id="inactive-resource",
+        ),
+        pytest.param(
+            ("  * Clone Set: unfence-clone [unfence]:", "    * Stopped: [ compute-0 compute-1 ]"),
+            "Full List of Resources:",
+            "stopped: unfence-clone stopped on 2 node(s)",
+            id="clone-stopped",
+        ),
+        pytest.param(
+            (
+                "  * Clone Set: promo-clone [promo] (promotable):",
+                "    * Promoted: [ controller-0 ]",
+                "    * Stopped (disabled): [ controller-1 ]",
+            ),
+            "Full List of Resources:",
+            "stopped: promo-clone stopped (disabled) on 1 node(s)",
+            id="promotable-clone-stopped-disabled",
+        ),
+        pytest.param(
+            (
+                "  * Clone Set: ping-clone [ping]:",
+                "    * ping\t(ocf:pacemaker:ping):\t FAILED controller-1",
+                "    * Started: [ controller-0 ]",
+            ),
+            "Full List of Resources:",
+            "stopped: ping FAILED controller-1",
+            id="clone-instance-failed",
+        ),
+        pytest.param(
+            ("  * RemoteOFFLINE: [ compute-0 ]",),
+            "Node List:",
+            "nodes: online controller-0,controller-1 | offline compute-0 | standby - | other -",
+            id="remote-offline",
+        ),
+        pytest.param(
+            ("  * GuestOFFLINE: [ galera-bundle-1@controller-1 ]",),
+            "Node List:",
+            "nodes: online controller-0,controller-1 | offline galera-bundle-1@controller-1"
+            " | standby - | other -",
+            id="guest-offline",
+        ),
+        pytest.param(
+            ("  * Node compute-0: RemoteOFFLINE",),
+            "Node List:",
+            "nodes: online controller-0,controller-1 | offline compute-0 | standby - | other -",
+            id="node-state-remote-offline",
+        ),
+        pytest.param(
+            ("  * GuestNode galera-bundle-1@controller-1: OFFLINE",),
+            "Node List:",
+            "nodes: online controller-0,controller-1 | offline galera-bundle-1@controller-1"
+            " | standby - | other -",
+            id="guestnode-offline",
+        ),
+        pytest.param(
+            ("  * RemoteNode compute-0: OFFLINE",),
+            "Node List:",
+            "nodes: online controller-0,controller-1 | offline compute-0 | standby - | other -",
+            id="remotenode-offline",
+        ),
+    ],
+)
+def test_hardening_single_problem_is_degraded(
+    cfg: None,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: Tuple[str, ...],
+    section: str,
+    expected: str,
+) -> None:
+    crm = _hardening_crm(*extra, section=section)
+    result = _run_crm(monkeypatch, crm)
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED", lines
+    assert expected in lines
+    assert len(lines) <= CP_MAX_LINES
+    # The only problem is the one under test.
+    problems = ("stopped:", "fencing:", "failed actions:", "missing bundles:")
+    assert [line for line in lines if line.startswith(problems)] in ([], [expected])
+
+
+def test_hardening_fencing_json(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = _hardening_crm(
+        "  * reboot of controller-1 failed: delegate=controller-0",
+        section="Failed Fencing Actions:",
+    )
+    data = json.loads(_run_crm(monkeypatch, crm, "--json").output)
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker"]["failed_fencing"] == {
+        "items": ["reboot of controller-1 failed: delegate=controller-0"],
+        "omitted": 0,
+    }
+    assert data["pacemaker"]["failed_actions"] == {"items": [], "omitted": 0}
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_fencing_redacted(cfg: None, monkeypatch: pytest.MonkeyPatch, json_out: bool) -> None:
+    _fake(monkeypatch, _pcmk(failed_fencing=Capped((f"reboot of c-1 password={SECRET}",))))
+    result = _invoke(*(["--json"] if json_out else []))
+    assert result.exit_code == 0
+    assert SECRET not in result.output
+    assert "***" in result.output
+
+
+def test_fencing_capped_in_text(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    items = tuple(f"reboot of controller-{i} failed: " + "x" * 150 for i in range(10))
+    _fake(monkeypatch, _pcmk(failed_fencing=Capped(items, 5)))
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    (fencing,) = [line for line in lines if line.startswith("fencing: ")]
+    assert len(fencing) <= MAX_VALUE_LEN
+    assert "more)" in fencing
+
+
+def test_hardening_fixture_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _adapter(monkeypatch, "crm_mon_hardening.txt")
+    result = _invoke()
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert any(line.startswith("fencing: reboot of controller-2 failed") for line in lines)
+    assert len(lines) <= CP_MAX_LINES
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_clone_list_long_state_bounded(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, json_out: bool
+) -> None:
+    crm = _hardening_crm(
+        "  * Clone Set: x-clone [x]:",
+        "    * " + "Q" * 5000 + ": [ controller-0 ]",
+        "    * " + "Q" * 200 + ": [ controller-0 ]",
+        "    * " + "R" * 32 + ": [ controller-1 ]",
+    )
+    result = _run_crm(monkeypatch, crm, *(["--json"] if json_out else []))
+    assert result.exit_code == 0, result.output
+    assert "Q" * 33 not in result.output
+    if json_out:
+        data = json.loads(result.output)
+        assert data["overall"] == "DEGRADED"
+        items = data["pacemaker"]["stopped_resources"]["items"]
+        assert items == ["x-clone unrecognized", "x-clone " + "R" * 32 + " on 1 node(s)"]
+    else:
+        lines = result.output.splitlines()
+        assert lines[0] == "overall: DEGRADED"
+        assert "stopped: x-clone unrecognized; x-clone " + "R" * 32 + " on 1 node(s)" in lines
+        assert all(len(line) <= MAX_VALUE_LEN for line in lines)
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        pytest.param(
+            (
+                "  * Clone Set: x-clone [x] (1 of 2 disabled) [weird]:",
+                "    * Started: [ controller-0 controller-1 ]",
+            ),
+            "stopped: clone-? unrecognized",
+            id="unparseable-clone-header",
+        ),
+        pytest.param(
+            (
+                "  * Clone Set: x-clone [x] (promotable, unmanaged):",
+                "    * Promoted: [ controller-0 ]",
+            ),
+            "stopped: x-clone promotable, unmanaged",
+            id="clone-header-unmanaged",
+        ),
+        pytest.param(
+            ("    * Stopped: [ controller-1 ]",),
+            "stopped: clone-? stopped on 1 node(s)",
+            id="list-outside-clone",
+        ),
+    ],
+)
+def test_clone_fail_closed_is_degraded(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, extra: Tuple[str, ...], expected: str
+) -> None:
+    lines = _run_crm(monkeypatch, _hardening_crm(*extra)).output.splitlines()
+    assert lines[0] == "overall: DEGRADED", lines
+    assert expected in lines

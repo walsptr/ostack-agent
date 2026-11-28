@@ -103,7 +103,7 @@ CP_MAX_LINES = 40
 # containers, ...), so several lists fit in one MAX_VALUE_LEN line.
 CP_PART_LEN = 50
 # Same for a line that holds a single list (unhealthy bundle instances,
-# stopped resources, failed actions).
+# stopped resources, failed actions, fencing).
 CP_WIDE_PART_LEN = 240
 
 
@@ -597,6 +597,7 @@ def _pacemaker_ok(pcmk: PacemakerStatus) -> bool:
         and all(b.total > 0 for b in key_bundles)
         and not pcmk.stopped_resources.items
         and not pcmk.failed_actions.items
+        and not pcmk.failed_fencing.items
     )
 
 
@@ -687,6 +688,8 @@ def _pacemaker_lines(result: CpHealthResult) -> List[str]:
         lines.append("stopped: " + _capped_text(pcmk.stopped_resources, "; ", CP_WIDE_PART_LEN))
     if pcmk.failed_actions.items or pcmk.failed_actions.omitted:
         lines.append("failed actions: " + _capped_text(pcmk.failed_actions, "; ", CP_WIDE_PART_LEN))
+    if pcmk.failed_fencing.items or pcmk.failed_fencing.omitted:
+        lines.append("fencing: " + _capped_text(pcmk.failed_fencing, "; ", CP_WIDE_PART_LEN))
     return lines
 
 
@@ -756,6 +759,7 @@ def _pacemaker_json(pcmk: PacemakerStatus) -> Dict[str, Any]:
         "missing_bundles": list(pcmk.missing_bundles),
         "stopped_resources": _capped_json(pcmk.stopped_resources),
         "failed_actions": _capped_json(pcmk.failed_actions),
+        "failed_fencing": _capped_json(pcmk.failed_fencing),
         "truncated": pcmk.truncated,
     }
 

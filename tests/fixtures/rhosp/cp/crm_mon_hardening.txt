@@ -1,0 +1,49 @@
+Cluster Summary:
+  * Stack: corosync
+  * Current DC: controller-0 (version 2.1.5-9.el9_2.4-a3f44794f94) - partition with quorum
+  * Last updated: Thu Jan 15 10:00:00 2026
+  * Last change:  Thu Jan 15 09:00:00 2026 by root via cibadmin on controller-0
+  * 5 nodes configured
+  * 40 resource instances configured
+
+Node List:
+  * Online: [ controller-0 controller-1 controller-2 ]
+  * RemoteOnline: [ compute-0 ]
+  * RemoteOFFLINE: [ compute-1 ]
+  * GuestOnline: [ galera-bundle-0@controller-0 galera-bundle-1@controller-1 ]
+  * GuestOFFLINE: [ galera-bundle-2@controller-2 ]
+  * Node compute-2: RemoteOFFLINE
+
+Full List of Resources:
+  * ip-198.51.100.10	(ocf:heartbeat:IPaddr2):	 Started controller-0
+  * Container bundle set: galera-bundle [cluster.common.tag/rhosp17-openstack-mariadb:pcmklatest]:
+    * galera-bundle-0	(ocf:heartbeat:galera):	 Promoted controller-0
+    * galera-bundle-1	(ocf:heartbeat:galera):	 Promoted controller-1
+    * galera-bundle-2	(ocf:heartbeat:galera):	 Promoted controller-2
+  * Clone Set: compute-unfence-trigger-clone [compute-unfence-trigger]:
+    * Started: [ compute-0 ]
+    * Stopped: [ compute-1 compute-2 ]
+  * Clone Set: ovn-dbs-clone [ovndb-servers] (promotable):
+    * Promoted: [ controller-0 ]
+    * Unpromoted: [ controller-1 ]
+    * Stopped (disabled): [ controller-2 ]
+  * Clone Set: healthy-clone [healthy]:
+    * Started: [ controller-0 controller-1 controller-2 ]
+  * Clone Set: ping-clone [ping]:
+    * ping	(ocf:pacemaker:ping):	 FAILED controller-1
+    * Started: [ controller-0 controller-2 ]
+
+Inactive Resources:
+  * ip-198.51.100.11	(ocf:heartbeat:IPaddr2):	 Stopped
+  * Container bundle set: rabbitmq-bundle [cluster.common.tag/rhosp17-openstack-rabbitmq:pcmklatest]:
+    * rabbitmq-bundle-0	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+    * rabbitmq-bundle-1	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+
+Failed Resource Actions:
+  * rabbitmq-bundle-0_start_0 on controller-0 'error' (1): call=90, status='complete', exitreason='', last-rc-change='Thu Jan 15 09:59:00 2026', queued=0ms, exec=0ms
+
+Failed Fencing Actions:
+  * reboot of controller-2 failed: delegate=controller-0, client=stonith_admin.12345, origin=controller-0, last-failed='Thu Jan 15 09:57:00 2026'
+
+Pending Fencing Actions:
+  * reboot of compute-1 pending: client=pacemaker-controld.6789, origin=controller-0

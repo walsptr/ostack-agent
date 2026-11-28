@@ -495,3 +495,313 @@ def test_podman_other_capped():
     status = parse_podman_ps([f"n{i}|Created" for i in range(25)])
     assert len(status.other.items) == cphealth.MAX_CONTAINER_NAMES
     assert status.other.omitted == 5
+
+
+# --------------------------------------------------------------------------
+# crm_mon hardening: fencing, inactive resources, clones, remote/guest nodes
+# --------------------------------------------------------------------------
+
+
+def test_crm_mon_hardening_fixture():
+    status = parse_crm_mon(_clean("crm_mon_hardening.txt"))
+    assert status.parsed is True
+    assert status.online == Capped(("controller-0", "controller-1", "controller-2"))
+    for name in ("compute-0", "galera-bundle-0@controller-0", "galera-bundle-1@controller-1"):
+        assert name not in status.online.items
+        assert name not in status.offline.items
+    assert status.offline == Capped(
+        ("compute-1", "galera-bundle-2@controller-2", "compute-2"),
+    )
+    assert status.other == Capped()
+    assert status.stopped_resources == Capped(
+        (
+            "compute-unfence-trigger-clone stopped on 2 node(s)",
+            "ovn-dbs-clone stopped (disabled) on 1 node(s)",
+            "ping FAILED controller-1",
+            "ip-198.51.100.11 Stopped",
+        )
+    )
+    rabbit = _bundle(status, "rabbitmq-bundle")
+    assert (rabbit.total, rabbit.healthy) == (2, 0)
+    assert len(status.failed_actions.items) == 1
+    assert status.failed_actions.items[0].startswith("rabbitmq-bundle-0_start_0")
+    assert len(status.failed_fencing.items) == 2
+    assert status.failed_fencing.items[0].startswith("reboot of controller-2 failed:")
+    assert status.failed_fencing.items[1].startswith("pending: reboot of compute-1 pending:")
+    assert all(len(a) <= cphealth.MAX_FAILED_ACTION_LEN for a in status.failed_fencing.items)
+
+
+def _sections(*body):
+    return ["Cluster Summary:", "Node List:", "* Online: [ c-0 c-1 ]", *body]
+
+
+def test_crm_mon_failed_fencing_separate_from_failed_actions():
+    status = parse_crm_mon(
+        _sections(
+            "Failed Fencing Actions:",
+            "* reboot of c-1 failed: delegate=c-0, origin=c-0",
+            "not a bullet line",
+            "Pending Fencing Actions:",
+            "* off of c-2 pending: client=x, origin=c-0",
+        )
+    )
+    assert status.failed_actions == Capped()
+    assert status.failed_fencing == Capped(
+        (
+            "reboot of c-1 failed: delegate=c-0, origin=c-0",
+            "pending: off of c-2 pending: client=x, origin=c-0",
+        )
+    )
+
+
+def test_crm_mon_failed_fencing_capped():
+    body = ["Failed Fencing Actions:"] + [
+        f"* reboot of c-{i} failed " + "z" * 400 for i in range(8)
+    ]
+    body += ["Pending Fencing Actions:"] + [f"* reboot of c-{i} pending" for i in range(8)]
+    status = parse_crm_mon(_sections(*body))
+    assert len(status.failed_fencing.items) == cphealth.MAX_FAILED_FENCING
+    assert status.failed_fencing.omitted == 16 - cphealth.MAX_FAILED_FENCING
+    assert all(len(a) <= cphealth.MAX_FAILED_ACTION_LEN for a in status.failed_fencing.items)
+    assert status.failed_fencing.items[-1] == "pending: reboot of c-1 pending"
+
+
+def test_crm_mon_inactive_resources():
+    status = parse_crm_mon(
+        _sections(
+            "Inactive Resources:",
+            "* ip-198.51.100.20 (ocf:heartbeat:IPaddr2): Stopped",
+            "* ip-198.51.100.21 (ocf:heartbeat:IPaddr2): Stopped (disabled)",
+            "* Container bundle set: redis-bundle [img]:",
+            "* redis-bundle-0 (ocf:heartbeat:redis): Stopped",
+        )
+    )
+    assert status.stopped_resources == Capped(
+        ("ip-198.51.100.20 Stopped", "ip-198.51.100.21 Stopped (disabled)")
+    )
+    redis = _bundle(status, "redis-bundle")
+    assert (redis.total, redis.healthy) == (1, 0)
+
+
+def test_crm_mon_clone_lists():
+    status = parse_crm_mon(
+        _sections(
+            "Full List of Resources:",
+            "* Clone Set: a-clone [a]:",
+            "* Started: [ c-0 c-1 ]",
+            "* Stopped: [ c-2 bad;name c-3 ]",
+            "* Clone Set: b-clone [b] (promotable):",
+            "* Promoted: [ c-0 ]",
+            "* Unpromoted: [ c-1 ]",
+            "* Stopped (disabled): [ c-2 ]",
+            "* Clone Set: c-clone [c] (promotable):",
+            "* Promoted: [ c-0 ]",
+            "* Unpromoted: [ c-1 c-2 ]",
+            "* Clone Set: bad;clone [d]:",
+            "* Stopped: [ c-0 ]",
+            "* Clone Set: e-clone [e]:",
+            "* e (ocf:heartbeat:e): FAILED c-1",
+            "* e (ocf:heartbeat:e): Started c-0",
+            "* Started: [ c-2 ]",
+        )
+    )
+    assert status.stopped_resources == Capped(
+        (
+            "a-clone stopped on 2 node(s)",
+            "b-clone stopped (disabled) on 1 node(s)",
+            "clone-? stopped on 1 node(s)",
+            "e FAILED c-1",
+        )
+    )
+    assert all("bad" not in item for item in status.stopped_resources.items)
+
+
+def test_crm_mon_clone_unknown_list_state_is_unhealthy():
+    status = parse_crm_mon(
+        _sections("Full List of Resources:", "* Clone Set: m-clone [m]:", "* Masters: [ c-0 ]")
+    )
+    assert status.stopped_resources == Capped(("m-clone Masters on 1 node(s)",))
+
+
+def test_crm_mon_clone_healthy_only():
+    status = parse_crm_mon(
+        _sections(
+            "Full List of Resources:",
+            "* Clone Set: a-clone [a]:",
+            "* Started: [ c-0 c-1 ]",
+            "* Container bundle set: galera-bundle [img]:",
+            "* galera-bundle-0 (ocf:heartbeat:galera): Promoted c-0",
+        )
+    )
+    assert status.stopped_resources == Capped()
+    assert _bundle(status, "galera-bundle").healthy == 1
+
+
+def test_crm_mon_stopped_list_outside_clone_fails_closed():
+    # A list line outside any recognized clone is still reported as clone-?.
+    status = parse_crm_mon(
+        _sections(
+            "Full List of Resources:",
+            "* Stopped: [ c-0 bad;name c-1 ]",
+            "* Started: [ c-0 ]",
+            "Inactive Resources:",
+            "* Stopped (disabled): [ c-2 ]",
+        )
+    )
+    assert status.stopped_resources == Capped(
+        ("clone-? stopped on 2 node(s)", "clone-? stopped (disabled) on 1 node(s)")
+    )
+    assert status.offline == Capped()
+
+
+def test_crm_mon_list_outside_resource_sections_ignored():
+    status = parse_crm_mon(
+        _sections("Failed Resource Actions:", "Cluster Summary:", "* Stopped: [ c-0 ]")
+    )
+    assert status.stopped_resources == Capped()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "* Clone Set: x-clone [x] (1 of 2 disabled) [weird]:",
+        "* Clone Set: x-clone [x] (promotable) extra:",
+        "* Clone Set: x-clone [x] (a) (b) (c) (d) (e):",
+        "* Clone Set:",
+    ],
+)
+def test_crm_mon_unparseable_clone_header_fails_closed(header):
+    status = parse_crm_mon(
+        _sections("Full List of Resources:", header, "* Stopped: [ c-1 ]", "* Started: [ c-0 ]")
+    )
+    assert status.stopped_resources == Capped(
+        (f"clone-? {cphealth.UNRECOGNIZED}", "clone-? stopped on 1 node(s)")
+    )
+
+
+@pytest.mark.parametrize(
+    "header, issue",
+    [
+        ("* Clone Set: x-clone [x] (unmanaged):", "x-clone unmanaged"),
+        ("* Clone Set: x-clone [x] (promotable, unmanaged):", "x-clone promotable, unmanaged"),
+        ("* Clone Set: x-clone [x] (promotable) (disabled):", "x-clone disabled"),
+        ("* Clone Set: x-clone [x] (1 of 2 disabled):", "x-clone 1 of 2 disabled"),
+        ("* Clone Set: x-clone [x] (maintenance):", "x-clone maintenance"),
+        ("* Clone Set: x-clone [x] (blocked):", "x-clone blocked"),
+        ("* Clone Set: x-clone [x] (FAILED):", "x-clone FAILED"),
+    ],
+)
+def test_crm_mon_clone_header_tags_unhealthy(header, issue):
+    status = parse_crm_mon(_sections("Full List of Resources:", header, "* Started: [ c-0 c-1 ]"))
+    assert status.stopped_resources == Capped((issue,))
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "* Clone Set: x-clone [x]:",
+        "* Clone Set: x-clone [x] (promotable):",
+        "* Clone Set: x-clone [x] (unique):",
+        "* Clone Set: x-clone [x] (promotable, unique):",
+    ],
+)
+def test_crm_mon_clone_header_tags_healthy(header):
+    status = parse_crm_mon(_sections("Full List of Resources:", header, "* Started: [ c-0 c-1 ]"))
+    assert status.stopped_resources == Capped()
+
+
+def test_crm_mon_clone_list_state_bounded():
+    long_state = "Q" * 5000
+    status = parse_crm_mon(
+        _sections(
+            "Full List of Resources:",
+            "* Clone Set: x-clone [x]:",
+            f"* {long_state}: [ c-0 ]",
+            "* Started (" + "z" * 200 + "): [ c-0 ]",
+            "* " + "Q" * 32 + ": [ c-1 ]",
+            "* Started (unmanaged): [ c-2 ]",
+        )
+    )
+    items = status.stopped_resources.items
+    assert items == (
+        f"x-clone {cphealth.UNRECOGNIZED}",
+        f"x-clone {cphealth.UNRECOGNIZED}",
+        "x-clone " + "Q" * 32 + " on 1 node(s)",
+        "x-clone Started (unmanaged) on 1 node(s)",
+    )
+    assert all(len(item) <= len("x-clone ") + cphealth.MAX_STATUS_LEN + 20 for item in items)
+
+
+def test_crm_mon_remote_and_guest_nodes():
+    status = parse_crm_mon(
+        [
+            "Node List:",
+            "* Online: [ c-0 ]",
+            "* RemoteOnline: [ compute-0 ]",
+            "* GuestOnline: [ galera-bundle-0@c-0 ]",
+            "* RemoteOFFLINE: [ compute-1 bad;name ]",
+            "* GuestOFFLINE: [ galera-bundle-1@c-1 x@y@z ]",
+            "* Node compute-2: RemoteOFFLINE",
+            "* Node galera-bundle-2@c-2: GuestOFFLINE",
+            "* Node compute-3: RemoteOnline",
+            "* RemoteNode compute-4: OFFLINE",
+        ]
+    )
+    assert status.online == Capped(("c-0",))
+    assert status.offline == Capped(
+        ("compute-1", "galera-bundle-1@c-1", "compute-2", "galera-bundle-2@c-2", "compute-4")
+    )
+    assert status.other == Capped()
+
+
+@pytest.mark.parametrize(
+    "line, offline",
+    [
+        ("* GuestNode galera-bundle-1@controller-1: OFFLINE", "galera-bundle-1@controller-1"),
+        ("* RemoteNode compute-0: OFFLINE", "compute-0"),
+        (
+            "* GuestNode galera-bundle-1@controller-1: UNCLEAN (offline)",
+            "galera-bundle-1@controller-1",
+        ),
+        ("* Node galera-bundle-1@controller-1: GuestOFFLINE", "galera-bundle-1@controller-1"),
+        ("* Node compute-1: RemoteOFFLINE", "compute-1"),
+    ],
+)
+def test_crm_mon_remote_guest_node_state_offline(line, offline):
+    status = parse_crm_mon(["Node List:", "* Online: [ c-0 ]", line])
+    assert status.offline == Capped((offline,))
+    assert status.online == Capped(("c-0",))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "* RemoteNode compute-0: online",
+        "* GuestNode galera-bundle-0@c-0: online",
+        "* Node compute-0: RemoteOnline",
+        "* Node galera-bundle-0@c-0: GuestOnline",
+    ],
+)
+def test_crm_mon_remote_guest_node_state_online_not_listed(line):
+    status = parse_crm_mon(["Node List:", "* Online: [ c-0 ]", line])
+    assert status.online == Capped(("c-0",))
+    assert status.offline == Capped()
+    assert status.other == Capped()
+
+
+def test_crm_mon_plain_node_keeps_strict_name_pattern():
+    # '@' is only valid for remote/guest nodes.
+    status = parse_crm_mon(
+        [
+            "Node List:",
+            "* Node a@b: OFFLINE",
+            "* Node c@d: standby",
+            "* Node e@f: online",
+            "* Node g@h: pending",
+            "* Node c-1: OFFLINE",
+        ]
+    )
+    assert status.offline == Capped(("c-1",))
+    assert status.standby == Capped()
+    assert status.online == Capped()
+    assert status.other == Capped()

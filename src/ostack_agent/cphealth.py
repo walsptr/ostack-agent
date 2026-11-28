@@ -33,6 +33,7 @@ MAX_OTHER_BUNDLES = 10
 MAX_BUNDLE_ISSUES = 10
 MAX_FAILED_ACTIONS = 10
 MAX_FAILED_ACTION_LEN = 200
+MAX_FAILED_FENCING = 10
 MAX_NODE_NAMES = 32
 MAX_CONTAINER_NAMES = 20
 MAX_STATUS_LEN = 60
@@ -48,15 +49,47 @@ MAX_STOPPED_RESOURCES = 20
 MAINTENANCE_BANNER = "Resource management is DISABLED"
 # Status recorded for a bundle replica line that does not parse.
 UNRECOGNIZED = "unrecognized"
+# Sections whose unhealthy top-level instance lines are stopped resources.
+RESOURCE_SECTIONS = frozenset({"Full List of Resources:", "Inactive Resources:"})
+FAILED_ACTIONS_SECTION = "Failed Resource Actions:"
+FAILED_FENCING_SECTION = "Failed Fencing Actions:"
+PENDING_FENCING_SECTION = "Pending Fencing Actions:"
+PENDING_PREFIX = "pending: "
+# Shown instead of a clone name that is not a valid resource name, or for
+# a clone list line outside any recognized clone.
+UNKNOWN_CLONE = "clone-?"
+# Words in a clone header tag that make the whole clone unhealthy.
+CLONE_UNHEALTHY_TAGS = frozenset({"blocked", "unmanaged", "failed", "disabled", "maintenance"})
 
 _NODE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _RESOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}")
+# Remote node name, or guest node ``<resource>@<host>`` (bundle replicas).
+_GUEST_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?")
 _CONTAINER_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 _PREFIX = r"(?:\* )?"
 _DC_RE = re.compile(_PREFIX + r"Current DC: (?P<dc>\S+)(?P<rest>.*)")
-_NODE_LIST_RE = re.compile(_PREFIX + r"(?P<kind>Online|OFFLINE|Standby): \[ (?P<names>[^\[\]]*)\]")
-_NODE_STATE_RE = re.compile(_PREFIX + r"Node (?P<name>[^\s:]+): (?P<state>.+)")
+_NODE_LIST_RE = re.compile(
+    _PREFIX + r"(?P<kind>(?:Remote|Guest)?(?:Online|OFFLINE)|Standby): \[ (?P<names>[^\[\]]*)\]"
+)
+_NODE_STATE_RE = re.compile(
+    _PREFIX + r"(?P<kind>Remote|Guest)?Node (?P<name>[^\s:]+): (?P<state>.+)"
+)
+# ``Clone Set: <clone> [<resource>]`` with optional tags such as
+# ``(promotable)``, ``(promotable, unmanaged)`` or ``(1 of 2 disabled)``.
+_CLONE_RE = re.compile(
+    _PREFIX + r"Clone Set: (?P<name>[^\s\[\]:]+)(?: \[[^\[\]]*\])?"
+    r"(?P<tags>(?: \([A-Za-z0-9, -]{0,64}\)){0,4}):"
+)
+_CLONE_HEADER_START = ("Clone Set:", "* Clone Set:")
+_CLONE_TAG_RE = re.compile(r"\(([^()]*)\)")
+# Clone instance list: ``Started: [ n1 n2 ]``, ``Stopped (disabled): [ ... ]``.
+_CLONE_LIST_RE = re.compile(
+    r"\* (?P<state>[A-Za-z]{1,32})(?P<tag> \([a-z ]{1,32}\))?: \[ (?P<names>[^\[\]]*)\]"
+)
+# Same shape without length bounds: a list line too long for the strict
+# pattern is reported as unrecognized instead of being dropped.
+_LIST_LIKE_RE = re.compile(r"\* [A-Za-z]+(?: \([^()]*\))?: \[ [^\[\]]*\]")
 _BUNDLE_RE = re.compile(_PREFIX + r"Container bundle(?: set)?: (?P<name>[^\s\[\]:]+)(?: \[.*)?")
 _INSTANCE_RE = re.compile(r"\* (?P<name>[^\s()]+) \((?P<agent>[^()\s]*)\): (?P<status>.+)")
 _SECTION_RE = re.compile(r"[A-Z][A-Za-z ]*:")
@@ -91,8 +124,12 @@ class PacemakerStatus:
     ``quorum`` is ``None`` when the output did not say. ``maintenance_mode``
     is set by the ``*** Resource management is DISABLED ***`` banner.
     ``other`` lists nodes in any other state as ``"<node> <state>"``
-    (maintenance, pending, ...). ``stopped_resources`` lists unhealthy
-    top-level (non-bundle) resources as ``"<name> <status>"``.
+    (maintenance, pending, ...). Remote and guest nodes are only listed
+    when offline. ``stopped_resources`` lists unhealthy top-level
+    (non-bundle) resources and clone instances as ``"<name> <status>"``, and
+    clones with stopped instances as ``"<clone> stopped on N node(s)"``.
+    ``failed_fencing`` lists failed fencing actions and pending ones
+    (prefixed ``pending: ``).
     Non-key bundles beyond the cap are counted in ``bundles_omitted``
     (unhealthy ones are kept first; ``bundles_omitted_unhealthy`` counts
     unhealthy bundles that still did not fit). ``truncated`` is set by the
@@ -113,6 +150,7 @@ class PacemakerStatus:
     missing_bundles: Tuple[str, ...] = ()
     stopped_resources: Capped = Capped()
     failed_actions: Capped = Capped()
+    failed_fencing: Capped = Capped()
     truncated: bool = False
 
 
@@ -155,9 +193,37 @@ def is_healthy(status: str) -> bool:
     return not any(marker in status for marker in UNHEALTHY_MARKERS)
 
 
-def _add_unique(target: List[str], name: str) -> None:
-    if _NODE_NAME_RE.fullmatch(name) is not None and name not in target:
+def _add_unique(target: List[str], name: str, pattern: "re.Pattern[str]" = _NODE_NAME_RE) -> None:
+    if pattern.fullmatch(name) is not None and name not in target:
         target.append(name)
+
+
+def _action_text(text: str) -> str:
+    if len(text) > MAX_FAILED_ACTION_LEN:
+        text = text[: MAX_FAILED_ACTION_LEN - 3] + "..."
+    return text
+
+
+def _clone_list_item(clone: str, state: str, tag: str, names: str) -> Optional[str]:
+    """Stopped-resource item for a clone instance list, None if healthy.
+
+    ``state`` and ``tag`` are bounded by ``_CLONE_LIST_RE``; the label is
+    still shortened so an item can never grow with the input.
+    """
+    if state in HEALTHY_STATES and not tag:
+        return None
+    count = sum(1 for name in names.split() if _NODE_NAME_RE.fullmatch(name))
+    label = _shorten(("stopped" if state == "Stopped" else state) + tag)
+    return f"{clone} {label} on {count} node(s)"
+
+
+def _clone_header_issue(clone: str, tags: str) -> Optional[str]:
+    """Stopped-resource item when a clone header tag marks it unhealthy."""
+    for tag in _CLONE_TAG_RE.findall(tags):
+        words = tag.replace(",", " ").lower().split()
+        if any(word in CLONE_UNHEALTHY_TAGS for word in words):
+            return f"{clone} {_shorten(tag)}"
+    return None
 
 
 class _Bundle:
@@ -219,6 +285,8 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
     bundles: List[_Bundle] = []
     current: Optional[_Bundle] = None
     failed: List[str] = []
+    fencing: List[str] = []
+    clone: Optional[str] = None
     section = ""
 
     for line in usable:
@@ -228,13 +296,16 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
         if _SECTION_RE.fullmatch(line):
             section = line
             current = None
+            clone = None
             continue
-        if section == "Failed Resource Actions:":
+        if section == FAILED_ACTIONS_SECTION:
             if line.startswith("* "):
-                text = line[2:]
-                if len(text) > MAX_FAILED_ACTION_LEN:
-                    text = text[: MAX_FAILED_ACTION_LEN - 3] + "..."
-                failed.append(text)
+                failed.append(_action_text(line[2:]))
+            continue
+        if section in (FAILED_FENCING_SECTION, PENDING_FENCING_SECTION):
+            if line.startswith("* "):
+                prefix = PENDING_PREFIX if section == PENDING_FENCING_SECTION else ""
+                fencing.append(_action_text(prefix + line[2:]))
             continue
 
         match = _DC_RE.fullmatch(line)
@@ -246,27 +317,69 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
             continue
         match = _NODE_LIST_RE.fullmatch(line)
         if match:
-            kind = {"Online": "online", "OFFLINE": "offline", "Standby": "standby"}
+            kind = match.group("kind")
+            if kind in ("RemoteOnline", "GuestOnline"):
+                # Healthy remote/guest nodes are not cluster members.
+                continue
+            target = {"Online": "online", "Standby": "standby"}.get(kind, "offline")
+            pattern = _NODE_NAME_RE if kind in ("Online", "OFFLINE", "Standby") else _GUEST_NAME_RE
             for name in match.group("names").split():
-                _add_unique(nodes[kind[match.group("kind")]], name)
+                _add_unique(nodes[target], name, pattern)
             continue
         match = _NODE_STATE_RE.fullmatch(line)
         if match:
             name = match.group("name")
             state = match.group("state").lower()
+            # Remote/guest nodes are not cluster members: never "online",
+            # and their names may be ``<resource>@<host>``.
+            remote = match.group("kind") is not None or state.startswith(("remote", "guest"))
+            pattern = _GUEST_NAME_RE if remote else _NODE_NAME_RE
             if "standby" in state:
-                _add_unique(nodes["standby"], name)
+                _add_unique(nodes["standby"], name, pattern)
             elif "offline" in state or "unclean" in state:
-                _add_unique(nodes["offline"], name)
-            elif state == "online":
-                _add_unique(nodes["online"], name)
-            elif _NODE_NAME_RE.fullmatch(name) is not None:
+                _add_unique(nodes["offline"], name, pattern)
+            elif state in ("online", "remoteonline", "guestonline"):
+                if not remote:
+                    _add_unique(nodes["online"], name)
+            elif pattern.fullmatch(name) is not None:
                 other_nodes.append(f"{name} {_shorten(match.group('state'))}")
             continue
+        if line.startswith(_CLONE_HEADER_START):
+            current = None
+            match = _CLONE_RE.fullmatch(line)
+            if match is None:
+                # Unknown header shape: keep the clone context (so its
+                # lists are still read) and never let it look healthy.
+                clone = UNKNOWN_CLONE
+                stopped.append(f"{UNKNOWN_CLONE} {UNRECOGNIZED}")
+                continue
+            name = match.group("name")
+            clone = name if _RESOURCE_RE.fullmatch(name) else UNKNOWN_CLONE
+            issue = _clone_header_issue(clone, match.group("tags"))
+            if issue is not None:
+                stopped.append(issue)
+            continue
+        if clone is not None or section in RESOURCE_SECTIONS:
+            match = _CLONE_LIST_RE.fullmatch(line)
+            if match:
+                # A list outside any clone still fails closed as ``clone-?``.
+                item = _clone_list_item(
+                    clone or UNKNOWN_CLONE,
+                    match.group("state"),
+                    match.group("tag") or "",
+                    match.group("names"),
+                )
+                if item is not None:
+                    stopped.append(item)
+                continue
+            if _LIST_LIKE_RE.fullmatch(line):
+                stopped.append(f"{clone or UNKNOWN_CLONE} {UNRECOGNIZED}")
+                continue
         match = _BUNDLE_RE.fullmatch(line)
         if match:
             name = match.group("name")
             current = None
+            clone = None
             if _RESOURCE_RE.fullmatch(name) and all(b.name != name for b in bundles):
                 current = _Bundle(name)
                 bundles.append(current)
@@ -279,7 +392,8 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
             if current is not None and instance.startswith(current.name + "-"):
                 current.add(instance, status)
                 continue
-            if section == "Full List of Resources:" and not is_healthy(status):
+            in_resources = section in RESOURCE_SECTIONS or clone is not None
+            if in_resources and not is_healthy(status):
                 stopped.append(f"{instance} {_shorten(status)}")
         elif current is not None:
             # A replica line in a shape we do not understand still counts as
@@ -313,6 +427,7 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
         missing_bundles=tuple(name for name in KEY_BUNDLES if name not in by_name),
         stopped_resources=_cap(stopped, MAX_STOPPED_RESOURCES),
         failed_actions=_cap(failed, MAX_FAILED_ACTIONS),
+        failed_fencing=_cap(fencing, MAX_FAILED_FENCING),
     )
 
 

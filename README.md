@@ -470,7 +470,7 @@ containers overcloud-controller-1: running 42/42
 error: overcloud-controller-2: containers: ssh failed: Connection timed out
 
 $ ostack cp-health --json
-{"overall": "DEGRADED", "pacemaker_node": "...", "pacemaker": {"parsed": true, "quorum": true, ..., "failed_actions": {"items": ["..."], "omitted": 0}}, "containers": [{"node": "...", "total": 42, "running": 41, "unhealthy": {"items": ["nova_scheduler"], "omitted": 0}, ...}], "errors": [{"node": "...", "message": "..."}]}
+{"overall": "DEGRADED", "pacemaker_node": "...", "pacemaker": {"parsed": true, "quorum": true, ..., "failed_actions": {"items": ["..."], "omitted": 0}, "failed_fencing": {"items": [], "omitted": 0}, "truncated": false}, "containers": [{"node": "...", "total": 42, "running": 41, "unhealthy": {"items": ["nova_scheduler"], "omitted": 0}, ...}], "errors": [{"node": "...", "message": "..."}]}
 ```
 
 The first line is the verdict:
@@ -481,7 +481,16 @@ The first line is the verdict:
   rabbitmq, redis, haproxy, ovn-dbs) present with at least one instance,
   every bundle healthy (unhealthy bundles are listed first, so a hidden one
   shows as `bundles: N more not shown (M unhealthy)` with M > 0), no stopped
-  resource and no failed action, every checked controller returned a
+  resource (an unhealthy instance under `Full List of Resources:` or
+  `Inactive Resources:`, an unhealthy clone instance, or a clone with a
+  `Stopped: [ ... ]` / `Stopped (disabled): [ ... ]` list, shown as
+  `<clone> stopped on N node(s)` / `<clone> stopped (disabled) on N node(s)`; a clone header tagged `unmanaged`,
+  `disabled`, `blocked`, `failed` or `maintenance`, any other list state, a
+  list outside a known clone (`clone-?`) or an unparseable clone line also
+  counts), no offline remote or guest node
+  (`RemoteOFFLINE` / `GuestOFFLINE`; online ones are not listed and do not
+  count as cluster nodes), no failed action and no failed or pending fencing
+  action, every checked controller returned a
   complete, non-empty container list (`| no containers` otherwise) without
   unhealthy, non-zero exited, other-state or malformed entries, and no check
   failed;
@@ -490,7 +499,8 @@ The first line is the verdict:
 - `DEGRADED` otherwise.
 
 Then come the pacemaker line, node states, one line per bundle,
-`missing bundles:` / `stopped:` / `failed actions:` (only when not empty), one
+`missing bundles:` / `stopped:` / `failed actions:` / `fencing:` (only when
+not empty; pending fencing actions start with `pending: `), one
 `containers <node>:` line per controller (empty parts omitted) and
 `error: <node>: <check>: <reason>` lines (at most 5, the last one
 `error: N more errors` on overflow). At most 2000 lines / 512 KiB of each
