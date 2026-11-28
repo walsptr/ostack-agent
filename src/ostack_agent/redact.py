@@ -44,14 +44,22 @@ _KEY = r"[\w.\-]*" + _KEY_CORE
 _KEY_END_RE = re.compile(
     r"(?:" + _KEY_CORE + r"|authorization|credentials?|cookies?)\Z", re.IGNORECASE
 )
+# Every alternative above has a bounded length (no ``*``/``+``/``{}``; pinned
+# by a test), so matching only the last _KEY_END_WINDOW characters of a key is
+# equivalent and keeps huge keys cheap.
+_KEY_END_WINDOW = 64
 
 # Characters dropped from dict key names before matching, so invisible or
 # control characters cannot split a key core (``pass\u200bword``): Unicode
 # control/format/surrogate/separator/space/combining-mark categories plus the
 # Hangul and Khmer fillers and the Braille blank (U+2800), which are letters or
-# symbols (``Lo``/``So``) that render as nothing.
+# symbols (``Lo``/``So``) that render as nothing. Key names are also NFKD
+# normalized (see _norm_key), so fullwidth (``ｐａｓｓｗｏｒｄ``) and
+# mathematical (``𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝``) letters match too. Cross-script homoglyphs
+# (Cyrillic ``р``) are NOT folded by NFKD and remain a known limitation.
 _KEY_DROP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp", "Zs", "Mn", "Me"})
 _KEY_DROP_CHARS = frozenset("\u115f\u1160\u3164\uffa0\u17b4\u17b5\u2800")
+_KEY_DROP_REPLACE_MAX = 8
 
 # Intentional exceptions: exact key names (lower-cased, ``-`` read as ``_``)
 # that end with a key core but are known non-secret boolean flags. They are
@@ -63,6 +71,8 @@ NON_SENSITIVE_FLAG_KEYS = frozenset(
         "lock_password",  # Keystone user option
     }
 )
+# Keys longer than this are never exempt (so their values are redacted).
+_FLAG_KEY_MAX_LEN = 256
 _TLS_PARENTS = frozenset({"tls", "ssl"})
 
 # Unquoted value: a run of characters up to whitespace or common delimiters.
@@ -306,19 +316,44 @@ def mask_text(text: str) -> str:
     return text
 
 
-def _norm_key(key: str) -> str:
-    """Key name for matching: invisible/control/space/mark chars dropped, casefolded."""
-    return "".join(
+def _drop_invisible(text: str) -> str:
+    """Remove the characters in _KEY_DROP_CATEGORIES / _KEY_DROP_CHARS.
+
+    Classifies each *distinct* character once, then deletes them: a few
+    distinct ones with ``str.replace`` (fastest), many with ``str.translate``.
+    Linear in ``len(text)`` either way (the replace loop is bounded).
+    """
+    drop = [
         ch
-        for ch in key
-        if ch not in _KEY_DROP_CHARS and unicodedata.category(ch) not in _KEY_DROP_CATEGORIES
-    ).casefold()
+        for ch in set(text)
+        if ch in _KEY_DROP_CHARS or unicodedata.category(ch) in _KEY_DROP_CATEGORIES
+    ]
+    if len(drop) > _KEY_DROP_REPLACE_MAX:
+        return text.translate(dict.fromkeys(map(ord, drop)))
+    for ch in drop:
+        text = text.replace(ch, "")
+    return text
+
+
+def _norm_key(key: str) -> str:
+    """Key name for matching (linear time, stable).
+
+    Invisible/control/space/mark chars dropped, then NFKD (fullwidth,
+    mathematical and other compatibility letters fold to their plain form, and
+    precomposed accented letters split into base + combining mark), casefold,
+    NFKD again (casefold output is not always normalized) and a final drop of
+    everything invisible the normalization exposed: the combining marks (so
+    ``secrét`` matches like ``secre\u0301t``) and e.g. the spaces U+FDFA
+    expands to. Each step is linear in its input.
+    """
+    folded = unicodedata.normalize("NFKD", _drop_invisible(key)).casefold()
+    return _drop_invisible(unicodedata.normalize("NFKD", folded))
 
 
 def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
     """True when values under dict key ``key`` must be redacted (linear time)."""
     normed = _norm_key(key)
-    if _KEY_END_RE.search(normed):
+    if _KEY_END_RE.search(normed[-_KEY_END_WINDOW:]):
         return True
     return normed == "key" and parent is not None and _norm_key(parent) in _TLS_PARENTS
 
@@ -326,6 +361,8 @@ def _is_sensitive_key(key: str, parent: Optional[str]) -> bool:
 def _is_exempt_flag(key: str, value: Any) -> bool:
     """Allowlisted non-secret flag (see NON_SENSITIVE_FLAG_KEYS) with a bool/None value."""
     if value is not None and not isinstance(value, bool):
+        return False
+    if len(key) > _FLAG_KEY_MAX_LEN:  # cheap bound; not exempt = redacted (fail-closed)
         return False
     return _norm_key(key).replace("-", "_") in NON_SENSITIVE_FLAG_KEYS
 

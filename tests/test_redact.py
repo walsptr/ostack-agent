@@ -3,6 +3,7 @@ import copy
 import inspect
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -1035,3 +1036,184 @@ def test_fuzz_invisible_char_insertion_always_redacted(base):
         for pos in range(len(base) + 1):
             key = base[:pos] + ch + base[pos:]
             assert redact_obj({key: "x"}) == {key: REDACTED}, repr(key)
+
+
+# --------------------------------------------------------------------------
+# key-name NFKD normalization (fullwidth / compatibility / accented letters)
+# --------------------------------------------------------------------------
+
+
+def _fullwidth(text):
+    """ASCII letters/digits/punctuation to their fullwidth forms (U+FF01..)."""
+    return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
+
+
+def _math_bold(text):
+    """ASCII letters to MATHEMATICAL BOLD letters (U+1D400..); others kept."""
+    out = []
+    for c in text:
+        if "a" <= c <= "z":
+            out.append(chr(0x1D41A + ord(c) - ord("a")))
+        elif "A" <= c <= "Z":
+            out.append(chr(0x1D400 + ord(c) - ord("A")))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+NFKC_KEYS = [
+    "ｐａｓｓｗｏｒｄ",  # ｐａｓｓｗｏｒｄ
+    "ＴＯＫＥＮ",  # ＴＯＫＥＮ
+    "Ｎｏｖａ　Ｐａｓｓｗｏｒｄ",
+    "os_ｓｅｃｒｅｔ",  # os_ｓｅｃｒｅｔ
+    "\U0001d429\U0001d41a\U0001d42c\U0001d42c\U0001d430\U0001d428\U0001d42b\U0001d41d",
+    "ⓟⓐⓢⓢⓦⓞⓡⓓ",  # circled ⓟⓐⓢⓢⓦⓞⓡⓓ
+    "ᵗᵒᵏᵉⁿ",  # superscript ᵗᵒᵏᵉⁿ
+    "ſecret",  # long s
+    "db‐paſſword",
+    _fullwidth("AUTHORIZATION"),
+    _fullwidth("cookie"),
+    _fullwidth("credentials"),
+    "ｐａｓｓ​ｗｏｒｄ",  # fullwidth + ZWSP
+    _fullwidth("api_key"),  # fullwidth low line U+FF3F
+    "ﷺ" * 3 + _fullwidth("password"),  # expands to spaces under NFKD
+    "toke\u0144",  # precomposed n-acute
+    "secr\u00e9t",  # precomposed e-acute
+    "PA\u015aSWORD",  # precomposed S-acute
+    "Nova_p\u00e2ssw\u00f6rd",
+    "\u0101pi_k\u0113y",  # macrons
+    "\u1e6d\u00f6\u1e31\u00ea\u00f1",  # t-dot-below, o-diaeresis, k-acute, e-circumflex, n-tilde
+    "\uff54\uff4f\uff4b\uff45\u0144",  # fullwidth + precomposed
+]
+
+
+@pytest.mark.parametrize("key", NFKC_KEYS)
+def test_nfkc_key_redacted(key):
+    out = redact_obj({key: "s3cret", "other": "visible"})
+    assert out == {key: REDACTED, "other": "visible"}
+    assert list(out) == [key, "other"]  # original key names kept, not normalized
+
+
+def test_nfkc_env_pair_name_redacted():
+    env = {"name": _fullwidth("DB_PASSWORD"), "value": "x"}
+    assert redact_obj(env) == {"name": _fullwidth("DB_PASSWORD"), "value": REDACTED}
+
+
+def test_nfkc_tls_parent():
+    tls = _fullwidth("tls")
+    assert redact_obj({tls: {_fullwidth("key"): "x"}}) == {tls: {_fullwidth("key"): REDACTED}}
+    assert redact_obj({_fullwidth("SSL"): {"key": "x"}}) == {_fullwidth("SSL"): {"key": REDACTED}}
+    assert redact_obj({_fullwidth("other"): {"key": "x"}}) == {_fullwidth("other"): {"key": "x"}}
+
+
+def test_nfkc_exempt_flag_consistent_with_ascii():
+    key = _fullwidth("automountServiceAccountToken")
+    assert redact_obj({key: True}) == {key: True}
+    assert redact_obj({key: None}) == {key: None}
+    assert redact_obj({key: "x"}) == {key: REDACTED}
+    lock = _fullwidth("lock-password")
+    assert redact_obj({lock: False}) == {lock: False}
+    assert redact_obj({lock: "x"}) == {lock: REDACTED}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "password_expires_at",
+        "key_name",
+        "public_key",
+        "credential_id",
+        "cookie_name",
+        _fullwidth("password_expires_at"),
+        _fullwidth("key_name"),
+        _fullwidth("public_key"),
+        _fullwidth("credential_id"),
+        _math_bold("cookie") + "_name",
+        "p\u00e2ssword_expires_at",
+        "k\u00e9y_name",
+        "t\u00f6ken_type",
+    ],
+)
+def test_nfkc_negatives_visible(key):
+    assert redact_obj({key: "v"}) == {key: "v"}
+
+
+def test_norm_key_nfkc_helper_is_stable():
+    samples = [
+        _fullwidth("Nova Password"),
+        "ſecret",
+        "ﷺ​x",
+        "ẞ",  # capital sharp s: casefold -> 'ss'
+        "İstanbul",  # dotted capital I: casefold adds U+0307 (Mn)
+        "Ω",  # ohm sign
+        "½㎡",  # ½ ㎡
+    ]
+    for key in samples:
+        normed = redact._norm_key(key)
+        assert redact._norm_key(normed) == normed, repr(key)
+    assert redact._norm_key(_fullwidth("Nova Password")) == "novapassword"
+    assert redact._norm_key("İ") == "i"
+    assert redact._norm_key("secr\u00e9t") == redact._norm_key("secre\u0301t") == "secret"
+    assert redact._norm_key("\uac00") == "\u1100\u1161"  # Hangul: jamo kept, stable
+
+
+@pytest.mark.parametrize("base", ["password", "token", "secret", "api_key", "credential"])
+def test_fuzz_precomposed_accents_always_redacted(base):
+    accents = ["\u0301", "\u0300", "\u0302", "\u0308", "\u0303", "\u0304", "\u0327"]
+    composed_seen = 0
+    for pos, ch in enumerate(base):
+        for mark in accents:
+            composed = unicodedata.normalize("NFC", ch + mark)
+            composed_seen += len(composed) == 1
+            key = base[:pos] + composed + base[pos + 1 :]
+            assert redact_obj({key: "x"}) == {key: REDACTED}, repr(key)
+    assert composed_seen >= len(base)  # really exercises precomposed letters
+
+
+FUZZ_NFKC_BASES = ["password", "token", "secret", "api_key", "authorization", "credential"]
+
+
+@pytest.mark.parametrize("base", FUZZ_NFKC_BASES)
+def test_fuzz_fullwidth_and_math_letters_always_redacted(base):
+    variants = [_fullwidth(base), _fullwidth(base.upper()), _math_bold(base)]
+    for pos in range(len(base)):
+        variants.append(base[:pos] + _fullwidth(base[pos]) + base[pos + 1 :])
+        variants.append(_fullwidth(base[:pos]) + base[pos] + _fullwidth(base[pos + 1 :]))
+        variants.append(base[:pos] + _math_bold(base[pos]) + base[pos + 1 :])
+    for key in variants:
+        assert redact_obj({key: "x"}) == {key: REDACTED}, repr(key)
+
+
+def test_nfkc_linear_on_huge_keys():
+    keys = [
+        "ａ" * 100000,
+        "ﷺ" * 100000,
+        "ﷺ" * 100000 + _fullwidth("password"),
+        _fullwidth("pass") * 25000,
+    ]
+    results = []
+    for key in keys:  # one sensitivity check per key in < 1 s (best of 3: load-tolerant)
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            result = redact._is_sensitive_key(key, None)
+            best = min(best, time.perf_counter() - start)
+        results.append(result)
+        assert best < 1.0, len(key)
+    assert results == [False, False, True, False]
+    assert redact_obj({keys[2]: "v"}) == {keys[2]: REDACTED}
+
+
+def test_nfkc_does_not_touch_text_path():
+    text = _fullwidth("password") + "=abc"
+    assert redact_text(text) == text
+
+
+def test_key_end_regex_is_bounded_for_suffix_window():
+    # _is_sensitive_key only searches the last _KEY_END_WINDOW chars; this is
+    # only equivalent while every alternative has a short, bounded length.
+    pattern = redact._KEY_END_RE.pattern
+    assert not re.search(r"[*+{]", pattern)
+    longest = len("secret_access_key")
+    assert redact._KEY_END_WINDOW >= 2 * longest
+    assert redact._is_sensitive_key("x" * 1000 + "secret_access_key", None)
