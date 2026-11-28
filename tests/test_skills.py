@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import pytest
 import yaml
 
-from ostack_agent import cli
+from ostack_agent import cli, cphealth
 from ostack_agent.platform import rhosp
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / ".claude" / "skills"
@@ -293,7 +293,12 @@ def code_errors(text: str) -> List[str]:
 def test_skills_dir_has_skills() -> None:
     assert SKILLS_DIR.is_dir()
     names = {d.name for d in _skill_dirs()}
-    assert {"openstack-info", "check-control-plane", "trace-request-id"} <= names
+    assert {
+        "openstack-info",
+        "check-control-plane",
+        "trace-request-id",
+        "openstack-rca",
+    } <= names
 
 
 @pytest.mark.parametrize("skill_dir", _skill_dirs(), ids=lambda p: p.name)
@@ -538,3 +543,121 @@ def test_trace_request_id_has_logs_and_events_commands() -> None:
     assert logs and events
     for command in logs + events:
         assert validate_ostack_command(command) is None, command
+
+
+RCA_DIR = SKILLS_DIR / "openstack-rca"
+RCA_REFERENCE = RCA_DIR / "references" / "rhosp.md"
+MAX_REFERENCE_LINES = 200
+RCA_STEPS = ("Symptoms", "Timeline", "Hypotheses", "Evidence", "Conclusion")
+REPORT_HEADINGS = (
+    "Summary",
+    "Impact",
+    "Timeline (UTC)",
+    "Hypotheses",
+    "Evidence",
+    "Root cause",
+    "Unknowns",
+    "Operator actions (not performed by the agent)",
+)
+H2_RE = re.compile(r"^## (.+?)\s*$", re.MULTILINE)
+
+
+def _rca_text() -> str:
+    return (RCA_DIR / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_openstack_rca_steps_in_order() -> None:
+    headings = H2_RE.findall(_rca_text())
+    positions = []
+    for step in RCA_STEPS:
+        matches = [i for i, h in enumerate(headings) if re.search(rf"\b{step}\b", h)]
+        assert len(matches) == 1, (step, headings)
+        assert re.match(r"\d+\. ", headings[matches[0]]), headings[matches[0]]
+        positions.append(matches[0])
+    assert positions == sorted(positions)
+
+
+def test_openstack_rca_description_and_delegation() -> None:
+    front, body = _split_frontmatter(_rca_text())
+    description = yaml.safe_load(front)["description"]
+    assert "openstack-info" in description
+    for skill in ("trace-request-id", "check-control-plane"):
+        assert skill in body, skill
+    assert "references/rhosp.md" in body
+    for phrase in (
+        "read-only",
+        "`not proven`",
+        "`confirmed`",
+        "`ruled out`",
+        "`***`",
+        "`(no matching log lines)`",
+        "Gaps are unknowns",
+        "Unknowns: list every gap",
+    ):
+        assert phrase in body, phrase
+    blocks, _, _ = extract_code(body)
+    commands = [line.strip() for line in blocks if line.strip()]
+    assert commands[0] == "ostack detect"
+
+
+def test_openstack_rca_report_template() -> None:
+    template = RCA_DIR / "report-template.md"
+    assert template.is_file()
+    headings = H2_RE.findall(template.read_text(encoding="utf-8"))
+    for heading in REPORT_HEADINGS:
+        assert heading in headings, heading
+    positions = [headings.index(h) for h in REPORT_HEADINGS]
+    assert positions == sorted(positions)
+    assert "(report-template.md)" in _rca_text()
+
+
+def test_openstack_rca_reference_length() -> None:
+    lines = RCA_REFERENCE.read_text(encoding="utf-8").splitlines()
+    assert len(lines) <= MAX_REFERENCE_LINES
+
+
+def test_openstack_rca_reference_names_services_and_bundles() -> None:
+    _, _, inline = extract_code(RCA_REFERENCE.read_text(encoding="utf-8"))
+    for name in rhosp.SERVICES + cphealth.KEY_BUNDLES:
+        assert name in inline, name
+
+
+RCA_FAILURE_PATTERNS = (
+    ("No valid host", ("ostack info quota", "ostack info service", "placement-api")),
+    ("No valid host", ("nova-scheduler",)),
+    (
+        "vif_plugging_timeout",
+        ("ostack info agent", "ostack info port", "neutron-server", "nova-compute"),
+    ),
+    ("VirtualInterfaceCreateException", ("ostack info agent",)),
+    ("MessagingTimeout", ("ostack cp-health", "rabbitmq-bundle")),
+    ("DBConnectionError", ("ostack cp-health", "galera-bundle")),
+    ("Volume attach", ("ostack info volume", "cinder-volume")),
+    ("Node full", ("ostack node <node> df",)),
+)
+
+
+@pytest.mark.parametrize(
+    "pattern, commands",
+    RCA_FAILURE_PATTERNS,
+    ids=[f"rca-{pattern}-{i}" for i, (pattern, _) in enumerate(RCA_FAILURE_PATTERNS)],
+)
+def test_openstack_rca_reference_failure_patterns(pattern: str, commands: Tuple[str, ...]) -> None:
+    text = RCA_REFERENCE.read_text(encoding="utf-8")
+    section = text.split("## Failure patterns", 1)[1].split("\n## ", 1)[0]
+    rows: List[str] = []
+    for line in section.splitlines():
+        if line.startswith("| | ") and rows:
+            rows[-1] += line  # continuation row of the same pattern
+        elif line.startswith("| "):
+            rows.append(line)
+    matching = [row for row in rows if pattern in row]
+    assert matching, pattern
+    for command in commands:
+        assert any(command in row for row in matching), (pattern, command)
+
+
+def test_readme_lists_openstack_rca() -> None:
+    readme = SKILLS_DIR.parent.parent / "README.md"
+    lines = readme.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("| `openstack-rca` |") for line in lines)

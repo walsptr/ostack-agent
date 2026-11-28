@@ -545,14 +545,16 @@ when a question matches, or the operator names it (for example
 | `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform |
 | `check-control-plane` | control plane health: runs `ostack cp-health`, explains the `OK` / `DEGRADED` / `UNKNOWN` verdict and the key lines, then read-only follow-up checks |
 | `trace-request-id` | follows one `req-<uuid>` (given by the operator or taken from `ostack events server`) through the service logs with `ostack logs --req-id` and answers with a UTC timeline and the first failure point |
+| `openstack-rca` | incident root cause analysis: `ostack detect`, then Symptoms, Timeline, Hypotheses, Evidence, Conclusion with only `ostack` commands; every claim quotes an `ostack` output line, unknowns are listed, and the answer follows `report-template.md`. Platform notes (node roles, log services, key pacemaker bundles, failure pattern table) in `references/rhosp.md` |
 
 Skills only ever call `ostack` commands (never `openstack`, ssh, `oc`, `pcs`,
 `podman` or a shell pipeline) and refuse change requests: the operator
 performs any change. `tests/test_skills.py` enforces this: frontmatter
 (`name` equals the directory, `description` says when to use it), at most 150
-lines, every command in code blocks and inline code validated against the
-real CLI (subcommands, `info` resources, `logs` services, `node` checks,
-options), and no real IP addresses or secrets.
+lines, every command in code blocks and inline code (also in extra files such
+as `references/*.md`) validated against the real CLI (subcommands, `info`
+resources, `logs` services, `node` checks, options), and no real IP addresses
+or secrets.
 
 ## Node wrapper
 
