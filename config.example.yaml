@@ -1,0 +1,35 @@
+# ostack-agent example configuration (all values are fictitious).
+#
+# Copy to ./config.yaml or ~/.config/ostack-agent/config.yaml, or point
+# $OSTACK_CONFIG at it.
+#
+# SECRETS ARE NOT ALLOWED IN THIS FILE. Any key that looks like a password,
+# secret, token, key or credential is rejected. Authentication is done via
+# clouds.yaml: set `cloud` to the cloud name there, backed by an application
+# credential with the reader role only.
+
+# One of: auto, rhosp, rhoso, kolla. "auto" lets `ostack detect` decide;
+# an explicit value always wins over detection.
+platform: rhosp
+
+# Cloud name from clouds.yaml (reader application credential).
+cloud: overcloud-reader
+
+# Optional region name.
+region: regionOne
+
+# SSH user for node access (the node wrapper restricts it to read-only checks).
+ssh_user: ostack-ro
+
+# Node inventory: name (used by `ostack node` / `--node`), address
+# (hostname, IPv4 or IPv6 only, no user@ or port) and optional roles.
+nodes:
+  - name: overcloud-controller-0
+    address: 192.0.2.10
+    roles: [controller]
+  - name: overcloud-controller-1
+    address: 192.0.2.11
+    roles: [controller]
+  - name: overcloud-novacompute-0
+    address: compute-0.example.com
+    roles: [compute]

@@ -79,8 +79,10 @@ _TOKEN_HEADER_RE = re.compile(
 #    comma-separated hosts, as used by oslo.messaging transport_url).
 # The scheme must start a run of scheme characters (not ``\b``): with ``\b``
 # every word inside a long ``ab-ab-ab...`` run is a start candidate (O(n^2)).
+# The run may start with ``+``/digit (``+rabbit://``, ``x=1amqp://``) so such
+# prefixes cannot hide the credentials.
 _URL_AUTH_RE = re.compile(
-    r"(?P<scheme>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://)"
+    r"(?P<scheme>(?<![A-Za-z0-9+.\-])[A-Za-z0-9+.\-]*://)"
     r"(?P<auth>[^\s/?#'\"<>]*@)"
 )
 

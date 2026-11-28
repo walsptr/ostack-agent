@@ -36,6 +36,33 @@ accepts `--json`. All commands below are **stubs** for now: they print
 
 `ostack --version` prints the installed version.
 
+## Configuration
+
+`ostack_agent.config.load_config()` reads the first file found in this order:
+an explicit path, `$OSTACK_CONFIG`, `./config.yaml`,
+`~/.config/ostack-agent/config.yaml`. A missing explicit path or
+`$OSTACK_CONFIG` target is an error; with no file at all the defaults are used
+(`platform: auto`, no nodes). See `config.example.yaml`:
+
+```yaml
+platform: rhosp          # auto | rhosp | rhoso | kolla (config wins over detection)
+cloud: overcloud-reader  # cloud name in clouds.yaml (reader application credential)
+region: regionOne        # optional
+ssh_user: ostack-ro
+nodes:
+  - name: overcloud-controller-0
+    address: 192.0.2.10  # hostname, IPv4 or IPv6 only
+    roles: [controller]
+```
+
+The file must not contain secrets: any key that looks like a password,
+secret, token, key or credential is rejected. Authentication goes through
+`clouds.yaml` or environment variables. Unknown keys, duplicate node names and
+names or addresses that could be read as ssh options (leading `-`, `user@`,
+spaces, shell characters) are rejected. Error messages never echo config
+values or secret-looking keys (file paths may appear).
+Not wired into the CLI yet.
+
 ## Read-only guard
 
 `ostack_agent.readonly` is the single enforcement point for the read-only

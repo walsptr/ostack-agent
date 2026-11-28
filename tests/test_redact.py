@@ -139,6 +139,11 @@ def test_empty_value_does_not_swallow_next_line():
         ("rabbit://u:p,ss@host/", "rabbit://u:***@host/"),
         ("http://admin@host:5000/v3", "http://admin@host:5000/v3"),
         ("http://192.0.2.1:5000/v3", "http://192.0.2.1:5000/v3"),
+        ("+rabbit://u:p@h/", "+rabbit://u:***@h/"),
+        ("x=1amqp://u:p@h/", "x=1amqp://u:***@h/"),
+        ("a+rabbit://u:p@h/", "a+rabbit://u:***@h/"),
+        ("9rabbit://user:pw@host:5672/", "9rabbit://user:***@host:5672/"),
+        ("url=.rabbit://user:pw@host/", "url=.rabbit://user:***@host/"),
     ],
 )
 def test_url_credentials(text, expected):
@@ -563,6 +568,9 @@ def test_ceph_keyring_key():
         "| ab " * 20000,
         "a://" * 20000,
         "a://" + "b:" * 30000,
+        "+" * 30000 + "://",
+        "1-" * 30000 + "://",
+        "+1" * 30000,
     ],
 )
 def test_no_catastrophic_backtracking(text):
