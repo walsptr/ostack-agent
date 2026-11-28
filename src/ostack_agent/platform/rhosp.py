@@ -3,14 +3,16 @@
 Every node runs ``node-wrapper/ostack-node-wrapper.sh`` as the ssh
 ``ForceCommand``. This module only ever sends protocol v1 requests
 ``tail <service> <N>``, ``grep-req <service> <req-id>`` and
-``check <uptime|df|free>``; the ssh argv is built from constants plus
+``check <uptime|df|free>`` and protocol v2 requests ``cp <pacemaker|containers>``;
+the ssh argv is built from constants plus
 validated config values, and is always passed to the runner as a list
 (never through a shell).
 
 Wrapper output is untrusted: it is capped, decoded and passed through the
 cleaning + redaction path of :mod:`ostack_agent.normalize` (``parse_line``
 for logs, ``clean_line`` for check output) before anything leaves this
-module. Raw stdout/stderr are never returned.
+module or reaches the control plane parsers in :mod:`ostack_agent.cphealth`.
+Raw stdout/stderr are never returned.
 """
 
 import datetime
@@ -19,6 +21,12 @@ import subprocess  # nosec B404  # fixed ssh argv list without a shell
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ostack_agent.config import Config, ConfigError, Node
+from ostack_agent.cphealth import (
+    ContainerStatus,
+    PacemakerStatus,
+    parse_crm_mon,
+    parse_podman_ps,
+)
 from ostack_agent.normalize import (
     MAX_SINCE,
     LogRecord,
@@ -30,6 +38,7 @@ from ostack_agent.normalize import (
 from ostack_agent.output import one_line, truncate
 from ostack_agent.platform.base import (
     CheckResult,
+    CpHealthResult,
     LogResult,
     NodeError,
     PlatformAdapter,
@@ -82,9 +91,14 @@ SSH_OPTIONS = (
 )
 SSH_TIMEOUT = 60  # seconds per node, whole ssh invocation
 
-# Wrapper protocol v1 requests this module may send (see tail_command /
-# grep_req_command / check_command); ssh_argv refuses anything else.
-REMOTE_COMMANDS = frozenset({"tail", "grep-req", "check"})
+# Wrapper requests this module may send (see tail_command / grep_req_command /
+# check_command / cp_command); ssh_argv refuses anything else.
+REMOTE_COMMANDS = frozenset({"tail", "grep-req", "check", "cp"})
+
+# Requests whose single argument must come from a fixed allowlist.
+_FIXED_ARG_COMMANDS = {"check": NODE_CHECKS, "cp": CP_CHECKS}
+
+CONTROLLER_ROLE = "controller"
 
 TAIL_LINES = 5000  # wrapper maximum
 MAX_STDOUT_BYTES = 2 * 1024 * 1024
@@ -170,6 +184,13 @@ def check_command(check: str) -> str:
     return _remote("check", check)
 
 
+def cp_command(check: str) -> str:
+    """Wrapper request ``cp <pacemaker|containers>`` (input never echoed)."""
+    if not isinstance(check, str) or check not in CP_CHECKS:
+        raise ValueError("unknown cp check; expected one of: " + ", ".join(CP_CHECKS))
+    return _remote("cp", check)
+
+
 def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[str]:
     """Full ssh argv for one wrapper request on ``node``."""
     if _ARG_RE.fullmatch(node.address or "") is None:
@@ -181,7 +202,8 @@ def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[s
     ):
         raise ValueError("invalid remote request")
     words = remote_command.split(" ")
-    if words[0] == "check" and (len(words) != 2 or words[1] not in NODE_CHECKS):
+    allowed = _FIXED_ARG_COMMANDS.get(words[0])
+    if allowed is not None and (len(words) != 2 or words[1] not in allowed):
         raise ValueError("invalid remote request")
     argv = ["ssh", *SSH_OPTIONS]
     if ssh_user is not None:
@@ -377,14 +399,78 @@ class RhospAdapter(PlatformAdapter):
         (target,) = self._nodes(node)
         argv = ssh_argv(target, self._config.ssh_user, remote)
 
+        lines, error = self._check_lines(argv)
+        if lines is None:
+            raise PlatformError(error or "ssh failed")
+        return CheckResult(node=target.name, check=check, lines=tuple(lines))
+
+    def _check_lines(self, argv: List[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+        """Run one check argv; cleaned + redacted lines, or a short error."""
         result, error = _run(self._runner, argv)
         if result is None:
-            raise PlatformError(error or "ssh failed")
+            return None, error or "ssh failed"
         error = _exit_error(result, "check failed")
         if error is not None:
-            raise PlatformError(error)
+            return None, error
         raw = _cap_lines(
             result.stdout, keep_newest=False, max_bytes=MAX_CHECK_BYTES, max_lines=MAX_CHECK_LINES
         )
         cleaned = (clean_line(line, MAX_CHECK_LINE_LEN) for line in raw)
-        return CheckResult(node=target.name, check=check, lines=tuple(c for c in cleaned if c))
+        return [c for c in cleaned if c], None
+
+    def _controllers(self, node: Optional[str]) -> Tuple[Node, ...]:
+        if node is not None:
+            return self._nodes(node)
+        controllers = tuple(n for n in self._config.nodes if CONTROLLER_ROLE in n.roles)
+        if not controllers:
+            raise PlatformError("no controller nodes configured")
+        return controllers
+
+    def cp_health(self, node: Optional[str] = None) -> CpHealthResult:
+        # Validate everything and build every argv before running anything.
+        targets = self._controllers(node)
+        user = self._config.ssh_user
+        pcmk_remote = cp_command("pacemaker")
+        ctr_remote = cp_command("containers")
+        pcmk_plans = [(n, ssh_argv(n, user, pcmk_remote)) for n in targets]
+        ctr_plans = [(n, ssh_argv(n, user, ctr_remote)) for n in targets]
+
+        errors: List[NodeError] = []
+        pacemaker: Optional[PacemakerStatus] = None
+        pacemaker_node: Optional[str] = None
+        best = -1
+        # Cluster-wide view: stop at the first controller with a quorate view.
+        # A partition without (or with unknown) quorum may be isolated, so
+        # keep asking and prefer a quorate one; unrecognized output is an
+        # error but is kept (last one) when nothing better arrives.
+        for target, argv in pcmk_plans:
+            lines, error = self._check_lines(argv)
+            if lines is None:
+                errors.append(NodeError(target.name, f"pacemaker: {error}"))
+                continue
+            status = parse_crm_mon(lines)
+            if not status.parsed:
+                errors.append(NodeError(target.name, "pacemaker: unrecognized crm_mon output"))
+            rank = (2 if status.quorum is True else 1) if status.parsed else 0
+            if rank > best or rank == best == 0:
+                pacemaker, pacemaker_node, best = status, target.name, rank
+            if rank == 2:
+                break
+
+        containers: List[Tuple[str, ContainerStatus]] = []
+        for target, argv in ctr_plans:
+            lines, error = self._check_lines(argv)
+            if lines is None:
+                errors.append(NodeError(target.name, f"containers: {error}"))
+                continue
+            containers.append((target.name, parse_podman_ps(lines)))
+
+        if pacemaker is None and not containers:
+            detail = "; ".join(f"{e.node}: {e.message}" for e in errors)
+            raise PlatformError(_short(f"all control plane checks failed: {detail}"), tuple(errors))
+        return CpHealthResult(
+            pacemaker=pacemaker,
+            pacemaker_node=pacemaker_node,
+            containers_by_node=tuple(containers),
+            errors=tuple(errors),
+        )

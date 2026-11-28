@@ -10,6 +10,7 @@ import datetime
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from ostack_agent.cphealth import ContainerStatus, PacemakerStatus
 from ostack_agent.normalize import LogRecord
 
 
@@ -55,6 +56,23 @@ class CheckResult:
     lines: Tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class CpHealthResult:
+    """Control plane health from the controllers.
+
+    ``pacemaker`` is the cluster-wide view read from ``pacemaker_node`` (the
+    first controller that answered; both ``None`` if none did).
+    ``containers_by_node`` pairs each controller that answered with its
+    container summary. ``errors`` lists every failed request, the message
+    prefixed with the check name (``pacemaker: ...`` / ``containers: ...``).
+    """
+
+    pacemaker: Optional[PacemakerStatus] = None
+    pacemaker_node: Optional[str] = None
+    containers_by_node: Tuple[Tuple[str, ContainerStatus], ...] = ()
+    errors: Tuple[NodeError, ...] = ()
+
+
 class PlatformAdapter(abc.ABC):
     """Read-only access to one deployment's nodes."""
 
@@ -76,3 +94,7 @@ class PlatformAdapter(abc.ABC):
     @abc.abstractmethod
     def node_check(self, node: str, check: str) -> CheckResult:
         """Run one whitelisted read-only ``check`` on the configured ``node``."""
+
+    @abc.abstractmethod
+    def cp_health(self, node: Optional[str] = None) -> CpHealthResult:
+        """Control plane health of the controllers (or only ``node``)."""

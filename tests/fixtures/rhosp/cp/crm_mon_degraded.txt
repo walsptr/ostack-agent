@@ -1,0 +1,42 @@
+Cluster Summary:
+  * Stack: corosync
+  * Current DC: controller-0 (version 2.1.5-9.el9_2.4-a3f44794f94) - partition WITHOUT quorum
+  * Last updated: Thu Jan 15 10:00:00 2026
+  * Last change:  Thu Jan 15 09:00:00 2026 by root via cibadmin on controller-0
+  * 3 nodes configured
+  * 31 resource instances configured
+
+              *** Resource management is DISABLED ***
+  The cluster will not attempt to start, stop or recover services
+
+Node List:
+  * Node controller-1: standby
+  * Online: [ controller-0 ]
+  * OFFLINE: [ controller-2 ]
+  * Node controller-3: maintenance
+  * Node controller-4: pending
+
+Full List of Resources:
+  * ip-198.51.100.10	(ocf:heartbeat:IPaddr2):	 Stopped
+  * ip-198.51.100.11	(ocf:heartbeat:IPaddr2):	 Started controller-0 (blocked)
+  * ip-198.51.100.12	(ocf:heartbeat:IPaddr2):	 Started controller-0
+  * Container bundle set: haproxy-bundle [cluster.common.tag/rhosp17-openstack-haproxy:pcmklatest]:
+    * haproxy-bundle-podman-0	(ocf:heartbeat:podman):	 Started controller-0
+    * haproxy-bundle-podman-1	(ocf:heartbeat:podman):	 Stopped
+    * haproxy-bundle-podman-2	(ocf:heartbeat:podman):	 Stopped
+  * Container bundle set: galera-bundle [cluster.common.tag/rhosp17-openstack-mariadb:pcmklatest]:
+    * galera-bundle-0	(ocf:heartbeat:galera):	 FAILED Promoted controller-0
+    * galera-bundle-1	(ocf:heartbeat:galera):	 Stopped
+    * galera-bundle-2	(ocf:heartbeat:galera):	 Stopped
+  * Container bundle set: rabbitmq-bundle [cluster.common.tag/rhosp17-openstack-rabbitmq:pcmklatest]:
+    * rabbitmq-bundle-0	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+    * rabbitmq-bundle-1	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+    * rabbitmq-bundle-2	(ocf:heartbeat:rabbitmq-cluster):	 Stopped
+  * Container bundle set: redis-bundle [cluster.common.tag/rhosp17-openstack-redis:pcmklatest]:
+    * redis-bundle-0	(ocf:heartbeat:redis):	 Promoted controller-0 (unmanaged)
+    * redis-bundle-1	(ocf:heartbeat:redis):	 Stopped
+    * redis-bundle-2	(ocf:heartbeat:redis):	 Stopped
+
+Failed Resource Actions:
+  * galera-bundle-0_monitor_10000 on controller-0 'error' (1): call=88, status='complete', exitreason='local node is not part of the cluster', last-rc-change='Thu Jan 15 09:58:00 2026', queued=0ms, exec=0ms
+  * rabbitmq-bundle-0_start_0 on controller-0 'error' (1): call=90, status='complete', exitreason='', last-rc-change='Thu Jan 15 09:59:00 2026', queued=0ms, exec=0ms

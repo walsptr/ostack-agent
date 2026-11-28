@@ -3,6 +3,7 @@
 No real ssh or network: the runner is injected and returns fixture bytes.
 """
 
+import dataclasses
 import datetime
 import inspect
 import re
@@ -96,7 +97,9 @@ def adapter(responses, cfg=CFG, now=NOW):
 
 def test_platform_adapter_is_abstract_with_fetch_logs():
     assert inspect.isabstract(PlatformAdapter)
-    assert PlatformAdapter.__abstractmethods__ == frozenset({"fetch_logs", "node_check"})
+    assert PlatformAdapter.__abstractmethods__ == frozenset(
+        {"fetch_logs", "node_check", "cp_health"}
+    )
     params = inspect.signature(PlatformAdapter.fetch_logs).parameters
     assert list(params) == ["self", "service", "since", "req_id", "node"]
     assert params["since"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -110,7 +113,7 @@ def test_platform_adapter_is_abstract_with_fetch_logs():
 def test_no_generic_command_method(module):
     for cls in (PlatformAdapter, RhospAdapter):
         public = {n for n in dir(cls) if not n.startswith("_")}
-        assert public == {"fetch_logs", "node_check"}
+        assert public == {"fetch_logs", "node_check", "cp_health"}
     source = inspect.getsource(module)
     for word in ("shell=True", "os.system", "Popen", "def run_command", "def exec"):
         assert word not in source
@@ -794,3 +797,411 @@ def test_node_check_runner_exceptions(exc, message):
     with pytest.raises(PlatformError) as info:
         RhospAdapter(CFG, runner=fake).node_check("compute-0", "df")
     assert str(info.value) == message
+
+
+# --------------------------------------------------------------------------
+# Control plane health: cp_command, ssh_argv table, RhospAdapter.cp_health
+# --------------------------------------------------------------------------
+
+CP = ROOT / "tests" / "fixtures" / "rhosp" / "cp"
+CRM = (CP / "crm_mon.txt").read_bytes()
+PODMAN = (CP / "podman_ps.txt").read_bytes()
+C0 = Node(name="controller-0", address="192.0.2.10", roles=("controller",))
+C1 = Node(name="controller-1", address="192.0.2.11", roles=("controller", "network"))
+C2 = Node(name="controller-2", address="192.0.2.12", roles=("controller",))
+CMP = Node(name="compute-0", address="192.0.2.20", roles=("compute",))
+CP_CFG = Config(platform="rhosp", ssh_user="ostack-ro", nodes=(C0, CMP, C1, C2))
+CP_HEAD = ["ssh", *EXPECTED_OPTS, "-l", "ostack-ro", "--"]
+
+
+class CpRunner:
+    """Answers per (address, request); records calls."""
+
+    def __init__(self, responses, default=None):
+        self.responses = responses
+        self.default = default
+        self.calls = []
+
+    def __call__(self, argv):
+        assert isinstance(argv, list) and all(isinstance(a, str) for a in argv)
+        self.calls.append(argv)
+        key = (argv[-2], argv[-1].split(" ")[1])
+        response = self.responses.get(key, self.default)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+def _cp(responses, cfg=CP_CFG, default=None):
+    runner = CpRunner(responses, default)
+    return RhospAdapter(cfg, runner=runner), runner
+
+
+def _all_ok():
+    return {
+        (n.address, check): ok(CRM if check == "pacemaker" else PODMAN)
+        for n in (C0, C1, C2)
+        for check in rhosp.CP_CHECKS
+    }
+
+
+def test_cp_command_allowlisted():
+    assert rhosp.cp_command("pacemaker") == "cp pacemaker"
+    assert rhosp.cp_command("containers") == "cp containers"
+    for check in rhosp.CP_CHECKS:
+        assert ssh_argv(N0, None, rhosp.cp_command(check))[-1] == f"cp {check}"
+
+
+@pytest.mark.parametrize(
+    "check", ["Pacemaker", "uptime", "pacemaker x", "", "-x", "../x", EVIL, None, 1, b"pacemaker"]
+)
+def test_cp_command_rejects_other_checks(check):
+    with pytest.raises(ValueError) as info:
+        rhosp.cp_command(check)
+    assert EVIL not in str(info.value)
+    assert "pacemaker, containers" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "cp",
+        "cp foo",
+        "cp pacemaker x",
+        "cp containers containers",
+        "check pacemaker",
+        "check containers",
+        "cp uptime",
+        "cp df",
+        "cp Pacemaker",
+        "cpx pacemaker",
+    ],
+)
+def test_ssh_argv_rejects_bad_cp_requests(remote):
+    with pytest.raises(ValueError):
+        ssh_argv(N0, "ostack-ro", remote)
+
+
+def test_cp_health_all_ok_runs_pacemaker_once_and_containers_everywhere():
+    a, runner = _cp(_all_ok())
+    result = a.cp_health()
+    assert isinstance(result, base.CpHealthResult)
+    assert runner.calls == [
+        CP_HEAD + [C0.address, "cp pacemaker"],
+        CP_HEAD + [C0.address, "cp containers"],
+        CP_HEAD + [C1.address, "cp containers"],
+        CP_HEAD + [C2.address, "cp containers"],
+    ]
+    assert result.pacemaker_node == "controller-0"
+    assert result.pacemaker is not None and result.pacemaker.parsed
+    assert result.pacemaker.quorum is True
+    assert result.pacemaker.dc == "controller-1"
+    rabbit = next(b for b in result.pacemaker.bundles if b.name == "rabbitmq-bundle")
+    assert rabbit.unhealthy.items == ("rabbitmq-bundle-2 Stopped",)
+    assert [n for n, _ in result.containers_by_node] == [
+        "controller-0",
+        "controller-1",
+        "controller-2",
+    ]
+    for _, status in result.containers_by_node:
+        assert status.unhealthy.items == ("nova_scheduler",)
+        assert status.exited_nonzero.items == ()
+    assert result.errors == ()
+
+
+def test_cp_health_result_is_frozen():
+    a, _ = _cp(_all_ok())
+    result = a.cp_health()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.errors = ()  # type: ignore[misc]
+
+
+def test_cp_health_pacemaker_falls_through_to_next_controller():
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = RunResult(1, b"partial password=FAKEpass123\n", b"")
+    responses[(C1.address, "pacemaker")] = subprocess.TimeoutExpired(["ssh"], 60)
+    a, runner = _cp(responses)
+    result = a.cp_health()
+    pcmk_calls = [c[-2] for c in runner.calls if c[-1] == "cp pacemaker"]
+    assert pcmk_calls == [C0.address, C1.address, C2.address]
+    assert result.pacemaker_node == "controller-2"
+    assert result.errors == (
+        base.NodeError("controller-0", "pacemaker: check failed (exit 1)"),
+        base.NodeError("controller-1", "pacemaker: ssh timed out after 60s"),
+    )
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        (1, "check failed (exit 1)"),
+        (2, "request rejected by node wrapper"),
+        (124, "check failed (exit 124)"),
+    ],
+)
+def test_cp_health_exit_mapping_per_node(code, message):
+    responses = _all_ok()
+    responses[(C1.address, "containers")] = RunResult(code, b"x password=FAKEpass123\n", b"")
+    a, _ = _cp(responses)
+    result = a.cp_health()
+    assert result.errors == (base.NodeError("controller-1", f"containers: {message}"),)
+    assert [n for n, _ in result.containers_by_node] == ["controller-0", "controller-2"]
+    assert result.pacemaker_node == "controller-0"
+
+
+def test_cp_health_ssh_failure_redacted():
+    responses = _all_ok()
+    stderr = b"Permission denied password=FAKEpass123\n" + b"z" * 9000
+    responses[(C0.address, "containers")] = RunResult(255, b"", stderr)
+    a, _ = _cp(responses)
+    (error,) = a.cp_health().errors
+    assert error.node == "controller-0"
+    assert error.message.startswith("containers: ssh failed: Permission denied")
+    assert "FAKEpass123" not in error.message
+    assert len(error.message) <= len("containers: ") + rhosp.MAX_ERROR_LEN
+
+
+def test_cp_health_only_pacemaker_ok_is_not_an_error():
+    responses = {(C0.address, "pacemaker"): ok(CRM)}
+    a, _ = _cp(responses, default=RunResult(1, b"", b""))
+    result = a.cp_health()
+    assert result.pacemaker_node == "controller-0"
+    assert result.containers_by_node == ()
+    assert len(result.errors) == 3
+
+
+def test_cp_health_all_failed_raises_with_errors():
+    a, runner = _cp({}, default=RunResult(255, b"", b"Connection refused password=FAKEpass123"))
+    with pytest.raises(PlatformError) as info:
+        a.cp_health()
+    assert len(runner.calls) == 6
+    assert str(info.value).startswith("all control plane checks failed")
+    assert "FAKEpass123" not in str(info.value)
+    assert len(str(info.value)) <= rhosp.MAX_ERROR_LEN
+    assert len(info.value.errors) == 6
+    assert {e.node for e in info.value.errors} == {"controller-0", "controller-1", "controller-2"}
+    for e in info.value.errors:
+        assert "FAKEpass123" not in e.message
+
+
+def test_cp_health_single_node():
+    a, runner = _cp(_all_ok())
+    result = a.cp_health(node="controller-1")
+    assert runner.calls == [
+        CP_HEAD + [C1.address, "cp pacemaker"],
+        CP_HEAD + [C1.address, "cp containers"],
+    ]
+    assert result.pacemaker_node == "controller-1"
+    assert [n for n, _ in result.containers_by_node] == ["controller-1"]
+
+
+def test_cp_health_single_node_need_not_be_controller():
+    a, runner = _cp({}, default=ok(PODMAN))
+    result = a.cp_health(node="compute-0")
+    assert [c[-2] for c in runner.calls] == [CMP.address, CMP.address]
+    assert [n for n, _ in result.containers_by_node] == ["compute-0"]
+
+
+@pytest.mark.parametrize("node", ["controller-9", EVIL, "-oProxyCommand=x", ""])
+def test_cp_health_unknown_node(node):
+    a, runner = _cp(_all_ok())
+    with pytest.raises(PlatformError) as info:
+        a.cp_health(node=node)
+    assert runner.calls == []
+    assert "unknown node" in str(info.value)
+    if node:
+        assert node not in str(info.value)
+
+
+@pytest.mark.parametrize("node", [1, ["controller-0"], b"controller-0"])
+def test_cp_health_rejects_non_str_node(node):
+    a, runner = _cp(_all_ok())
+    with pytest.raises(ValueError):
+        a.cp_health(node=node)
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        Config(platform="rhosp"),
+        Config(platform="rhosp", nodes=(CMP, N0)),
+    ],
+)
+def test_cp_health_no_controllers(cfg):
+    a, runner = _cp(_all_ok(), cfg=cfg)
+    with pytest.raises(PlatformError) as info:
+        a.cp_health()
+    assert str(info.value) == "no controller nodes configured"
+    assert runner.calls == []
+
+
+def test_cp_health_builds_every_argv_before_running():
+    bad = Node(name="controller-3", address="-oProxyCommand=x", roles=("controller",))
+    cfg = Config(platform="rhosp", ssh_user="ostack-ro", nodes=(C0, C1, bad))
+    a, runner = _cp(_all_ok(), cfg=cfg)
+    with pytest.raises(PlatformError):
+        a.cp_health()
+    assert runner.calls == []
+
+
+def test_cp_health_output_capped(monkeypatch):
+    monkeypatch.setattr(rhosp, "MAX_CHECK_LINES", 3)
+    responses = _all_ok()
+    responses[(C0.address, "containers")] = ok(b"a|Up\nb|Up\nc|Up\nd|Up\ne|Up\n")
+    a, _ = _cp(responses)
+    status = dict(a.cp_health().containers_by_node)["controller-0"]
+    assert status.total == 3
+
+
+def test_cp_health_byte_cap(monkeypatch):
+    monkeypatch.setattr(rhosp, "MAX_CHECK_BYTES", 10)
+    responses = _all_ok()
+    responses[(C0.address, "containers")] = ok(b"a|Up\nb|Up\nccccccccc|Up\n")
+    a, _ = _cp(responses)
+    status = dict(a.cp_health().containers_by_node)["controller-0"]
+    assert status.total == 2
+
+
+def test_cp_health_parsers_only_get_cleaned_lines(monkeypatch):
+    seen = []
+
+    def spy(parser):
+        def wrapped(lines):
+            lines = list(lines)
+            seen.extend(lines)
+            return parser(lines)
+
+        return wrapped
+
+    monkeypatch.setattr(rhosp, "parse_crm_mon", spy(rhosp.parse_crm_mon))
+    monkeypatch.setattr(rhosp, "parse_podman_ps", spy(rhosp.parse_podman_ps))
+    dirty = b"x\x1b[31m|Up\nbell\x07|Up\nsecret=FAKEsec456|Up\n\x9b31m y\n" + b"z" * 5000 + b"\n"
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(CRM + dirty)
+    responses[(C1.address, "containers")] = ok(PODMAN + dirty)
+    a, _ = _cp(responses)
+    a.cp_health()
+    assert seen
+    for line in seen:
+        assert isinstance(line, str) and line
+        assert line.isprintable(), repr(line)
+        assert "FAKEsec456" not in line
+        assert len(line) <= rhosp.MAX_CHECK_LINE_LEN
+
+
+def _all_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif dataclasses.is_dataclass(obj):
+        for field in dataclasses.fields(obj):
+            yield from _all_strings(getattr(obj, field.name))
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            yield from _all_strings(item)
+
+
+def test_cp_health_redaction_end_to_end():
+    crm = CRM.replace(
+        b"  * Stack: corosync\n",
+        b"  * Stack: corosync password=FAKEpass123\n"
+        b"  * Current DC: \x1b[31mcontroller-1 token=FAKEtok999\n",
+    ).replace(
+        b"Failed Resource Actions:\n",
+        b"Failed Resource Actions:\n"
+        b"  * x on controller-0 \x9b31m secret=FAKEsec456\n"
+        b"  * y on controller-0 transport_url=rabbit://u:FAKEpw789@h:5672/\n"
+        b"  * z\x07 password=FAKEpass123\n",
+    )
+    podman = PODMAN + (
+        b"password=FAKEpass123|Up\n"
+        b"nova_x|Up password=FAKEpass123 (unhealthy)\n"
+        b"evil\x1b[2J|Exited (1)\n"
+        b"ctl\x0bpassword=FAKEpass123|Exited (3)\n"
+    )
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(crm)
+    for n in (C0, C1, C2):
+        responses[(n.address, "containers")] = ok(podman)
+    responses[(C2.address, "containers")] = RunResult(
+        255, b"", b"\x1b[31mdenied password=FAKEpass123\x07"
+    )
+    a, _ = _cp(responses)
+    result = a.cp_health()
+    assert result.pacemaker is not None and result.pacemaker.parsed
+    strings = list(_all_strings(result))
+    assert strings
+    for text in strings:
+        for secret in ("FAKEpass123", "FAKEtok999", "FAKEsec456", "FAKEpw789"):
+            assert secret not in text, text
+        assert text.isprintable(), repr(text)
+        assert "\x1b" not in text and "\x9b" not in text
+
+
+CRM_DEGRADED = (CP / "crm_mon_degraded.txt").read_bytes()
+
+
+def test_cp_health_unrecognized_output_tries_next_controller():
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(b"Error: cluster is not available on this node\n")
+    a, runner = _cp(responses)
+    result = a.cp_health()
+    pcmk_calls = [c[-2] for c in runner.calls if c[-1] == "cp pacemaker"]
+    assert pcmk_calls == [C0.address, C1.address]
+    assert result.pacemaker_node == "controller-1"
+    assert result.pacemaker is not None and result.pacemaker.parsed
+    assert result.errors == (
+        base.NodeError("controller-0", "pacemaker: unrecognized crm_mon output"),
+    )
+
+
+def test_cp_health_keeps_last_unrecognized_when_nothing_better():
+    responses = _all_ok()
+    for n in (C0, C1, C2):
+        responses[(n.address, "pacemaker")] = ok(b"garbage\n")
+    responses[(C2.address, "pacemaker")] = RunResult(1, b"", b"")
+    responses[(C1.address, "pacemaker")] = ok(b"other garbage\n")
+    a, _ = _cp(responses)
+    result = a.cp_health()
+    assert result.pacemaker is not None and result.pacemaker.parsed is False
+    assert result.pacemaker_node == "controller-1"
+    assert [e.message for e in result.errors] == [
+        "pacemaker: unrecognized crm_mon output",
+        "pacemaker: unrecognized crm_mon output",
+        "pacemaker: check failed (exit 1)",
+    ]
+
+
+def test_cp_health_prefers_quorate_view():
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(CRM_DEGRADED)
+    responses[(C1.address, "pacemaker")] = ok(b"garbage\n")
+    a, runner = _cp(responses)
+    result = a.cp_health()
+    pcmk_calls = [c[-2] for c in runner.calls if c[-1] == "cp pacemaker"]
+    assert pcmk_calls == [C0.address, C1.address, C2.address]
+    assert result.pacemaker_node == "controller-2"
+    assert result.pacemaker is not None and result.pacemaker.quorum is True
+    assert result.errors == (
+        base.NodeError("controller-1", "pacemaker: unrecognized crm_mon output"),
+    )
+
+
+def test_cp_health_keeps_first_non_quorate_view_when_no_quorate_one():
+    responses = _all_ok()
+    responses[(C0.address, "pacemaker")] = ok(b"garbage\n")
+    responses[(C1.address, "pacemaker")] = ok(CRM_DEGRADED)
+    responses[(C2.address, "pacemaker")] = ok(CRM.replace(b"partition with quorum", b""))
+    a, runner = _cp(responses)
+    result = a.cp_health()
+    assert len([c for c in runner.calls if c[-1] == "cp pacemaker"]) == 3
+    assert result.pacemaker_node == "controller-1"
+    assert result.pacemaker is not None and result.pacemaker.quorum is False
+    assert result.pacemaker.maintenance_mode is True
+
+
+def test_cp_health_unrecognized_counts_as_answer_for_all_failed():
+    a, _ = _cp({(C0.address, "pacemaker"): ok(b"garbage\n")}, default=RunResult(1, b"", b""))
+    result = a.cp_health()
+    assert result.pacemaker is not None and result.pacemaker.parsed is False
+    assert len(result.errors) == 6
