@@ -1,5 +1,5 @@
 STATUS: IN_PROGRESS
-TARGET: M3.6
+TARGET: M4
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -241,3 +241,4 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 2026-11-29 | M3.6: cp-health sisa kontainer replika bundle pacemaker (N-2) | sukses tanpa putaran perbaikan (tester PASS, 4702 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 3 Info; LOW teks skill diperbaiki orkestrator, sisanya follow-up) | M3.6: cp-health ignores leftover pacemaker bundle replica containers (N-2)
 2026-11-29 | M3.6: README profil runtime — trust workspace + perintah baca bawaan (N-3, N-4) | sukses tanpa putaran perbaikan (tester PASS, 4720 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 2 Info; LOW test frasa bergantung rewrap dan paragraf tanpa baris kosong diperbaiki orkestrator, Info jadi follow-up) | M3.6: README runtime profile — trust requirement and built-in read-only commands (N-3, N-4)
 2026-11-29 | M3.6: panjang pesan log 1000 + klip kepala+ekor (N-5) | sukses tanpa putaran perbaikan (tester PASS, 4737 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 2 Info, jadi follow-up) | M3.6: log messages up to 1000 chars with head+tail clip (N-5)
+2026-11-29 | keputusan manusia: O-1 ditunda (opsi c), TARGET naik ke M4, task pertama M4 = hardening host runtime (user OS `ostack-agent`) | M3.6 ditutup tanpa O-1; O-1 jadi uji lab manual di DECISIONS | docs: O-1 deferred, M4 runtime host hardening task, TARGET M4

@@ -157,11 +157,33 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1-retest.md` (issue IDs N-n). One tas
   `RequestGroup(...)`), within the output budget. Acceptance: fixture line
   of 600 characters keeps `required_traits=...` and `status: 400` in text
   and JSON output.
-- Director run of the runtime profile (O-1): when Claude CLI is installed on
-  the director (human decision), repeat retest section 2.1 there and record
-  the result. Acceptance: lab report row with the director result.
+- (O-1 moved out of the roadmap on 2026-11-29, human decision (c): it is a
+  manual lab test, tracked under "Pertanyaan terbuka" in `docs/DECISIONS.md`;
+  it never blocks the loop.)
 
 ## M4 — RHOSO 18 adapter
+- Runtime host hardening: dedicated OS user `ostack-agent` (first M4 task,
+  before any RHOSO work). The runtime agent runs on the director (or a
+  bastion) as its own OS user `ostack-agent`, never as `stack`.
+  - `runtime/setup-runtime-user.sh`: idempotent, run by a human with sudo.
+    Creates user `ostack-agent` without sudo rights, home mode 0700; a deploy
+    copy of the repo and a venv owned by that user; a reader `clouds.yaml`
+    (mode 600) and a dedicated ssh key for `ostack-ro` in that user's home.
+    The user cannot read `/home/stack` (`overcloudrc`, `*-passwords`,
+    tripleo-admin key). The script never prints or generates cloud secrets
+    (the operator puts the reader app credential in place) and fails safely
+    when run twice or when the user already exists.
+  - README: written verification steps — as `ostack-agent`,
+    `cat /home/stack/overcloudrc` and `ssh tripleo-admin@<node>` must fail;
+    `ostack detect`, `ostack info`, `ostack logs` and `ostack cp-health` must
+    work. README states that the runtime profile
+    (`runtime/claude-settings.json`) is the second layer and the primary
+    boundary is this OS user (N-4).
+  - Acceptance: `bash -n` and shellcheck (skipped when absent) on the script;
+    tests on the script content (no sudo grant, 0700 home, 600 clouds.yaml,
+    idempotency guards) and on the README statements above.
+  - Later manual lab test (not a loop task): run the script on the director,
+    then repeat retest section 2.1 (O-1) as `ostack-agent`.
 - platform/rhoso.py: oc logs, CR status (OpenStackControlPlane, DataPlaneNodeSet), EDPM ssh
 - RBAC doc: ServiceAccount with view + pods/log, no exec, no secrets
 - references/rhoso.md, detection, fixtures
