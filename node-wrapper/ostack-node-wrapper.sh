@@ -79,7 +79,7 @@ service_log() {
         nova-compute) echo "$LOG_ROOT/nova/nova-compute.log" ;;
         nova-conductor) echo "$LOG_ROOT/nova/nova-conductor.log" ;;
         nova-scheduler) echo "$LOG_ROOT/nova/nova-scheduler.log" ;;
-        placement-api) echo "$LOG_ROOT/placement/placement-api.log" ;;
+        placement-api) echo "$LOG_ROOT/placement/placement.log" ;;
         neutron-server) echo "$LOG_ROOT/neutron/server.log" ;;
         keystone) echo "$LOG_ROOT/keystone/keystone.log" ;;
         glance-api) echo "$LOG_ROOT/glance/api.log" ;;

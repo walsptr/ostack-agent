@@ -99,6 +99,9 @@ README kejujuran read-only sisi server M3.5 (I-1/I-2) selesai: langkah 2 README 
 
 Zona waktu log M3.5 (I-3) selesai: kunci `log_timezone` opsional di level atas dan per node (node menimpa; default `UTC`; nilai `UTC`, `±HH:MM` dengan titik dua, atau nama IANA via `zoneinfo`; nilai tidak valid → `ConfigError` tanpa gema; basis data zona hilang → error jelas). `normalize.parse_line(..., tz=...)` menafsirkan timestamp naif pada zona node lalu konversi ke UTC (offset eksplisit menang; jam ambigu/hilang DST memakai `fold=0`); `RhospAdapter.fetch_logs` me-resolve zona tiap node sebelum ssh, filter `--since` dan urutan gabungan memakai UTC. README, `config.example.yaml` dan skill `trace-request-id` diperbarui. 4446 test (1 skip). Follow-up reviewer (LOW): tolak nama zona tak lazim (`right/*`, `posix/*`, `Factory`, `posixrules`) atau catat inversi tanda `Etc/GMT±N` di README; `_log_timezone` kembalikan `str(value)` untuk kejelasan tipe. Python 3.9 hanya diverifikasi via `ruff --target-version py39` (interpreter 3.9 tidak tersedia lokal; CI menguji 3.9).
 
+Path log placement M3.5 (I-4) selesai: wrapper kini membaca `placement/placement.log` untuk service `placement-api` (nama service, perintah dan versi protokol `2` tidak berubah; tanpa fallback ke path lama `placement-api.log`); `INSTALL.md` tabel path diperbarui + catatan upgrade (pasang ulang wrapper di semua node, ACL tetap); test sinkronisasi tabel INSTALL.md ↔ peta path skrip untuk semua 11 service; fixture fiktif `tests/fixtures/rhosp/logs/placement.log` (4 baris `placement.requestlog`, termasuk `status: 400`) dan test CLI `ostack logs placement-api --req-id` (teks + `--json`). 4454 test (1 skip).
+Follow-up placement (reviewer LOW/Info): pindahkan `_assert_scrubbed` ke modul helper test bersama (mis. `tests/scrub.py`) alih-alih impor dari `test_scenario_no_valid_host.py`; ROADMAP baris I-4 menyebut "wrapper + adapter" padahal adapter tidak menyimpan path — ubah jadi "wrapper"; tambah test scrub yang mencakup semua fixture di `tests/fixtures/rhosp/logs/`.
+
 ## Next task
 -
 
@@ -138,6 +141,7 @@ Zona waktu log M3.5 (I-3) selesai: kunci `log_timezone` opsional di level atas d
 - M3.5: profil izin runtime `runtime/claude-settings.json` + README "Run the agent" (I-2)
 - M3.5: README kejujuran read-only sisi server + opsi pemilik cloud (I-1/I-2)
 - M3.5: zona waktu log `log_timezone` (I-3) — timestamp naif dikonversi ke UTC
+- M3.5: path log placement `placement/placement.log` (I-4)
 
 ## Blocked
 -
@@ -180,3 +184,4 @@ Zona waktu log M3.5 (I-3) selesai: kunci `log_timezone` opsional di level atas d
 2026-11-29 | M3.5: profil izin runtime `runtime/claude-settings.json` + README "Run the agent" (I-2) | sukses setelah 2 putaran perbaikan (tester FAIL: lookahead pemindai hostname melemahkan deteksi `ctrl.corp.example`/`api.example.com.br`; reviewer REJECT MEDIUM: allow `Read`/`Grep`/`Glob` tanpa batas membuka rahasia director (`~/overcloudrc`, `overcloud-passwords.yaml`) ke LLM → dibatasi `./**` + 7 deny rahasia director, `//etc/openstack/**`, README path akurat, lookahead hanya `.json`), 4358 test (1 skip), ruff/bandit bersih, tester PASS, reviewer APPROVE (2 LOW + 1 Info jadi follow-up) | M3.5: runtime permission profile + README run the agent
 2026-11-29 | M3.5: README kejujuran read-only sisi server + opsi pemilik cloud (I-1/I-2) | sukses tanpa putaran perbaikan (tester PASS, 4386 test (1 skip), ruff/bandit bersih, uji mutasi 9 kasus gagal sesuai harapan; reviewer APPROVE dengan 5 LOW + 1 Info jadi follow-up) | M3.5: README server-side read-only honesty + cloud owner options
 2026-11-29 | M3.5: zona waktu log `log_timezone` (I-3) | sukses tanpa putaran perbaikan (tester PASS, 4446 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: log_timezone — convert naive log timestamps to UTC
+2026-11-29 | M3.5: path log placement `placement/placement.log` (I-4) | sukses tanpa putaran perbaikan (tester PASS, 4454 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: placement log path placement/placement.log

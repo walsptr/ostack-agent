@@ -22,6 +22,13 @@ install -o root -g root -m 0755 ostack-node-wrapper.sh /usr/local/bin/ostack-nod
 
 The file must be owned by root and not writable by anyone else.
 
+Upgrading: nodes that already have the wrapper must get the new script with
+the same `install` command (protocol version stays `2`; service names and
+commands are unchanged). Since this release `placement-api` reads
+`placement/placement.log` (the file RHOSP 17.1 actually writes); an older
+wrapper always answers `log not available` for it. The ACLs in step 5 already
+cover the `placement` directory, so nothing else changes.
+
 ## 2. Create the read-only user
 
 ```sh
@@ -220,7 +227,7 @@ symlinks are refused):
 | `nova-compute` | `nova/nova-compute.log` |
 | `nova-conductor` | `nova/nova-conductor.log` |
 | `nova-scheduler` | `nova/nova-scheduler.log` |
-| `placement-api` | `placement/placement-api.log` |
+| `placement-api` | `placement/placement.log` |
 | `neutron-server` | `neutron/server.log` |
 | `keystone` | `keystone/keystone.log` |
 | `glance-api` | `glance/api.log` |

@@ -19,6 +19,7 @@ from ostack_agent.detect import Detection
 from ostack_agent.normalize import LogRecord
 from ostack_agent.platform.base import LogResult, NodeError
 from ostack_agent.platform.rhosp import SERVICES, RhospAdapter, RunResult
+from tests.test_scenario_no_valid_host import _assert_scrubbed
 
 runner = CliRunner()
 
@@ -666,3 +667,69 @@ def test_invalid_log_timezone_config_exits_without_echo(
     assert "log_timezone" in result.output
     assert EVIL not in result.output
     assert fake.calls == []
+
+
+# --------------------------------------------------------------------------
+# placement-api (fixture tests/fixtures/rhosp/logs/placement.log)
+# --------------------------------------------------------------------------
+
+PLACEMENT_LOG = (LOGS / "placement.log").read_bytes()
+PLACEMENT_REQ = "req-66666666-ffff-4aaa-8bbb-000000000006"
+PLACEMENT_CONFIG = f"""\
+platform: rhosp
+ssh_user: ostack-ro
+nodes:
+  - name: controller-0
+    address: {ADDR0}
+"""
+
+
+def _placement_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
+    _config(tmp_path, monkeypatch, PLACEMENT_CONFIG)
+    calls: List[List[str]] = []
+    remote = f"grep-req placement-api {PLACEMENT_REQ}"
+
+    def fake(argv: List[str]) -> RunResult:
+        assert isinstance(argv, list)
+        calls.append(argv)
+        assert argv[-2:] == [ADDR0, remote]
+        matching = [ln for ln in PLACEMENT_LOG.splitlines(True) if PLACEMENT_REQ.encode() in ln]
+        return ok(b"".join(matching))
+
+    monkeypatch.setattr(
+        cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake, now=lambda: NOW)
+    )
+    return calls
+
+
+def test_placement_req_id_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _placement_fake(tmp_path, monkeypatch)
+    result = _invoke(["placement-api", "--req-id", PLACEMENT_REQ])
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    lines = result.stdout.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("2026-01-15T10:10:40.517Z | controller-0 | placement-api | INFO | ")
+    assert "GET /placement/allocation_candidates" in lines[0]
+    assert "status: 400" in lines[0]
+
+
+def test_placement_req_id_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _placement_fake(tmp_path, monkeypatch)
+    result = _invoke(["placement-api", "--req-id", PLACEMENT_REQ, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["skipped"] == [] and data["errors"] == []
+    [rec] = data["records"]
+    assert rec["timestamp"] == "2026-01-15T10:10:40.517Z"
+    assert (rec["node"], rec["service"], rec["level"]) == ("controller-0", "placement-api", "INFO")
+    assert "status: 400" in rec["message"]
+    assert "GET /placement/allocation_candidates" in rec["message"]
+    assert rec["request_ids"] == [PLACEMENT_REQ]
+
+
+def test_placement_fixture_is_scrubbed() -> None:
+    text = PLACEMENT_LOG.decode("utf-8")
+    assert len(text.splitlines()) >= 3
+    assert "placement.requestlog" in text
+    _assert_scrubbed(text, "placement.log")

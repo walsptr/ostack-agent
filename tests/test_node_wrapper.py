@@ -422,6 +422,70 @@ def test_grep_req_output_capped_at_2000_lines(wrapper, log_root):
     assert result.stdout.splitlines() == lines[:2000]
 
 
+# 4b. placement-api reads placement/placement.log (RHOSP 17.1 file name)
+
+PLACEMENT_FIXTURE = ROOT / "tests" / "fixtures" / "rhosp" / "logs" / "placement.log"
+REQ_PLACEMENT = "req-66666666-ffff-4aaa-8bbb-000000000006"
+LOG_PATH_RE = re.compile(r'^\s+([a-z-]+)\) echo "\$LOG_ROOT/([^"]+)" ;;$')
+DOC_PATH_RE = re.compile(r"^\| `([a-z-]+)` \| `([^`]+)` \|$")
+
+
+def test_placement_tail_reads_placement_log(wrapper, log_root):
+    (log_root / "placement").mkdir()
+    shutil.copyfile(PLACEMENT_FIXTURE, log_root / "placement" / "placement.log")
+    result = run(wrapper, "tail placement-api 5")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == PLACEMENT_FIXTURE.read_text(encoding="utf-8")
+    assert result.stderr == ""
+
+
+def test_placement_grep_req_reads_placement_log(wrapper, log_root):
+    (log_root / "placement").mkdir()
+    shutil.copyfile(PLACEMENT_FIXTURE, log_root / "placement" / "placement.log")
+    result = run(wrapper, f"grep-req placement-api {REQ_PLACEMENT}")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout.splitlines()
+    assert len(out) == 1
+    assert REQ_PLACEMENT in out[0]
+    assert "GET /placement/allocation_candidates" in out[0]
+    assert "status: 400" in out[0]
+
+
+def test_placement_old_path_is_not_read(wrapper, log_root):
+    (log_root / "placement").mkdir()
+    shutil.copyfile(PLACEMENT_FIXTURE, log_root / "placement" / "placement-api.log")
+    result = run(wrapper, "tail placement-api 1")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "ostack-node-wrapper: log not available"
+    assert str(log_root) not in result.stderr
+    assert "placement" not in result.stderr
+
+
+def test_old_placement_file_name_gone_from_node_wrapper():
+    for path in sorted((ROOT / "node-wrapper").iterdir()):
+        if path.is_file():
+            assert "placement-api.log" not in path.read_text(encoding="utf-8"), path
+
+
+def _script_log_paths():
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    return dict(m.groups() for m in map(LOG_PATH_RE.match, lines) if m)
+
+
+def _install_doc_log_paths():
+    doc = (ROOT / "node-wrapper" / "INSTALL.md").read_text(encoding="utf-8")
+    matches = (DOC_PATH_RE.match(line) for line in doc.splitlines())
+    return {m.group(1): m.group(2) for m in matches if m and m.group(1) in SERVICES}
+
+
+def test_install_doc_log_table_matches_script():
+    script_paths = _script_log_paths()
+    assert script_paths["placement-api"] == "placement/placement.log"
+    assert sorted(script_paths) == sorted(SERVICES)
+    assert _install_doc_log_paths() == script_paths
+
+
 # 5. Missing / unreadable log file
 
 
