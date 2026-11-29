@@ -21,6 +21,12 @@ region: regionOne
 # SSH user for node access (the node wrapper restricts it to read-only checks).
 ssh_user: ostack-ro
 
+# Zone of log timestamps that carry no UTC offset (TripleO/oslo.log writes
+# local time without an offset). Default: UTC. Set it to the node clock zone
+# (`timedatectl` on a node): UTC, an offset like +07:00, or an IANA name
+# like Asia/Jakarta. A node can override it with its own log_timezone.
+log_timezone: UTC
+
 # Node inventory: name (used by `ostack node` / `--node`), address
 # (hostname, IPv4 or IPv6 only, no user@ or port) and optional roles.
 nodes:
@@ -33,3 +39,4 @@ nodes:
   - name: overcloud-novacompute-0
     address: compute-0.example.com
     roles: [compute]
+    # log_timezone: "+07:00"   # per-node override of the top-level value

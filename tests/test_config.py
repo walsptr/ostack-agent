@@ -3,6 +3,7 @@ import traceback
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ostack_agent import config as config_mod
 from ostack_agent.config import (
@@ -602,3 +603,76 @@ def test_uses_safe_load_only():
     assert "yaml.load(" not in source
     assert "yaml.unsafe_load" not in source
     assert "FullLoader" not in source
+
+
+# --------------------------------------------------------------------------
+# log_timezone
+# --------------------------------------------------------------------------
+
+TZ_CONFIG = """\
+platform: rhosp
+log_timezone: Asia/Jakarta
+nodes:
+  - name: ctl-0
+    address: 192.0.2.10
+  - name: cmp-0
+    address: 192.0.2.20
+    log_timezone: "-05:30"
+"""
+
+
+def test_log_timezone_default_utc():
+    cfg = parse_config(yaml.safe_load(GOOD))
+    assert cfg.log_timezone == "UTC"
+    assert all(n.log_timezone is None for n in cfg.nodes)
+    assert cfg.node_timezone(cfg.nodes[0]) == "UTC"
+    assert Config().log_timezone == "UTC"
+
+
+def test_log_timezone_top_level_and_node_override():
+    cfg = parse_config(yaml.safe_load(TZ_CONFIG))
+    assert cfg.log_timezone == "Asia/Jakarta"
+    ctl, cmp_ = cfg.nodes
+    assert ctl.log_timezone is None and cfg.node_timezone(ctl) == "Asia/Jakarta"
+    assert cmp_.log_timezone == "-05:30" and cfg.node_timezone(cmp_) == "-05:30"
+
+
+@pytest.mark.parametrize("value", ["UTC", "+07:00", "-00:30", "Europe/Amsterdam"])
+def test_log_timezone_valid_values(value):
+    cfg = parse_config({"log_timezone": value, "nodes": [_tz_node(value)]})
+    assert cfg.log_timezone == value
+    assert cfg.nodes[0].log_timezone == value
+
+
+def _tz_node(value):
+    return {"name": "n0", "address": "192.0.2.10", "log_timezone": value}
+
+
+TZ_EVIL = "Evil/INPUT_zz9"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "../etc", "+24:00", "+07:60", "+0700", TZ_EVIL, "A" * 65, "Asia/Jakarta;x", 7, ["UTC"]],
+)
+def test_log_timezone_invalid_rejected_without_echo(value):
+    for data, where in (
+        ({"log_timezone": value}, "log_timezone"),
+        ({"nodes": [_tz_node(value)]}, "nodes[0].log_timezone"),
+    ):
+        with pytest.raises(ConfigError) as info:
+            parse_config(data)
+        message = str(info.value)
+        assert where in message
+        assert "INPUT" not in message and "etc" not in message and "+24" not in message
+
+
+def test_log_timezone_missing_database_is_config_error(monkeypatch):
+    from ostack_agent import normalize
+
+    def missing(key):
+        raise normalize.zoneinfo.ZoneInfoNotFoundError(key)
+
+    monkeypatch.setattr(normalize.zoneinfo, "ZoneInfo", missing)
+    with pytest.raises(ConfigError, match="time zone database not available"):
+        parse_config({"log_timezone": "Asia/Jakarta"})

@@ -22,11 +22,14 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import yaml
 
+from ostack_agent.normalize import resolve_timezone
+
 ENV_VAR = "OSTACK_CONFIG"
 PLATFORMS = ("auto", "rhosp", "rhoso", "kolla")
 
-_TOP_KEYS = frozenset({"platform", "cloud", "region", "ssh_user", "nodes"})
-_NODE_KEYS = frozenset({"name", "address", "roles"})
+_TOP_KEYS = frozenset({"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes"})
+_NODE_KEYS = frozenset({"name", "address", "roles", "log_timezone"})
+DEFAULT_LOG_TIMEZONE = "UTC"
 
 # Names end up in argv for ssh/oc/openstack: no leading "-", no shell or path chars.
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
@@ -45,6 +48,9 @@ class Node:
     name: str
     address: str
     roles: Tuple[str, ...] = ()
+    # Zone of timestamps without an offset in this node's logs; None means
+    # the top-level Config.log_timezone.
+    log_timezone: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,11 @@ class Config:
     region: Optional[str] = None
     ssh_user: Optional[str] = None
     nodes: Tuple[Node, ...] = ()
+    log_timezone: str = DEFAULT_LOG_TIMEZONE
+
+    def node_timezone(self, node: Node) -> str:
+        """Effective ``log_timezone`` of ``node`` (node value wins)."""
+        return node.log_timezone if node.log_timezone is not None else self.log_timezone
 
     def get_node(self, name: str) -> Node:
         for node in self.nodes:
@@ -126,6 +137,15 @@ def _optional_name(value: Any, where: str) -> Optional[str]:
     return None if value is None else _name(value, where)
 
 
+def _log_timezone(value: Any, where: str) -> str:
+    """Validated ``log_timezone`` (see normalize.resolve_timezone); never echoed."""
+    try:
+        resolve_timezone(value)
+    except ValueError as exc:
+        raise ConfigError(f"{where}: {exc}") from None
+    return value
+
+
 def _is_ip(value: str) -> bool:
     try:
         ipaddress.ip_address(value)
@@ -172,6 +192,11 @@ def _node(raw: Any, where: str) -> Node:
         name=_name(raw["name"], where + ".name"),
         address=_address(raw["address"], where + ".address"),
         roles=roles,
+        log_timezone=(
+            None
+            if raw.get("log_timezone") is None
+            else _log_timezone(raw["log_timezone"], where + ".log_timezone")
+        ),
     )
 
 
@@ -209,6 +234,11 @@ def parse_config(data: Any, source: str = "config") -> Config:
         region=_optional_name(data.get("region"), source + ": region"),
         ssh_user=_optional_name(data.get("ssh_user"), source + ": ssh_user"),
         nodes=nodes,
+        log_timezone=(
+            DEFAULT_LOG_TIMEZONE
+            if data.get("log_timezone") is None
+            else _log_timezone(data["log_timezone"], source + ": log_timezone")
+        ),
     )
 
 

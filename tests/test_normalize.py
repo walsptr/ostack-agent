@@ -1101,3 +1101,122 @@ def test_module_is_pure():
     source = inspect.getsource(normalize)
     for forbidden in ("subprocess", "import os", "open(", "socket", "paramiko"):
         assert forbidden not in source
+
+
+# --------------------------------------------------------------------------
+# log_timezone: naive timestamps read in a zone, converted to UTC
+# --------------------------------------------------------------------------
+
+TZ_LINE = "2026-11-29 09:44:05.325 7 ERROR nova.compute.manager [-] boom"
+
+
+def _tz_stamp(line, zone):
+    record = normalize.parse_line(line, "n", "s", tz=normalize.resolve_timezone(zone))
+    return normalize.format_timestamp(record.timestamp)
+
+
+@pytest.mark.parametrize("zone", ["+07:00", "Asia/Jakarta"])
+def test_naive_timestamp_in_zone_converted_to_utc(zone):
+    assert _tz_stamp(TZ_LINE, zone) == "2026-11-29T02:44:05.325Z"
+
+
+def test_utc_zone_and_default_are_the_same():
+    assert _tz_stamp(TZ_LINE, "UTC") == "2026-11-29T09:44:05.325Z"
+    assert _tz_stamp(TZ_LINE, "-00:00") == "2026-11-29T09:44:05.325Z"
+    default = normalize.parse_line(TZ_LINE, "n", "s")
+    assert normalize.format_timestamp(default.timestamp) == "2026-11-29T09:44:05.325Z"
+
+
+def test_negative_offset_zone():
+    assert _tz_stamp(TZ_LINE, "-05:30") == "2026-11-29T15:14:05.325Z"
+
+
+def test_explicit_offset_wins_over_zone():
+    line = "2026-11-29T09:44:05.325+02:00 7 INFO nova.x [-] msg"
+    assert _tz_stamp(line, "+07:00") == "2026-11-29T07:44:05.325Z"
+    line_z = "2026-11-29T09:44:05.325Z 7 INFO nova.x [-] msg"
+    assert _tz_stamp(line_z, "Asia/Jakarta") == "2026-11-29T09:44:05.325Z"
+
+
+def test_dst_zone_summer_and_winter_differ():
+    summer = "2026-07-01 12:00:00.000 7 INFO nova.x [-] msg"
+    winter = "2026-01-15 12:00:00.000 7 INFO nova.x [-] msg"
+    assert _tz_stamp(summer, "Europe/Amsterdam") == "2026-07-01T10:00:00.000Z"
+    assert _tz_stamp(winter, "Europe/Amsterdam") == "2026-01-15T11:00:00.000Z"
+
+
+def test_dst_ambiguous_and_missing_hours_use_fold_0():
+    # 2026-10-25 02:30 happens twice in Europe/Amsterdam: fold=0 -> CEST (+02:00).
+    ambiguous = "2026-10-25 02:30:00.000 7 INFO nova.x [-] msg"
+    assert _tz_stamp(ambiguous, "Europe/Amsterdam") == "2026-10-25T00:30:00.000Z"
+    # 2026-03-29 02:30 does not exist: fold=0 -> offset before the jump (+01:00).
+    missing = "2026-03-29 02:30:00.000 7 INFO nova.x [-] msg"
+    assert _tz_stamp(missing, "Europe/Amsterdam") == "2026-03-29T01:30:00.000Z"
+
+
+@pytest.mark.parametrize(
+    "zone, offset",
+    [
+        ("UTC", datetime.timedelta(0)),
+        ("+07:00", datetime.timedelta(hours=7)),
+        ("-23:59", -datetime.timedelta(hours=23, minutes=59)),
+        ("+00:00", datetime.timedelta(0)),
+    ],
+)
+def test_resolve_timezone_fixed(zone, offset):
+    tz = normalize.resolve_timezone(zone)
+    assert tz.utcoffset(datetime.datetime(2026, 1, 1)) == offset
+
+
+def test_resolve_timezone_iana():
+    tz = normalize.resolve_timezone("Asia/Jakarta")
+    assert tz.utcoffset(datetime.datetime(2026, 1, 1)) == datetime.timedelta(hours=7)
+
+
+EVIL_TZ = "Evil/INPUT_zz9"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "../etc",
+        "/etc/localtime",
+        "Asia//Jakarta",
+        "Asia/",
+        "+24:00",
+        "+07:60",
+        "+0700",
+        "+7:00",
+        "07:00",
+        "Z",
+        "utc+7",
+        "Asia/Jakarta x",
+        "Asia/Jakarta;id",
+        "A" * 65,
+        "Asia/Jakarta\n",
+        EVIL_TZ,
+        7,
+        7.0,
+        None,
+        True,
+        ["UTC"],
+    ],
+)
+def test_resolve_timezone_rejects(value):
+    with pytest.raises(ValueError) as info:
+        normalize.resolve_timezone(value)
+    assert "INPUT" not in str(info.value)
+    assert "etc" not in str(info.value)
+
+
+def test_resolve_timezone_without_zone_database(monkeypatch):
+    def missing(key):
+        raise normalize.zoneinfo.ZoneInfoNotFoundError(key)
+
+    monkeypatch.setattr(normalize.zoneinfo, "ZoneInfo", missing)
+    with pytest.raises(ValueError, match="time zone database not available"):
+        normalize.resolve_timezone("Asia/Jakarta")
+    # UTC and fixed offsets do not need the database.
+    assert normalize.resolve_timezone("UTC") is datetime.timezone.utc
+    assert normalize.resolve_timezone("+07:00").utcoffset(None) == datetime.timedelta(hours=7)

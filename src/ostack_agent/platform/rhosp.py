@@ -34,6 +34,7 @@ from ostack_agent.normalize import (
     clean_line,
     matches_req_id,
     parse_line,
+    resolve_timezone,
     validate_req_id,
 )
 from ostack_agent.output import one_line, truncate
@@ -347,6 +348,13 @@ class RhospAdapter(PlatformAdapter):
             now = now.replace(tzinfo=datetime.timezone.utc)
         return now - since
 
+    def _zone(self, node: Node) -> datetime.tzinfo:
+        """Zone for timestamps without an offset in ``node``'s logs."""
+        try:
+            return resolve_timezone(self._config.node_timezone(node))
+        except ValueError:
+            raise PlatformError("invalid log_timezone in config") from None
+
     def _run_node(
         self,
         node: Node,
@@ -354,6 +362,7 @@ class RhospAdapter(PlatformAdapter):
         service: str,
         cutoff: datetime.datetime,
         req_id: Optional[str],
+        zone: datetime.tzinfo,
     ) -> _NodeOutcome:
         result, error = _run(self._runner, argv)
         if result is None:
@@ -369,7 +378,7 @@ class RhospAdapter(PlatformAdapter):
             max_bytes=MAX_STDOUT_BYTES,
             max_lines=MAX_STDOUT_LINES,
         )
-        records = [parse_line(line, node.name, service) for line in lines]
+        records = [parse_line(line, node.name, service, tz=zone) for line in lines]
         return _NodeOutcome(_filter(records, cutoff, req_id), False, None)
 
     def fetch_logs(
@@ -388,13 +397,13 @@ class RhospAdapter(PlatformAdapter):
             remote = tail_command(service)
         cutoff = self._cutoff(since)
         nodes = self._nodes(node)
-        plans = [(n, ssh_argv(n, self._config.ssh_user, remote)) for n in nodes]
+        plans = [(n, ssh_argv(n, self._config.ssh_user, remote), self._zone(n)) for n in nodes]
 
         groups: List[List[LogRecord]] = []
         skipped: List[str] = []
         errors: List[NodeError] = []
-        for target, argv in plans:
-            outcome = self._run_node(target, argv, service, cutoff, req_id)
+        for target, argv, zone in plans:
+            outcome = self._run_node(target, argv, service, cutoff, req_id, zone)
             if outcome.error is not None:
                 errors.append(NodeError(target.name, outcome.error))
             elif outcome.skipped:
@@ -406,6 +415,8 @@ class RhospAdapter(PlatformAdapter):
             detail = "; ".join(f"{e.node}: {e.message}" for e in errors)
             raise PlatformError(_short(f"all nodes failed: {detail}"), tuple(errors))
 
+        # Timestamps are UTC here (log_timezone applied), so nodes in
+        # different zones merge in real time order.
         # Stable: equal timestamps keep config node order, then log order.
         groups.sort(key=lambda group: group[0].timestamp)  # type: ignore[arg-type, return-value]
         records = tuple(record for group in groups for record in group)

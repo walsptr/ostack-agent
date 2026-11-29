@@ -12,12 +12,16 @@ RHOSP 17.1 services::
 Lines that do not match are never dropped: they come back with
 ``timestamp=None`` and level ``-`` so no evidence is lost.
 
+Timestamps without a zone are read in the node's ``log_timezone`` (see
+:func:`resolve_timezone`, default UTC) and converted to UTC.
+
 All regexes are anchored or use disjoint character classes so matching is
 linear in the line length (log lines are untrusted input).
 """
 
 import datetime
 import re
+import zoneinfo
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -106,6 +110,14 @@ _KEY_FRAGMENTS = (
 WITHHELD = "[withheld: escape or control characters near possible secret]"
 
 _SINCE_RE = re.compile(r"(?P<n>[1-9][0-9]{0,3})(?P<unit>[smhd])")
+
+# ``log_timezone`` values: charset/length first, then UTC, a fixed offset
+# ``+HH:MM`` / ``-HH:MM`` (colon required) or an IANA name.
+MAX_TZ_LEN = 64
+_TZ_CHARS_RE = re.compile(r"[A-Za-z0-9_+:/-]{1,64}")
+_TZ_OFFSET_RE = re.compile(r"(?P<sign>[+-])(?P<hh>[0-9]{2}):(?P<mm>[0-9]{2})")
+_TZ_IANA_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9][A-Za-z0-9_+-]*)*")
+_TZ_ERROR = "invalid log_timezone; expected UTC, an offset +HH:MM / -HH:MM or an IANA zone name"
 
 
 @dataclass(frozen=True)
@@ -387,8 +399,47 @@ def _request_ids(text: str) -> Tuple[str, ...]:
     return tuple(seen)
 
 
-def _parse_tz(tz: Optional[str]) -> datetime.timezone:
-    if not tz or tz == "Z":
+def resolve_timezone(value: Any) -> datetime.tzinfo:
+    """Validate a ``log_timezone`` value and return its tzinfo.
+
+    Accepts ``UTC``, a fixed offset ``+HH:MM`` / ``-HH:MM`` (hours 00-23,
+    minutes 00-59; ``+0700`` without a colon is rejected) or an IANA zone
+    name known to :mod:`zoneinfo` (e.g. ``Asia/Jakarta``). Anything else
+    raises ValueError; the message never echoes the value. A missing zone
+    database gives its own ValueError message.
+    """
+    if not isinstance(value, str) or _TZ_CHARS_RE.fullmatch(value) is None:
+        raise ValueError(_TZ_ERROR)
+    if value == "UTC":
+        return datetime.timezone.utc
+    offset = _TZ_OFFSET_RE.fullmatch(value)
+    if offset is not None:
+        hours, minutes = int(offset.group("hh")), int(offset.group("mm"))
+        if hours > 23 or minutes > 59:
+            raise ValueError(_TZ_ERROR)
+        sign = -1 if offset.group("sign") == "-" else 1
+        return datetime.timezone(sign * datetime.timedelta(hours=hours, minutes=minutes))
+    # Path-like names (leading "/", empty or "." components) never reach zoneinfo.
+    if _TZ_IANA_RE.fullmatch(value) is None:
+        raise ValueError(_TZ_ERROR)
+    try:
+        return zoneinfo.ZoneInfo(value)
+    except (ValueError, KeyError, OSError):
+        pass
+    try:
+        zoneinfo.ZoneInfo("UTC")
+    except (ValueError, KeyError, OSError):
+        raise ValueError(
+            "log_timezone: time zone database not available; "
+            "use UTC or an offset +HH:MM, or install tzdata"
+        ) from None
+    raise ValueError(_TZ_ERROR)
+
+
+def _parse_tz(tz: Optional[str], default: datetime.tzinfo) -> datetime.tzinfo:
+    if not tz:
+        return default
+    if tz == "Z":
         return datetime.timezone.utc
     sign = -1 if tz[0] == "-" else 1
     digits = tz[1:].replace(":", "")
@@ -398,13 +449,19 @@ def _parse_tz(tz: Optional[str]) -> datetime.timezone:
 
 
 def _parse_timestamp(
-    date: str, time: str, frac: Optional[str], tz: Optional[str]
+    date: str, time: str, frac: Optional[str], tz: Optional[str], default: datetime.tzinfo
 ) -> datetime.datetime:
-    """Build an aware UTC datetime; raises ValueError for impossible values."""
+    """Build an aware UTC datetime; raises ValueError for impossible values.
+
+    A timestamp without a zone is read in ``default``. In a DST zone a wall
+    time that is ambiguous (repeated hour) or missing (skipped hour) uses
+    ``fold=0``: the offset in force before the transition.
+    """
     year, month, day = (int(part) for part in date.split("-"))
     hour, minute, second = (int(part) for part in time.split(":"))
     micro = int((frac or "0")[:6].ljust(6, "0"))
-    stamp = datetime.datetime(year, month, day, hour, minute, second, micro, tzinfo=_parse_tz(tz))
+    zone = _parse_tz(tz, default)
+    stamp = datetime.datetime(year, month, day, hour, minute, second, micro, tzinfo=zone, fold=0)
     return stamp.astimezone(datetime.timezone.utc)
 
 
@@ -419,10 +476,13 @@ def _unrecognized(raw: str, node: str, service: str) -> LogRecord:
     )
 
 
-def parse_line(line: str, node: str, service: str) -> LogRecord:
+def parse_line(
+    line: str, node: str, service: str, tz: Optional[datetime.tzinfo] = None
+) -> LogRecord:
     """Parse one oslo.log line; unknown lines are kept with level ``-``.
 
-    Timestamps without a zone are taken as UTC; explicit offsets are
+    Timestamps without a zone are read in ``tz`` (default UTC, see
+    :func:`resolve_timezone`); explicit offsets win over ``tz``. Both are
     converted to UTC. ``request_ids`` come from the context bracket of an
     oslo.log line, or from anywhere in an unrecognized line.
     """
@@ -436,7 +496,11 @@ def parse_line(line: str, node: str, service: str) -> LogRecord:
         return _unrecognized(raw, node, service)
     try:
         timestamp = _parse_timestamp(
-            match.group("date"), match.group("time"), match.group("frac"), match.group("tz")
+            match.group("date"),
+            match.group("time"),
+            match.group("frac"),
+            match.group("tz"),
+            datetime.timezone.utc if tz is None else tz,
         )
     except (ValueError, OverflowError):
         return _unrecognized(raw, node, service)

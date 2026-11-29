@@ -83,7 +83,8 @@ Every log service: `nova-api`, `nova-conductor`, `nova-scheduler`,
 ## 4. Read the output
 
 Each line is `timestamp | node | service | level | message`, UTC, oldest
-first, for example:
+first (all timestamps are UTC once `log_timezone` in config.yaml matches the
+node clock zone), for example:
 
 ```text
 2026-01-01T10:00:01Z | controller-0 | nova-api | INFO | POST /v2.1/servers ...

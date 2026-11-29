@@ -743,6 +743,13 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
 - `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
 - `--node`: one node name from `config.yaml` (default: every node).
 
+Log timestamps without a UTC offset (the TripleO default) are read in the
+node's `log_timezone` from `config.yaml` (default `UTC`) and converted to
+UTC; timestamps with an explicit offset keep it. If the nodes do not run in
+UTC (check `timedatectl` on a node), set `log_timezone`, otherwise every
+time is shifted by the node offset, `--since` keeps or drops the wrong lines
+and timelines across nodes in different zones come out of order.
+
 All arguments are validated before the config is read or ssh is started;
 invalid input exits 1 without echoing it.
 
@@ -966,11 +973,21 @@ platform: rhosp          # auto | rhosp | rhoso | kolla (config wins over detect
 cloud: overcloud-reader  # cloud name in clouds.yaml (reader application credential)
 region: regionOne        # optional
 ssh_user: ostack-ro
+log_timezone: UTC        # zone of log timestamps without an offset (default UTC)
 nodes:
   - name: overcloud-controller-0
     address: 192.0.2.10  # hostname, IPv4 or IPv6 only
     roles: [controller]
+    # log_timezone: "+07:00"  # optional per-node override
 ```
+
+`log_timezone` (top level, optionally overridden per node) is `UTC`, a fixed
+offset `+HH:MM` / `-HH:MM` (colon required, hours 00-23) or an IANA zone name
+such as `Asia/Jakarta` (needs the system time zone database or the `tzdata`
+package). Set it to the node clock zone (`timedatectl`) when the nodes do not
+run in UTC; see [`ostack logs`](#ostack-logs). In zones with daylight saving
+time, a repeated or skipped local hour is read with the offset in force
+before the change.
 
 The file must not contain secrets: any key that looks like a password,
 secret, token, key or credential is rejected. Authentication goes through
@@ -978,7 +995,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs`, `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
 
 ## Read-only guard
 

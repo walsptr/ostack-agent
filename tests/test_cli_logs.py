@@ -606,3 +606,63 @@ def test_explicit_rhosp_skips_detection(tmp_path: Path, monkeypatch: pytest.Monk
     result = _invoke([SVC])
     assert result.exit_code == 0
     assert seen == []
+
+
+# --------------------------------------------------------------------------
+# log_timezone
+# --------------------------------------------------------------------------
+
+LOG_TZ = (LOGS / "nova-compute-local-tz.log").read_bytes()
+TZ_NOW = datetime.datetime(2026, 11, 29, 3, 0, tzinfo=UTC)
+TZ_CONFIG = f"""\
+platform: rhosp
+ssh_user: ostack-ro
+nodes:
+  - name: compute-0
+    address: {ADDR0}
+    log_timezone: "+07:00"
+  - name: compute-1
+    address: {ADDR1}
+"""
+
+
+def _tz_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
+    _config(tmp_path, monkeypatch, TZ_CONFIG)
+    fake = FakeRunner({ADDR0: ok(LOG_TZ), ADDR1: ok(b"")})
+    monkeypatch.setattr(
+        cli,
+        "rhosp_adapter_factory",
+        lambda cfg: RhospAdapter(cfg, runner=fake, now=lambda: TZ_NOW),
+    )
+    return fake
+
+
+def test_log_timezone_text_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _tz_fake(tmp_path, monkeypatch)
+    result = _invoke([SVC])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("2026-11-29T02:44:05.325Z | compute-0 | nova-compute | ERROR | ")
+    assert "one hour too old" not in result.stdout
+
+
+def test_log_timezone_json_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _tz_fake(tmp_path, monkeypatch)
+    result = _invoke([SVC, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert [r["timestamp"] for r in data["records"]] == ["2026-11-29T02:44:05.325Z"]
+    assert data["records"][0]["request_ids"] == ["req-44444444-dddd-4eee-8fff-000000000004"]
+
+
+def test_invalid_log_timezone_config_exits_without_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, TZ_CONFIG.replace('"+07:00"', EVIL))
+    fake = _fake(monkeypatch, {})
+    result = _invoke([SVC])
+    assert result.exit_code == ERROR_EXIT
+    assert "log_timezone" in result.output
+    assert EVIL not in result.output
+    assert fake.calls == []

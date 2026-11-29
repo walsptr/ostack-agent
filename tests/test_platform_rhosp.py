@@ -1340,3 +1340,70 @@ def test_cp_health_long_line_redacted_before_cut(monkeypatch):
     for line in seen:
         assert "FAKEpass" not in line
         assert len(line) <= rhosp.MAX_CP_LINE_LEN
+
+
+# --------------------------------------------------------------------------
+# log_timezone: per-node zone, --since on converted UTC time
+# --------------------------------------------------------------------------
+
+LOG_TZ = (LOGS / "nova-compute-local-tz.log").read_bytes()
+TZ_NOW = datetime.datetime(2026, 11, 29, 3, 0, tzinfo=UTC)
+
+
+def test_node_log_timezone_converts_and_since_filters():
+    node = dataclasses.replace(N0, log_timezone="+07:00")
+    cfg = dataclasses.replace(CFG, nodes=(node, N1))
+    a, _ = adapter({N0.address: ok(LOG_TZ)}, cfg=cfg, now=TZ_NOW)
+    result = a.fetch_logs(SVC, since=HOUR, node="compute-0")
+    assert [format_record(r).split(" | ")[0] for r in result.records] == [
+        "2026-11-29T02:44:05.325Z"
+    ]
+    assert "local-time error" in result.records[0].message
+
+
+def test_top_level_log_timezone_applies_to_nodes():
+    cfg = dataclasses.replace(CFG, log_timezone="Asia/Jakarta")
+    a, _ = adapter({N0.address: ok(LOG_TZ)}, cfg=cfg, now=TZ_NOW)
+    result = a.fetch_logs(SVC, since=HOUR, node="compute-0")
+    assert len(result.records) == 1
+    assert result.records[0].message.endswith("Fictional local-time error")
+
+
+def test_without_log_timezone_naive_is_utc():
+    # Old behavior: 09:44 is read as 09:44Z (and 08:30 as 08:30Z), both
+    # "after" the 03:00Z clock, so --since 1h filters nothing.
+    a, _ = adapter({N0.address: ok(LOG_TZ)}, now=TZ_NOW)
+    result = a.fetch_logs(SVC, since=HOUR, node="compute-0")
+    assert [format_record(r).split(" | ")[0] for r in result.records] == [
+        "2026-11-29T08:30:00.000Z",
+        "2026-11-29T09:44:05.325Z",
+    ]
+
+
+def test_merge_across_nodes_in_different_zones_follows_utc():
+    # compute-0 (+07:00) 09:44 local = 02:44Z; compute-1 (UTC) 02:50 = 02:50Z,
+    # compute-1 02:40 = 02:40Z. Text order by local wall time would be wrong.
+    log1 = (
+        b"2026-11-29 02:50:00.000 7 INFO nova.x [-] utc later\n"
+        b"2026-11-29 02:40:00.000 7 INFO nova.x [-] utc earlier\n"
+    )
+    node = dataclasses.replace(N0, log_timezone="+07:00")
+    cfg = dataclasses.replace(CFG, nodes=(node, N1))
+    a, _ = adapter({N0.address: ok(LOG_TZ), N1.address: ok(log1)}, cfg=cfg, now=TZ_NOW)
+    result = a.fetch_logs(SVC, since=HOUR)
+    got = [(r.node, r.message.rsplit("] ", 1)[-1]) for r in result.records]
+    assert got == [
+        ("compute-1", "utc earlier"),
+        ("compute-0", "Fictional local-time error"),
+        ("compute-1", "utc later"),
+    ]
+
+
+def test_invalid_log_timezone_rejected_before_runner():
+    node = dataclasses.replace(N0, log_timezone="../etc")
+    cfg = dataclasses.replace(CFG, nodes=(node, N1))
+    a, runner = adapter({N0.address: ok(LOG_TZ)}, cfg=cfg)
+    with pytest.raises(PlatformError, match="invalid log_timezone in config") as info:
+        a.fetch_logs(SVC, since=HOUR)
+    assert "etc" not in str(info.value)
+    assert runner.calls == []
