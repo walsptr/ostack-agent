@@ -120,6 +120,9 @@ Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa b
 Fixture crm_mon nyata M3.6 (N-6) selesai: `tests/fixtures/rhosp/cp/crm_mon_rhosp171_real.txt` kini dites. Test parser melewatkan setiap baris lewat `clean_line(..., MAX_CP_LINE_LEN)` lalu `parse_crm_mon`: quorum, DC `overcloud-controller-0`, tepat 3 controller online (RemoteOnline/GuestOnline tidak dihitung), 5 bundle sehat (galera/rabbitmq/haproxy 3/3, cinder-volume/manila-share 1/1), `missing_bundles` kosong, hanya `ip-192.0.2.16 Stopped`, `compute-unfence-trigger-clone` diabaikan, tanpa failed actions/fencing/maintenance. Test CLI (3 controller di config): `overall: DEGRADED` hanya karena VIP, tanpa baris `missing bundles:`/`controllers:`; varian VIP Started → `OK`; fixture masuk `test_fixture_verdict_regression`. Test scrub fixture (IPv4 hanya 192.0.2.0/24, hostname/token berpola tetap, tanpa kata rahasia). Parser tidak perlu diubah; `src/` tidak berubah. 4627 test (1 skip).
 Follow-up N-6 (reviewer Info): helper scrub bersama masih follow-up (lihat placement).
 
+`ostack logs --req-id` tanpa `--since` M3.6 (N-1) selesai: default tetap `1h` (konstanta `DEFAULT_SINCE`), opsi `--since` kini default `None` agar eksplisit vs default bisa dibedakan; bila `--req-id` diberikan tanpa `--since` dan tidak ada record cocok, teks menampilkan `(no matching log lines in the last 1h; use --since to search older logs)` dan `--json` menambah kunci `note` (konstanta tunggal `DEFAULT_WINDOW_NOTE`); `--since` eksplisit (termasuk `1h`) atau tanpa `--req-id` tetap perilaku lama; `--help` menyebut `Default: 1h.`. README, skill `trace-request-id` (tetap 150 baris) dan `openstack-rca` menganjurkan selalu memberi `--since` yang mencakup `start_time`. Keputusan dicatat di DECISIONS.md. 4643 test (1 skip). Sisa M3.6: N-2, N-3/N-4, N-5, O-1 (butuh manusia).
+Follow-up N-1 (reviewer Info): `_logs_text` memakai `note or ...` — samakan dengan `note is not None` seperti `_logs_json`; tambahkan `loop.out` ke `.gitignore`.
+
 ## Next task
 -
 
@@ -170,6 +173,7 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 - M3.5: `ostack info flavor [ID|nama]` dengan extra_specs (I-11)
 - M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi lewat TripleO + banner `/etc/issue` (I-10, I-12)
 - M3.6: test fixture crm_mon nyata 17.1.13 (N-6)
+- M3.6: `ostack logs --req-id` tanpa `--since` menyebut jendela 1h yang dipakai (N-1)
 
 ## Blocked
 -
@@ -221,3 +225,4 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 2026-11-29 | M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi TripleO + banner `/etc/issue` (I-10, I-12) | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: blok Match dari SshServerOptions bisa tidak terakhir dan diam-diam mengubah setelan global user lain; + 2 LOW; diperbaiki), 4618 test (1 skip), ruff/bandit bersih, reviewer APPROVE (1 LOW + 2 Info jadi follow-up); M3.5 selesai → STATUS: DONE | M3.5: INSTALL.md — TripleO sshd without Include, persistence, /etc/issue banner (I-10, I-12)
 2026-11-29 | uji ulang lab RHOSP 17.1.13 setelah M3.5 (interaktif) | FIXED: I-3 zona waktu/`--since`, I-4 placement, I-5 info agent, I-6 `.1` (wrapper), I-9 3 controller, I-11 info flavor, I-7 sebagian; RCA No valid host kini CONFIRMED dari output `ostack` saja. STILL FAILING: I-1/I-2 (sisi cloud). NEW: N-1 default `--since 1h` untuk `--req-id`, N-2 kontainer bundle `Created`, N-3/N-4 profil runtime (allow butuh trust; perintah baca bawaan tetap jalan), N-5 potongan 300 karakter, N-6 fixture belum dites → ROADMAP M3.6. Credential reader uji ulang dicabut | docs: RHOSP 17.1 retest results + M3.6 + real crm_mon fixture
 2026-11-29 | M3.6: test fixture crm_mon nyata 17.1.13 (N-6) | sukses tanpa putaran perbaikan (tester PASS, 4627 test (1 skip), ruff/bandit bersih; reviewer APPROVE, LOW `controllers:` tidak di-assert langsung diperbaiki orkestrator: test DEGRADED/JSON kini memakai 3 controller) | M3.6: tests for real crm_mon 17.1.13 fixture (N-6)
+2026-11-29 | M3.6: `ostack logs --req-id` tanpa `--since` menyebut jendela 1h (N-1) | sukses tanpa putaran perbaikan (tester PASS, 4643 test (1 skip), ruff/bandit bersih; reviewer APPROVE, LOW rewrap baris README diperbaiki orkestrator, 2 Info jadi follow-up) | M3.6: logs --req-id without --since names the 1h window (N-1)

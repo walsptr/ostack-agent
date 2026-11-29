@@ -733,3 +733,151 @@ def test_placement_fixture_is_scrubbed() -> None:
     assert len(text.splitlines()) >= 3
     assert "placement.requestlog" in text
     _assert_scrubbed(text, "placement.log")
+
+
+# --------------------------------------------------------------------------
+# --req-id without --since names the implicit 1h window (N-1)
+# --------------------------------------------------------------------------
+
+REQ_NONE = "req-99999999-ffff-4fff-8fff-000000000009"
+NOTE = "no matching log lines in the last 1h; use --since to search older logs"
+
+
+def test_default_window_note_constant() -> None:
+    assert cli.DEFAULT_SINCE == "1h"
+    assert cli.DEFAULT_WINDOW_NOTE == NOTE
+
+
+def test_req_id_default_window_note_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch)
+    bad = RunResult(255, b"", b"refused token=hunter2")
+    _fake(monkeypatch, {ADDR0: RunResult(1, b"", b""), ADDR1: bad})
+    result = _invoke([SVC, "--req-id", REQ_NONE])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert lines[0] == f"({NOTE})"
+    assert lines[1] == "skipped (no log): compute-0"
+    assert lines[2].startswith("error: compute-1: ssh failed: refused")
+    assert "(no matching log lines)" not in result.stdout
+    assert "hunter2" not in result.output
+
+
+def test_req_id_default_window_note_all_failed_exit_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch)
+    bad = RunResult(255, b"", b"refused")
+    _fake(monkeypatch, {ADDR0: bad, ADDR1: bad})
+    result = _invoke([SVC, "--req-id", REQ_NONE])
+    assert result.exit_code == ERROR_EXIT
+    assert NOTE not in result.output
+
+
+def test_req_id_default_window_note_absent_records(two_nodes: FakeRunner) -> None:
+    result = _invoke([SVC, "--req-id", REQ_NONE])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [f"({NOTE})"]
+
+
+def test_req_id_default_window_note_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch)
+    _fake(monkeypatch, {ADDR0: RunResult(1, b"", b""), ADDR1: ok(b"")})
+    result = _invoke([SVC, "--req-id", REQ_NONE, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "records": [],
+        "skipped": ["compute-0"],
+        "errors": [],
+        "note": NOTE,
+    }
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [SVC, "--req-id", REQ_NONE, "--since", "1h"],
+        [SVC, "--req-id", REQ_NONE, "--since", "2d"],
+        [SVC, "--since", "1h"],
+        [SVC],
+    ],
+)
+def test_no_note_with_explicit_since_or_without_req_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    _config(tmp_path, monkeypatch)
+    _fake(monkeypatch, {ADDR0: ok(b""), ADDR1: ok(b"")})
+    text = _invoke(args)
+    assert text.exit_code == 0, text.output
+    assert text.stdout.splitlines() == ["(no matching log lines)"]
+    assert "--since to search" not in text.stdout
+    data = json.loads(_invoke([*args, "--json"]).stdout)
+    assert set(data) == {"records", "skipped", "errors"}
+
+
+def test_no_note_when_records_match(two_nodes: FakeRunner) -> None:
+    text = _invoke([SVC, "--req-id", REQ3])
+    assert text.exit_code == 0, text.output
+    assert "Instance failed to spawn" in text.stdout
+    assert "last 1h" not in text.stdout
+    assert "no matching" not in text.stdout
+    data = json.loads(_invoke([SVC, "--req-id", REQ3, "--json"]).stdout)
+    assert data["records"]
+    assert "note" not in data
+
+
+def test_logs_text_and_json_note_helpers() -> None:
+    empty = LogResult(records=[])
+    assert cli._logs_text(empty, NOTE).splitlines() == [f"({NOTE})"]
+    assert cli._logs_text(empty).splitlines() == ["(no matching log lines)"]
+    assert cli._logs_json(empty, NOTE)["note"] == NOTE
+    assert "note" not in cli._logs_json(empty)
+
+
+class _RecordingAdapter:
+    def __init__(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+
+    def fetch_logs(self, service: str, **kwargs: Any) -> LogResult:
+        self.calls.append({"service": service, **kwargs})
+        return LogResult(records=[])
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ([], datetime.timedelta(hours=1)),
+        (["--req-id", REQ_NONE], datetime.timedelta(hours=1)),
+        (["--since", "2d"], datetime.timedelta(days=2)),
+    ],
+)
+def test_adapter_receives_default_1h_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: List[str],
+    expected: datetime.timedelta,
+) -> None:
+    _config(tmp_path, monkeypatch)
+    adapter = _RecordingAdapter()
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: adapter)
+    result = _invoke([SVC, *extra])
+    assert result.exit_code == 0, result.output
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0]["since"] == expected
+
+
+def test_req_id_validated_before_config_without_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OSTACK_CONFIG", str(tmp_path / "missing.yaml"))
+    called = _factory_must_not_run(monkeypatch)
+    result = _invoke([SVC, "--req-id", EVIL])
+    assert result.exit_code == ERROR_EXIT
+    assert "missing.yaml" not in result.stderr
+    assert EVIL not in result.stderr
+    assert called == []
+
+
+def test_help_mentions_default_since() -> None:
+    result = runner.invoke(app, ["logs", "--help"], terminal_width=200)
+    assert result.exit_code == 0
+    assert "Default: 1h." in " ".join(result.output.split())

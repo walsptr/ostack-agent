@@ -108,6 +108,14 @@ SUPPORTED_RHOSP_MAJOR = "17"
 LOG_MAX_LINES = 40
 LOG_MAX_NODE_LINES = 5
 
+# `ostack logs` window when --since is omitted (kept small on purpose, see
+# docs/DECISIONS.md). A --req-id search in this implicit window that finds
+# nothing says so, so "nothing in the last 1h" is not read as "nothing at all".
+DEFAULT_SINCE = "1h"
+DEFAULT_WINDOW_NOTE = (
+    f"no matching log lines in the last {DEFAULT_SINCE}; use --since to search older logs"
+)
+
 # `ostack node` text output: at most NODE_MAX_LINES lines in total, including
 # the header line and the "more lines omitted" marker (must be >= 3).
 NODE_MAX_LINES = 40
@@ -506,10 +514,13 @@ def logs(
     req_id: Optional[str] = typer.Option(
         None, "--req-id", help="Only lines of this request, exactly req-<uuid>."
     ),
-    since: str = typer.Option(
-        "1h",
+    since: Optional[str] = typer.Option(
+        None,
         "--since",
-        help="Time window <n>(s|m|h|d) with n in 1..9999, at most 30d, e.g. 30m, 1h, 2d.",
+        help=(
+            "Time window <n>(s|m|h|d) with n in 1..9999, at most 30d, e.g. 30m, 1h, 2d."
+            f" Default: {DEFAULT_SINCE}."
+        ),
     ),
     node: Optional[str] = typer.Option(
         None, "--node", help="Restrict to one node name from config (default: all nodes)."
@@ -526,14 +537,19 @@ def logs(
         if service not in rhosp.SERVICES:
             raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
         valid_req_id = None if req_id is None else validate_req_id(req_id)
-        window = parse_since(since)
+        window = parse_since(DEFAULT_SINCE if since is None else since)
         adapter = _rhosp_adapter(load_config(), node, "logs")
         result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
     except PlatformError as exc:
         _fail_nodes(str(exc), exc.errors)
     except (ConfigError, ValueError, ReadOnlyViolation) as exc:
         _fail(str(exc))
-    _emit(render_json(_logs_json(result)) if json_out else _logs_text(result))
+    # Only a req-id search in the implicit window gets the note: an empty
+    # result there means "not searched further back", not "never happened".
+    note = None
+    if since is None and valid_req_id is not None and not result.records:
+        note = DEFAULT_WINDOW_NOTE
+    _emit(render_json(_logs_json(result, note)) if json_out else _logs_text(result, note))
 
 
 def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAdapter:
@@ -591,7 +607,8 @@ def _fail_nodes(summary: str, errors: Sequence[NodeError]) -> NoReturn:
     raise typer.Exit(code=ERROR_EXIT)
 
 
-def _logs_text(result: LogResult) -> str:
+def _logs_text(result: LogResult, note: Optional[str] = None) -> str:
+    """Text output; ``note`` replaces the generic empty-result line."""
     _check_log_limits(LOG_MAX_LINES, LOG_MAX_NODE_LINES)
     records = result.records
     omitted: List[str] = []
@@ -602,17 +619,20 @@ def _logs_text(result: LogResult) -> str:
         records = records[-keep:]
     lines = omitted + [format_record(record) for record in records]
     if not lines:
-        lines = ["(no matching log lines)"]
+        lines = [f"({note or 'no matching log lines'})"]
     lines.extend(_node_lines(result.skipped, result.errors))
     return redact_text("\n".join(lines))
 
 
-def _logs_json(result: LogResult) -> Dict[str, Any]:
-    return {
+def _logs_json(result: LogResult, note: Optional[str] = None) -> Dict[str, Any]:
+    data: Dict[str, Any] = {
         "records": [record_to_dict(record) for record in result.records],
         "skipped": list(result.skipped),
         "errors": [{"node": e.node, "message": e.message} for e in result.errors],
     }
+    if note is not None:
+        data["note"] = note
+    return data
 
 
 @app.command("cp-health")

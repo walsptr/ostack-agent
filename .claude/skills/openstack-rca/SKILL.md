@@ -109,7 +109,8 @@ exact output line(s) that decide it. Rules for evidence:
 - A hypothesis without a supporting line stays `not proven`, never
   `confirmed`.
 - An empty result (`(no matching log lines)`) is not proof of absence:
-  wrong window, rotated log, other node, other request ID.
+  wrong window, rotated log, other node, other request ID. With `--req-id`
+  always pass `--since`; "in the last 1h" means older logs were not searched.
 - All controllers must be in the config.yaml `nodes` inventory with role
   `controller`: nova-scheduler, nova-conductor and placement-api can handle
   a request on any controller, so an empty log on one controller is not

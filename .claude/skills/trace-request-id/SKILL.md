@@ -40,9 +40,9 @@ guess: ask the operator for the full ID.
 ## 2. Pick the time window
 
 `--since` counts back from now, as `<n>s`, `<n>m`, `<n>h` or `<n>d`, at most
-`30d`. The default `1h` misses older actions: choose a window that covers
-`start_time` with some margin (action 5 hours ago: `--since 6h`; 2 days ago:
-`--since 3d`). Actions older than 30 days cannot be traced; say so.
+`30d`. Always pass a `--since` that covers `start_time` with some margin (5
+hours ago: `--since 6h`; 2 days ago: `--since 3d`); the default is only `1h`.
+Actions older than 30 days cannot be traced; say so.
 
 Each service's current log file and its last plain rotation (`<file>.1`)
 are searched; compressed rotations (`.gz`) and older ones are not. Lines
@@ -98,9 +98,9 @@ error: controller-2: ssh failed
   of the request is hidden. Narrow `--since` or add `--node` first. Use
   `--json` only as a last resort: it can be very long (up to 2000 matching
   lines per node).
-- `(no matching log lines)`: nothing matched in that window.
-- `skipped (no log): ...`: the service does not run on those nodes. Not an
-  error.
+- `(no matching log lines)`: nothing matched in that window. `(no matching
+  log lines in the last 1h; ...)`: `--since` was left out; not searched older.
+- `skipped (no log): ...`: the service does not run there; not an error.
 - `error: <node>: ...`: that node could not be searched (ssh, wrapper,
   sudoers); this part of the picture is missing. Say so.
 - `[withheld: ...]`: the rest of the line was held back (escape or control

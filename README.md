@@ -800,6 +800,9 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
   nova-api can log a stale request ID on a later `OPTIONS /` or `GET /`
   (version discovery) line, so such lines may be unrelated to the request.
 - `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
+  With `--req-id`, always pass a `--since` that covers the action's
+  `start_time` (from `ostack events server`): the default window is short on
+  purpose and misses older requests.
 - `--node`: one node name from `config.yaml` (default: every node).
 
 Log timestamps without a UTC offset (the TripleO default) are read in the
@@ -827,8 +830,11 @@ $ ostack logs nova-compute --since 30m --json
 
 Text output keeps the **newest** 39 log lines when there are more, with a
 leading `... N earlier lines omitted` line; `(no matching log lines)` when
-nothing matched. Nodes without that log file are listed on one
-`skipped (no log): ...` line, failed nodes on `error: <node>: <reason>` lines
+nothing matched. A `--req-id` search without `--since` that finds nothing
+prints `(no matching log lines in the last 1h; use --since to search older
+logs)` instead (and `--json` adds the same text as `"note"`): it means older
+logs were not searched, not that the request never happened. Nodes without
+that log file are listed on one `skipped (no log): ...` line, failed nodes on `error: <node>: <reason>` lines
 (at most 5 such lines in total). `--json` returns every record the adapter
 kept (at most 5000 lines / 2 MiB per node) with `timestamp` as ISO 8601 UTC
 or `null` for continuation lines. Exit code is 0 when at least one node
