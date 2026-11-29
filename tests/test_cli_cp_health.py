@@ -157,7 +157,7 @@ def test_all_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param(_pcmk(offline=Capped(("controller-1",))), id="offline"),
         pytest.param(_pcmk(standby=Capped(("controller-1",))), id="standby"),
         pytest.param(_pcmk(other=Capped(("controller-1 pending",))), id="other-node"),
-        pytest.param(_pcmk(missing_bundles=("ovn-dbs-bundle",)), id="missing-bundle"),
+        pytest.param(_pcmk(missing_bundles=("galera-bundle",)), id="missing-bundle"),
         pytest.param(
             _pcmk(
                 bundles=(
@@ -573,7 +573,8 @@ def test_fixture_degraded_end_to_end(cfg: None, monkeypatch: pytest.MonkeyPatch)
     assert data["overall"] == "DEGRADED"
     assert data["pacemaker"]["quorum"] is False
     assert data["pacemaker"]["maintenance_mode"] is True
-    assert data["pacemaker"]["missing_bundles"] == ["ovn-dbs-bundle"]
+    # ovn-dbs-bundle is absent but optional (I-7): never listed as missing.
+    assert data["pacemaker"]["missing_bundles"] == []
 
 
 def test_hidden_healthy_bundles_stay_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1295,6 +1296,7 @@ def test_invalid_online_name_alone_stays_ok(cfg: None, monkeypatch: pytest.Monke
         ("crm_mon_degraded.txt", "podman_ps.txt", "DEGRADED"),
         ("crm_mon_hardening.txt", "podman_ps.txt", "DEGRADED"),
         ("crm_mon_pcmk20.txt", "podman_ps.txt", "DEGRADED"),
+        ("crm_mon_rhosp171_lab.txt", "podman_ps.txt", "DEGRADED"),
     ],
 )
 def test_fixture_verdict_regression(
@@ -1310,3 +1312,152 @@ def test_fixture_verdict_regression(
     online = data["controllers"]["online"]
     assert data["controllers"]["configured"] == 2
     assert any(line.startswith("controllers:") for line in lines) is (online < 2)
+
+
+# ---------------------------------------------------------------------------
+# RHOSP 17.1 verdict rules (I-7) with the synthetic lab fixture
+# ---------------------------------------------------------------------------
+
+LAB_VIP_STOPPED = "  * ip-192.0.2.10\t(ocf:heartbeat:IPaddr2):\t Stopped\n"
+LAB_UNFENCE = (
+    "    * Started: [ compute-0 compute-1 ]\n"
+    "    * Stopped: [ controller-0 controller-1 controller-2 ]\n"
+)
+
+
+def _lab(*replacements: Tuple[str, str]) -> bytes:
+    """Synthetic fictional 17.1.13-shaped crm_mon (see test_cphealth.test_lab_fixture)."""
+    text = (CP / "crm_mon_rhosp171_lab.txt").read_text(encoding="utf-8")
+    for old, new in replacements:
+        assert old in text
+        text = text.replace(old, new)
+    return text.encode()
+
+
+def test_lab_fixture_only_vip_degrades(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_crm(monkeypatch, _lab())
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert [line for line in lines if line.startswith("stopped:")] == [
+        "stopped: ip-192.0.2.10 Stopped"
+    ]
+    assert not any(line.startswith("missing bundles:") for line in lines)
+    assert "compute-unfence-trigger-clone" not in result.output
+    assert "galera-bundle: 3/3 healthy" in lines
+    assert "openstack-manila-share: 1/1 healthy" in lines
+
+
+def test_lab_fixture_json(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = json.loads(_run_crm(monkeypatch, _lab(), "--json").output)
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker"]["missing_bundles"] == []
+    assert data["pacemaker"]["stopped_resources"] == {
+        "items": ["ip-192.0.2.10 Stopped"],
+        "omitted": 0,
+    }
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_lab_fixture_vip_started_is_ok(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, json_out: bool
+) -> None:
+    crm = _lab((LAB_VIP_STOPPED, LAB_VIP_STOPPED.replace("Stopped", "Started controller-2")))
+    result = _run_crm(monkeypatch, crm, *(["--json"] if json_out else []))
+    assert result.exit_code == 0, result.output
+    if json_out:
+        data = json.loads(result.output)
+        assert data["overall"] == "OK"
+        assert data["pacemaker"]["missing_bundles"] == []
+        assert data["pacemaker"]["stopped_resources"]["items"] == []
+    else:
+        lines = result.output.splitlines()
+        assert lines[0] == "overall: OK"
+        assert not any(line.startswith(("stopped:", "missing bundles:")) for line in lines)
+
+
+def _lab_ok(*replacements: Tuple[str, str]) -> bytes:
+    started = LAB_VIP_STOPPED.replace("Stopped", "Started controller-2")
+    return _lab((LAB_VIP_STOPPED, started), *replacements)
+
+
+@pytest.mark.parametrize(
+    "replacement, line",
+    [
+        pytest.param(
+            (
+                LAB_UNFENCE,
+                "    * Started: [ compute-0 ]\n"
+                "    * Stopped: [ compute-1 controller-0 controller-1 controller-2 ]\n",
+            ),
+            "stopped: compute-unfence-trigger-clone stopped on 4 node(s)",
+            id="unfence-stopped-on-compute",
+        ),
+        pytest.param(
+            (
+                LAB_UNFENCE,
+                "    * Started: [ compute-0 compute-1 ]\n"
+                "    * Stopped (disabled): [ controller-0 controller-1 controller-2 ]\n",
+            ),
+            "stopped: compute-unfence-trigger-clone stopped (disabled) on 3 node(s)",
+            id="unfence-disabled",
+        ),
+        pytest.param(
+            (
+                "  * Container bundle set: galera-bundle [cluster.common.tag/"
+                "rhosp17-openstack-mariadb:pcmklatest]:\n"
+                "    * galera-bundle-0\t(ocf:heartbeat:galera):\t Promoted controller-0\n"
+                "    * galera-bundle-1\t(ocf:heartbeat:galera):\t Promoted controller-1\n"
+                "    * galera-bundle-2\t(ocf:heartbeat:galera):\t Promoted controller-2\n",
+                "",
+            ),
+            "missing bundles: galera-bundle",
+            id="no-galera",
+        ),
+        pytest.param(
+            (
+                "  * Container bundle: openstack-cinder-volume",
+                "  * Container bundle set: redis-bundle [cluster.common.tag/"
+                "rhosp17-openstack-redis:pcmklatest]:\n"
+                "    * redis-bundle-0\t(ocf:heartbeat:redis):\t Promoted controller-0\n"
+                "    * redis-bundle-1\t(ocf:heartbeat:redis):\t Unpromoted controller-1\n"
+                "    * redis-bundle-2\t(ocf:heartbeat:redis):\t Stopped\n"
+                "  * Container bundle: openstack-cinder-volume",
+            ),
+            "redis-bundle: 2/3 healthy | unhealthy: redis-bundle-2 Stopped",
+            id="redis-replica-stopped",
+        ),
+        pytest.param(
+            (
+                "  * Container bundle: openstack-cinder-volume",
+                "  * Container bundle set: ovn-dbs-bundle [img]:\n"
+                "  * Container bundle: openstack-cinder-volume",
+            ),
+            "ovn-dbs-bundle: 0/0 healthy",
+            id="ovn-dbs-no-instance",
+        ),
+    ],
+)
+def test_lab_fixture_negative_variants(
+    cfg: None, monkeypatch: pytest.MonkeyPatch, replacement: Tuple[str, str], line: str
+) -> None:
+    result = _run_crm(monkeypatch, _lab_ok(replacement))
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert line in lines
+
+
+def test_lab_fixture_healthy_redis_is_ok(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    redis = (
+        "  * Container bundle set: redis-bundle [img]:\n"
+        "    * redis-bundle-0\t(ocf:heartbeat:redis):\t Promoted controller-0\n"
+        "    * redis-bundle-1\t(ocf:heartbeat:redis):\t Unpromoted controller-1\n"
+        "  * Container bundle: openstack-cinder-volume"
+    )
+    crm = _lab_ok(("  * Container bundle: openstack-cinder-volume", redis))
+    lines = _run_crm(monkeypatch, crm).output.splitlines()
+    assert lines[0] == "overall: OK"
+    # Optional bundles follow the required ones.
+    names = [line.split(":")[0] for line in lines if "-bundle:" in line]
+    assert names == ["galera-bundle", "rabbitmq-bundle", "haproxy-bundle", "redis-bundle"]

@@ -8,7 +8,8 @@ a pacemaker cluster. The agent reads them only through `ostack`.
 
 - Controller (usually 3): API services, schedulers, conductors, placement,
   neutron server, keystone, glance, cinder, plus the pacemaker cluster with
-  galera, rabbitmq, redis, haproxy and the OVN databases.
+  galera, rabbitmq and haproxy, and on some deployments redis and the OVN
+  databases.
 - Compute: `nova-compute`, libvirt and the OVN controller / metadata agent.
   The compute host of a server is in `ostack info server <server>`.
 
@@ -35,15 +36,21 @@ libvirt and system journal logs. Use `ostack cp-health` for the cluster.
 
 ## Pacemaker bundles
 
-`ostack cp-health` reports these key bundles:
+`ostack cp-health` reports these key bundles (required ones are listed
+under `missing bundles:` when absent; optional ones are reported and judged
+only when present, because RHOSP 17.1 may run without them):
 
-| Bundle | Role | Typical symptom when unhealthy |
-| --- | --- | --- |
-| `galera-bundle` | MariaDB/Galera database | `DBConnectionError`, `OperationalError`, API 500 everywhere |
-| `rabbitmq-bundle` | RPC messaging | `MessagingTimeout`, `AMQP server ... unreachable`, actions stuck |
-| `redis-bundle` | cache / coordination | slow or failing coordination, token cache problems |
-| `haproxy-bundle` | API load balancer and VIPs | API endpoints unreachable, 503 |
-| `ovn-dbs-bundle` | OVN northbound/southbound DB | ports not bound, network-vif-plugged timeouts, no connectivity |
+| Bundle | Required | Role | Typical symptom when unhealthy |
+| --- | --- | --- | --- |
+| `galera-bundle` | yes | MariaDB/Galera database | `DBConnectionError`, `OperationalError`, API 500 everywhere |
+| `rabbitmq-bundle` | yes | RPC messaging | `MessagingTimeout`, `AMQP server ... unreachable`, actions stuck |
+| `haproxy-bundle` | yes | API load balancer and VIPs | API endpoints unreachable, 503 |
+| `redis-bundle` | optional | cache / coordination | slow or failing coordination, token cache problems |
+| `ovn-dbs-bundle` | optional | OVN northbound/southbound DB | ports not bound, network-vif-plugged timeouts, no connectivity |
+
+Without `ovn-dbs-bundle` the OVN databases run outside pacemaker; their
+health is then not part of `cp-health` (use `ostack info agent` and
+`neutron-server` logs).
 
 Also check `quorum`, offline controllers, `failed actions:` and `fencing:`
 lines (see the `check-control-plane` skill).
@@ -89,5 +96,8 @@ the commands listed (read-only).
   `--req-id` search there is not proof the request never arrived.
 - A compute service `down` together with a `nova-compute` log that stopped
   points to the compute node itself: check `ostack node <node> uptime`.
-- Instance HA deployments show `compute-unfence-trigger-clone` stopped on
-  controllers by design; do not treat it as a cause on its own.
+- Instance HA: `compute-unfence-trigger-clone` is stopped on controllers by
+  design and `cp-health` ignores that. If it still shows under `stopped:`,
+  it is stopped on a compute node (or disabled/failed): unfencing of that
+  compute may have failed, a real lead for instances not recovering after a
+  compute failure.

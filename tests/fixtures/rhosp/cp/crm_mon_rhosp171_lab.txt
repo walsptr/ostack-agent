@@ -1,0 +1,47 @@
+Cluster Summary:
+  * Stack: corosync (Pacemaker is running)
+  * Current DC: controller-1 (version 2.1.5-9.el9_2.4-a3f44794f94) - partition with quorum
+  * Last updated: Sun Nov 29 08:00:00 2026 on controller-0
+  * Last change:  Sat Nov 28 20:00:00 2026 by root via cibadmin on controller-0
+  * 11 nodes configured
+  * 62 resource instances configured
+
+Node List:
+  * Online: [ controller-0 controller-1 controller-2 ]
+  * RemoteOnline: [ compute-0 compute-1 ]
+  * GuestOnline: [ galera-bundle-0@controller-0 galera-bundle-1@controller-1 galera-bundle-2@controller-2 rabbitmq-bundle-0@controller-0 rabbitmq-bundle-1@controller-1 rabbitmq-bundle-2@controller-2 ]
+
+Full List of Resources:
+  * compute-0	(ocf:pacemaker:remote):	 Started controller-0
+  * compute-1	(ocf:pacemaker:remote):	 Started controller-1
+  * ip-192.0.2.10	(ocf:heartbeat:IPaddr2):	 Stopped
+  * ip-192.0.2.11	(ocf:heartbeat:IPaddr2):	 Started controller-0
+  * ip-198.51.100.10	(ocf:heartbeat:IPaddr2):	 Started controller-1
+  * ip-198.51.100.11	(ocf:heartbeat:IPaddr2):	 Started controller-2
+  * ip-203.0.113.10	(ocf:heartbeat:IPaddr2):	 Started controller-0
+  * Container bundle set: galera-bundle [cluster.common.tag/rhosp17-openstack-mariadb:pcmklatest]:
+    * galera-bundle-0	(ocf:heartbeat:galera):	 Promoted controller-0
+    * galera-bundle-1	(ocf:heartbeat:galera):	 Promoted controller-1
+    * galera-bundle-2	(ocf:heartbeat:galera):	 Promoted controller-2
+  * Container bundle set: rabbitmq-bundle [cluster.common.tag/rhosp17-openstack-rabbitmq:pcmklatest]:
+    * rabbitmq-bundle-0	(ocf:heartbeat:rabbitmq-cluster):	 Started controller-0
+    * rabbitmq-bundle-1	(ocf:heartbeat:rabbitmq-cluster):	 Started controller-1
+    * rabbitmq-bundle-2	(ocf:heartbeat:rabbitmq-cluster):	 Started controller-2
+  * Container bundle set: haproxy-bundle [cluster.common.tag/rhosp17-openstack-haproxy:pcmklatest]:
+    * haproxy-bundle-podman-0	(ocf:heartbeat:podman):	 Started controller-0
+    * haproxy-bundle-podman-1	(ocf:heartbeat:podman):	 Started controller-1
+    * haproxy-bundle-podman-2	(ocf:heartbeat:podman):	 Started controller-2
+  * Container bundle: openstack-cinder-volume [cluster.common.tag/rhosp17-openstack-cinder-volume:pcmklatest]:
+    * openstack-cinder-volume-podman-0	(ocf:heartbeat:podman):	 Started controller-1
+  * Container bundle: openstack-manila-share [cluster.common.tag/rhosp17-openstack-manila-share:pcmklatest]:
+    * openstack-manila-share-podman-0	(ocf:heartbeat:podman):	 Started controller-2
+  * stonith-fence_compute-fence-nova	(stonith:fence_compute):	 Started controller-2
+  * Clone Set: compute-unfence-trigger-clone [compute-unfence-trigger]:
+    * Started: [ compute-0 compute-1 ]
+    * Stopped: [ controller-0 controller-1 controller-2 ]
+  * nova-evacuate	(ocf:openstack:NovaEvacuate):	 Started controller-0
+  * stonith-fence_ipmilan-controller-0	(stonith:fence_ipmilan):	 Started controller-1
+  * stonith-fence_ipmilan-controller-1	(stonith:fence_ipmilan):	 Started controller-2
+  * stonith-fence_ipmilan-controller-2	(stonith:fence_ipmilan):	 Started controller-0
+  * stonith-fence_ipmilan-compute-0	(stonith:fence_ipmilan):	 Started controller-1
+  * stonith-fence_ipmilan-compute-1	(stonith:fence_ipmilan):	 Started controller-2

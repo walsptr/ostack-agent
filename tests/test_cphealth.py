@@ -2,6 +2,7 @@
 
 import ast
 import dataclasses
+import re
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from ostack_agent.cphealth import (
     parse_podman_ps,
 )
 from ostack_agent.normalize import clean_line
+from tests.test_scenario_no_valid_host import _assert_scrubbed
 
 CP = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "cp"
 
@@ -78,8 +80,8 @@ def test_crm_mon_healthy_fixture():
     assert names == [
         "galera-bundle",
         "rabbitmq-bundle",
-        "redis-bundle",
         "haproxy-bundle",
+        "redis-bundle",
         "ovn-dbs-bundle",
         "openstack-cinder-volume",
     ]
@@ -108,7 +110,8 @@ def test_crm_mon_degraded_fixture():
     assert status.online.items == ("controller-0",)
     assert status.offline.items == ("controller-2",)
     assert status.standby.items == ("controller-1",)
-    assert status.missing_bundles == ("ovn-dbs-bundle",)
+    # ovn-dbs-bundle is absent but optional: never listed as missing.
+    assert status.missing_bundles == ()
     galera = _bundle(status, "galera-bundle")
     assert (galera.total, galera.healthy) == (3, 0)
     assert galera.unhealthy.items[0] == "galera-bundle-0 FAILED Promoted controller-0"
@@ -957,3 +960,176 @@ def test_podman_starting_capped():
 def test_podman_fixture_has_no_starting():
     status = parse_podman_ps(_clean("podman_ps.txt"))
     assert status.starting == Capped()
+
+
+# --------------------------------------------------------------------------
+# RHOSP 17.1 verdict rules (I-7): optional bundles, controller-excluded clone
+# --------------------------------------------------------------------------
+
+LAB = "crm_mon_rhosp171_lab.txt"
+UNFENCE = "compute-unfence-trigger-clone"
+
+
+def test_bundle_lists():
+    assert cphealth.REQUIRED_BUNDLES == ("galera-bundle", "rabbitmq-bundle", "haproxy-bundle")
+    assert cphealth.OPTIONAL_BUNDLES == ("redis-bundle", "ovn-dbs-bundle")
+    assert cphealth.KEY_BUNDLES == cphealth.REQUIRED_BUNDLES + cphealth.OPTIONAL_BUNDLES
+    assert cphealth.CONTROLLER_EXCLUDED_CLONES == (UNFENCE,)
+
+
+def test_lab_fixture():
+    """Synthetic, fictional reconstruction of RHOSP 17.1.13 crm_mon output.
+
+    Shaped after the lab report (docs/lab-tests/2026-11-29-rhosp17.1.md,
+    section 3 and row #21): three controllers Online, compute nodes
+    RemoteOnline, bundle replicas GuestOnline, no redis/ovn-dbs bundles, one
+    stopped VIP and compute-unfence-trigger-clone stopped on the controllers.
+    It is not a copy of real output; names and addresses are fictional.
+    """
+    status = parse_crm_mon(_clean(LAB))
+    assert status.parsed is True
+    assert status.quorum is True
+    assert status.online == Capped(("controller-0", "controller-1", "controller-2"))
+    assert status.offline == status.standby == status.other == Capped()
+    assert [b.name for b in status.bundles] == [
+        "galera-bundle",
+        "rabbitmq-bundle",
+        "haproxy-bundle",
+        "openstack-cinder-volume",
+        "openstack-manila-share",
+    ]
+    assert all(b.total == b.healthy > 0 for b in status.bundles)
+    assert status.missing_bundles == ()
+    assert status.stopped_resources == Capped(("ip-192.0.2.10 Stopped",))
+    assert status.failed_actions == status.failed_fencing == Capped()
+
+
+def _unfence_lines(stopped, started="compute-0", tag=""):
+    """Healthy cluster (three controllers, compute remote nodes) + unfence clone."""
+    return [
+        "Cluster Summary:",
+        "* Current DC: controller-0 (version 2.1.5) - partition with quorum",
+        "Node List:",
+        "* Online: [ controller-0 controller-1 controller-2 ]",
+        "* RemoteOnline: [ compute-0 compute-1 ]",
+        "* GuestOnline: [ galera-bundle-0@controller-0 ]",
+        "Full List of Resources:",
+        f"* Clone Set: {UNFENCE} [compute-unfence-trigger]:",
+        f"* Started: [ {started} ]",
+        f"* Stopped{tag}: [ {stopped} ]",
+    ]
+
+
+def test_unfence_stopped_on_controllers_ignored():
+    status = parse_crm_mon(_unfence_lines("controller-0 controller-1 controller-2"))
+    assert status.stopped_resources == Capped()
+
+
+def test_unfence_order_does_not_matter():
+    lines = _unfence_lines("controller-0 controller-1 controller-2")
+    # Clone list before the node list.
+    reordered = lines[:2] + lines[6:] + lines[2:6]
+    assert reordered.index("Node List:") > reordered.index("Full List of Resources:")
+    assert parse_crm_mon(reordered).stopped_resources == Capped()
+
+
+@pytest.mark.parametrize(
+    "names, count",
+    [
+        pytest.param("compute-1", 1, id="remote-node"),
+        pytest.param("controller-0 compute-1", 2, id="controller-and-remote"),
+        pytest.param("galera-bundle-0@controller-0", 0, id="guest-node"),
+        pytest.param("controller-0 controller-9", 2, id="unknown-node"),
+        pytest.param("controller-0 bad;name", 1, id="invalid-name"),
+        pytest.param("", 0, id="empty-list"),
+    ],
+)
+def test_unfence_stopped_elsewhere_reported(names, count):
+    status = parse_crm_mon(_unfence_lines(names))
+    assert status.stopped_resources == Capped((f"{UNFENCE} stopped on {count} node(s)",))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param("* OFFLINE: [ controller-2 ]", id="offline"),
+        pytest.param("* Standby: [ controller-2 ]", id="standby"),
+        pytest.param("* Node controller-2: maintenance", id="maintenance"),
+        pytest.param("* RemoteOnline: [ controller-2 ]", id="also-remote"),
+        pytest.param("* GuestOnline: [ controller-2 ]", id="also-guest"),
+    ],
+)
+def test_unfence_stopped_on_non_member_controller_reported(extra):
+    lines = _unfence_lines("controller-0 controller-1 controller-2")
+    lines.insert(4, extra)
+    status = parse_crm_mon(lines)
+    assert f"{UNFENCE} stopped on 3 node(s)" in status.stopped_resources.items
+
+
+def test_unfence_disabled_still_reported():
+    status = parse_crm_mon(_unfence_lines("controller-0", tag=" (disabled)"))
+    assert status.stopped_resources == Capped((f"{UNFENCE} stopped (disabled) on 1 node(s)",))
+
+
+def test_unfence_unhealthy_header_and_failed_instance_reported():
+    lines = _unfence_lines("controller-0 controller-1 controller-2")
+    lines[7] = f"* Clone Set: {UNFENCE} [compute-unfence-trigger] (unmanaged):"
+    lines.insert(8, "* compute-unfence-trigger (ocf:pacemaker:Dummy): FAILED compute-1")
+    status = parse_crm_mon(lines)
+    assert status.stopped_resources == Capped(
+        (f"{UNFENCE} unmanaged", "compute-unfence-trigger FAILED compute-1")
+    )
+
+
+@pytest.mark.parametrize(
+    "clone", ["other-clone", "compute-unfence-trigger-clone-2", "Compute-unfence-trigger-clone"]
+)
+def test_other_clone_stopped_on_controllers_reported(clone):
+    lines = _unfence_lines("controller-0 controller-1 controller-2")
+    lines[7] = f"* Clone Set: {clone} [x]:"
+    status = parse_crm_mon(lines)
+    assert status.stopped_resources == Capped((f"{clone} stopped on 3 node(s)",))
+
+
+def test_unfence_ignored_list_keeps_other_items_in_order():
+    lines = _unfence_lines("controller-0 controller-1 controller-2")
+    lines.insert(7, "* ip-192.0.2.10 (ocf:heartbeat:IPaddr2): Stopped")
+    lines.append("* ip-192.0.2.11 (ocf:heartbeat:IPaddr2): Stopped")
+    status = parse_crm_mon(lines)
+    assert status.stopped_resources == Capped(("ip-192.0.2.10 Stopped", "ip-192.0.2.11 Stopped"))
+
+
+def test_optional_bundles_never_missing_required_are():
+    lines = _sections(
+        "Full List of Resources:",
+        "* Container bundle set: rabbitmq-bundle [img]:",
+        "* rabbitmq-bundle-0 (ocf:heartbeat:rabbitmq-cluster): Started c-0",
+    )
+    status = parse_crm_mon(lines)
+    assert status.missing_bundles == ("galera-bundle", "haproxy-bundle")
+
+
+def test_optional_bundles_reported_after_required():
+    lines = _sections("Full List of Resources:")
+    for name in ("ovn-dbs-bundle", "x-bundle", "redis-bundle", "haproxy-bundle", "galera-bundle"):
+        lines += [f"* Container bundle set: {name} [img]:", f"* {name}-0 (ocf:x:y): Started c-0"]
+    lines += ["* Container bundle set: rabbitmq-bundle [img]:"]
+    status = parse_crm_mon(lines)
+    assert [b.name for b in status.bundles] == [
+        "galera-bundle",
+        "rabbitmq-bundle",
+        "haproxy-bundle",
+        "redis-bundle",
+        "ovn-dbs-bundle",
+        "x-bundle",
+    ]
+    assert status.missing_bundles == ()
+    assert _bundle(status, "rabbitmq-bundle").total == 0
+
+
+def test_lab_fixture_is_scrubbed_and_has_no_comments():
+    text = (CP / LAB).read_text(encoding="utf-8")
+    _assert_scrubbed(text, LAB)
+    for match in re.finditer(r"ip-([0-9.]+)", text):
+        assert match.group(1).startswith(("192.0.2.", "198.51.100.", "203.0.113.")), match
+    assert not any(line.lstrip().startswith("#") for line in text.splitlines())

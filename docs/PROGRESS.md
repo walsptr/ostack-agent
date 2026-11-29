@@ -105,6 +105,9 @@ Follow-up placement (reviewer LOW/Info): pindahkan `_assert_scrubbed` ke modul h
 Peringatan `info agent` kosong M3.5 (I-5) selesai: daftar agent kosong (neutron memfilter diam-diam berdasarkan policy untuk role `reader`) kini mencetak `(no agents visible; network agents usually need admin, the list may be filtered by policy)`; `--json` mengembalikan `{"agents": [], "note": ...}` (konstanta `EMPTY_NOTE` di `api/agents.py`). Daftar tidak kosong dan `info agent <ID>` tidak berubah; tanpa panggilan API baru. README dan skill `openstack-info` diperbarui. 4458 test (1 skip).
 Follow-up I-5 (reviewer LOW): bentuk `--json` berbeda (objek bila kosong, list bila ada isi) — bila diseragamkan, catat di DECISIONS.md; `test_agent_list_json_without_note` memakai cek substring `"note" not in json.dumps(rows)` → ganti cek per baris; teks README/skill belum dikunci oleh test.
 
+Verdict `cp-health` 17.1 M3.5 (I-7) selesai: `KEY_BUNDLES` dipecah menjadi `REQUIRED_BUNDLES` (galera, rabbitmq, haproxy) dan `OPTIONAL_BUNDLES` (redis, ovn-dbs); hanya bundle wajib yang bisa muncul di `missing_bundles`, bundle opsional yang ada tetap ikut verdict (tidak sehat/0 instance → `DEGRADED`). `CONTROLLER_EXCLUDED_CLONES = ("compute-unfence-trigger-clone",)`: daftar `Stopped:` clone itu diabaikan hanya bila tidak kosong dan semua nama adalah node cluster penuh di `Online` (bukan remote/guest/offline/standby/maintenance); keputusan diambil setelah seluruh output dibaca (urutan baris tidak berpengaruh). Fixture sintetis fiktif `tests/fixtures/rhosp/cp/crm_mon_rhosp171_lab.txt` (di `cp/` sesuai konvensi, dicatat di DECISIONS) → `DEGRADED` hanya karena VIP `ip-192.0.2.10` Stopped; varian VIP Started → `OK`. README, skill `check-control-plane` dan `references/rhosp.md` diperbarui. 4493 test (1 skip).
+Follow-up I-7 (reviewer LOW): rewrap paragraf verdict README (`README.md` ~878-892) ke lebar baris biasa; `_assert_scrubbed` masih diimpor dari `test_scenario_no_valid_host.py` (lihat follow-up placement); fixture crm_mon nyata 17.1.13 yang di-scrub menunggu manusia (`tests/fixtures/rhosp/cp/crm_mon_rhosp171_real.txt`, lihat DECISIONS).
+
 ## Next task
 -
 
@@ -146,6 +149,7 @@ Follow-up I-5 (reviewer LOW): bentuk `--json` berbeda (objek bila kosong, list b
 - M3.5: zona waktu log `log_timezone` (I-3) — timestamp naif dikonversi ke UTC
 - M3.5: path log placement `placement/placement.log` (I-4)
 - M3.5: peringatan `info agent` daftar kosong karena policy (I-5)
+- M3.5: verdict `cp-health` 17.1 — bundle opsional redis/ovn-dbs + clone `compute-unfence-trigger` di controller (I-7)
 
 ## Blocked
 -
@@ -190,3 +194,4 @@ Follow-up I-5 (reviewer LOW): bentuk `--json` berbeda (objek bila kosong, list b
 2026-11-29 | M3.5: zona waktu log `log_timezone` (I-3) | sukses tanpa putaran perbaikan (tester PASS, 4446 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: log_timezone — convert naive log timestamps to UTC
 2026-11-29 | M3.5: path log placement `placement/placement.log` (I-4) | sukses tanpa putaran perbaikan (tester PASS, 4454 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: placement log path placement/placement.log
 2026-11-29 | M3.5: peringatan `info agent` daftar kosong karena policy (I-5) | sukses tanpa putaran perbaikan (tester PASS, 4458 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: info agent empty-list policy warning
+2026-11-29 | M3.5: verdict `cp-health` 17.1 — bundle opsional + clone unfence di controller (I-7) | sukses tanpa putaran perbaikan (tester PASS, 4493 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 1 Info; path fixture di DECISIONS diperbaiki, sisanya follow-up) | M3.5: cp-health 17.1 verdict — optional bundles + controller unfence clone

@@ -853,9 +853,8 @@ pacemaker (from overcloud-controller-0): quorum yes | dc overcloud-controller-1 
 nodes: online overcloud-controller-0,overcloud-controller-1,overcloud-controller-2 | offline - | standby - | other -
 galera-bundle: 3/3 healthy
 rabbitmq-bundle: 2/3 healthy | unhealthy: rabbitmq-bundle-2 Stopped
-redis-bundle: 3/3 healthy
 haproxy-bundle: 3/3 healthy
-ovn-dbs-bundle: 3/3 healthy
+openstack-cinder-volume: 1/1 healthy
 failed actions: rabbitmq-bundle-2_monitor_60000 on overcloud-controller-2 'not running' (7): ...
 containers overcloud-controller-0: running 41/42 | unhealthy nova_scheduler
 containers overcloud-controller-1: running 42/42
@@ -873,9 +872,11 @@ The first line is the verdict:
   (count only: `crm_mon` names may differ from the ssh aliases; more online
   is fine), no maintenance mode, no offline, standby or other-state node (a
   node name that is not valid there is shown as `node-?`; an invalid name in
-  the `Online` list is dropped), all five key bundles (galera,
-  rabbitmq, redis, haproxy, ovn-dbs) present with at least one instance,
-  every bundle healthy (unhealthy bundles are listed first, so a hidden one
+  the `Online` list is dropped), the three required bundles (galera,
+  rabbitmq, haproxy) present (`missing bundles:` lists only these), the
+  optional bundles (redis, ovn-dbs; RHOSP 17.1 may run without them) judged
+  only when present, every required or present optional bundle with at
+  least one instance, every bundle healthy (unhealthy bundles are listed first, so a hidden one
   shows as `bundles: N more not shown (M unhealthy)` with M > 0), no stopped
   resource (an unhealthy instance under `Full List of Resources:` or
   `Inactive Resources:`, an unhealthy clone instance, or a clone with a
@@ -883,7 +884,12 @@ The first line is the verdict:
   `<clone> stopped on N node(s)` / `<clone> stopped (disabled) on N node(s)`; a clone header tagged `unmanaged`,
   `disabled`, `blocked`, `failed` or `maintenance`, any other list state, a
   list outside a known clone (`clone-?`) or an unparseable clone line also
-  counts), no offline remote or guest node
+  counts; one exception: the `Stopped: [ ... ]` list of
+  `compute-unfence-trigger-clone` (Instance HA, runs only on compute nodes)
+  is ignored when every name in it is a full cluster node from the
+  pacemaker `Online` list, i.e. a controller; a stop on a compute/remote,
+  guest, offline, standby or unknown node, `Stopped (disabled)`, an
+  unhealthy header tag or a `FAILED` instance of it still counts), no offline remote or guest node
   (`RemoteOFFLINE` / `GuestOFFLINE`; online ones are not listed and do not
   count as cluster nodes), no failed action and no failed or pending fencing
   action (in those sections a line not starting with `* ` continues the

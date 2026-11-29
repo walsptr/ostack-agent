@@ -19,16 +19,26 @@ linear in the line length.
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-# Bundles always reported (in this order); missing ones are listed.
-KEY_BUNDLES = (
+# Bundles every RHOSP 17.1 control plane runs; a missing one is listed.
+REQUIRED_BUNDLES = (
     "galera-bundle",
     "rabbitmq-bundle",
-    "redis-bundle",
     "haproxy-bundle",
+)
+# Bundles that depend on the deployment (redis is optional in 17.1, OVN DBs
+# may run outside pacemaker): reported and judged when present, never missing.
+OPTIONAL_BUNDLES = (
+    "redis-bundle",
     "ovn-dbs-bundle",
 )
+# Key bundles are reported first, in this order.
+KEY_BUNDLES = REQUIRED_BUNDLES + OPTIONAL_BUNDLES
+# Clones whose ``Stopped: [ ... ]`` list is expected on cluster (controller)
+# nodes: Instance HA runs compute-unfence-trigger only on the compute remote
+# nodes. Exact names only; a stop on any other node is still reported.
+CONTROLLER_EXCLUDED_CLONES = ("compute-unfence-trigger-clone",)
 MAX_OTHER_BUNDLES = 10
 MAX_BUNDLE_ISSUES = 10
 MAX_FAILED_ACTIONS = 10
@@ -137,6 +147,11 @@ class PacemakerStatus:
     ``online`` it is dropped. ``stopped_resources`` lists unhealthy top-level
     (non-bundle) resources and clone instances as ``"<name> <status>"``, and
     clones with stopped instances as ``"<clone> stopped on N node(s)"``.
+    The ``Stopped: [ ... ]`` list of a clone in
+    ``CONTROLLER_EXCLUDED_CLONES`` is left out only when it names at least
+    one node and every name is a full cluster node in the ``Online`` list
+    (not a remote/guest node, not offline, standby or in another state).
+    Only ``REQUIRED_BUNDLES`` can be in ``missing_bundles``.
     ``failed_fencing`` lists failed fencing actions and pending ones
     (prefixed ``pending: ``). In the action sections a line that does not
     start with ``* `` continues the previous item; before the first item it
@@ -249,6 +264,18 @@ def _clone_header_issue(clone: str, tags: str) -> Optional[str]:
     return None
 
 
+def _drop_controller_stops(
+    stopped: List[str], deferred: Sequence[Tuple[int, Tuple[str, ...]]], members: Set[str]
+) -> List[str]:
+    """``stopped`` without the deferred items whose nodes are all ``members``.
+
+    ``members`` holds valid names of full cluster nodes that are online
+    only. An empty list or any other name keeps the item (fail closed).
+    """
+    drop = {index for index, names in deferred if names and all(n in members for n in names)}
+    return [item for index, item in enumerate(stopped) if index not in drop]
+
+
 class _Bundle:
     def __init__(self, name: str) -> None:
         self.name = name
@@ -310,6 +337,11 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
     failed: List[str] = []
     fencing: List[str] = []
     clone: Optional[str] = None
+    # Names seen as remote/guest nodes or in a non-online node state.
+    not_members: Set[str] = set()
+    # (index in ``stopped``, node names) of excluded clones' Stopped lists,
+    # decided after the whole output is read (line order does not matter).
+    deferred: List[Tuple[int, Tuple[str, ...]]] = []
     section = ""
     # Items seen in the current Failed/Pending action section, so a line
     # that does not start with "* " is a continuation of the last item.
@@ -353,6 +385,8 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
         match = _NODE_LIST_RE.fullmatch(line)
         if match:
             kind = match.group("kind")
+            if kind != "Online":
+                not_members.update(match.group("names").split())
             if kind in ("RemoteOnline", "GuestOnline"):
                 # Healthy remote/guest nodes are not cluster members.
                 continue
@@ -371,6 +405,8 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
             # Remote/guest nodes are not cluster members: never "online",
             # and their names may be ``<resource>@<host>``.
             remote = match.group("kind") is not None or state.startswith(("remote", "guest"))
+            if remote or state != "online":
+                not_members.add(name)
             pattern = _GUEST_NAME_RE if remote else _NODE_NAME_RE
             if "standby" in state:
                 _add_node(nodes["standby"], name, pattern)
@@ -410,6 +446,12 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
                     match.group("names"),
                 )
                 if item is not None:
+                    if (
+                        clone in CONTROLLER_EXCLUDED_CLONES
+                        and match.group("state") == "Stopped"
+                        and match.group("tag") is None
+                    ):
+                        deferred.append((len(stopped), tuple(match.group("names").split())))
                     stopped.append(item)
                 continue
             if _LIST_LIKE_RE.fullmatch(line):
@@ -444,6 +486,7 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
                 continue
         current = None
 
+    stopped = _drop_controller_stops(stopped, deferred, set(nodes["online"]) - not_members)
     by_name = {b.name: b for b in bundles}
     key = [by_name[name].summary() for name in KEY_BUNDLES if name in by_name]
     # Unhealthy bundles first (stable sort) so the cap drops healthy ones.
@@ -464,7 +507,7 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
         bundles=tuple(key + others[:MAX_OTHER_BUNDLES]),
         bundles_omitted=len(hidden),
         bundles_omitted_unhealthy=sum(1 for b in hidden if b.healthy != b.total),
-        missing_bundles=tuple(name for name in KEY_BUNDLES if name not in by_name),
+        missing_bundles=tuple(name for name in REQUIRED_BUNDLES if name not in by_name),
         stopped_resources=_cap(stopped, MAX_STOPPED_RESOURCES),
         failed_actions=_cap(failed, MAX_FAILED_ACTIONS),
         failed_fencing=_cap(fencing, MAX_FAILED_FENCING),

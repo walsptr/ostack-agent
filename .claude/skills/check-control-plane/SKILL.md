@@ -2,7 +2,7 @@
 name: check-control-plane
 description: >-
   Check OpenStack control plane health (RHOSP 17.1: pacemaker cluster, key
-  bundles such as galera, rabbitmq, redis, haproxy and ovn-dbs, and the
+  bundles such as galera, rabbitmq, haproxy, redis and ovn-dbs, and the
   containers on each controller) with the read-only ostack CLI. Use when the
   operator asks whether the control plane or controllers are healthy, about
   pacemaker, quorum, galera or rabbitmq status, or as the first step when many
@@ -38,7 +38,8 @@ an `omitted` count.
 ## 2. Read the verdict (first line)
 
 - `overall: OK` - only when everything was read completely and is healthy:
-  pacemaker quorum, all five key bundles present and healthy, no stopped
+  pacemaker quorum, the required bundles (galera, rabbitmq, haproxy)
+  present, every bundle shown healthy, no stopped
   resource, no failed action or fencing problem, no maintenance mode, every
   configured controller online and every checked controller's containers
   healthy, and no check failed.
@@ -69,11 +70,15 @@ line on stderr; pass it on as is.
   `online` is a problem. `node-?` is a node name that could not be shown.
 - `controllers: M online < N configured`: fewer pacemaker nodes online than
   controllers in `config.yaml`. A controller is down or not in the cluster.
-- `<bundle>: H/T healthy | unhealthy: ...` for `galera-bundle`,
-  `rabbitmq-bundle`, `redis-bundle`, `haproxy-bundle`, `ovn-dbs-bundle`:
-  galera = database, rabbitmq = RPC messaging, redis = cache/coordination,
-  haproxy = API load balancer, ovn-dbs = OVN northbound/southbound DB.
-  `missing bundles:` lists key bundles not found at all.
+- `<bundle>: H/T healthy | unhealthy: ...` first for the required bundles
+  `galera-bundle`, `rabbitmq-bundle`, `haproxy-bundle`, then the optional
+  `redis-bundle`, `ovn-dbs-bundle` (only when present), then other bundles:
+  galera = database, rabbitmq = RPC messaging, haproxy = API load balancer,
+  redis = cache/coordination, ovn-dbs = OVN northbound/southbound DB.
+  `missing bundles:` lists required bundles not found at all. An absent
+  optional bundle is normal on RHOSP 17.1 (redis is optional, OVN DBs may
+  run outside pacemaker) and is never shown as missing; a present one that
+  is unhealthy or has no instance still makes the verdict DEGRADED.
 - `bundles: N more not shown (M unhealthy)`: hidden bundles; M > 0 is bad.
 - `stopped:` stopped or unmanaged resources, including
   `<clone> stopped on N node(s)`.
@@ -94,11 +99,14 @@ line on stderr; pass it on as is.
   (ssh failure, wrapper rejection, missing sudoers rule). That part of the
   picture is missing.
 
-Known false positive: on deployments with Instance HA, the clone
-`compute-unfence-trigger-clone` is often Stopped on controllers by design.
-It shows under `stopped:` and makes the verdict DEGRADED. If it is the only
-problem, say the control plane looks healthy apart from this expected item,
-and tell the operator to confirm Instance HA is in use.
+Instance HA: the clone `compute-unfence-trigger-clone` runs only on compute
+nodes, so it is Stopped on controllers by design. `ostack cp-health` already
+ignores its `Stopped: [ ... ]` list when every node in it is a controller
+(a full cluster node in the pacemaker `Online` list). If
+`compute-unfence-trigger-clone` still shows under `stopped:`, it is stopped
+on a compute (remote) node or an unknown/offline node, is disabled, or has
+failed: treat it as a real problem, because unfencing of that compute node
+may have failed.
 
 ## 4. Read-only follow-up
 
