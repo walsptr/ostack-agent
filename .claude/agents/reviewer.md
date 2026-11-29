@@ -24,3 +24,6 @@ Quality checklist:
 
 Return APPROVE or REJECT with numbered findings (severity, file:line, fix).
 Do not edit code.
+
+Proportionality: REJECT only for realistic HIGH/MEDIUM findings within the task's scope.
+LOW/Info findings go to PROGRESS follow-ups, never block the commit.

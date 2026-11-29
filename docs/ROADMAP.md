@@ -64,11 +64,21 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1.md` (issue IDs I-n). One task each.
   agents (coder/tester need Edit, Write, pytest, ruff; `loop.sh` would break).
   README "Run the agent" tells the operator to start Claude Code on the agent
   host with `claude --settings runtime/claude-settings.json` (or to copy it to
-  `.claude/settings.json` in the deployed copy only). Acceptance: a test loads
+  `.claude/settings.json` in the deployed copy only). Claude CLI merges
+  settings (user, project `.claude/settings.json`, `.claude/settings.local.json`,
+  `--settings`), so a local file could re-allow what the profile denies: in the
+  operator's copy on the director, `runtime/claude-settings.json` is copied to
+  `.claude/settings.json` and there must be no `.claude/settings.local.json`
+  (and no permissive user-level allow rules); README explains the merge, the
+  copy step and a check (`ls .claude/settings.local.json` must fail). For a
+  lab re-test, the new reader credential is created with a short
+  `--expiration` (1-2 days) and revoked afterwards. Acceptance: a test loads
   the JSON, asserts the exact allow list, that every deny entry above is
   present, that no allow entry is a generic shell (`Bash(*)`, `Bash(bash:*)`,
   `Bash(sh:*)`, `Bash(python*:*)`, `Bash(env:*)`), and that the repo root has
-  no `.claude/settings.json` with these denies; README mentions the profile.
+  no `.claude/settings.json` with these denies; README mentions the profile,
+  the copy to `.claude/settings.json` in the deployed copy, the merge warning,
+  the "no `.claude/settings.local.json`" rule and the short `--expiration`.
 - README/DECISIONS honesty on server-side read-only + cloud owner options
   (I-1, I-2): README states that on RHOSP 17.1 defaults
   (`enforce_new_defaults=False`) the `reader` role is NOT blocked server-side
