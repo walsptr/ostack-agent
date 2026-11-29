@@ -176,14 +176,66 @@ RUN_PHRASES = (
     "openstack application credential delete",
     "human step",
     "Never run the operator agent with `--dangerously-skip-permissions`",
+    # N-3: project allow rules need workspace trust; --settings is primary.
+    "Passing the profile with `--settings` is the primary way",
+    "until the workspace is trusted",
+    "the deny rules still apply",
+    "every `ostack` call therefore asks for approval",
+    "trust dialog",
+    # N-4: built-in read-only commands of Claude Code are auto-approved.
+    "built-in read-only commands",
+    "`id`",
+    "`ls`",
+    "`cat`",
+    "compound",
+    "`ostack info server` followed by `; id`",
+    'not an "`ostack` only" allowlist',
+    "The deploy copy must hold no secrets",
+    "Always start the session from the deploy copy",
 )
+
+# Overstated claims removed in M3.6 (N-4); checked over the whole README.
+FORBIDDEN_README_PHRASES = (
+    "allows only `ostack`",
+    "may only run `ostack`",
+)
+SERVER_SIDE_HEADING = "### Server-side read-only on RHOSP 17.1 (cloud owner)"
 
 
 @pytest.mark.parametrize("phrase", RUN_PHRASES)
 def test_readme_run_section_phrases(phrase: str) -> None:
-    assert phrase in _run_section()
+    assert _normalized(phrase) in _normalized(_run_section())
 
 
 def test_readme_run_command_in_code_block() -> None:
     section = _run_section()
     assert "```sh\nclaude --settings runtime/claude-settings.json\n```" in section
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.split())
+
+
+@pytest.mark.parametrize("phrase", FORBIDDEN_README_PHRASES)
+def test_readme_has_no_ostack_only_claim(phrase: str) -> None:
+    text = README.read_text(encoding="utf-8")
+    assert phrase not in _normalized(text)
+
+
+def test_readme_run_section_primary_before_alternative() -> None:
+    section = _run_section()
+    primary = section.index("is the primary way")
+    alternative = section.index("Alternatively, copy the profile")
+    assert primary < alternative
+
+
+def test_readme_server_side_profile_layer_wording() -> None:
+    text = README.read_text(encoding="utf-8")
+    start = text.index(SERVER_SIDE_HEADING)
+    layer = text[start : text.index("\n3. ", start)]
+    flat = _normalized(layer)
+    assert "allows `ostack` without a prompt" in flat
+    assert "built-in read-only commands" in flat
+    assert "must hold no secrets" in flat
+    for command in ("`openstack`", "`curl`", "`ssh`"):
+        assert command in flat

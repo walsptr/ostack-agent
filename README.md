@@ -267,17 +267,18 @@ plain language, for example "is the control plane healthy?" or "why is
 server `<id>` in ERROR?". See [Skills](#skills).
 
 Always start the operator session with the runtime permission profile
-`runtime/claude-settings.json`. It allows only `ostack`/`ostack-agent`
-commands and the `Read`, `Grep` and `Glob` tools inside the directory the
-session starts from (`Read(./**)` and so on, that is the deploy copy). It
-denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`, `podman` and `sudo`,
-the `Edit`, `Write` and `NotebookEdit` tools, `WebFetch` and `WebSearch`. It
-also denies reading these secret paths (the credential secret, ssh keys and
-director credentials must never reach the LLM; `ostack` reads what it needs
-itself): `~/.config/openstack/**`, `~/.ssh/**`, `/etc/openstack/**`,
-`~/overcloudrc`, `~/stackrc`, any `~/*rc`, `~/overcloud-deploy/**`,
-`~/tripleo-deploy/**`, `~/undercloud-passwords.conf`, and `clouds.yaml` or
-`secure.yaml` anywhere below the start directory (`**/clouds.yaml` is
+`runtime/claude-settings.json`. It allows `ostack`/`ostack-agent`
+commands without a prompt and the `Read`, `Grep` and `Glob` tools inside the
+directory the session starts from (`Read(./**)` and so on, that is the
+deploy copy). It denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`,
+`podman` and `sudo`, the `Edit`, `Write` and `NotebookEdit` tools,
+`WebFetch` and `WebSearch`. It also denies reading these secret paths (the
+credential secret, ssh keys and director credentials must never reach the
+LLM; `ostack` reads what it needs itself): `~/.config/openstack/**`,
+`~/.ssh/**`, `/etc/openstack/**`, `~/overcloudrc`, `~/stackrc`, any
+`~/*rc`, `~/overcloud-deploy/**`, `~/tripleo-deploy/**`,
+`~/undercloud-passwords.conf`, and `clouds.yaml` or `secure.yaml` anywhere
+below the start directory (`**/clouds.yaml` is
 relative to the start directory, not the whole file system). It also sets
 `disableBypassPermissionsMode` to `disable`. On RHOSP
 17.1 with the default policies the `reader` role does not block writes on the
@@ -289,10 +290,32 @@ owner section below).
 claude --settings runtime/claude-settings.json
 ```
 
+Passing the profile with `--settings` is the primary way. Claude Code
+ignores the allow rules of a project `.claude/settings.json` until the
+workspace is trusted; the deny rules still apply. With only a copied
+`.claude/settings.json`, every `ostack` call therefore asks for approval
+until the workspace trust dialog is accepted. `--settings` does not depend on
+workspace trust.
+
 Alternatively, copy the profile to `.claude/settings.json` only in the
 operator's deploy copy of the repository (the directory the operator session
 runs from), never in a development checkout: the development agents need
 `Edit`, `Write` and `pytest`.
+
+The profile is not an "`ostack` only" allowlist. Claude Code also approves
+its own built-in read-only commands without a prompt, such as `id`, `ls` and
+`cat` on files inside the working directory, also as part of a compound
+command such as `ostack info server` followed by `; id`. Commands that
+write, use the network, redirect output outside the working directory or
+touch the denied secret paths are still denied or ask for approval.
+Therefore:
+
+- The deploy copy must hold no secrets: no `clouds.yaml`, `secure.yaml`,
+  rc files, ssh keys or passwords (`ostack` reads the credential from
+  `~/.config/openstack/clouds.yaml`, outside the deploy copy).
+- Always start the session from the deploy copy, never from `~` or another
+  directory with secrets: the start directory bounds what built-in commands
+  and `Read(./**)` can reach.
 
 Claude Code merges permission rules from several files: the user settings
 (`~/.claude/settings.json`), the project settings (`.claude/settings.json`),
@@ -325,10 +348,11 @@ in this order:
 1. The client-side guard `ostack_agent.readonly`: `ostack` only calls
    allowlisted read operations and refuses everything else (see
    [Read-only guard](#read-only-guard)).
-2. The runtime permission profile `runtime/claude-settings.json`: the
-   operator's Claude Code session may only run `ostack` and read files in the
-   deploy copy, so the LLM cannot call `openstack`, `curl` or `ssh` with the
-   credential directly (step 7).
+2. The runtime permission profile `runtime/claude-settings.json`: it
+   allows `ostack` without a prompt and denies `openstack`, `oc`, `curl`,
+   `ssh` and the secret paths, so the LLM cannot call the APIs with the
+   credential directly; built-in read-only commands of Claude Code still
+   run inside the deploy copy, which must hold no secrets (step 7).
 3. The node wrapper (`node-wrapper/`): the ssh key of `ostack-ro` can only
    run the wrapper's whitelisted read checks (step 5).
 
