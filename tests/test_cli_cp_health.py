@@ -1297,6 +1297,7 @@ def test_invalid_online_name_alone_stays_ok(cfg: None, monkeypatch: pytest.Monke
         ("crm_mon_hardening.txt", "podman_ps.txt", "DEGRADED"),
         ("crm_mon_pcmk20.txt", "podman_ps.txt", "DEGRADED"),
         ("crm_mon_rhosp171_lab.txt", "podman_ps.txt", "DEGRADED"),
+        ("crm_mon_rhosp171_real.txt", "podman_ps.txt", "DEGRADED"),
     ],
 )
 def test_fixture_verdict_regression(
@@ -1342,7 +1343,7 @@ def test_lab_fixture_only_vip_degrades(cfg: None, monkeypatch: pytest.MonkeyPatc
     assert [line for line in lines if line.startswith("stopped:")] == [
         "stopped: ip-192.0.2.10 Stopped"
     ]
-    assert not any(line.startswith("missing bundles:") for line in lines)
+    assert not any(line.startswith(("missing bundles:", "controllers:")) for line in lines)
     assert "compute-unfence-trigger-clone" not in result.output
     assert "galera-bundle: 3/3 healthy" in lines
     assert "openstack-manila-share: 1/1 healthy" in lines
@@ -1461,3 +1462,89 @@ def test_lab_fixture_healthy_redis_is_ok(cfg: None, monkeypatch: pytest.MonkeyPa
     # Optional bundles follow the required ones.
     names = [line.split(":")[0] for line in lines if "-bundle:" in line]
     assert names == ["galera-bundle", "rabbitmq-bundle", "haproxy-bundle", "redis-bundle"]
+
+
+# ---------------------------------------------------------------------------
+# Real RHOSP 17.1.13 crm_mon output, scrubbed (N-6)
+# ---------------------------------------------------------------------------
+
+REAL_VIP_STOPPED = "  * ip-192.0.2.16\t(ocf:heartbeat:IPaddr2):\t Stopped\n"
+REAL_VIP_STARTED = "  * ip-192.0.2.16\t(ocf:heartbeat:IPaddr2):\t Started overcloud-controller-1\n"
+THREE_ADDRS = ("192.0.2.10", "192.0.2.11", "192.0.2.12")
+
+
+def _real_crm(*replacements: Tuple[str, str]) -> bytes:
+    text = (CP / "crm_mon_rhosp171_real.txt").read_text(encoding="utf-8")
+    for old, new in replacements:
+        assert old in text
+        text = text.replace(old, new)
+    return text.encode()
+
+
+def _run_real_three(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crm: bytes, *args: str) -> Any:
+    """Three controllers configured, all with healthy podman output."""
+    _config(tmp_path, monkeypatch, THREE_CONTROLLERS)
+    responses = {
+        (addr, check): crm if check == "pacemaker" else _healthy_podman()
+        for addr in THREE_ADDRS
+        for check in ("pacemaker", "containers")
+    }
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    return _invoke(*args)
+
+
+def test_real_fixture_only_vip_degrades(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_real_three(tmp_path, monkeypatch, _real_crm())
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert [line for line in lines if line.startswith("stopped:")] == [
+        "stopped: ip-192.0.2.16 Stopped"
+    ]
+    assert not any(line.startswith("missing bundles:") for line in lines)
+    assert "compute-unfence-trigger-clone" not in result.output
+    for line in (
+        "galera-bundle: 3/3 healthy",
+        "rabbitmq-bundle: 3/3 healthy",
+        "haproxy-bundle: 3/3 healthy",
+        "openstack-cinder-volume: 1/1 healthy",
+        "openstack-manila-share: 1/1 healthy",
+    ):
+        assert line in lines
+    assert len(lines) <= CP_MAX_LINES
+
+
+def test_real_fixture_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_real_three(tmp_path, monkeypatch, _real_crm(), "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["overall"] == "DEGRADED"
+    assert data["pacemaker"]["missing_bundles"] == []
+    assert data["pacemaker"]["stopped_resources"] == {
+        "items": ["ip-192.0.2.16 Stopped"],
+        "omitted": 0,
+    }
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_real_fixture_vip_started_is_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_out: bool
+) -> None:
+    crm = _real_crm((REAL_VIP_STOPPED, REAL_VIP_STARTED))
+    result = _run_real_three(tmp_path, monkeypatch, crm, *(["--json"] if json_out else []))
+    assert result.exit_code == 0, result.output
+    if json_out:
+        data = json.loads(result.output)
+        assert data["overall"] == "OK"
+        assert data["controllers"] == {"configured": 3, "online": 3}
+        assert data["pacemaker"]["missing_bundles"] == []
+        assert data["pacemaker"]["stopped_resources"]["items"] == []
+    else:
+        lines = result.output.splitlines()
+        assert lines[0] == "overall: OK"
+        assert not any(
+            line.startswith(("stopped:", "missing bundles:", "controllers:")) for line in lines
+        )
+        assert "compute-unfence-trigger-clone" not in result.output
+        assert len(lines) <= CP_MAX_LINES

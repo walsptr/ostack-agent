@@ -17,6 +17,7 @@ from ostack_agent.cphealth import (
     parse_podman_ps,
 )
 from ostack_agent.normalize import clean_line
+from ostack_agent.platform.rhosp import MAX_CP_LINE_LEN
 from tests.test_scenario_no_valid_host import _assert_scrubbed
 
 CP = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "cp"
@@ -1132,4 +1133,89 @@ def test_lab_fixture_is_scrubbed_and_has_no_comments():
     _assert_scrubbed(text, LAB)
     for match in re.finditer(r"ip-([0-9.]+)", text):
         assert match.group(1).startswith(("192.0.2.", "198.51.100.", "203.0.113.")), match
+    assert not any(line.lstrip().startswith("#") for line in text.splitlines())
+
+
+# --------------------------------------------------------------------------
+# Real RHOSP 17.1.13 crm_mon output, scrubbed and approved by the operator (N-6)
+# --------------------------------------------------------------------------
+
+REAL = "crm_mon_rhosp171_real.txt"
+REAL_HOST_RE = re.compile(r"overcloud-(?:controller|novacompute)-[0-9]+")
+# Tokens that contain "-" and end in a digit must be one of these shapes:
+# a fictional host, a bundle replica or bundle podman container, a VIP in
+# 192.0.2.0/24, a scrubbed stonith device, the pacemaker version, a date.
+REAL_TOKEN_RE = re.compile(
+    r"overcloud-(?:controller|novacompute)-[0-9]+"
+    r"|(?:galera|rabbitmq)-bundle-[0-9]+"
+    r"|(?:haproxy-bundle|openstack-cinder-volume|openstack-manila-share)-podman-[0-9]+"
+    r"|ip-192\.0\.2\.[0-9]{1,3}"
+    r"|stonith-fence_ipmilan-0{11}[0-9]"
+    r"|[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.el9_[0-9]+\.[0-9]+-[0-9a-f]+"
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}"
+)
+
+
+def _real_lines():
+    """Fixture lines through the adapter's cleaning path (same line cap)."""
+    raw = (CP / REAL).read_text(encoding="utf-8").split("\n")
+    return [c for c in (clean_line(line, MAX_CP_LINE_LEN) for line in raw) if c]
+
+
+def test_real_fixture_nodes():
+    status = parse_crm_mon(_real_lines())
+    assert status.parsed is True
+    assert status.quorum is True
+    assert status.dc == "overcloud-controller-0"
+    assert status.maintenance_mode is False
+    # RemoteOnline computes and GuestOnline bundle replicas are not members.
+    assert status.online == Capped(
+        ("overcloud-controller-0", "overcloud-controller-1", "overcloud-controller-2")
+    )
+    assert status.offline == status.standby == status.other == Capped()
+
+
+def test_real_fixture_bundles():
+    status = parse_crm_mon(_real_lines())
+    assert [(b.name, b.healthy, b.total) for b in status.bundles] == [
+        ("galera-bundle", 3, 3),
+        ("rabbitmq-bundle", 3, 3),
+        ("haproxy-bundle", 3, 3),
+        ("openstack-cinder-volume", 1, 1),
+        ("openstack-manila-share", 1, 1),
+    ]
+    assert sum(1 for b in status.bundles if b.healthy == b.total) == 5
+    assert all(b.unhealthy == Capped() for b in status.bundles)
+    assert status.bundles_omitted == status.bundles_omitted_unhealthy == 0
+    # redis/ovn-dbs are absent but optional.
+    assert status.missing_bundles == ()
+
+
+def test_real_fixture_stopped_and_actions():
+    status = parse_crm_mon(_real_lines())
+    # compute-unfence-trigger-clone is Stopped only on Online controllers.
+    assert status.stopped_resources == Capped(("ip-192.0.2.16 Stopped",))
+    assert UNFENCE not in " ".join(_strings(status))
+    assert status.failed_actions == status.failed_fencing == Capped()
+    assert status.truncated is False
+
+
+def test_real_fixture_is_scrubbed():
+    text = (CP / REAL).read_text(encoding="utf-8")
+    _assert_scrubbed(text, REAL)
+    for match in re.finditer(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9.])", text):
+        assert match.group(0).startswith("192.0.2."), match
+    assert not re.search(r"password|passwd|token|secret|transport_url", text, re.IGNORECASE)
+    hosts = set(REAL_HOST_RE.findall(text))
+    assert hosts == {
+        "overcloud-controller-0",
+        "overcloud-controller-1",
+        "overcloud-controller-2",
+        "overcloud-novacompute-0",
+        "overcloud-novacompute-1",
+    }
+    for word in text.split():
+        token = word.strip("[]():*,'")
+        if "-" in token and token[-1:].isdigit():
+            assert REAL_TOKEN_RE.fullmatch(token), token
     assert not any(line.lstrip().startswith("#") for line in text.splitlines())

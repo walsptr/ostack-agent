@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M3.5
+STATUS: IN_PROGRESS
+TARGET: M3.6
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -117,6 +117,9 @@ Follow-up I-8/I-9 (reviewer Info): `trace-request-id/SKILL.md` tepat 150 baris (
 Flavor M3.5 (I-11) selesai: `ostack info flavor [ID|nama]` — daftar `id | name | vcpus | ram_mb | disk_gb | ephemeral_gb | is_public` (≤ 40 baris, satu panggilan, tanpa extra spec per flavor); detail menambah `swap`, `rxtx_factor`, `description` dan baris `extra_spec: key=value` terurut (maks 30, nilai diredaksi lalu dipotong 200 karakter, `one_line`); extra spec dari respons (microversion ≥ 2.61) atau satu GET `/flavors/{id}/os-extra_specs`; kegagalan extra spec (mis. 403) → `extra_specs: (unavailable: ...)`/`extra_specs_error`, exit 0. Facade `api/flavors.py` + method read-only di `client.py`; 12 method tulis/non-allowlist flavor terbukti `ReadOnlyViolation`. `access-rules.example.yaml` + 3 aturan GET (`/v2.1/flavors`, `/v2.1/flavors/*`, `/v2.1/flavors/*/os-extra_specs`; `/detail` tercakup `*`, dicatat di DECISIONS). README, skill `openstack-info` dan `references/rhosp.md` (No valid host) diperbarui. 4609 test (1 skip).
 Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa bertabrakan di dict `--json` (data hilang diam-diam) — jangan potong kunci di jalur JSON atau hitung ke `extra_specs_omitted`; fallback `unknown error` untuk `extra_specs_error` kosong di JSON; detail dengan 30+ extra spec mencetak 41 baris.
 
+Fixture crm_mon nyata M3.6 (N-6) selesai: `tests/fixtures/rhosp/cp/crm_mon_rhosp171_real.txt` kini dites. Test parser melewatkan setiap baris lewat `clean_line(..., MAX_CP_LINE_LEN)` lalu `parse_crm_mon`: quorum, DC `overcloud-controller-0`, tepat 3 controller online (RemoteOnline/GuestOnline tidak dihitung), 5 bundle sehat (galera/rabbitmq/haproxy 3/3, cinder-volume/manila-share 1/1), `missing_bundles` kosong, hanya `ip-192.0.2.16 Stopped`, `compute-unfence-trigger-clone` diabaikan, tanpa failed actions/fencing/maintenance. Test CLI (3 controller di config): `overall: DEGRADED` hanya karena VIP, tanpa baris `missing bundles:`/`controllers:`; varian VIP Started → `OK`; fixture masuk `test_fixture_verdict_regression`. Test scrub fixture (IPv4 hanya 192.0.2.0/24, hostname/token berpola tetap, tanpa kata rahasia). Parser tidak perlu diubah; `src/` tidak berubah. 4627 test (1 skip).
+Follow-up N-6 (reviewer Info): helper scrub bersama masih follow-up (lihat placement).
+
 ## Next task
 -
 
@@ -166,6 +169,7 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 - M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9)
 - M3.5: `ostack info flavor [ID|nama]` dengan extra_specs (I-11)
 - M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi lewat TripleO + banner `/etc/issue` (I-10, I-12)
+- M3.6: test fixture crm_mon nyata 17.1.13 (N-6)
 
 ## Blocked
 -
@@ -216,3 +220,4 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 2026-11-29 | M3.5: `ostack info flavor` dengan extra_specs (I-11) | sukses tanpa putaran perbaikan (tester PASS, 4609 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up) | M3.5: ostack info flavor with extra_specs (I-11)
 2026-11-29 | M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi TripleO + banner `/etc/issue` (I-10, I-12) | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: blok Match dari SshServerOptions bisa tidak terakhir dan diam-diam mengubah setelan global user lain; + 2 LOW; diperbaiki), 4618 test (1 skip), ruff/bandit bersih, reviewer APPROVE (1 LOW + 2 Info jadi follow-up); M3.5 selesai → STATUS: DONE | M3.5: INSTALL.md — TripleO sshd without Include, persistence, /etc/issue banner (I-10, I-12)
 2026-11-29 | uji ulang lab RHOSP 17.1.13 setelah M3.5 (interaktif) | FIXED: I-3 zona waktu/`--since`, I-4 placement, I-5 info agent, I-6 `.1` (wrapper), I-9 3 controller, I-11 info flavor, I-7 sebagian; RCA No valid host kini CONFIRMED dari output `ostack` saja. STILL FAILING: I-1/I-2 (sisi cloud). NEW: N-1 default `--since 1h` untuk `--req-id`, N-2 kontainer bundle `Created`, N-3/N-4 profil runtime (allow butuh trust; perintah baca bawaan tetap jalan), N-5 potongan 300 karakter, N-6 fixture belum dites → ROADMAP M3.6. Credential reader uji ulang dicabut | docs: RHOSP 17.1 retest results + M3.6 + real crm_mon fixture
+2026-11-29 | M3.6: test fixture crm_mon nyata 17.1.13 (N-6) | sukses tanpa putaran perbaikan (tester PASS, 4627 test (1 skip), ruff/bandit bersih; reviewer APPROVE, LOW `controllers:` tidak di-assert langsung diperbaiki orkestrator: test DEGRADED/JSON kini memakai 3 controller) | M3.6: tests for real crm_mon 17.1.13 fixture (N-6)
