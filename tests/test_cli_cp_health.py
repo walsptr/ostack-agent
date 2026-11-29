@@ -500,6 +500,7 @@ def test_json_shape(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
         "exited_nonzero": {"items": [], "omitted": 0},
         "other": {"items": [], "omitted": 0},
         "starting": {"items": [], "omitted": 0},
+        "bundle_leftover": {"items": [], "omitted": 0},
         "malformed": 0,
         "truncated": False,
     }
@@ -1548,3 +1549,158 @@ def test_real_fixture_vip_started_is_ok(
         )
         assert "compute-unfence-trigger-clone" not in result.output
         assert len(lines) <= CP_MAX_LINES
+
+
+# ---------------------------------------------------------------------------
+# Leftover pacemaker bundle replica containers (N-2)
+# ---------------------------------------------------------------------------
+
+LEFTOVER_FIXTURE = "podman_ps_rhosp171_leftover.txt"
+RABBIT_LEFTOVER = "rabbitmq-bundle-podman-1|Created\n"
+
+
+def _leftover_podman(*replacements: Tuple[str, str]) -> bytes:
+    text = (CP / LEFTOVER_FIXTURE).read_text(encoding="utf-8")
+    for old, new in replacements:
+        assert old in text
+        text = text.replace(old, new)
+    return text.encode()
+
+
+def _run_leftover(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crm: bytes,
+    podman: Optional[Tuple[bytes, bytes, bytes]] = None,
+    *args: str,
+) -> Any:
+    """Real crm_mon; controller-1 has a rabbitmq leftover, controller-2 an ovn-dbs one."""
+    if podman is None:
+        podman = (
+            _leftover_podman((RABBIT_LEFTOVER, "")),
+            _leftover_podman(),
+            _leftover_podman((RABBIT_LEFTOVER, "ovn-dbs-bundle-podman-1|Created\n")),
+        )
+    _config(tmp_path, monkeypatch, THREE_CONTROLLERS)
+    responses: Dict[Tuple[str, str], bytes] = {}
+    for addr, ps in zip(THREE_ADDRS, podman):
+        responses[(addr, "pacemaker")] = crm
+        responses[(addr, "containers")] = ps
+    fake = CpRunner(responses)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake))
+    return _invoke(*args)
+
+
+def _container_lines(output: str) -> List[str]:
+    return [line for line in output.splitlines() if line.startswith("containers ")]
+
+
+def test_leftover_only_vip_degrades(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_leftover(tmp_path, monkeypatch, _real_crm())
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert [line for line in lines if line.startswith("stopped:")] == [
+        "stopped: ip-192.0.2.16 Stopped"
+    ]
+    assert _container_lines(result.output) == [
+        "containers controller-0: running 14/15",
+        "containers controller-1: running 14/16 | leftover rabbitmq-bundle-podman-1",
+        "containers controller-2: running 14/16 | leftover ovn-dbs-bundle-podman-1",
+    ]
+    for line in _container_lines(result.output):
+        assert "| other " not in line and "| exited " not in line
+
+
+def test_leftover_vip_started_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = _real_crm((REAL_VIP_STOPPED, REAL_VIP_STARTED))
+    result = _run_leftover(tmp_path, monkeypatch, crm)
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: OK"
+    assert "containers controller-1: running 14/16 | leftover rabbitmq-bundle-podman-1" in lines
+
+
+def test_leftover_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    crm = _real_crm((REAL_VIP_STOPPED, REAL_VIP_STARTED))
+    result = _run_leftover(tmp_path, monkeypatch, crm, None, "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["overall"] == "OK"
+    assert [c["bundle_leftover"] for c in data["containers"]] == [
+        {"items": [], "omitted": 0},
+        {"items": ["rabbitmq-bundle-podman-1"], "omitted": 0},
+        {"items": ["ovn-dbs-bundle-podman-1"], "omitted": 0},
+    ]
+    assert all(c["other"] == {"items": [], "omitted": 0} for c in data["containers"])
+
+
+RABBIT_1_STARTED = (
+    "    * rabbitmq-bundle-1\t(ocf:heartbeat:rabbitmq-cluster):\t Started overcloud-controller-0\n"
+)
+RABBIT_1_STOPPED = "    * rabbitmq-bundle-1\t(ocf:heartbeat:rabbitmq-cluster):\t Stopped\n"
+GALERA_BUNDLE = (
+    "  * Container bundle set: galera-bundle [cluster.common.tag/mariadb:pcmklatest]:\n"
+    "    * galera-bundle-0\t(ocf:heartbeat:galera):\t Promoted overcloud-controller-0\n"
+    "    * galera-bundle-1\t(ocf:heartbeat:galera):\t Promoted overcloud-controller-1\n"
+    "    * galera-bundle-2\t(ocf:heartbeat:galera):\t Promoted overcloud-controller-2\n"
+)
+
+
+def _vip_ok(*replacements: Tuple[str, str]) -> bytes:
+    return _real_crm((REAL_VIP_STOPPED, REAL_VIP_STARTED), *replacements)
+
+
+def _ctl1(line: str) -> Tuple[bytes, bytes, bytes]:
+    """Only controller-1 has a leftover: ``line`` instead of the rabbitmq one."""
+    clean = _leftover_podman((RABBIT_LEFTOVER, ""))
+    return clean, _leftover_podman((RABBIT_LEFTOVER, line)), clean
+
+
+def test_leftover_baseline_single_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_leftover(tmp_path, monkeypatch, _vip_ok(), _ctl1(RABBIT_LEFTOVER))
+    assert result.output.splitlines()[0] == "overall: OK"
+
+
+@pytest.mark.parametrize(
+    "crm, line",
+    [
+        # Leftover of a bundle that is not healthy in pacemaker.
+        (_vip_ok((RABBIT_1_STARTED, RABBIT_1_STOPPED)), RABBIT_LEFTOVER),
+        # Replica index beyond the bundle size.
+        (_vip_ok(), "rabbitmq-bundle-podman-5|Created\n"),
+        # Required bundle absent from pacemaker.
+        (_vip_ok((GALERA_BUNDLE, "")), "galera-bundle-podman-0|Created\n"),
+        # Unknown, non-optional bundle absent from pacemaker.
+        (_vip_ok(), "foo-bundle-podman-0|Created\n"),
+        # Pacemaker view unusable.
+        (b"garbage\n", RABBIT_LEFTOVER),
+    ],
+)
+def test_leftover_negative_is_not_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crm: bytes, line: str
+) -> None:
+    result = _run_leftover(tmp_path, monkeypatch, crm, _ctl1(line))
+    lines = result.output.splitlines()
+    assert lines[0] in ("overall: DEGRADED", "overall: UNKNOWN")
+    name = line.split("|", 1)[0]
+    assert f"containers controller-1: running 14/16 | leftover {name}" in lines
+
+
+def test_leftover_omitted_is_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    many = "".join(f"rabbitmq-bundle-podman-{i % 3}|Created\n" for i in range(21))
+    result = _run_leftover(tmp_path, monkeypatch, _vip_ok(), _ctl1(many))
+    lines = result.output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    line = next(x for x in lines if x.startswith("containers controller-1:"))
+    assert "(+" in line and "more)" in line
+    data = json.loads(_run_leftover(tmp_path, monkeypatch, _vip_ok(), _ctl1(many), "--json").output)
+    assert data["containers"][1]["bundle_leftover"]["omitted"] == 1
+
+
+def test_leftover_fixture_verdict_regression(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two controllers, the real crm_mon has the stopped VIP: DEGRADED either way.
+    _real(monkeypatch, _real_crm(), (CP / LEFTOVER_FIXTURE).read_bytes())
+    lines = _invoke().output.splitlines()
+    assert lines[0] == "overall: DEGRADED"
+    assert "containers controller-0: running 14/16 | leftover rabbitmq-bundle-podman-1" in lines

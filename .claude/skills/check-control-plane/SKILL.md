@@ -93,6 +93,12 @@ line on stderr; pass it on as is.
   later before drawing conclusions), `other ...` = any other container state
   (created, paused, ...), `malformed N` = N lines of the container list could
   not be parsed, `no containers` = nothing listed. Each of these blocks OK.
+  `leftover a,b` = pacemaker bundle replica containers (`Created` or
+  `Exited (0)`) not running on this node (which node pacemaker runs the
+  replica on is not checked); informational when the
+  verdict is OK (pacemaker reports that bundle healthy, or an optional
+  redis/ovn-dbs bundle is not configured). With DEGRADED and no other
+  reason, a leftover of a missing, unknown or unhealthy bundle is the cause.
 - `output truncated`: the source output was cut; the verdict cannot be OK and
   something may be hidden. Say so.
 - `error: <node>: <check>: <reason>`: a check could not run on that node

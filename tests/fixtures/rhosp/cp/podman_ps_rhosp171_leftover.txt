@@ -1,0 +1,16 @@
+haproxy-bundle-podman-2|Up 2 days ago
+galera-bundle-podman-1|Up 2 days ago
+rabbitmq-bundle-podman-0|Up 2 days ago
+rabbitmq-bundle-podman-1|Created
+openstack-manila-share-podman-0|Up 2 days ago
+keystone|Up 2 days ago (healthy)
+nova_api|Up 2 days ago (healthy)
+nova_conductor|Up 2 days ago (healthy)
+nova_scheduler|Up 2 days ago (healthy)
+placement_api|Up 2 days ago (healthy)
+neutron_api|Up 2 days ago (healthy)
+glance_api_internal|Up 2 days ago (healthy)
+cinder_api|Up 2 days ago (healthy)
+cinder_scheduler|Up 2 days ago (healthy)
+nova_db_sync|Exited (0) 2 days ago
+logrotate_crond|Up 2 days ago (healthy)

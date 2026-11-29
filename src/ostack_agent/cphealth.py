@@ -111,6 +111,15 @@ _BUNDLE_RE = re.compile(_PREFIX + r"Container bundle(?: set)?: (?P<name>[^\s\[\]
 _INSTANCE_RE = re.compile(r"\* (?P<name>[^\s()]+) \((?P<agent>[^()\s]*)\): (?P<status>.+)")
 _SECTION_RE = re.compile(r"[A-Z][A-Za-z ]*:")
 _EXITED_RE = re.compile(r"Exited \((?P<code>-?[0-9]{1,5})\)")
+# Container of one pacemaker bundle replica: ``galera-bundle-0`` or
+# ``rabbitmq-bundle-podman-1``. Only applied to names already accepted by
+# ``_CONTAINER_RE`` (at most 128 characters).
+_BUNDLE_REPLICA_RE = re.compile(
+    r"(?P<bundle>[a-z0-9][a-z0-9-]*-bundle)-(?:podman-)?(?P<index>[0-9]{1,3})"
+)
+# Container states a leftover bundle replica may be in (``Exited (0)`` is
+# matched separately).
+LEFTOVER_STATES = ("Created",)
 
 
 @dataclass(frozen=True)
@@ -188,6 +197,11 @@ class ContainerStatus:
     ``"<name> <status>"`` (Created, Paused, Stopping, Restarting ...).
     ``starting`` lists containers that are ``Up`` but whose health check is
     still ``(starting)``; they are counted in ``running`` too.
+    ``bundle_leftover`` lists (names only) bundle replica containers (see
+    :func:`bundle_replica`) that are ``Created`` or ``Exited (0)``: pacemaker
+    runs one replica of a bundle per node, other replica containers on that
+    node are leftovers. Whether they are harmless is decided against the
+    pacemaker view by :func:`leftovers_explained`.
     ``truncated`` is set by the caller when the output was cut before parsing.
     """
 
@@ -197,6 +211,7 @@ class ContainerStatus:
     exited_nonzero: Capped = Capped()
     other: Capped = Capped()
     starting: Capped = Capped()
+    bundle_leftover: Capped = Capped()
     malformed: int = 0
     truncated: bool = False
 
@@ -514,6 +529,61 @@ def parse_crm_mon(lines: Iterable[str]) -> PacemakerStatus:
     )
 
 
+def bundle_replica(name: str) -> Optional[Tuple[str, int]]:
+    """``(bundle, index)`` if ``name`` is a bundle replica container, else None.
+
+    ``rabbitmq-bundle-podman-1`` -> ``("rabbitmq-bundle", 1)``,
+    ``galera-bundle-0`` -> ``("galera-bundle", 0)``.
+    """
+    if not isinstance(name, str) or _CONTAINER_RE.fullmatch(name) is None:
+        return None
+    match = _BUNDLE_REPLICA_RE.fullmatch(name)
+    if match is None:
+        return None
+    return match.group("bundle"), int(match.group("index"))
+
+
+def _is_leftover_state(status: str) -> bool:
+    """``Created`` or ``Exited (0) ...`` (exit code exactly ``0``)."""
+    if status in LEFTOVER_STATES:
+        return True
+    match = _EXITED_RE.match(status)
+    return match is not None and match.group("code") == "0"
+
+
+def leftovers_explained(status: ContainerStatus, pcmk: Optional[PacemakerStatus]) -> bool:
+    """True if every leftover bundle replica of ``status`` is harmless.
+
+    Fail closed: with any leftover, pacemaker must have been parsed
+    completely (not truncated) and no leftover may be hidden by the cap.
+    Each leftover replica must then either belong to a bundle pacemaker
+    reports fully healthy with that replica index in range
+    (``index < total``), or to an optional bundle that is absent from the
+    pacemaker output (not configured on this cluster) while no bundle was
+    left out of the view. Pacemaker node names are not matched against the
+    ssh node (they may differ), so where the replica runs is not checked.
+    """
+    leftover = status.bundle_leftover
+    if not leftover.items and not leftover.omitted:
+        return True
+    if pcmk is None or not pcmk.parsed or pcmk.truncated or leftover.omitted:
+        return False
+    by_name = {b.name: b for b in pcmk.bundles}
+    for name in leftover.items:
+        replica = bundle_replica(name)
+        if replica is None:
+            return False
+        bundle, index = replica
+        summary = by_name.get(bundle)
+        if summary is None:
+            if bundle not in OPTIONAL_BUNDLES or pcmk.bundles_omitted:
+                return False
+            continue
+        if not (0 < summary.total == summary.healthy and index < summary.total):
+            return False
+    return True
+
+
 def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
     """Summarize cleaned ``podman ps --all --format '{{.Names}}|{{.Status}}'`` lines."""
     total = running = malformed = 0
@@ -521,6 +591,7 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
     exited: List[str] = []
     other: List[str] = []
     starting: List[str] = []
+    leftover: List[str] = []
     for line in lines:
         if isinstance(line, str) and line == "":
             continue
@@ -539,6 +610,9 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
             elif "(starting)" in status:
                 starting.append(name)
             continue
+        if _is_leftover_state(status) and bundle_replica(name) is not None:
+            leftover.append(name)
+            continue
         match = _EXITED_RE.match(status)
         if match is None:
             other.append(f"{name} {_shorten(status)}".rstrip())
@@ -551,5 +625,6 @@ def parse_podman_ps(lines: Iterable[str]) -> ContainerStatus:
         exited_nonzero=_cap(exited, MAX_CONTAINER_NAMES),
         other=_cap(other, MAX_CONTAINER_NAMES),
         starting=_cap(starting, MAX_CONTAINER_NAMES),
+        bundle_leftover=_cap(leftover, MAX_CONTAINER_NAMES),
         malformed=malformed,
     )

@@ -953,7 +953,8 @@ The first line is the verdict:
   the first item it counts as one `unrecognized` item), every checked
   controller returned a complete, non-empty container list (`| no containers`
   otherwise) without unhealthy, `(starting)`, non-zero exited, other-state or
-  malformed entries, and no check failed;
+  malformed entries, every leftover bundle replica container explained by
+  pacemaker (see below), and no check failed;
 - `UNKNOWN` when no controller returned a usable `crm_mon` view
   (`pacemaker: unavailable` or `pacemaker (from N): unrecognized output`);
 - `DEGRADED` otherwise.
@@ -966,7 +967,9 @@ view), one line per bundle,
 `missing bundles:` / `stopped:` / `failed actions:` / `fencing:` (only when
 not empty; pending fencing actions start with `pending: `), one
 `containers <node>:` line per controller (empty parts omitted; containers
-still in their first health check show as `starting a,b`, JSON `starting`) and
+still in their first health check show as `starting a,b`, JSON `starting`;
+leftover bundle replica containers show as `leftover a,b`, JSON
+`bundle_leftover`) and
 `error: <node>: <check>: <reason>` lines (at most 5, the last one
 `error: N more errors` on overflow). At most 2000 lines / 512 KiB of each
 `crm_mon` / `podman ps` output are read, each line up to 2000 characters
@@ -982,6 +985,22 @@ code is 0 for `OK` and `DEGRADED` (and `UNKNOWN` with container results);
 it is 1 (output still printed) for `UNKNOWN` with no container result at
 all, when every check failed (each node's reason on stderr), or on config
 errors.
+
+Leftover bundle replica containers: pacemaker runs one replica of a bundle
+per node, so a controller may also hold other replica containers of that
+bundle that are not running. A container is such a leftover only when its
+name is `<name>-bundle-<N>` or `<name>-bundle-podman-<N>` (N up to 3 digits)
+and its status is exactly `Created` or `Exited (0) ...`; any other state of
+it (`Paused`, `Exited (1)`, unhealthy, ...) is judged as before. Leftovers
+are always listed (`| leftover ...`), and they do not block `OK` only when
+the `crm_mon` view was parsed and not truncated, no leftover was left out of
+the list (`(+N more)`), and each one either belongs to a bundle pacemaker
+reports fully healthy (`H/T healthy` with H = T > 0) with replica index N < T,
+or belongs to an optional bundle (redis, ovn-dbs) that is absent from the
+pacemaker output while no bundle was left out of the view. Where pacemaker
+runs that replica is not compared with the ssh node name. Any other leftover
+(required bundle missing, unknown bundle, unhealthy bundle, index out of
+range) keeps the verdict `DEGRADED`.
 
 `ostack --version` prints the installed version.
 

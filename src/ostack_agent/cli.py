@@ -39,7 +39,13 @@ from ostack_agent.api.client import (
     require_cloud,
 )
 from ostack_agent.config import Config, ConfigError, load_config
-from ostack_agent.cphealth import KEY_BUNDLES, Capped, ContainerStatus, PacemakerStatus
+from ostack_agent.cphealth import (
+    KEY_BUNDLES,
+    Capped,
+    ContainerStatus,
+    PacemakerStatus,
+    leftovers_explained,
+)
 from ostack_agent.normalize import format_record, parse_since, record_to_dict, validate_req_id
 from ostack_agent.output import (
     EMPTY,
@@ -723,16 +729,21 @@ def _pacemaker_ok(pcmk: PacemakerStatus) -> bool:
     )
 
 
-def _containers_ok(status: ContainerStatus) -> bool:
+def _containers_ok(status: ContainerStatus, pcmk: Optional[PacemakerStatus]) -> bool:
     # A controller without any container is not a healthy control plane node.
-    return status.total > 0 and not (
-        status.truncated
-        or status.unhealthy.items
-        or status.exited_nonzero.items
-        or status.other.items
-        or status.starting.items
-        or status.starting.omitted
-        or status.malformed
+    # Leftover bundle replica containers only pass when pacemaker explains them.
+    return (
+        status.total > 0
+        and leftovers_explained(status, pcmk)
+        and not (
+            status.truncated
+            or status.unhealthy.items
+            or status.exited_nonzero.items
+            or status.other.items
+            or status.starting.items
+            or status.starting.omitted
+            or status.malformed
+        )
     )
 
 
@@ -747,7 +758,7 @@ def _cp_verdict(result: CpHealthResult, targets: Sequence[str], count: _Controll
         and not result.errors
         and bool(targets)
         and not count.short
-        and all(name in containers and _containers_ok(containers[name]) for name in targets)
+        and all(name in containers and _containers_ok(containers[name], pcmk) for name in targets)
     )
     return CP_OK if ok else CP_DEGRADED
 
@@ -825,6 +836,7 @@ def _container_line(name: str, status: ContainerStatus) -> str:
         ("exited", status.exited_nonzero),
         ("other", status.other),
         ("starting", status.starting),
+        ("leftover", status.bundle_leftover),
     ):
         if capped.items or capped.omitted:
             sep = "; " if label == "other" else ","
@@ -908,6 +920,7 @@ def _cp_json(result: CpHealthResult, verdict: str, count: _ControllerCount) -> D
                 "exited_nonzero": _capped_json(status.exited_nonzero),
                 "other": _capped_json(status.other),
                 "starting": _capped_json(status.starting),
+                "bundle_leftover": _capped_json(status.bundle_leftover),
                 "malformed": status.malformed,
                 "truncated": status.truncated,
             }

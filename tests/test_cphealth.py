@@ -1219,3 +1219,188 @@ def test_real_fixture_is_scrubbed():
         if "-" in token and token[-1:].isdigit():
             assert REAL_TOKEN_RE.fullmatch(token), token
     assert not any(line.lstrip().startswith("#") for line in text.splitlines())
+
+
+# --------------------------------------------------------------------------
+# Leftover pacemaker bundle replica containers (N-2)
+# --------------------------------------------------------------------------
+
+LEFTOVER = "podman_ps_rhosp171_leftover.txt"
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("rabbitmq-bundle-podman-1", ("rabbitmq-bundle", 1)),
+        ("galera-bundle-0", ("galera-bundle", 0)),
+        ("ovn-dbs-bundle-podman-2", ("ovn-dbs-bundle", 2)),
+        ("haproxy-bundle-podman-999", ("haproxy-bundle", 999)),
+        ("haproxy-bundle-podman-1000", None),
+        ("galera-bundle-1234", None),
+        ("foo-podman-1", None),
+        ("openstack-cinder-volume-podman-0", None),
+        ("rabbitmq-bundle-podman-x", None),
+        ("rabbitmq-bundle-podman-", None),
+        ("rabbitmq-bundle", None),
+        ("-bundle-0", None),
+        ("Rabbitmq-bundle-0", None),
+        ("rabbitmq-bundle-podman-1 ", None),
+        ("rabbitmq_bundle-0", None),
+        ("a" * 130 + "-bundle-0", None),
+        ("", None),
+    ],
+)
+def test_bundle_replica(name, expected):
+    assert cphealth.bundle_replica(name) == expected
+
+
+def test_podman_leftover_states():
+    status = parse_podman_ps(
+        [
+            "rabbitmq-bundle-podman-1|Created",
+            "ovn-dbs-bundle-podman-1|Created",
+            "galera-bundle-podman-2|Exited (0) 3 hours ago",
+            "rabbitmq-bundle-podman-0|Up 2 days ago",
+        ]
+    )
+    assert status.bundle_leftover == Capped(
+        ("rabbitmq-bundle-podman-1", "ovn-dbs-bundle-podman-1", "galera-bundle-podman-2")
+    )
+    assert status.other == status.exited_nonzero == Capped()
+    assert status.total == 4
+    assert status.running == 1
+
+
+@pytest.mark.parametrize(
+    "line, field, item",
+    [
+        (
+            "rabbitmq-bundle-podman-1|Exited (1) 3 hours ago",
+            "exited_nonzero",
+            "rabbitmq-bundle-podman-1",
+        ),
+        ("rabbitmq-bundle-podman-1|Exited (-0) 3 hours ago", None, None),
+        ("rabbitmq-bundle-podman-1|Paused", "other", "rabbitmq-bundle-podman-1 Paused"),
+        ("rabbitmq-bundle-podman-1|Created now", "other", "rabbitmq-bundle-podman-1 Created now"),
+        ("foo-podman-1|Created", "other", "foo-podman-1 Created"),
+        ("rabbitmq-bundle-podman-x|Created", "other", "rabbitmq-bundle-podman-x Created"),
+        ("rabbitmq-bundle-podman-1|Up 1 day (unhealthy)", "unhealthy", "rabbitmq-bundle-podman-1"),
+    ],
+)
+def test_podman_leftover_other_states_keep_old_path(line, field, item):
+    status = parse_podman_ps([line])
+    assert status.bundle_leftover == Capped()
+    for name in ("exited_nonzero", "other", "unhealthy"):
+        expected = Capped((item,)) if name == field else Capped()
+        assert getattr(status, name) == expected, name
+
+
+def test_podman_non_bundle_exited_zero_still_ignored():
+    status = parse_podman_ps(["nova_db_sync|Exited (0) 3 days ago"])
+    assert status.total == 1
+    assert status.bundle_leftover == status.other == status.exited_nonzero == Capped()
+
+
+def test_podman_leftover_capped():
+    lines = [f"galera-bundle-podman-{i}|Created" for i in range(cphealth.MAX_CONTAINER_NAMES + 2)]
+    status = parse_podman_ps(lines)
+    assert len(status.bundle_leftover.items) == cphealth.MAX_CONTAINER_NAMES
+    assert status.bundle_leftover.omitted == 2
+
+
+def test_leftover_fixture():
+    status = parse_podman_ps(_clean(LEFTOVER))
+    assert status.bundle_leftover == Capped(("rabbitmq-bundle-podman-1",))
+    assert status.other == status.exited_nonzero == status.unhealthy == Capped()
+    assert status.malformed == 0
+
+
+def test_leftover_fixture_is_scrubbed():
+    text = (CP / LEFTOVER).read_text(encoding="utf-8")
+    _assert_scrubbed(text, LEFTOVER)
+    assert not re.search(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", text)
+    assert "overcloud" not in text
+    assert not any(line.lstrip().startswith("#") for line in text.splitlines())
+
+
+def _leftover(*names, omitted=0):
+    return cphealth.ContainerStatus(total=1, bundle_leftover=Capped(tuple(names), omitted))
+
+
+def _real_pcmk(**changes):
+    return dataclasses.replace(parse_crm_mon(_real_lines()), **changes)
+
+
+def test_leftovers_explained_none():
+    assert cphealth.leftovers_explained(_leftover(), None) is True
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("rabbitmq-bundle-podman-1",),
+        ("rabbitmq-bundle-podman-2", "galera-bundle-podman-0", "haproxy-bundle-podman-1"),
+        ("ovn-dbs-bundle-podman-1",),
+        ("redis-bundle-podman-0",),
+        ("rabbitmq-bundle-podman-1", "ovn-dbs-bundle-podman-1"),
+    ],
+)
+def test_leftovers_explained_real_fixture(names):
+    assert cphealth.leftovers_explained(_leftover(*names), _real_pcmk()) is True
+
+
+def _unhealthy_rabbit(pcmk):
+    bundles = tuple(
+        dataclasses.replace(b, healthy=b.total - 1) if b.name == "rabbitmq-bundle" else b
+        for b in pcmk.bundles
+    )
+    return dataclasses.replace(pcmk, bundles=bundles)
+
+
+def _without(pcmk, name):
+    return dataclasses.replace(pcmk, bundles=tuple(b for b in pcmk.bundles if b.name != name))
+
+
+@pytest.mark.parametrize(
+    "names, pcmk",
+    [
+        # Bundle not healthy in pacemaker.
+        (("rabbitmq-bundle-podman-1",), lambda p: _unhealthy_rabbit(p)),
+        # Replica index out of range.
+        (("rabbitmq-bundle-podman-3",), lambda p: p),
+        (("rabbitmq-bundle-podman-5",), lambda p: p),
+        # Required bundle absent from pacemaker.
+        (("galera-bundle-podman-0",), lambda p: _without(p, "galera-bundle")),
+        # Unknown non-optional bundle absent from pacemaker.
+        (("foo-bundle-podman-0",), lambda p: p),
+        # Optional bundle absent, but bundles were left out of the view.
+        (("ovn-dbs-bundle-podman-1",), lambda p: dataclasses.replace(p, bundles_omitted=1)),
+        # Bundle with zero instances.
+        (
+            ("rabbitmq-bundle-podman-0",),
+            lambda p: dataclasses.replace(
+                p,
+                bundles=tuple(
+                    dataclasses.replace(b, total=0, healthy=0) if b.name == "rabbitmq-bundle" else b
+                    for b in p.bundles
+                ),
+            ),
+        ),
+        # Pacemaker not usable.
+        (("rabbitmq-bundle-podman-1",), lambda p: None),
+        (("rabbitmq-bundle-podman-1",), lambda p: cphealth.PacemakerStatus(parsed=False)),
+        (("rabbitmq-bundle-podman-1",), lambda p: dataclasses.replace(p, truncated=True)),
+        # One good, one bad leftover.
+        (("rabbitmq-bundle-podman-1", "foo-bundle-podman-0"), lambda p: p),
+        # Not a bundle replica name at all.
+        (("keystone",), lambda p: p),
+    ],
+)
+def test_leftovers_not_explained(names, pcmk):
+    assert cphealth.leftovers_explained(_leftover(*names), pcmk(_real_pcmk())) is False
+
+
+def test_leftovers_omitted_not_explained():
+    status = _leftover("rabbitmq-bundle-podman-1", omitted=1)
+    assert cphealth.leftovers_explained(status, _real_pcmk()) is False
+    assert cphealth.leftovers_explained(_leftover(omitted=1), _real_pcmk()) is False

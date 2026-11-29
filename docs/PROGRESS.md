@@ -123,6 +123,9 @@ Follow-up N-6 (reviewer Info): helper scrub bersama masih follow-up (lihat place
 `ostack logs --req-id` tanpa `--since` M3.6 (N-1) selesai: default tetap `1h` (konstanta `DEFAULT_SINCE`), opsi `--since` kini default `None` agar eksplisit vs default bisa dibedakan; bila `--req-id` diberikan tanpa `--since` dan tidak ada record cocok, teks menampilkan `(no matching log lines in the last 1h; use --since to search older logs)` dan `--json` menambah kunci `note` (konstanta tunggal `DEFAULT_WINDOW_NOTE`); `--since` eksplisit (termasuk `1h`) atau tanpa `--req-id` tetap perilaku lama; `--help` menyebut `Default: 1h.`. README, skill `trace-request-id` (tetap 150 baris) dan `openstack-rca` menganjurkan selalu memberi `--since` yang mencakup `start_time`. Keputusan dicatat di DECISIONS.md. 4643 test (1 skip). Sisa M3.6: N-2, N-3/N-4, N-5, O-1 (butuh manusia).
 Follow-up N-1 (reviewer Info): `_logs_text` memakai `note or ...` — samakan dengan `note is not None` seperti `_logs_json`; tambahkan `loop.out` ke `.gitignore`.
 
+Sisa kontainer replika bundle `cp-health` M3.6 (N-2) selesai: `cphealth.py` menambah field `bundle_leftover` serta helper `bundle_replica()` dan `leftovers_explained()`; kontainer bernama `<x>-bundle-[podman-]<N>` berstatus `Created`/`Exited (0)` tidak lagi masuk `other`. Fail-closed: sisa replika hanya mengizinkan `OK` bila pacemaker ter-parse dan tidak terpotong, daftar sisa tidak terpotong, dan bundle sehat di pacemaker dengan indeks replika < total, atau bundle opsional (redis/ovn-dbs) yang absen sama sekali dari pacemaker. Node tempat replika berjalan tidak diperiksa (nama crm_mon ≠ alias ssh; dicatat di DECISIONS.md). Baris teks `| leftover a,b`, JSON `bundle_leftover {items, omitted}`. Dengan fixture crm_mon nyata + dua sisa `Created` → `DEGRADED` hanya karena VIP; VIP Started → `OK`. 4702 test (1 skip). Sisa M3.6: N-3/N-4, N-5, O-1 (butuh manusia).
+Follow-up N-2 (reviewer LOW/Info): pemetaan nama node crm_mon ↔ alias ssh di config agar replika yang seharusnya jalan di node ini bisa dideteksi; `test_leftover_negative_is_not_ok` assert `UNKNOWN` hanya untuk crm rusak dan `DEGRADED` untuk sisanya; `LEFTOVER_STATES` jadi privat; semua node dinilai terhadap satu view pacemaker (sama seperti verdict lama). Teks skill "dijalankan di node lain" sudah dikoreksi oleh orkestrator.
+
 ## Next task
 -
 
@@ -174,6 +177,7 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 - M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi lewat TripleO + banner `/etc/issue` (I-10, I-12)
 - M3.6: test fixture crm_mon nyata 17.1.13 (N-6)
 - M3.6: `ostack logs --req-id` tanpa `--since` menyebut jendela 1h yang dipakai (N-1)
+- M3.6: `cp-health` sisa kontainer replika bundle `Created`/`Exited (0)` tidak dihitung masalah (N-2)
 
 ## Blocked
 -
@@ -226,3 +230,4 @@ Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf sete
 2026-11-29 | uji ulang lab RHOSP 17.1.13 setelah M3.5 (interaktif) | FIXED: I-3 zona waktu/`--since`, I-4 placement, I-5 info agent, I-6 `.1` (wrapper), I-9 3 controller, I-11 info flavor, I-7 sebagian; RCA No valid host kini CONFIRMED dari output `ostack` saja. STILL FAILING: I-1/I-2 (sisi cloud). NEW: N-1 default `--since 1h` untuk `--req-id`, N-2 kontainer bundle `Created`, N-3/N-4 profil runtime (allow butuh trust; perintah baca bawaan tetap jalan), N-5 potongan 300 karakter, N-6 fixture belum dites → ROADMAP M3.6. Credential reader uji ulang dicabut | docs: RHOSP 17.1 retest results + M3.6 + real crm_mon fixture
 2026-11-29 | M3.6: test fixture crm_mon nyata 17.1.13 (N-6) | sukses tanpa putaran perbaikan (tester PASS, 4627 test (1 skip), ruff/bandit bersih; reviewer APPROVE, LOW `controllers:` tidak di-assert langsung diperbaiki orkestrator: test DEGRADED/JSON kini memakai 3 controller) | M3.6: tests for real crm_mon 17.1.13 fixture (N-6)
 2026-11-29 | M3.6: `ostack logs --req-id` tanpa `--since` menyebut jendela 1h (N-1) | sukses tanpa putaran perbaikan (tester PASS, 4643 test (1 skip), ruff/bandit bersih; reviewer APPROVE, LOW rewrap baris README diperbaiki orkestrator, 2 Info jadi follow-up) | M3.6: logs --req-id without --since names the 1h window (N-1)
+2026-11-29 | M3.6: cp-health sisa kontainer replika bundle pacemaker (N-2) | sukses tanpa putaran perbaikan (tester PASS, 4702 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 3 Info; LOW teks skill diperbaiki orkestrator, sisanya follow-up) | M3.6: cp-health ignores leftover pacemaker bundle replica containers (N-2)
