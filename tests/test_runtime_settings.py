@@ -23,6 +23,8 @@ EXPECTED_ALLOW = frozenset(
 )
 SECRET_PATHS = (
     "~/.config/openstack/**",
+    # RHOSO: kubeconfig of the ostack-agent user (docs/rhoso-rbac.md).
+    "~/.kube/**",
     "~/.ssh/**",
     "**/clouds.yaml",
     "**/secure.yaml",
@@ -30,6 +32,7 @@ SECRET_PATHS = (
 REQUIRED_DENY = (
     "Bash(openstack:*)",
     "Bash(oc:*)",
+    "Bash(kubectl:*)",
     "Bash(ssh:*)",
     "Bash(scp:*)",
     "Bash(curl:*)",

@@ -1,0 +1,58 @@
+# Read-only RBAC for ostack-agent on RHOSO 18 (OpenStack on OpenShift).
+#
+# Example manifest, not verified in a lab. A cluster admin reviews it and
+# applies it once (see docs/rhoso-rbac.md):
+#
+#   oc apply -f rhoso-rbac.example.yaml
+#
+# One namespaced Role in the "openstack" namespace with get/list only. No
+# ClusterRole, no built-in view/edit/admin role, no watch, no wildcards, no
+# secrets or configmaps, no pods/exec, pods/attach, pods/portforward or proxy
+# subresources. This list is the only set of reads platform/rhoso.py may use;
+# a new resource needs a reviewed change of this file.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ostack-agent-reader
+  namespace: openstack
+  labels:
+    app.kubernetes.io/name: ostack-agent
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ostack-agent-reader
+  namespace: openstack
+  labels:
+    app.kubernetes.io/name: ostack-agent
+rules:
+  # Control plane pods, their logs and namespace events.
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list]
+  # OpenStackControlPlane status and the deployed OpenStackVersion.
+  - apiGroups: [core.openstack.org]
+    resources: [openstackcontrolplanes, openstackversions]
+    verbs: [get, list]
+  # EDPM data plane node sets and deployments (status only).
+  - apiGroups: [dataplane.openstack.org]
+    resources: [openstackdataplanenodesets, openstackdataplanedeployments]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ostack-agent-reader
+  namespace: openstack
+  labels:
+    app.kubernetes.io/name: ostack-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ostack-agent-reader
+subjects:
+  - kind: ServiceAccount
+    name: ostack-agent-reader
+    namespace: openstack

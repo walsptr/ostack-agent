@@ -518,6 +518,17 @@ In every option the credential lives only in `clouds.yaml` with `chmod 600`
 on the agent host, and is never shown to the LLM (the runtime profile denies
 reading it).
 
+## RHOSO 18 (preview)
+
+RHOSO support in the CLI is not implemented yet. The cluster-side read-only
+boundary is defined first: a cluster admin applies
+[`rhoso-rbac.example.yaml`](rhoso-rbac.example.yaml), one ServiceAccount
+bound to a namespaced Role with `get`/`list` only on pods, pod logs, events
+and the OpenStack control plane and data plane CRs (no secrets, no
+`pods/exec`), and issues a short-lived token for the `ostack-agent` user.
+See [`docs/rhoso-rbac.md`](docs/rhoso-rbac.md) for the steps, the token and
+kubeconfig rules and the verification. Not verified in a lab yet.
+
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command

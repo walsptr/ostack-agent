@@ -10,6 +10,7 @@
     "deny": [
       "Bash(openstack:*)",
       "Bash(oc:*)",
+      "Bash(kubectl:*)",
       "Bash(ssh:*)",
       "Bash(scp:*)",
       "Bash(curl:*)",
@@ -35,7 +36,9 @@
       "Grep(~/.config/openstack/**)",
       "Grep(~/.ssh/**)",
       "Grep(**/clouds.yaml)",
-      "Grep(**/secure.yaml)"
+      "Grep(**/secure.yaml)",
+      "Read(~/.kube/**)",
+      "Grep(~/.kube/**)"
     ],
     "disableBypassPermissionsMode": "disable"
   }
