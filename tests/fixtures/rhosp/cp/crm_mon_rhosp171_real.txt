@@ -1,0 +1,50 @@
+Status of pacemakerd: 'Pacemaker is running' (last updated 2026-11-29 17:25:26 +07:00)
+Cluster Summary:
+  * Stack: corosync
+  * Current DC: overcloud-controller-0 (version 2.1.5-9.el9_2.5-a3f44794f94) - partition with quorum
+  * Last updated: Sun Nov 29 17:25:26 2026
+  * Last change:  Sun Sep 20 05:31:34 2026 by root via cibadmin on overcloud-controller-0
+  * 11 nodes configured
+  * 50 resource instances configured
+
+Node List:
+  * Online: [ overcloud-controller-0 overcloud-controller-1 overcloud-controller-2 ]
+  * RemoteOnline: [ overcloud-novacompute-0 overcloud-novacompute-1 ]
+  * GuestOnline: [ galera-bundle-0 galera-bundle-1 galera-bundle-2 rabbitmq-bundle-0 rabbitmq-bundle-1 rabbitmq-bundle-2 ]
+
+Full List of Resources:
+  * overcloud-novacompute-0	(ocf:pacemaker:remote):	 Started overcloud-controller-0
+  * overcloud-novacompute-1	(ocf:pacemaker:remote):	 Started overcloud-controller-1
+  * ip-192.0.2.10	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-2
+  * ip-192.0.2.11	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-0
+  * stonith-fence_ipmilan-000000000001	(stonith:fence_ipmilan):	 Started overcloud-controller-2
+  * stonith-fence_ipmilan-000000000002	(stonith:fence_ipmilan):	 Started overcloud-controller-1
+  * ip-192.0.2.12	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-0
+  * ip-192.0.2.13	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-1
+  * ip-192.0.2.14	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-2
+  * ip-192.0.2.15	(ocf:heartbeat:IPaddr2):	 Started overcloud-controller-0
+  * Container bundle set: haproxy-bundle [cluster.common.tag/haproxy:pcmklatest]:
+    * haproxy-bundle-podman-0	(ocf:heartbeat:podman):	 Started overcloud-controller-2
+    * haproxy-bundle-podman-1	(ocf:heartbeat:podman):	 Started overcloud-controller-0
+    * haproxy-bundle-podman-2	(ocf:heartbeat:podman):	 Started overcloud-controller-1
+  * Container bundle set: galera-bundle [cluster.common.tag/mariadb:pcmklatest]:
+    * galera-bundle-0	(ocf:heartbeat:galera):	 Promoted overcloud-controller-0
+    * galera-bundle-1	(ocf:heartbeat:galera):	 Promoted overcloud-controller-1
+    * galera-bundle-2	(ocf:heartbeat:galera):	 Promoted overcloud-controller-2
+  * Container bundle set: rabbitmq-bundle [cluster.common.tag/rabbitmq:pcmklatest]:
+    * rabbitmq-bundle-0	(ocf:heartbeat:rabbitmq-cluster):	 Started overcloud-controller-1
+    * rabbitmq-bundle-1	(ocf:heartbeat:rabbitmq-cluster):	 Started overcloud-controller-0
+    * rabbitmq-bundle-2	(ocf:heartbeat:rabbitmq-cluster):	 Started overcloud-controller-2
+  * stonith-fence_ipmilan-000000000003	(stonith:fence_ipmilan):	 Started overcloud-controller-2
+  * ip-192.0.2.16	(ocf:heartbeat:IPaddr2):	 Stopped
+  * stonith-fence_compute-fence-nova	(stonith:fence_compute):	 Started overcloud-controller-1
+  * Clone Set: compute-unfence-trigger-clone [compute-unfence-trigger]:
+    * Started: [ overcloud-novacompute-0 overcloud-novacompute-1 ]
+    * Stopped: [ overcloud-controller-0 overcloud-controller-1 overcloud-controller-2 ]
+  * nova-evacuate	(ocf:openstack:NovaEvacuate):	 Started overcloud-controller-0
+  * stonith-fence_ipmilan-000000000004	(stonith:fence_ipmilan):	 Started overcloud-controller-1
+  * stonith-fence_ipmilan-000000000005	(stonith:fence_ipmilan):	 Started overcloud-controller-2
+  * Container bundle: openstack-cinder-volume [cluster.common.tag/cinder-volume:pcmklatest]:
+    * openstack-cinder-volume-podman-0	(ocf:heartbeat:podman):	 Started overcloud-controller-0
+  * Container bundle: openstack-manila-share [cluster.common.tag/manila-share:pcmklatest]:
+    * openstack-manila-share-podman-0	(ocf:heartbeat:podman):	 Started overcloud-controller-1

@@ -125,6 +125,42 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1.md` (issue IDs I-n). One task each.
   document the persistent route (TripleO `SshServerOptions`/extra config) and
   the `/etc/issue` banner on stderr. Acceptance: doc test checks the notes.
 
+## M3.6 — lab fixes round 2 (from RHOSP 17.1 retest 2026-11-29)
+Source: `docs/lab-tests/2026-11-29-rhosp17.1-retest.md` (issue IDs N-n). One task each.
+- `--req-id` window (N-1): with `--req-id` and no explicit `--since`, either
+  search a wider default (e.g. `7d`, still capped) or print the window used,
+  e.g. `(no matching log lines in the last 1h; use --since to search older
+  logs)`. Acceptance: CLI test for both the message and the JSON `note`;
+  skills tell to pass `--since` covering the event `start_time`.
+- `cp-health` pacemaker bundle leftovers (N-2): podman containers whose name
+  is a pacemaker bundle replica (`<bundle>-podman-N`, `<bundle>-N`) in state
+  `Created` or `Exited (0)` on a controller are not counted as problems when
+  pacemaker reports that replica healthy elsewhere; shown as an info count.
+  Acceptance: fixture with `rabbitmq-bundle-podman-1|Created` and
+  `ovn-dbs-bundle-podman-1|Created` plus the real crm_mon fixture yields only
+  the genuine `ip-<vip> Stopped` reason.
+- Real crm_mon fixture test (N-6): `tests/fixtures/rhosp/cp/crm_mon_rhosp171_real.txt`
+  is parsed through the adapter cleaning path (`clean_line` + `parse_crm_mon`)
+  and asserts quorum, 3 online controllers, 5 healthy bundles, no missing
+  bundles, only `ip-192.0.2.16 Stopped`, unfence clone ignored.
+- Runtime profile docs (N-3, N-4): README states that (a) project
+  `.claude/settings.json` allow rules are ignored until the workspace is
+  trusted (deny rules still apply), so `claude --settings
+  runtime/claude-settings.json` is the primary way; (b) Claude Code also
+  auto-approves its built-in read-only commands (`id`, `ls`, `cat` inside the
+  working directory, ...), also inside compound commands, so the profile is
+  not an "ostack only" allowlist: the deploy copy must hold no secrets and
+  the session must start there. Remove the "allows only ostack" wording.
+  Acceptance: README test checks both statements and the wording.
+- Log message length (N-5): raise the per-message clip for `--req-id`
+  results (or keep the tail of the line: `status: NNN` and the end of
+  `RequestGroup(...)`), within the output budget. Acceptance: fixture line
+  of 600 characters keeps `required_traits=...` and `status: 400` in text
+  and JSON output.
+- Director run of the runtime profile (O-1): when Claude CLI is installed on
+  the director (human decision), repeat retest section 2.1 there and record
+  the result. Acceptance: lab report row with the director result.
+
 ## M4 — RHOSO 18 adapter
 - platform/rhoso.py: oc logs, CR status (OpenStackControlPlane, DataPlaneNodeSet), EDPM ssh
 - RBAC doc: ServiceAccount with view + pods/log, no exec, no secrets
