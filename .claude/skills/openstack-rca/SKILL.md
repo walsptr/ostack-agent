@@ -110,6 +110,16 @@ exact output line(s) that decide it. Rules for evidence:
   `confirmed`.
 - An empty result (`(no matching log lines)`) is not proof of absence:
   wrong window, rotated log, other node, other request ID.
+- All controllers must be in the config.yaml `nodes` inventory with role
+  `controller`: nova-scheduler, nova-conductor and placement-api can handle
+  a request on any controller, so an empty log on one controller is not
+  evidence. With an incomplete inventory (fewer controllers than pacemaker
+  nodes in `ostack cp-health`), "no matching lines" is Unknown, never
+  `ruled out`; list the missing controllers under Unknowns.
+- Stale request IDs: nova-api can log an earlier (stale) request ID on a
+  later version discovery line (`OPTIONS /`, `GET /`), so `--req-id` can
+  return unrelated lines. Ignore `OPTIONS /` and `GET /` lines that do not
+  match the action or time of the request; never cite them as evidence.
 - Gaps are unknowns, not evidence: `error: <node>: ...` (node not
   searched), `... N earlier lines omitted`, `[withheld: ...]`, `(+N more)`,
   `output truncated`, `overall: UNKNOWN`. A `***` is a redacted secret;

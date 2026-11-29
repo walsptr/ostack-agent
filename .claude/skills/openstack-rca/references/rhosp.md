@@ -94,6 +94,14 @@ the commands listed (read-only).
   same time.
 - Downstream services may log their own request IDs; an empty
   `--req-id` search there is not proof the request never arrived.
+- nova-api `OPTIONS /` and `GET /` (version discovery) lines can carry a
+  stale request ID from an earlier request on the same worker, so a
+  `--req-id` search can return them although they are unrelated. Skip them
+  when they do not match the action or time; they are never evidence.
+- Every controller (usually 3) must be in the config.yaml `nodes` inventory
+  with role `controller`: nova-scheduler, nova-conductor and placement-api
+  may handle a request on any of them. An empty result with controllers
+  missing from the inventory is Unknown, not ruled out.
 - A compute service `down` together with a `nova-compute` log that stopped
   points to the compute node itself: check `ostack node <node> uptime`.
 - Instance HA: `compute-unfence-trigger-clone` is stopped on controllers by

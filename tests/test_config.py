@@ -591,6 +591,15 @@ def test_example_config_loads(isolated):
         assert node.address.startswith("192.0.2.") or node.address.endswith("example.com")
 
 
+def test_example_config_lists_three_controllers(isolated):
+    # Every controller must be in the inventory (I-9): the example shows three.
+    cfg = load_config(str(EXAMPLE))
+    controllers = [n.name for n in cfg.nodes if "controller" in n.roles]
+    assert len(controllers) >= 3
+    for i in range(3):
+        assert f"overcloud-controller-{i}" in controllers
+
+
 def test_example_config_mentions_clouds_yaml_and_secrets():
     text = EXAMPLE.read_text(encoding="utf-8")
     assert "clouds.yaml" in text

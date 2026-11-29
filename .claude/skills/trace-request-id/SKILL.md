@@ -111,8 +111,8 @@ error: controller-2: ssh failed
 
 An empty result is not proof that the request never reached a service: the
 window may be wrong, the lines may be in an older or compressed rotated file
-(not searched), the service may run elsewhere, or the request may have been
-handled under another ID (see below).
+(not searched), the service may run on a node missing from the inventory, or
+the request may have been handled under another ID (see below).
 
 ## 5. Limits
 
@@ -124,6 +124,15 @@ handled under another ID (see below).
   service logs the global request ID too. Never write "no logs in
   neutron-server" (or another downstream service) without this caveat.
 - Only one service per search; `--req-id` needs the full ID.
+- Stale request IDs: nova-api can log an earlier (stale) request ID on a
+  later version discovery line (`OPTIONS /`, `GET /`), so `--req-id` can
+  return unrelated lines. Ignore `OPTIONS /` and `GET /` lines that do not
+  match the action or time of the request; never use them as evidence.
+- All controllers must be in the config.yaml `nodes` inventory with role
+  `controller`: nova-scheduler, nova-conductor and placement-api can handle
+  a request on any controller, so an empty log on one controller is not
+  evidence. With an incomplete inventory (fewer controllers than pacemaker
+  nodes in `ostack cp-health`), "no matching lines" is Unknown, not ruled out.
 
 ## 6. Build the timeline and answer
 

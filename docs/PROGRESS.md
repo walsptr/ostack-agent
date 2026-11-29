@@ -111,6 +111,9 @@ Follow-up I-7 (reviewer LOW): rewrap paragraf verdict README (`README.md` ~878-8
 Rotasi log `grep-req` M3.5 (I-6) selesai: wrapper kini mencari file log saat ini **dan** `<file>.1` (path tabel `service_log` + akhiran tetap `.1`; `.gz`, `.2`, `.1.gz` dll. tidak pernah dibaca). `.1` hanya dibaca bila file reguler, bukan symlink, dan dapat dibaca — selain itu diabaikan diam-diam; file saat ini tetap wajib (`log not available` bila hilang/symlink/direktori). Kuota total ≤ 2000 baris dengan prioritas file saat ini: `n = grep -c -m 2000` file saat ini, `.1` dengan `-m (2000 - n)`, lalu file saat ini dengan `-m n` (bukan `-m 2000`, agar batas tetap terjaga bila file tumbuh di antara panggilan; dicatat di DECISIONS). Output kronologis `.1` lalu file saat ini, `grep -h -a -i -F -e "$req" --`; `tail` tetap hanya file saat ini; versi protokol tetap `2`. INSTALL.md (catatan upgrade pasang ulang wrapper), skill `trace-request-id` dan README diperbarui. 4521 test (1 skip).
 Follow-up I-6 (reviewer LOW/Info): TOCTOU symlink pada `.1` (gabung dengan hardening fd+inode); stderr grep asli bisa menampilkan path log tetap sebelum `read failed` — pertimbangkan `2>/dev/null`; saat kuota terpakai sebagian, `.1` memberi kecocokan tertua, bukan terdekat dengan rotasi; jalankan shellcheck di mesin yang memilikinya.
 
+Catatan skill M3.5 (I-8, I-9) selesai: skill `trace-request-id`, `openstack-rca` dan `references/rhosp.md` kini menjelaskan bahwa nova-api bisa menulis request ID basi pada baris `OPTIONS /`/`GET /` berikutnya — abaikan baris yang tidak cocok dengan action/waktu dan jangan jadikan bukti. README dan kedua skill mewajibkan **semua** controller di inventory `nodes` dengan role `controller` (scheduler/conductor/placement bisa menangani request di controller mana pun); "no matching lines" dengan inventory tidak lengkap = Unknown, bukan ruled out; skill membandingkan inventory dengan node pacemaker dari `cp-health`. `config.example.yaml` dan contoh config README kini 3 controller fiktif (`192.0.2.10-12`). Test baru `tests/test_lab_notes.py` + test config. `src/` tidak berubah. 4531 test (1 skip).
+Follow-up I-8/I-9 (reviewer Info): `trace-request-id/SKILL.md` tepat 150 baris (batas lint) — tambahan berikutnya perlu dipangkas/dipindah ke `references/`; test inventory belum mencakup `references/rhosp.md`; regex test terikat kalimat persis. Komentar `config.example.yaml` soal `cp-health` (LOW) sudah diperbaiki.
+
 ## Next task
 -
 
@@ -154,6 +157,7 @@ Follow-up I-6 (reviewer LOW/Info): TOCTOU symlink pada `.1` (gabung dengan harde
 - M3.5: peringatan `info agent` daftar kosong karena policy (I-5)
 - M3.5: verdict `cp-health` 17.1 — bundle opsional redis/ovn-dbs + clone `compute-unfence-trigger` di controller (I-7)
 - M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6)
+- M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9)
 
 ## Blocked
 -
@@ -200,3 +204,4 @@ Follow-up I-6 (reviewer LOW/Info): TOCTOU symlink pada `.1` (gabung dengan harde
 2026-11-29 | M3.5: peringatan `info agent` daftar kosong karena policy (I-5) | sukses tanpa putaran perbaikan (tester PASS, 4458 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: info agent empty-list policy warning
 2026-11-29 | M3.5: verdict `cp-health` 17.1 — bundle opsional + clone unfence di controller (I-7) | sukses tanpa putaran perbaikan (tester PASS, 4493 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 1 Info; path fixture di DECISIONS diperbaiki, sisanya follow-up) | M3.5: cp-health 17.1 verdict — optional bundles + controller unfence clone
 2026-11-29 | M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6) | sukses tanpa putaran perbaikan (tester PASS, 4521 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 3 Info jadi follow-up) | M3.5: grep-req also searches rotated <file>.1
+2026-11-29 | M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9) | sukses tanpa putaran perbaikan (tester PASS, 4531 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW (komentar config.example.yaml, langsung diperbaiki) + 3 Info jadi follow-up) | M3.5: skill notes — stale req-id on OPTIONS / lines + all controllers in inventory

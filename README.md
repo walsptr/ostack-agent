@@ -188,7 +188,12 @@ history line.
 Copy [`config.example.yaml`](config.example.yaml) to `./config.yaml` or
 `~/.config/ostack-agent/config.yaml` and set `platform: rhosp`, `cloud` (the
 name in `clouds.yaml`, here `overcloud-reader`), `ssh_user: ostack-ro` and
-the node inventory (see [Configuration](#configuration)).
+the node inventory (see [Configuration](#configuration)). List **all**
+controllers in `nodes` with `roles: [controller]` (usually three):
+nova-scheduler, nova-conductor and placement-api can handle a request on any
+controller, so an empty log search on one controller is not evidence. With a
+controller missing from the inventory, "no matching log lines" means unknown,
+not ruled out.
 
 ### 5. ssh access to the nodes
 
@@ -751,6 +756,8 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
   oslo.log request context carries that ID, plus their continuation lines.
   The node wrapper searches the current log file and its plain rotation
   `<file>.1`; compressed (`.gz`) and older rotations are not searched.
+  nova-api can log a stale request ID on a later `OPTIONS /` or `GET /`
+  (version discovery) line, so such lines may be unrelated to the request.
 - `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
 - `--node`: one node name from `config.yaml` (default: every node).
 
@@ -991,11 +998,20 @@ cloud: overcloud-reader  # cloud name in clouds.yaml (reader application credent
 region: regionOne        # optional
 ssh_user: ostack-ro
 log_timezone: UTC        # zone of log timestamps without an offset (default UTC)
-nodes:
+nodes:                   # list every controller with roles: [controller]
   - name: overcloud-controller-0
     address: 192.0.2.10  # hostname, IPv4 or IPv6 only
     roles: [controller]
     # log_timezone: "+07:00"  # optional per-node override
+  - name: overcloud-controller-1
+    address: 192.0.2.11
+    roles: [controller]
+  - name: overcloud-controller-2
+    address: 192.0.2.12
+    roles: [controller]
+  - name: overcloud-novacompute-0
+    address: compute-0.example.com
+    roles: [compute]
 ```
 
 `log_timezone` (top level, optionally overridden per node) is `UTC`, a fixed

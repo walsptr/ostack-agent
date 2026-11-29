@@ -29,12 +29,19 @@ log_timezone: UTC
 
 # Node inventory: name (used by `ostack node` / `--node`), address
 # (hostname, IPv4 or IPv6 only, no user@ or port) and optional roles.
+# List EVERY controller with role controller: nova-scheduler, nova-conductor
+# and placement-api can handle a request on any controller, and a controller
+# missing here is never searched by `ostack logs` and is skipped by the per-node
+# checks in `ostack cp-health`.
 nodes:
   - name: overcloud-controller-0
     address: 192.0.2.10
     roles: [controller]
   - name: overcloud-controller-1
     address: 192.0.2.11
+    roles: [controller]
+  - name: overcloud-controller-2
+    address: 192.0.2.12
     roles: [controller]
   - name: overcloud-novacompute-0
     address: compute-0.example.com
