@@ -33,6 +33,14 @@ _LEVEL_ALIASES = {"WARN": "WARNING"}
 
 MAX_NAME_LEN = 64
 
+# Log messages get a larger budget than other values (MAX_VALUE_LEN): the
+# evidence often sits at the end of a long line (``required_traits=...``,
+# ``status: 400 len: 233``). Longer messages keep their head and tail around
+# CLIP_MARKER (see :func:`clip_middle`).
+MAX_LOG_MESSAGE_LEN = 1000
+CLIP_MARKER = " ... "
+CLIP_HEAD_SHARE = 0.7
+
 MAX_SINCE = datetime.timedelta(days=30)
 _SINCE_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 
@@ -313,7 +321,39 @@ def _withhold_from(text: str) -> Optional[int]:
     return bs_cut
 
 
-def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
+def clip_middle(text: str, limit: int) -> str:
+    """At most ``limit`` chars: head and tail of ``text`` around CLIP_MARKER.
+
+    Text that fits is returned unchanged. About CLIP_HEAD_SHARE of the room
+    goes to the head, the rest to the tail; whitespace next to the marker is
+    dropped so cleaning the result again does not change it. When the limit
+    leaves no room for both, this falls back to :func:`truncate` (head only).
+    """
+    if len(text) <= limit:
+        return text
+    room = limit - len(CLIP_MARKER)
+    if room < 2:
+        return truncate(text, limit)
+    head = max(int(room * CLIP_HEAD_SHARE), 1)
+    tail = room - head
+    return text[:head].rstrip() + CLIP_MARKER + text[len(text) - tail :].lstrip()
+
+
+def _clip_redacted(body: str, limit: int) -> str:
+    """:func:`clip_middle` of the redacted ``body``, redacted again.
+
+    The second redaction can grow the text (a value cut to ``**`` at the
+    clip point becomes ``***``), so the room shrinks until it fits.
+    """
+    budget = limit
+    clipped = redact_text(clip_middle(body, budget))
+    while len(clipped) > limit and budget > 0:
+        budget = max(budget - (len(clipped) - limit), 0)
+        clipped = redact_text(clip_middle(body, budget))
+    return clipped if len(clipped) <= limit else truncate(clipped, limit)
+
+
+def _clean(text: str, limit: int = MAX_VALUE_LEN, keep_tail: bool = False) -> str:
     """Single line, no escapes/control chars, redacted, at most ``limit`` chars.
 
     Control characters are ambiguous for redaction: removed, they can glue a
@@ -336,6 +376,10 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
     the result, and redaction runs before truncation so a cut cannot hide
     part of a secret. Lines where escape sequences could hide a key are
     cut and end with :data:`WITHHELD` (see :func:`_withhold_from`).
+
+    With ``keep_tail`` (log messages) a body longer than ``limit`` keeps its
+    head and tail (:func:`clip_middle`, on the already redacted text, then
+    redacted again); a withheld line is still only cut at the head.
     """
     cut = _withhold_from(text)
     secret = [False] * len(text)
@@ -374,6 +418,8 @@ def _clean(text: str, limit: int = MAX_VALUE_LEN) -> str:
         out.append(ch)
     body = redact_text(" ".join("".join(out).split()))
     if cut is None:
+        if keep_tail:
+            return _clip_redacted(body, limit)
         return truncate(body, limit)
     if limit <= len(WITHHELD) + 1:
         return truncate(WITHHELD, limit)
@@ -465,13 +511,18 @@ def _parse_timestamp(
     return stamp.astimezone(datetime.timezone.utc)
 
 
+def _clean_message(text: str) -> str:
+    """Clean one log message: :data:`MAX_LOG_MESSAGE_LEN`, head and tail kept."""
+    return _clean(text, MAX_LOG_MESSAGE_LEN, keep_tail=True)
+
+
 def _unrecognized(raw: str, node: str, service: str) -> LogRecord:
     return LogRecord(
         timestamp=None,
         node=node,
         service=service,
         level=EMPTY,
-        message=_clean(raw),
+        message=_clean_message(raw),
         request_ids=_request_ids(raw),
     )
 
@@ -511,7 +562,7 @@ def parse_line(
         node=node,
         service=service,
         level=level,
-        message=_clean(rest),
+        message=_clean_message(rest),
         request_ids=_request_ids(ctx.group("ctx")) if ctx else (),
     )
 
@@ -528,15 +579,13 @@ def format_record(record: LogRecord) -> str:
     """``timestamp | node | service | level | message`` as one redacted line.
 
     Fields are cleaned and cut again (node/service/level to MAX_NAME_LEN,
-    message to MAX_VALUE_LEN) so directly constructed records are safe too.
+    message to MAX_LOG_MESSAGE_LEN with head and tail kept) so directly
+    constructed records are safe too; a message from :func:`parse_line`
+    comes back unchanged.
     """
-    fields = (
-        (record.node, MAX_NAME_LEN),
-        (record.service, MAX_NAME_LEN),
-        (record.level, MAX_NAME_LEN),
-        (record.message, MAX_VALUE_LEN),
-    )
-    cleaned = [_clean(str(value), limit) or EMPTY for value, limit in fields]
+    names = (record.node, record.service, record.level)
+    cleaned = [_clean(str(value), MAX_NAME_LEN) or EMPTY for value in names]
+    cleaned.append(_clean_message(str(record.message)) or EMPTY)
     return redact_text(" | ".join([format_timestamp(record.timestamp)] + cleaned))
 
 

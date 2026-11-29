@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import cli
 from ostack_agent.cli import ERROR_EXIT, NODE_MAX_LINES, app
+from ostack_agent.output import MAX_VALUE_LEN
 from ostack_agent.platform.rhosp import NODE_CHECKS, RhospAdapter, RunResult
 
 runner = CliRunner()
@@ -315,3 +316,15 @@ def test_ssh_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result = _invoke(["compute-0", "df"])
     assert result.exit_code == ERROR_EXIT
     assert result.stderr.strip() == "ostack: ssh client not found"
+
+
+def test_long_line_keeps_old_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The larger log message limit (N-5) does not apply to node checks.
+    _config(tmp_path, monkeypatch)
+    data = ("w" * 400 + " TAILMARK\n").encode()
+    _fake(monkeypatch, RunResult(0, data, b""))
+    lines = _invoke(["compute-0", "df"]).stdout.splitlines()
+    assert len(lines[1]) <= MAX_VALUE_LEN and lines[1].endswith("...")
+    assert " ... " not in lines[1] and "TAILMARK" not in lines[1]
+    [line] = json.loads(_invoke(["compute-0", "df", "--json"]).stdout)["lines"]
+    assert len(line) <= MAX_VALUE_LEN and "TAILMARK" not in line

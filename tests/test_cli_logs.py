@@ -16,7 +16,8 @@ from typer.testing import CliRunner
 from ostack_agent import cli
 from ostack_agent.cli import ERROR_EXIT, LOG_MAX_LINES, app
 from ostack_agent.detect import Detection
-from ostack_agent.normalize import LogRecord
+from ostack_agent.normalize import CLIP_MARKER, MAX_LOG_MESSAGE_LEN, LogRecord
+from ostack_agent.output import MAX_VALUE_LEN
 from ostack_agent.platform.base import LogResult, NodeError
 from ostack_agent.platform.rhosp import SERVICES, RhospAdapter, RunResult
 from tests.test_scenario_no_valid_host import _assert_scrubbed
@@ -881,3 +882,111 @@ def test_help_mentions_default_since() -> None:
     result = runner.invoke(app, ["logs", "--help"], terminal_width=200)
     assert result.exit_code == 0
     assert "Default: 1h." in " ".join(result.output.split())
+
+
+# --------------------------------------------------------------------------
+# Long log messages: MAX_LOG_MESSAGE_LEN, head and tail kept (N-5)
+# --------------------------------------------------------------------------
+
+SCHED_LONG_LOG = (LOGS / "nova-scheduler-long.log").read_bytes()
+PLACEMENT_LONG_LOG = (LOGS / "placement-long.log").read_bytes()
+LONG_TAIL = "status: 400 len: 123"
+
+
+def _long_fake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: str, data: bytes
+) -> List[List[str]]:
+    _config(tmp_path, monkeypatch, PLACEMENT_CONFIG)
+    calls: List[List[str]] = []
+
+    def fake(argv: List[str]) -> RunResult:
+        assert isinstance(argv, list)
+        calls.append(argv)
+        assert argv[-2:] == [ADDR0, f"grep-req {service} {PLACEMENT_REQ}"]
+        return ok(data)
+
+    monkeypatch.setattr(
+        cli, "rhosp_adapter_factory", lambda cfg: RhospAdapter(cfg, runner=fake, now=lambda: NOW)
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("service", "data", "needles"),
+    [
+        (
+            "nova-scheduler",
+            SCHED_LONG_LOG,
+            (
+                "required_traits=set(['CUSTOM_FAKE_GPU_CLASS_A','HW_CPU_X86_AVX2'])",
+                'Got 400: {"errors": [{"status": 400,',
+                '"code": "placement.undefined_code"}]}.',
+            ),
+        ),
+        (
+            "placement-api",
+            PLACEMENT_LONG_LOG,
+            (
+                "required=CUSTOM_FAKE_GPU_CLASS_A%2CHW_CPU_X86_AVX2",
+                "root_required=%21COMPUTE_STATUS_DISABLED",
+                '" status: 400 len: 233 microversion: 1.36',
+            ),
+        ),
+    ],
+)
+def test_long_fixture_line_shown_whole(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service: str,
+    data: bytes,
+    needles: Tuple[str, ...],
+) -> None:
+    _long_fake(tmp_path, monkeypatch, service, data)
+    args = [service, "--req-id", PLACEMENT_REQ, "--since", "1h"]
+    text = _invoke(args)
+    assert text.exit_code == 0, text.output
+    lines = text.stdout.splitlines()
+    assert len(lines) == len(data.splitlines())
+    long_line = max(lines, key=len)
+    assert len(long_line.split(" | ", 4)[4]) > MAX_VALUE_LEN
+    as_json = _invoke([*args, "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    messages = [rec["message"] for rec in json.loads(as_json.stdout)["records"]]
+    long_message = max(messages, key=len)
+    assert long_line.endswith(" | " + long_message)
+    for message in (long_line, long_message):
+        assert "..." not in message
+        for needle in needles:
+            assert needle in message
+
+
+def test_long_fixtures_are_scrubbed() -> None:
+    for name, data in (
+        ("nova-scheduler-long.log", SCHED_LONG_LOG),
+        ("placement-long.log", PLACEMENT_LONG_LOG),
+    ):
+        text = data.decode("utf-8")
+        assert max(len(line) for line in text.splitlines()) > 500
+        _assert_scrubbed(text, name)
+
+
+def test_very_long_message_keeps_head_and_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head = f"2026-01-15 10:10:40.517 22 INFO placement.requestlog [{PLACEMENT_REQ}] "
+    filler = "q" * (3000 - len(head) - len(LONG_TAIL) - 1)
+    line = f"{head}HEADMARK {filler[9:]} {LONG_TAIL}\n".encode()
+    _long_fake(tmp_path, monkeypatch, "placement-api", line)
+    args = ["placement-api", "--req-id", PLACEMENT_REQ, "--since", "1h"]
+    text = _invoke(args)
+    assert text.exit_code == 0, text.output
+    [out] = text.stdout.splitlines()
+    message = out.split(" | ", 4)[4]
+    as_json = _invoke([*args, "--json"])
+    [rec] = json.loads(as_json.stdout)["records"]
+    assert rec["message"] == message
+    assert len(message) == MAX_LOG_MESSAGE_LEN
+    assert message.startswith("placement.requestlog [")
+    assert "HEADMARK" in message
+    assert message.count(CLIP_MARKER) == 1
+    assert message.endswith(" " + LONG_TAIL)

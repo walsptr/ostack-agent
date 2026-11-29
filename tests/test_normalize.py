@@ -8,6 +8,8 @@ import pytest
 
 from ostack_agent import normalize
 from ostack_agent.normalize import (
+    CLIP_MARKER,
+    MAX_LOG_MESSAGE_LEN,
     WITHHELD,
     LogRecord,
     format_record,
@@ -699,19 +701,22 @@ def test_message_never_multiline():
 
 
 def test_message_truncated():
-    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] " + "a" * 1000)
-    assert len(rec.message) <= MAX_VALUE_LEN
-    assert rec.message.endswith("...")
-    raw = _p("b" * 1000)
-    assert len(raw.message) <= MAX_VALUE_LEN
+    rec = _p("2026-01-01 10:00:00.000 1 INFO x [-] " + "a" * 3000)
+    assert len(rec.message) == MAX_LOG_MESSAGE_LEN
+    assert rec.message.startswith("x [-] aaa") and CLIP_MARKER in rec.message
+    raw = _p("b" * 3000)
+    assert len(raw.message) == MAX_LOG_MESSAGE_LEN and CLIP_MARKER in raw.message
 
 
 def test_truncation_cannot_leak_url_password():
-    # The '@' falls beyond the cut: redaction must happen before truncation.
+    # The raw secret straddles the head/tail clip point and its '@' lies in
+    # the clipped middle: redaction must happen before the clip.
     marker = "S3cr3tValue"
-    pad = "x" * (MAX_VALUE_LEN - 40)
-    tail = "y" * 50
-    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] {pad} rabbit://u:{marker}{tail}@h:5672/")
+    pad = "x" * 680
+    secret = marker + "y" * 50
+    filler = "z" * MAX_LOG_MESSAGE_LEN
+    rec = _p(f"2026-01-01 10:00:00.000 1 INFO x [-] {pad} rabbit://u:{secret}@h:5672/ {filler}")
+    assert CLIP_MARKER in rec.message
     assert "S3cr3t" not in rec.message
     assert "S3cr3t" not in format_record(rec)
 
@@ -813,7 +818,7 @@ def test_format_record_truncates_constructed_record():
     assert len(node) <= normalize.MAX_NAME_LEN and node.endswith("...")
     assert len(service) <= normalize.MAX_NAME_LEN
     assert len(level) <= normalize.MAX_NAME_LEN
-    assert len(message) <= MAX_VALUE_LEN and message.endswith("...")
+    assert len(message) == MAX_LOG_MESSAGE_LEN and CLIP_MARKER in message
 
 
 def test_format_record_empty_fields_become_dash():
@@ -1052,7 +1057,7 @@ def test_pathological_input_is_fast(line):
     rec = _p(line)
     format_record(rec)
     assert time.monotonic() - start < 2.0
-    assert len(rec.message) <= MAX_VALUE_LEN
+    assert len(rec.message) <= MAX_LOG_MESSAGE_LEN
 
 
 @pytest.mark.parametrize(
@@ -1220,3 +1225,171 @@ def test_resolve_timezone_without_zone_database(monkeypatch):
     # UTC and fixed offsets do not need the database.
     assert normalize.resolve_timezone("UTC") is datetime.timezone.utc
     assert normalize.resolve_timezone("+07:00").utcoffset(None) == datetime.timedelta(hours=7)
+
+
+# --------------------------------------------------------------------------
+# Long log messages: MAX_LOG_MESSAGE_LEN, head and tail kept (N-5)
+# --------------------------------------------------------------------------
+
+LOGS_DIR = Path(__file__).parent / "fixtures" / "rhosp" / "logs"
+LONG_PREFIX = f"2026-01-01 10:00:00.000 1 INFO placement.requestlog [{REQ1}] "
+LONG_TAIL = "status: 400 len: 123"
+# Secret values whose 4-char fragments cannot appear in the filler or keys.
+HEAD_SECRET = "FAKEhd7Qz9Kp"  # noqa: S105 - fake value for tests
+TAIL_SECRET = "FAKEtl3Wv8Jx"  # noqa: S105 - fake value for tests
+CUT_SECRET = "FAKEct5Nb2Gy6Rf4Hs1Ud"  # noqa: S105 - fake value for tests
+
+
+def _fragments(secret, size=4):
+    return {secret[i : i + size] for i in range(len(secret) - size + 1)}
+
+
+def _assert_no_fragment(text, secret):
+    for fragment in _fragments(secret):
+        assert fragment not in text, (fragment, text)
+
+
+def test_log_limit_constants():
+    assert MAX_LOG_MESSAGE_LEN == 1000
+    assert MAX_VALUE_LEN == 300
+    assert CLIP_MARKER == " ... "
+
+
+def test_clip_middle_unit():
+    assert normalize.clip_middle("short", 10) == "short"
+    assert normalize.clip_middle("x" * 10, 10) == "x" * 10
+    text = "H" * 50 + "M" * 50 + "T" * 50
+    out = normalize.clip_middle(text, 45)
+    assert len(out) == 45
+    assert out == "H" * 28 + CLIP_MARKER + "T" * 12
+    # No room for head and tail: plain head cut.
+    assert normalize.clip_middle("abcdefgh", 6) == "abc..."
+
+
+def test_message_3000_keeps_head_marker_and_tail():
+    filler = "a" * (3000 - len(LONG_TAIL) - 12)
+    rec = _p(f"{LONG_PREFIX}HEADSTART {filler} {LONG_TAIL}")
+    assert len(rec.message) <= MAX_LOG_MESSAGE_LEN
+    assert rec.message.startswith(f"placement.requestlog [{REQ1}] HEADSTART aaa")
+    assert rec.message.count(CLIP_MARKER) == 1
+    assert rec.message.endswith(" " + LONG_TAIL)
+    unrec = _p(f"no timestamp HEADSTART {filler} {LONG_TAIL}")
+    assert unrec.level == "-"
+    assert len(unrec.message) <= MAX_LOG_MESSAGE_LEN
+    assert unrec.message.startswith("no timestamp HEADSTART")
+    assert unrec.message.endswith(" " + LONG_TAIL)
+
+
+def test_long_message_secrets_redacted_at_head_and_tail():
+    filler = "a" * 2500
+    line = (
+        f"{LONG_PREFIX}password={HEAD_SECRET} {filler} "
+        f"token: {TAIL_SECRET} rabbit://u:{TAIL_SECRET}@h:5672/ {LONG_TAIL}"
+    )
+    rec = _p(line)
+    out = format_record(rec)
+    assert CLIP_MARKER in rec.message and rec.message.endswith(LONG_TAIL)
+    for text in (rec.message, out):
+        assert "password=***" in text and "token: ***" in text
+        _assert_no_fragment(text, HEAD_SECRET)
+        _assert_no_fragment(text, TAIL_SECRET)
+
+
+@pytest.mark.parametrize("key", ["password=", "auth_token: ", "rabbit://u:"])
+def test_secret_split_at_clip_point_never_leaks(key):
+    room = MAX_LOG_MESSAGE_LEN - len(CLIP_MARKER)
+    head = int(room * normalize.CLIP_HEAD_SHARE)
+    tail = room - head
+    total = 3000
+    suffix = "@h:5672/" if key.startswith("rabbit") else ""
+    prefix_len = len("placement.requestlog [") + len(REQ1) + len("] ")
+    # Slide the secret over the head cut and the tail cut (message offsets).
+    starts = [head - shift for shift in range(0, 30, 3)]
+    starts += [total - tail - shift for shift in range(0, 30, 3)]
+    for start in starts:
+        pad = "a" * (start - prefix_len - len(key))
+        body = f"{pad}{key}{CUT_SECRET}{suffix} "
+        rest = "b" * (total - prefix_len - len(body))
+        rec = _p(LONG_PREFIX + body + rest)
+        # The marker itself may be redacted when it follows a bare key
+        # (``password= ***``): fail closed, but the text is still clipped.
+        assert len(rec.message) <= MAX_LOG_MESSAGE_LEN, start
+        assert rec.message.startswith("placement.requestlog") and rec.message.endswith("bbb")
+        for text in (rec.message, format_record(rec)):
+            _assert_no_fragment(text, CUT_SECRET)
+        assert normalize._clean_message(rec.message) == rec.message
+
+
+def test_clip_regrowth_stays_within_limit():
+    # A redacted value cut to "**" at the head cut must not grow past the limit.
+    room = MAX_LOG_MESSAGE_LEN - len(CLIP_MARKER)
+    head = int(room * normalize.CLIP_HEAD_SHARE)
+    for shift in range(0, 6):
+        pad = "a" * (head - len("password=") - shift)
+        text = f"{pad} password={HEAD_SECRET} " + "b" * 3000
+        out = normalize._clean(text, MAX_LOG_MESSAGE_LEN, keep_tail=True)
+        assert len(out) <= MAX_LOG_MESSAGE_LEN
+        _assert_no_fragment(out, HEAD_SECRET)
+        assert normalize._clean(out, MAX_LOG_MESSAGE_LEN, keep_tail=True) == out
+
+
+def test_long_line_with_escape_near_secret_still_withheld():
+    filler = "a" * 2500
+    for line in (
+        f"{LONG_PREFIX}ok {filler} \x1b[1pass\x1b[0mword={HEAD_SECRET} {LONG_TAIL}",
+        f"{LONG_PREFIX}ok {filler} x\x08y password={HEAD_SECRET} {LONG_TAIL}",
+    ):
+        rec = _p(line)
+        assert rec.message.endswith(WITHHELD)
+        assert len(rec.message) <= MAX_LOG_MESSAGE_LEN
+        # Fail closed: no tail after a withheld cut.
+        assert CLIP_MARKER not in rec.message
+        assert LONG_TAIL not in rec.message
+        _assert_no_fragment(rec.message, HEAD_SECRET)
+        assert format_record(rec).endswith(WITHHELD)
+
+
+def test_long_message_format_record_and_dict_consistent_and_idempotent():
+    lines = [
+        f"{LONG_PREFIX}start {'c' * 2800} password={HEAD_SECRET} {LONG_TAIL}",
+        f"{LONG_PREFIX}{'d' * 600} {LONG_TAIL}",
+        f"{LONG_PREFIX}{'e' * 990}",
+    ]
+    for line in lines:
+        rec = _p(line)
+        out = format_record(rec)
+        message = out.split(" | ", 4)[4]
+        assert message == rec.message
+        assert normalize.record_to_dict(rec)["message"] == rec.message
+        assert normalize._clean_message(rec.message) == rec.message
+        again = dataclasses.replace(rec, message=message)
+        assert format_record(again) == out
+
+
+def test_short_fixture_messages_unchanged(monkeypatch):
+    # Regression: lines whose old (300-char) message was not cut are unchanged.
+    lines = []
+    for name in ("nova-compute.log", "nova-compute-1.log", "placement.log"):
+        lines += (LOGS_DIR / name).read_text(encoding="utf-8").splitlines()
+    new = [_p(line) for line in lines]
+    monkeypatch.setattr(normalize, "_clean_message", lambda text: normalize._clean(text))
+    old = [_p(line) for line in lines]
+    assert len(lines) > 10
+    unchanged = 0
+    for before, after in zip(old, new):
+        if len(before.message) < MAX_VALUE_LEN:
+            unchanged += 1
+            assert after == before
+            assert format_record(after) == format_record(before)
+        else:
+            # Cut at 300 before; now the whole (redacted) message is shown.
+            assert before.message.endswith("...")
+            assert after.message.startswith(before.message[:-3])
+            assert len(after.message) <= MAX_LOG_MESSAGE_LEN
+    assert unchanged >= 10
+
+
+def test_clean_line_keeps_old_limit():
+    out = normalize.clean_line("z" * 400)
+    assert len(out) == MAX_VALUE_LEN and out.endswith("...")
+    assert CLIP_MARKER not in out

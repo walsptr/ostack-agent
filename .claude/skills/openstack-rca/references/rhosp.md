@@ -31,6 +31,11 @@ a pacemaker cluster. The agent reads them only through `ostack`.
 | `cinder-scheduler` | controllers | no valid backend, capacity |
 | `cinder-volume` | controllers | backend driver errors, connection info |
 
+Log messages are shown up to 1000 characters; a longer one keeps its head
+and tail around ` ... `, so the end of a long line (scheduler
+`required_traits=...`, placement `status: 400`) is still there. Text cut out
+of the middle was not seen: do not conclude it was absent.
+
 Not available through `ostack`: pacemaker, galera, rabbitmq, haproxy, OVN,
 libvirt and system journal logs. Use `ostack cp-health` for the cluster.
 

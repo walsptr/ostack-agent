@@ -861,7 +861,16 @@ logs were not searched, not that the request never happened. Nodes without
 that log file are listed on one `skipped (no log): ...` line, failed nodes on `error: <node>: <reason>` lines
 (at most 5 such lines in total). `--json` returns every record the adapter
 kept (at most 5000 lines / 2 MiB per node) with `timestamp` as ISO 8601 UTC
-or `null` for continuation lines. Exit code is 0 when at least one node
+or `null` for continuation lines.
+Each log message (text and `--json`) is at most 1000 characters, larger
+than the 300-character limit of other commands, so evidence at the end of a
+long line (`required_traits=...` in a nova-scheduler `RequestGroup(...)`,
+`status: 400 len: ...` in a placement request line) stays visible. A longer
+message keeps its head and its tail around one ` ... ` marker (about 70 %
+head, 30 % tail); the cut happens after redaction, so no part of a secret
+is shown. A line withheld because of escape or control characters near a
+possible secret still ends with `[withheld: ...]` and has no tail.
+Exit code is 0 when at least one node
 answered (also for an empty result or when every node was skipped) and 1 when
 every node failed (each node's reason is printed to stderr), or on config or
 input errors.
