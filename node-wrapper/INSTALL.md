@@ -67,8 +67,25 @@ in the sshd `Match` block below, which applies whatever key file is used.
 
 ## 4. Enforce it in sshd
 
-Add a `Match` block at the end of `/etc/ssh/sshd_config` (or a drop-in in
-`/etc/ssh/sshd_config.d/` that is included before other `Match` blocks):
+On RHOSP 17.1 (TripleO) nodes `/etc/ssh/sshd_config` is managed by TripleO
+and has no `Include /etc/ssh/sshd_config.d/*` line, so a drop-in in
+`/etc/ssh/sshd_config.d/` is not read on TripleO nodes. Check first:
+
+```sh
+grep -i '^Include' /etc/ssh/sshd_config
+```
+
+If it prints nothing (the TripleO case), back up the file and add the `Match`
+block at the end of `/etc/ssh/sshd_config`, after every other line (a `Match`
+block lasts until the next `Match` or the end of the file):
+
+```sh
+cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.bak-ostack-$(date -u +%Y%m%dT%H%M%SZ)
+```
+
+Use a drop-in in `/etc/ssh/sshd_config.d/` only when `sshd_config` really has
+an `Include` line for that directory, and only if the drop-in is included
+before any other `Match` block.
 
 ```text
 Match User ostack-ro
@@ -87,9 +104,13 @@ Match User ostack-ro
 
 `PermitUserEnvironment` is not allowed inside a `Match` block; it must stay
 `no` (the default) at global scope. Do not add `BASH_ENV`, `ENV`, `SHELLOPTS`,
-`BASH_FUNC_*` or `LOG_ROOT` to `AcceptEnv`. The `AcceptEnv LANG LC_*` line in
-RHEL's `/etc/ssh/sshd_config.d/50-redhat.conf` is harmless: the wrapper sets
-`LC_ALL=C` before any input check. The wrapper starts with `bash -p` (ignores
+`BASH_FUNC_*` or `LOG_ROOT` to `AcceptEnv`. Where `sshd_config.d` is
+included, the `AcceptEnv LANG LC_*` line in RHEL's
+`/etc/ssh/sshd_config.d/50-redhat.conf` is harmless: the wrapper sets
+`LC_ALL=C` before any input check. On TripleO nodes that file is not read;
+check the effective global `AcceptEnv` with
+`sshd -T -C user=ostack-ro,host=agent,addr=192.0.2.10 | grep -i acceptenv`
+(only `LANG`/`LC_*` style names are acceptable). The wrapper starts with `bash -p` (ignores
 `BASH_ENV`, `SHELLOPTS` and exported functions), sets a fixed
 `PATH=/usr/sbin:/usr/bin`, and its log root is a constant that cannot be
 overridden from the environment.
@@ -100,6 +121,81 @@ Check and reload:
 sshd -t && systemctl reload sshd
 sshd -T -C user=ostack-ro,host=agent,addr=192.0.2.10 | grep -Ei 'forcecommand|authorizedkeysfile'
 ```
+
+Both lines must show the wrapper and `/etc/ssh/authorized_keys/%u`.
+
+Also check that other users are unchanged: run the same command for a normal
+user before and after adding the block and compare the global settings:
+
+```sh
+sshd -T -C user=root,host=agent,addr=192.0.2.10 | grep -Ei 'passwordauthentication|permitrootlogin|banner|x11forwarding'
+```
+
+### Overcloud deploy may remove the block
+
+A later `openstack overcloud deploy` (also a minor update or an upgrade) runs
+the TripleO sshd configuration again and can overwrite `sshd_config`, which
+removes the `Match` block. The wrapper is then no longer forced for
+`ostack-ro`. After every deploy, update or upgrade, verify again on each node
+with the `sshd -T -C user=ostack-ro,...` command above and re-add the block
+if it is gone. The safest default is this manual append plus that check after
+every deploy.
+
+Persistent route through TripleO (not verified in a lab). The cloud owner can
+put the `Match` block into the TripleO Heat parameters so that every deploy
+writes it. This is a cloud configuration change owned by the cloud owner: it
+goes into the owner's own environment file and needs an `overcloud deploy`.
+
+- `SshServerOptionsOverrides`, if your tripleo-heat-templates version has it
+  (check with
+  `grep -rl SshServerOptionsOverrides /usr/share/openstack-tripleo-heat-templates/deployment/sshd/`),
+  merges the given keys into the default options. Prefer it.
+- `SshServerOptions` replaces the whole default dict, it does not merge. Start
+  from the template defaults in
+  `/usr/share/openstack-tripleo-heat-templates/deployment/sshd/` (and any
+  value you already set), then add the `Match` key. Never pass only the
+  `Match` block: that drops the other defaults.
+- Do not add options that weaken sshd: no `PermitUserEnvironment yes`, no
+  extra `AcceptEnv` entries.
+- TripleO renders the options as `key value` lines and the `Match` key may
+  not end up last. Any option written after it (for example
+  `PasswordAuthentication`, `Banner` or `PrintMotd` from other parameters)
+  would then apply only to `ostack-ro` and silently revert that global
+  setting for every other user.
+- This route is not verified in a lab. After the deploy, on every node:
+  - check with `sshd -t` and the `sshd -T -C user=ostack-ro,...` command
+    above;
+  - confirm that `Match User ostack-ro` is the last block in the generated
+    `/etc/ssh/sshd_config`, with no global option after it
+    (`grep -n -A20 '^Match' /etc/ssh/sshd_config` and
+    `tail -n 20 /etc/ssh/sshd_config`);
+  - compare the global settings of a normal user before and after the
+    deploy with the `sshd -T -C user=root,...` command above.
+- If the `Match` block is not last, or any global setting changed, do not use
+  this route: remove the parameter and use the manual append instead.
+
+Example environment file (placeholder values only):
+
+```yaml
+parameter_defaults:
+  SshServerOptionsOverrides:
+    Match User ostack-ro:
+      AuthorizedKeysFile: /etc/ssh/authorized_keys/%u
+      ForceCommand: /usr/local/bin/ostack-node-wrapper
+      AuthenticationMethods: publickey
+      PermitTTY: 'no'
+      DisableForwarding: 'yes'
+      AllowTcpForwarding: 'no'
+      AllowAgentForwarding: 'no'
+      AllowStreamLocalForwarding: 'no'
+      X11Forwarding: 'no'
+      PermitTunnel: 'no'
+      PermitUserRC: 'no'
+```
+
+It has not been verified either whether a deploy keeps the `ostack-ro` user,
+the key file, the log ACLs (step 5) and the sudoers file (step 6); check them
+after every deploy too.
 
 ## 5. Grant read access to the logs with ACLs
 
@@ -199,6 +295,13 @@ ssh -i <key> ostack-ro@<node> cp containers
 ssh -i <key> ostack-ro@<node> 'cat /etc/passwd' # must be rejected (exit 2)
 ssh -t -i <key> ostack-ro@<node>                # must not give a shell
 ```
+
+TripleO nodes show the `/etc/issue` banner (sshd `Banner`) on every ssh
+connection. ssh prints the banner on stderr, not stdout; the wrapper output
+is only on stdout. For a manual check add `2>/dev/null` (for example
+`ssh -i <key> ostack-ro@<node> version 2>/dev/null`) or ignore the banner
+text. `ostack` parses stdout only and uses stderr only as a short hint when
+ssh fails (exit 255). Do not turn the banner off for this.
 
 ## Protocol (version 2)
 

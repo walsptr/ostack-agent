@@ -1,4 +1,4 @@
-STATUS: IN_PROGRESS
+STATUS: DONE
 TARGET: M3.5
 
 ## Ringkasan
@@ -145,6 +145,9 @@ Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa b
 - M2: `redact_obj` — normalisasi kompatibilitas (NFKD) nama kunci: fullwidth/huruf matematis/aksen precomposed
 - M2: cp-health bagian 2a — parser `crm_mon`/`podman ps` (`cphealth.py`) + `RhospAdapter.cp_health()`
 - M2: cp-health bagian 2b — CLI `ostack cp-health [--node N] [--json]` (RHOSP) + README
+INSTALL.md sshd TripleO M3.5 (I-10, I-12) selesai: langkah 4 menjelaskan bahwa `/etc/ssh/sshd_config` TripleO tidak punya `Include` sehingga drop-in `sshd_config.d/` tidak dibaca; blok `Match User ostack-ro` ditambahkan di akhir `sshd_config` setelah backup (drop-in hanya bila `grep -i '^Include'` menemukan baris). Peringatan bahwa `overcloud deploy`/update/upgrade dapat menimpa `sshd_config` → verifikasi ulang `sshd -T` setelah setiap deploy. Rute persisten `SshServerOptionsOverrides` (atau `SshServerOptions`, yang menggantikan seluruh dict default) didokumentasikan sebagai perubahan pemilik cloud, belum diverifikasi lab, dengan cek wajib: blok `Match` harus terakhir dan setelan global user biasa (`sshd -T -C user=root,...`) tidak berubah; bila gagal, kembali ke append manual. Langkah 8: banner `/etc/issue` muncul di stderr ssh, `ostack` hanya mem-parse stdout. Test baru `tests/test_install_doc.py` (frasa, YAML `safe_load`, scrub IP/hostname). `src/` tidak berubah. 4618 test (1 skip). **M3.5 selesai — target tercapai.**
+Follow-up I-10/I-12 (reviewer LOW/Info): rewrap satu baris panjang paragraf setelah blok Match di INSTALL.md; "hapus parameter" baru berlaku setelah `overcloud deploy` berikutnya — tulis "hapus parameter, deploy ulang, lalu append manual dan ulangi cek"; pola hostname test scrub hanya menangkap beberapa sufiks (helper scrub bersama masih follow-up); saring banner dari petunjuk stderr exit 255 di `platform/rhosp.py`.
+
 - M2: `detect.py` — deteksi platform RHOSP (`/etc/rhosp-release`) + `ostack detect` + resolusi `platform: auto`
 - M2: hardening cp-health bagian 1 — parser crm_mon: fencing gagal/pending, Inactive Resources, clone Stopped/tag header, Remote/GuestOFFLINE
 - M2: hardening cp-health bagian 2 — klip baris `cp` 2000 karakter, baris lanjutan failed/fencing, nama node tidak valid → `node-?`, podman `(starting)`, cek jumlah controller
@@ -162,6 +165,7 @@ Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa b
 - M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6)
 - M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9)
 - M3.5: `ostack info flavor [ID|nama]` dengan extra_specs (I-11)
+- M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi lewat TripleO + banner `/etc/issue` (I-10, I-12)
 
 ## Blocked
 -
@@ -210,3 +214,4 @@ Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa b
 2026-11-29 | M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6) | sukses tanpa putaran perbaikan (tester PASS, 4521 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 3 Info jadi follow-up) | M3.5: grep-req also searches rotated <file>.1
 2026-11-29 | M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9) | sukses tanpa putaran perbaikan (tester PASS, 4531 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW (komentar config.example.yaml, langsung diperbaiki) + 3 Info jadi follow-up) | M3.5: skill notes — stale req-id on OPTIONS / lines + all controllers in inventory
 2026-11-29 | M3.5: `ostack info flavor` dengan extra_specs (I-11) | sukses tanpa putaran perbaikan (tester PASS, 4609 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up) | M3.5: ostack info flavor with extra_specs (I-11)
+2026-11-29 | M3.5: INSTALL.md sshd TripleO tanpa `Include` + persistensi TripleO + banner `/etc/issue` (I-10, I-12) | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: blok Match dari SshServerOptions bisa tidak terakhir dan diam-diam mengubah setelan global user lain; + 2 LOW; diperbaiki), 4618 test (1 skip), ruff/bandit bersih, reviewer APPROVE (1 LOW + 2 Info jadi follow-up); M3.5 selesai → STATUS: DONE | M3.5: INSTALL.md — TripleO sshd without Include, persistence, /etc/issue banner (I-10, I-12)
