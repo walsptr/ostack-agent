@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ostack:*)",
+      "Bash(ostack-agent:*)",
+      "Read(./**)",
+      "Grep(./**)",
+      "Glob(./**)"
+    ],
+    "deny": [
+      "Bash(openstack:*)",
+      "Bash(oc:*)",
+      "Bash(ssh:*)",
+      "Bash(scp:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(podman:*)",
+      "Bash(sudo:*)",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "WebFetch",
+      "WebSearch",
+      "Read(~/.config/openstack/**)",
+      "Read(~/.ssh/**)",
+      "Read(**/clouds.yaml)",
+      "Read(**/secure.yaml)",
+      "Read(//etc/openstack/**)",
+      "Read(~/overcloudrc)",
+      "Read(~/stackrc)",
+      "Read(~/*rc)",
+      "Read(~/overcloud-deploy/**)",
+      "Read(~/tripleo-deploy/**)",
+      "Read(~/undercloud-passwords.conf)",
+      "Grep(~/.config/openstack/**)",
+      "Grep(~/.ssh/**)",
+      "Grep(**/clouds.yaml)",
+      "Grep(**/secure.yaml)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  }
+}

@@ -301,8 +301,13 @@ def test_setup_clouds_yaml_example_uses_placeholders() -> None:
             assert re.fullmatch(r"<[A-Z_]+>", value), key
 
 
+# Only ".json" right after the final label disables a match
+# (".claude/settings.local.json" is a file name, not a host); any other
+# continuation such as "ctrl.corp.example", "node.local.lab" or a ccTLD like
+# ".py" / ".md" / ".sh" still matches.
 HOSTNAME_RE = re.compile(
     r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|net|org|io|local|lan|internal|corp|cloud)\b"
+    r"(?!\.json\b)"
 )
 URL_HOST_RE = re.compile(r"https?://([^/:\s`]+)")
 
@@ -319,6 +324,26 @@ def test_setup_has_no_real_addresses_hosts_or_secrets() -> None:
     for line in section.splitlines():
         if re.search(r"(secret|password)\s*:", line, re.IGNORECASE):
             assert re.search(r":\s*<[A-Z_]+>\s*$", line), line
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("ctrl-0.corp", True),
+        ("see ctrl-0.corp.", True),
+        ("node.example.local", True),
+        ("ctrl.corp.example", True),
+        ("api.example.com.br", True),
+        ("node.local.lab", True),
+        ("a.internal.mycompany", True),
+        ("api.example.com.py", True),
+        ("ctrl.corp.md", True),
+        ("node.local.sh", True),
+        (".claude/settings.local.json", False),
+    ],
+)
+def test_hostname_re(text: str, found: bool) -> None:
+    assert bool(HOSTNAME_RE.search(text)) is found
 
 
 def test_setup_known_hosts_append_after_fingerprint_check() -> None:

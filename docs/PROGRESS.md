@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M3
+STATUS: IN_PROGRESS
+TARGET: M3.5
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -93,22 +93,10 @@ Skenario M3 "instance ERROR / No valid host" selesai: fixture fiktif `tests/fixt
 
 README setup RHOSP 17.1 selesai (M3 lengkap): bagian `## Setup (RHOSP 17.1)` di README (install venv Python 3.9 di director/bastion tanpa root; application credential role `reader` dengan `--access-rules` dibuat operator; opsi policy untuk hypervisor/service/agent — override policy oleh pemilik cloud disarankan, kredensial dari user admin "Not recommended" dan wajib bukti lab; `clouds.yaml` placeholder + `chmod 600`; ssh dengan verifikasi fingerprint sebelum menambah `known_hosts`; verifikasi `detect`/`info server`/`node uptime`/`cp-health`; Claude Code + skills). `access-rules.example.yaml` (JSON valid YAML, 20 aturan GET, compute/network/volumev3, tanpa `**`/`action`, termasuk discovery `/v2.1`, `/v2.1/`, `/v3`, `/v3/`). `tests/test_readme_setup.py` (49 test) menguji bentuk aturan, cakupan semua method facade dengan semantik wildcard Keystone, path tulis tetap ditolak, isi README dan scrub. Pertanyaan terbuka di DECISIONS.md: verifikasi access rules di lab 17.1 (trailing slash, path project cinder, `service_type` keystonemiddleware termasuk volumev3/volume/block-storage). 4268 test (1 skip). Semua item M3 selesai; planner berikutnya dapat menetapkan `STATUS: DONE` (TARGET M3).
 
-## Next task
-- (tidak ada — TARGET M3 tercapai, `STATUS: DONE`). Hasil uji lab 2026-11-29 menambah milestone M3.5 di ROADMAP; naikkan `TARGET` ke M3.5 untuk mengerjakannya.
+Profil izin runtime M3.5 (I-2) selesai: `runtime/claude-settings.json` (hanya blok `permissions`) — allow persis `Bash(ostack:*)`, `Bash(ostack-agent:*)`, `Read(./**)`, `Grep(./**)`, `Glob(./**)`; 28 deny (openstack/oc/ssh/scp/curl/wget/podman/sudo, Edit/Write/NotebookEdit/WebFetch/WebSearch, file rahasia `~/.config/openstack/**`, `~/.ssh/**`, `**/clouds.yaml`, `**/secure.yaml`, `//etc/openstack/**` dan rahasia director `~/overcloudrc`, `~/stackrc`, `~/*rc`, `~/overcloud-deploy/**`, `~/tripleo-deploy/**`, `~/undercloud-passwords.conf`); `disableBypassPermissionsMode: "disable"`. `tests/test_runtime_settings.py` fail-closed (allow persis, tanpa shell/interpreter generik, tanpa allow file tak berbatas, tanpa kunci tambahan). README `### 7. Run the agent`: `claude --settings`, salin ke `.claude/settings.json` hanya di salinan deploy, peringatan merge settings, tanpa `.claude/settings.local.json`, credential lab `--expiration` pendek + dicabut, tolak semua prompt non-`ostack`, jangan `--dangerously-skip-permissions`. Pemindai hostname README kini hanya mengecualikan akhiran `.json`. 4358 test (1 skip). Follow-up reviewer: README — mulai sesi dari salinan deploy, jangan dari `~`; rahasia director lain (`~/containers-prepare-parameter.yaml`, `~/*.pem`) dan opsi `defaultMode: "dontAsk"`; efek redirect output `ostack ... > file` di bawah `Bash(ostack:*)` belum diverifikasi. Berikutnya: task M3.5 README kejujuran read-only sisi server (I-1/I-2).
 
-Verifikasi planner 2026-11-29: semua item M0–M3 di ROADMAP dicek terhadap kode. M0: `pyproject.toml`,
-CLI `ostack`/`ostack-agent` dengan 6 subcommand (`detect`, `info`, `events server`, `logs`, `cp-health`,
-`node`), `config.py` + `config.example.yaml`, `readonly.py`, `redact.py`, `Makefile`, `.github/workflows/ci.yml`.
-M1: ketujuh resource `info` punya handler di `_INFO_HANDLERS` (tidak ada stub tersisa; cabang
-`_not_implemented` tak terjangkau, sudah tercatat sebagai follow-up), `events server`, fixture test.
-M2: `platform/base.py`, `platform/rhosp.py`, `normalize.py`, `detect.py`, `cphealth.py`, `logs`/`node`/`cp-health`,
-`node-wrapper/ostack-node-wrapper.sh` + `INSTALL.md` + test, hardening cp-health bagian 1 dan 2.
-M3: empat skill di `.claude/skills/` (lint `tests/test_skills.py` memastikan hanya perintah `ostack`),
-`openstack-rca` dengan `report-template.md` + `references/rhosp.md`, skenario `docs/scenarios/no-valid-host.md`
-+ `tests/test_scenario_no_valid_host.py`, README `## Setup (RHOSP 17.1)` + `access-rules.example.yaml`.
-Sisa: bukti CI hijau di GitHub (menunggu push), verifikasi lab (lihat DECISIONS.md, pertanyaan terbuka),
-dan follow-up LOW/Info di Ringkasan. Semua tidak memblokir. Untuk lanjut ke M4, naikkan `TARGET` lalu
-set `STATUS: IN_PROGRESS`.
+## Next task
+- (kosong — planner berikutnya memilih task M3.5 berikutnya; kandidat sesuai urutan di DECISIONS.md: bagian README read-only sisi server / policy override (I-1/I-2) yang merujuk `runtime/claude-settings.json`).
 
 ## Selesai
 2026-11-28 | M2: node-wrapper perintah control plane (`cp pacemaker`, `cp containers`) + aturan sudoers | sukses setelah 1 putaran perbaikan (reviewer REJECT: grup `haclient` memberi akses tulis CIB karena ACL pacemaker mati secara default → diganti aturan sudoers argv persis untuk `crm_mon`; `NOEXEC` dihapus (bisa merusak podman, tidak efektif untuk biner Go); NUL byte dibuang via `tr`; `timeout -k 5`; langkah verifikasi `runuser`), 3736 test (1 skip shellcheck), ruff/bandit bersih, tester PASS, reviewer APPROVE (1 LOW timeout tidak bisa membunuh proses root + 3 Info jadi follow-up) | M2: node-wrapper cp pacemaker/cp containers (protocol v2) + sudoers docs
@@ -143,6 +131,7 @@ set `STATUS: IN_PROGRESS`.
 - M3: skill `openstack-rca` + `report-template.md` + `references/rhosp.md`
 - M3: skenario uji manual "instance ERROR / No valid host" berbasis fixture (`docs/scenarios/no-valid-host.md` + `tests/test_scenario_no_valid_host.py`)
 - M3: README setup RHOSP 17.1 (director/bastion) + `access-rules.example.yaml` (app credential reader, hanya GET) + setup ssh wrapper
+- M3.5: profil izin runtime `runtime/claude-settings.json` + README "Run the agent" (I-2)
 
 ## Blocked
 -
@@ -182,3 +171,4 @@ set `STATUS: IN_PROGRESS`.
 2026-11-29 | M3: skenario uji manual "instance ERROR / No valid host" berbasis fixture | sukses tanpa putaran perbaikan (tester PASS, 4219 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up) | M3: fixture-based No valid host scenario
 2026-11-29 | M3: README setup RHOSP 17.1 + access rules GET app credential reader + setup ssh wrapper | sukses setelah 1 putaran perbaikan (tester PASS; reviewer APPROVE dengan 2 MEDIUM (opsi kredensial admin, klaim penegakan access rules belum terverifikasi) + 3 LOW (service_type cinder, discovery trailing slash, known_hosts TOFU) — semua diperbaiki), 4268 test (1 skip), ruff/bandit bersih, tester PASS, reviewer APPROVE ulang | M3: README setup RHOSP 17.1 + reader app credential access rules + ssh wrapper setup
 2026-11-29 | uji lab RHOSP 17.1.13 (interaktif, manusia + agent) | 29 baris matrix: mayoritas PASS; FAIL: zona waktu log (I-3), path log placement (I-4), `info agent` kosong (I-5), `cp-health` DEGRADED palsu (I-7); kritis: role reader lolos policy tulis di nova/neutron/cinder dan access rules 401 tanpa `service_type` (I-1, I-2). Skenario RCA No valid host: skill benar menandai `not proven`, akar masalah (trait fiktif) hanya terlihat di controller-2. Isu masuk ROADMAP M3.5 | docs: RHOSP 17.1 lab test results + M3.5 lab fixes
+2026-11-29 | M3.5: profil izin runtime `runtime/claude-settings.json` + README "Run the agent" (I-2) | sukses setelah 2 putaran perbaikan (tester FAIL: lookahead pemindai hostname melemahkan deteksi `ctrl.corp.example`/`api.example.com.br`; reviewer REJECT MEDIUM: allow `Read`/`Grep`/`Glob` tanpa batas membuka rahasia director (`~/overcloudrc`, `overcloud-passwords.yaml`) ke LLM → dibatasi `./**` + 7 deny rahasia director, `//etc/openstack/**`, README path akurat, lookahead hanya `.json`), 4358 test (1 skip), ruff/bandit bersih, tester PASS, reviewer APPROVE (2 LOW + 1 Info jadi follow-up) | M3.5: runtime permission profile + README run the agent

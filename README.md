@@ -220,6 +220,55 @@ loaded, with the virtualenv active so `ostack` is on `PATH`. Then ask in
 plain language, for example "is the control plane healthy?" or "why is
 server `<id>` in ERROR?". See [Skills](#skills).
 
+Always start the operator session with the runtime permission profile
+`runtime/claude-settings.json`. It allows only `ostack`/`ostack-agent`
+commands and the `Read`, `Grep` and `Glob` tools inside the directory the
+session starts from (`Read(./**)` and so on, that is the deploy copy). It
+denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`, `podman` and `sudo`,
+the `Edit`, `Write` and `NotebookEdit` tools, `WebFetch` and `WebSearch`. It
+also denies reading these secret paths (the credential secret, ssh keys and
+director credentials must never reach the LLM; `ostack` reads what it needs
+itself): `~/.config/openstack/**`, `~/.ssh/**`, `/etc/openstack/**`,
+`~/overcloudrc`, `~/stackrc`, any `~/*rc`, `~/overcloud-deploy/**`,
+`~/tripleo-deploy/**`, `~/undercloud-passwords.conf`, and `clouds.yaml` or
+`secure.yaml` anywhere below the start directory (`**/clouds.yaml` is
+relative to the start directory, not the whole file system). It also sets
+`disableBypassPermissionsMode` to `disable`. On RHOSP
+17.1 with the default policies the `reader` role does not block writes on the
+server side (see `docs/DECISIONS.md`), so this profile, the client-side guard
+`ostack_agent.readonly` and the node wrapper are the real read-only layers.
+
+```sh
+claude --settings runtime/claude-settings.json
+```
+
+Alternatively, copy the profile to `.claude/settings.json` only in the
+operator's deploy copy of the repository (the directory the operator session
+runs from), never in a development checkout: the development agents need
+`Edit`, `Write` and `pytest`.
+
+Claude Code merges permission rules from several files: the user settings
+(`~/.claude/settings.json`), the project settings (`.claude/settings.json`),
+the local project settings (`.claude/settings.local.json`) and the file given
+with `--settings`. Any of the other files can allow again what this profile
+does not allow, so on the agent host:
+
+- Refuse every permission prompt for a command that is not `ostack` or
+  `ostack-agent`, and every prompt to read a file outside the deploy copy.
+  A prompt means the agent asked for something the profile does not allow.
+- There must be no `.claude/settings.local.json` in the deploy copy:
+  `ls .claude/settings.local.json` must fail. Do not accept "always allow"
+  prompts in the operator session, since they write to that file.
+- Keep no permissive allow rules at the user level (`~/.claude/settings.json`)
+  of the account that runs the agent.
+- Never run the operator agent with `--dangerously-skip-permissions` (the
+  profile disables that mode).
+- For a lab test, create the reader credential with a short `--expiration`
+  (1–2 days) and revoke it afterwards with
+  `openstack application credential delete <name>`, run by the operator with
+  the operator's own credentials (a human step; the agent never creates or
+  deletes credentials).
+
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
