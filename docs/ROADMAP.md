@@ -54,14 +54,41 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1.md` (issue IDs I-n). One task each.
   wrapper protocol stays v2 or bumps with INSTALL.md table updated.
   Acceptance: wrapper test resolves `placement-api` to the new path;
   `ostack logs placement-api` reads it in fixture tests.
-- README/DECISIONS honesty on server-side read-only (I-1, I-2): README states
-  that on RHOSP 17.1 defaults (`enforce_new_defaults=False`) the `reader` role
-  passes write policies in nova/neutron/cinder and that access rules need
-  `[keystone_authtoken] service_type` on every service (TripleO hieradata,
-  cloud change); document options (a)/(b)/(c) from DECISIONS and the lab
-  negative-test commands (stop on a stopped VM, create with fake AZ, ...).
-  Acceptance: README test asserts both statements; no claim that reader alone
-  is read-only.
+- Runtime guard for the operator's Claude Code (I-2): ship a runtime
+  permission profile `runtime/claude-settings.json` that allows only
+  `Bash(ostack:*)`, `Bash(ostack-agent:*)`, `Read`, `Grep`, `Glob` and denies
+  `Bash(openstack:*)`, `Bash(oc:*)`, `Bash(ssh:*)`, `Bash(scp:*)`,
+  `Bash(curl:*)`, `Bash(wget:*)`, `Bash(podman:*)`, `Bash(sudo:*)`, `Edit`,
+  `Write`, `NotebookEdit`, `WebFetch`. It is NOT placed at the repo root
+  `.claude/settings.json`, because that file also governs the development
+  agents (coder/tester need Edit, Write, pytest, ruff; `loop.sh` would break).
+  README "Run the agent" tells the operator to start Claude Code on the agent
+  host with `claude --settings runtime/claude-settings.json` (or to copy it to
+  `.claude/settings.json` in the deployed copy only). Acceptance: a test loads
+  the JSON, asserts the exact allow list, that every deny entry above is
+  present, that no allow entry is a generic shell (`Bash(*)`, `Bash(bash:*)`,
+  `Bash(sh:*)`, `Bash(python*:*)`, `Bash(env:*)`), and that the repo root has
+  no `.claude/settings.json` with these denies; README mentions the profile.
+- README/DECISIONS honesty on server-side read-only + cloud owner options
+  (I-1, I-2): README states that on RHOSP 17.1 defaults
+  (`enforce_new_defaults=False`) the `reader` role is NOT blocked server-side
+  for writes in nova/neutron/cinder (lab evidence), that access rules need
+  `[keystone_authtoken] service_type` on every service, and that the `ostack`
+  guard (`readonly.py`), the runtime permission profile and the node wrapper
+  are the primary read-only layers. A cloud owner section documents a policy
+  override that denies writes to `reader` (example `policy.yaml` snippet for
+  a few nova/neutron/cinder write rules, e.g. `"os_compute_api:servers:create":
+  "rule:project_member_api and not role:reader"` style, delivered through
+  TripleO `NovaApiPolicies`/`NeutronApiPolicies`/`CinderApiPolicies`), with
+  warnings: cloud configuration change by the owner, requires `overcloud
+  deploy`, must be tested in a lab with the negative-test commands from the
+  lab report, and can break users who hold both `member` and `reader`.
+  Credential handling: reader credential only in `clouds.yaml` with
+  `chmod 600`, short expiry, and revoked after testing (`openstack application
+  credential delete`, human step). Acceptance: README test asserts the
+  "not blocked server-side" statement, the policy override example with its
+  warnings, `chmod 600` and the revoke step; no remaining claim that `reader`
+  alone is read-only.
 - `info agent` empty-by-policy warning (I-5): when the agents list is empty,
   print `(no agents visible; network agents usually need admin, the list may
   be filtered by policy)`; JSON gets a `note`. Acceptance: fixture test for
