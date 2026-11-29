@@ -53,53 +53,95 @@ virtualenv.
 ### 2. Reader application credential (operator, human step)
 
 The operator creates one application credential for the agent, with the
-`reader` role only and the GET-only access rules from
-[`access-rules.example.yaml`](access-rules.example.yaml). The access rules
-limit the credential, on the server side, to the exact `GET` paths that
-`ostack` uses (servers, instance actions, hypervisors, compute services,
-quotas, network agents, ports, volumes). Any other method or path is refused
-by each service whose keystonemiddleware has `[keystone_authtoken]
-service_type` configured; verify this in a lab (see `docs/DECISIONS.md`).
-This is a second read-only layer next to the client-side guard in
-`ostack_agent.readonly`. The file is plain JSON (valid YAML too), because
-`openstack application credential create --access-rules` reads JSON.
+`reader` role only. Be clear about what this does and does not protect:
 
-Each rule's `service` must equal the `service_type` that keystonemiddleware
-uses on that API. The example uses `compute`, `network` and `volumev3`; for
+- On RHOSP 17.1 with the default policies (`[oslo_policy]
+  enforce_new_defaults=False`), write operations by a token that holds only
+  the `reader` role are **not blocked on the server side** in nova, neutron
+  and cinder: a lab test showed that `reader` passes the policy checks for
+  server create and stop, neutron `create_port` and cinder `volume:create`.
+  Only the Keystone write that was tested (`identity:create_user`, `POST
+  /v3/users`) was refused with `403`. Evidence:
+  `docs/lab-tests/2026-11-29-rhosp17.1.md`.
+- Access rules are only enforced by a service whose keystonemiddleware has
+  `[keystone_authtoken] service_type` set. On a default RHOSP 17.1
+  deployment it is unset on every service, so a credential with access
+  rules gets `401` on every API call (keystonemiddleware fails closed), and
+  the agent cannot work at all.
+
+On a default RHOSP 17.1 cloud the read-only guarantee therefore comes from
+the agent side, not from the cloud; see
+[Server-side read-only on RHOSP 17.1 (cloud owner)](#server-side-read-only-on-rhosp-171-cloud-owner)
+for the layers and for the options the cloud owner has to add a server-side
+layer. Choose one of two paths:
+
+**(a) With access rules**, only if the cloud owner has set
+`[keystone_authtoken] service_type` on nova, neutron and cinder (option (a)
+of the cloud owner section) and verified it in a lab. The GET-only rules in
+[`access-rules.example.yaml`](access-rules.example.yaml) then limit the
+credential, on those services, to the exact `GET` paths that `ostack` uses
+(servers, instance actions, hypervisors, compute services, quotas, network
+agents, ports, volumes); requests with another method or path are refused
+by those services only. The file is plain JSON (valid YAML too), because
+`openstack application credential create --access-rules` reads JSON. Each
+rule's `service` must equal the `service_type` that keystonemiddleware uses
+on that API. The example uses `compute`, `network` and `volumev3`; for
 Cinder this may instead be `volume` or `block-storage` on your cloud, so
-adjust `volumev3` if volume commands are refused.
-
-Run as the operator, with the operator's own credentials, in the project the
-agent should see:
+adjust `volumev3` if volume commands are refused. Keystone
+`[access_rules_config]` must also accept the rules.
 
 ```sh
 openstack application credential create ostack-agent-reader \
     --role reader \
     --access-rules access-rules.example.yaml \
-    --expiration "$(date -u -d '+90 days' +%Y-%m-%dT%H:%M:%S)" \
+    --expiration "$(date -u -d '+2 days' +%Y-%m-%dT%H:%M:%S)" \
     --description "ostack-agent read-only"
 ```
 
-Do not pass `--unrestricted`. The command prints the credential ID and secret
-once; hand them to the agent host through a secure channel. Rotate by
-creating a new credential and deleting the old one (again a human step).
-Use a short expiry (90 days in the example) and rotate before it ends.
+**(b) Without access rules** (this is how the RHOSP 17.1 lab test ran).
+Warning: the server then restricts this credential by policy only, and on
+default RHOSP 17.1 policies that does not stop writes in nova, neutron and
+cinder. Any write the credential is able to make is prevented only by the
+agent-side layers.
 
-Troubleshooting: if every API call with this credential returns `401`,
-`[keystone_authtoken] service_type` is probably unset on that service
-(keystonemiddleware fails closed for credentials with access rules), or
-Keystone `[access_rules_config]` rejected the rules.
+```sh
+openstack application credential create ostack-agent-reader \
+    --role reader \
+    --expiration "$(date -u -d '+2 days' +%Y-%m-%dT%H:%M:%S)" \
+    --description "ostack-agent read-only"
+```
+
+Run either command as the operator, with the operator's own credentials, in
+the project the agent should see. Do not pass `--unrestricted`. The command
+prints the credential ID and secret once; hand them to the agent host
+through a secure channel and store them only in `clouds.yaml` with
+`chmod 600` (step 3). Use a short expiry: 1–2 days for a lab test (as in
+the examples), and a short rotation period for production (days to a few
+weeks, never open-ended). Rotate by creating a new credential and deleting
+the old one, and revoke the credential as soon as a test is over:
+
+```sh
+openstack application credential delete ostack-agent-reader
+```
+
+Creating, rotating and deleting the credential is always a human step; the
+agent never creates or deletes credentials.
+
+Troubleshooting: if every API call with a credential that has access rules
+returns `401`, `[keystone_authtoken] service_type` is unset on that service
+(the default on RHOSP 17.1), or Keystone `[access_rules_config]` rejected
+the rules. Use path (b) or ask the cloud owner for option (a).
 
 Policy note for RHOSP 17.1 (Wallaby): with the default policies,
 `os-hypervisors`, `os-services` and network `agents` usually require the
 `admin` role (the new `reader` defaults for them are system-scoped, and an
 application credential is always project-scoped). With the `reader` role
-alone, `ostack info hypervisor`, `ostack info service` and `ostack info agent`
-can therefore fail with `403 Forbidden`; all other commands keep working, and
-`ostack cp-health` and the node checks (`ostack node <node> uptime`, ...)
-still cover the control plane over ssh.
-Network quota details may be refused the same way (`ostack info quota` then
-shows an error row for `network` only). Options:
+alone, `ostack info hypervisor` and `ostack info service` can therefore fail
+with `403 Forbidden`, and `ostack info agent` can fail or show an empty
+list; all other commands keep working, and `ostack cp-health` and the node
+checks (`ostack node <node> uptime`, ...) still cover the control plane over
+ssh. Network quota details may be refused the same way (`ostack info quota`
+then shows an error row for `network` only). Options:
 
 - Keep `reader` only (default): accept the 403 for those three commands.
 - Preferred when those commands are needed: have the cloud owner grant
@@ -107,13 +149,12 @@ shows an error row for `network` only). Options:
   director templates. This is a cloud configuration change, outside the
   agent.
 - Not recommended: create the credential from a user that holds `admin` in
-  the project, still with the GET-only access rules. With the Wallaby
-  default policies a project admin is effectively a cloud admin, and the
-  access rules (whose enforcement is unverified, including on the Keystone
-  API) become the only server-side barrier against writes. If used at all,
-  first prove in a lab that a non-GET request with this credential returns
-  `401`/`403` on nova, neutron and cinder, and that a Keystone write
-  (`POST /v3/users`) is refused.
+  the project. With the Wallaby default policies a project admin is
+  effectively a cloud admin, and only access rules (path (a), which needs
+  `service_type` set on every service) would stand between the credential
+  and any write. If used at all, first prove in a lab that a non-GET
+  request with this credential returns `401`/`403` on nova, neutron and
+  cinder, and that a Keystone write (`POST /v3/users`) is refused.
 
 The choice and its reasons are recorded in `docs/DECISIONS.md`.
 
@@ -206,7 +247,7 @@ ostack cp-health
 
 1. `ostack detect` prints `rhosp` (config and platform).
 2. `ostack info server` lists servers (clouds.yaml, credential, access
-   rules).
+   rules, if used).
 3. `ostack node <node> uptime` answers from one node (ssh key, known_hosts,
    wrapper).
 4. `ostack cp-health` shows the pacemaker and container summary of the
@@ -235,8 +276,9 @@ itself): `~/.config/openstack/**`, `~/.ssh/**`, `/etc/openstack/**`,
 relative to the start directory, not the whole file system). It also sets
 `disableBypassPermissionsMode` to `disable`. On RHOSP
 17.1 with the default policies the `reader` role does not block writes on the
-server side (see `docs/DECISIONS.md`), so this profile, the client-side guard
-`ostack_agent.readonly` and the node wrapper are the real read-only layers.
+server side (step 2), so the client-side guard `ostack_agent.readonly`, this
+profile and the node wrapper are the real read-only layers (see the cloud
+owner section below).
 
 ```sh
 claude --settings runtime/claude-settings.json
@@ -268,6 +310,94 @@ does not allow, so on the agent host:
   `openstack application credential delete <name>`, run by the operator with
   the operator's own credentials (a human step; the agent never creates or
   deletes credentials).
+
+### Server-side read-only on RHOSP 17.1 (cloud owner)
+
+On a default RHOSP 17.1 cloud the `reader` role is not blocked on the server
+side for writes (step 2), so the read-only guarantee rests on these layers,
+in this order:
+
+1. The client-side guard `ostack_agent.readonly`: `ostack` only calls
+   allowlisted read operations and refuses everything else (see
+   [Read-only guard](#read-only-guard)).
+2. The runtime permission profile `runtime/claude-settings.json`: the
+   operator's Claude Code session may only run `ostack` and read files in the
+   deploy copy, so the LLM cannot call `openstack`, `curl` or `ssh` with the
+   credential directly (step 7).
+3. The node wrapper (`node-wrapper/`): the ssh key of `ostack-ro` can only
+   run the wrapper's whitelisted read checks (step 5).
+
+The cloud owner (not the operator session, and never the agent) can add a
+server-side layer. This is an open decision in `docs/DECISIONS.md`
+("lapisan read-only sisi server"); the options are:
+
+- **(a) Set `service_type` and use access rules (narrowest).** Set
+  `[keystone_authtoken] service_type` for nova, neutron and cinder through
+  TripleO hieradata (`ExtraConfig`), redeploy, then create the credential
+  with the GET-only access rules (step 2, path (a)). Only the exact `GET`
+  paths in `access-rules.example.yaml` are then accepted by those services.
+  For example (verify the hieradata keys against the puppet modules of the
+  installed release before use):
+
+  ```yaml
+  parameter_defaults:
+    ExtraConfig:
+      nova::keystone::authtoken::service_type: compute
+      neutron::keystone::authtoken::service_type: network
+      cinder::keystone::authtoken::service_type: volumev3
+  ```
+
+- **(b) Policy override.** Override the write rules so that a token with
+  only `reader` fails them, using a positive `role:member` check. Do not
+  write rules such as `not role:reader`: Keystone's default implied roles
+  (admin implies member, member implies reader) put `reader` in every
+  member and admin token too, so such a rule would refuse every normal user.
+  A partial example environment file in the TripleO `key`/`value` format:
+
+  ```yaml
+  parameter_defaults:
+    NovaApiPolicies:
+      ostack-ro-servers-create:
+        key: "os_compute_api:servers:create"
+        value: "role:admin or (role:member and project_id:%(project_id)s)"
+      ostack-ro-servers-stop:
+        key: "os_compute_api:servers:stop"
+        value: "role:admin or (role:member and project_id:%(project_id)s)"
+      ostack-ro-servers-delete:
+        key: "os_compute_api:servers:delete"
+        value: "role:admin or (role:member and project_id:%(project_id)s)"
+    NeutronApiPolicies:
+      ostack-ro-create-port:
+        key: "create_port"
+        value: "role:admin or (role:member and project_id:%(project_id)s)"
+    CinderApiPolicies:
+      ostack-ro-volume-create:
+        key: "volume:create"
+        value: "role:admin or (role:member and project_id:%(project_id)s)"
+  ```
+
+  Warnings for option (b):
+  - It is a cloud configuration change made by the cloud owner, not by the
+    agent, and it only takes effect after `openstack overcloud deploy` with
+    the environment file.
+  - Test it in a lab first, with the negative write tests from
+    `docs/lab-tests/2026-11-29-rhosp17.1.md` (requests that change nothing
+    even when the policy allows them); every one must return `403`.
+  - The example is partial: every other write rule of nova, neutron and
+    cinder stays open until it is overridden too. Verify the rule names
+    against the installed service version, for example with
+    `oslopolicy-policy-generator --namespace nova`.
+  - It can break users or applications that hold only `reader` or a custom
+    role and rely on the old `admin_or_owner` defaults.
+
+- **(c) Accept the risk.** Keep the default policies and rely on the three
+  agent-side layers above, with a credential that has a short expiry and is
+  revoked with `openstack application credential delete` right after use
+  (step 2).
+
+In every option the credential lives only in `clouds.yaml` with `chmod 600`
+on the agent host, and is never shown to the LLM (the runtime profile denies
+reading it).
 
 ## Commands
 

@@ -8,6 +8,7 @@ semantics: ``*`` is exactly one non-empty path segment, ``**`` is anything
 
 import json
 import re
+import textwrap
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -203,6 +204,7 @@ SUBSECTIONS = (
     "### 5. ssh access to the nodes",
     "### 6. Verify",
     "### 7. Run the agent",
+    "### Server-side read-only on RHOSP 17.1 (cloud owner)",
 )
 
 KEYWORDS = {
@@ -218,6 +220,13 @@ KEYWORDS = {
         "human step",
         "never creates",
         "Do not pass `--unrestricted`",
+    ),
+    "b-honesty": (
+        "not blocked on the server side",
+        "enforce_new_defaults=False",
+        "identity:create_user",
+        "docs/lab-tests/2026-11-29-rhosp17.1.md",
+        "gets `401` on every API call",
     ),
     "c-options": (
         "Preferred when those commands are needed",
@@ -353,3 +362,201 @@ def test_setup_known_hosts_append_after_fingerprint_check() -> None:
     append = section.index(">> ~/.ssh/known_hosts")
     assert scan < compare < append
     assert section.count(">> ~/.ssh/known_hosts") == 1
+
+
+OWNER_HEADING = "### Server-side read-only on RHOSP 17.1 (cloud owner)"
+POLICY_PARAMS = ("NovaApiPolicies", "NeutronApiPolicies", "CinderApiPolicies")
+POLICY_RULES = (
+    "os_compute_api:servers:create",
+    "os_compute_api:servers:stop",
+    "os_compute_api:servers:delete",
+    "create_port",
+    "volume:create",
+)
+# Claims that were true only with access rules enforced; the default RHOSP
+# 17.1 lab proved them wrong, so they must not come back.
+STALE_CLAIMS = (
+    "Any other method or path is refused",
+    "second read-only layer",
+    "with the\n`reader` role only and the GET-only access rules",
+)
+NEGATION_RE = re.compile(
+    r"\b(not|never|only if|only when|unless|cannot|does not|do not)\b", re.IGNORECASE
+)
+
+
+def _subsection(heading: str) -> str:
+    section = _setup_section()
+    start = section.index(heading)
+    end = section.find("\n### ", start + len(heading))
+    return section[start:] if end == -1 else section[start:end]
+
+
+def _owner_section() -> str:
+    return _subsection(OWNER_HEADING)
+
+
+def _step2() -> str:
+    return _subsection("### 2. Reader application credential")
+
+
+def _yaml_blocks(text: str) -> List[str]:
+    return [
+        textwrap.dedent(block.split("```", 1)[0])
+        for block in re.split(r"^[ \t]*```yaml\n", text, flags=re.MULTILINE)[1:]
+    ]
+
+
+def _sentences(text: str) -> List[str]:
+    flat = " ".join(text.split())
+    return [s for s in re.split(r"(?<=[.!?:;])\s+", flat) if s]
+
+
+def test_owner_section_is_last_subsection_before_commands() -> None:
+    text = README.read_text(encoding="utf-8")
+    owner = text.index(OWNER_HEADING)
+    assert text.index("### 7. Run the agent") < owner < text.index("## Commands")
+    assert text.count(OWNER_HEADING) == 1
+
+
+def test_owner_section_lists_layers_in_order() -> None:
+    section = _owner_section()
+    layers = ("`ostack_agent.readonly`", "`runtime/claude-settings.json`", "(`node-wrapper/`)")
+    positions = [section.index(layer) for layer in layers]
+    assert positions == sorted(positions)
+
+
+def test_owner_section_has_three_options() -> None:
+    section = _owner_section()
+    markers = (
+        "**(a) Set `service_type` and use access rules (narrowest).**",
+        "**(b) Policy override.**",
+        "**(c) Accept the risk.**",
+    )
+    positions = [section.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert "ExtraConfig" in section and "hieradata" in section
+    assert "short expiry" in section
+    assert "docs/DECISIONS.md" in section
+
+
+def _policy_example() -> Dict[str, Dict[str, Dict[str, str]]]:
+    for block in _yaml_blocks(_owner_section()):
+        data = yaml.safe_load(block)
+        if any(param in data.get("parameter_defaults", {}) for param in POLICY_PARAMS):
+            return data["parameter_defaults"]
+    raise AssertionError("no policy override example")
+
+
+def test_policy_override_example_shape() -> None:
+    defaults = _policy_example()
+    assert set(defaults) == set(POLICY_PARAMS)
+    keys = []
+    for param in POLICY_PARAMS:
+        entries = defaults[param]
+        assert isinstance(entries, dict) and entries, param
+        for name, entry in entries.items():
+            assert set(entry) == {"key", "value"}, (param, name)
+            value = entry["value"]
+            assert "role:member" in value, entry
+            assert "not role:reader" not in value and "not role" not in value, entry
+            keys.append(entry["key"])
+    assert sorted(keys) == sorted(POLICY_RULES)
+
+
+def test_no_negative_reader_rule_anywhere() -> None:
+    assert "not role:reader" not in _setup_section().replace("`not role:reader`", "")
+
+
+def test_all_yaml_blocks_in_setup_are_valid() -> None:
+    blocks = _yaml_blocks(_setup_section())
+    assert len(blocks) >= 3
+    for block in blocks:
+        assert isinstance(yaml.safe_load(block), dict)
+
+
+@pytest.mark.parametrize(
+    "warning",
+    [
+        "cloud configuration change made by the cloud owner, not by the\n    agent",
+        "openstack overcloud deploy",
+        "Test it in a lab first",
+        "docs/lab-tests/2026-11-29-rhosp17.1.md",
+        "The example is partial",
+        "stays open until it is overridden",
+        "oslopolicy-policy-generator",
+        "can break users or applications that hold only `reader` or a custom\n    role",
+    ],
+)
+def test_policy_override_warnings(warning: str) -> None:
+    assert warning in _owner_section()
+
+
+@pytest.mark.parametrize("claim", STALE_CLAIMS)
+def test_stale_server_side_claims_removed(claim: str) -> None:
+    assert claim not in README.read_text(encoding="utf-8")
+
+
+def _overclaims_read_only(sentence: str) -> bool:
+    """True if a sentence ties `reader` or access rules to read-only unhedged."""
+    lowered = sentence.lower()
+    if "read-only" not in lowered or "ostack-agent read-only" in lowered:
+        return False
+    if "reader" not in lowered and "access rules" not in lowered:
+        return False
+    return NEGATION_RE.search(sentence) is None
+
+
+def test_no_sentence_calls_reader_read_only() -> None:
+    for sentence in _sentences(_setup_section()):
+        assert not _overclaims_read_only(sentence), sentence
+
+
+def test_access_rules_path_is_conditional() -> None:
+    step2 = _step2()
+    path_a = step2.index("**(a) With access rules**")
+    path_b = step2.index("**(b) Without access rules**")
+    assert path_a < path_b
+    a_text = step2[path_a:path_b]
+    assert "only if the cloud owner has set" in a_text
+    assert "verified it in a lab" in a_text
+    assert "--access-rules access-rules.example.yaml" in a_text
+    b_text = step2[path_b:]
+    assert "Warning" in b_text and "policy only" in b_text
+    first_command = b_text.index("openstack application credential create")
+    assert "--access-rules" not in b_text[first_command : b_text.index("```", first_command)]
+
+
+def test_credential_expiry_and_revocation() -> None:
+    section = _setup_section()
+    step2 = _step2()
+    assert "chmod 600" in step2
+    expirations = re.findall(r"--expiration \"\$\(date -u -d '\+(\d+) days'", step2)
+    assert expirations and all(1 <= int(days) <= 2 for days in expirations)
+    assert "1–2 days for a lab test" in step2
+    assert "openstack application credential delete" in step2
+    assert "90 days" not in section
+    step7 = _subsection("### 7. Run the agent")
+    assert "(1–2 days)" in step7
+    assert "openstack application credential delete" in step7
+
+
+def test_verify_step_hedges_access_rules() -> None:
+    section = _setup_section()
+    verify = section[section.index("### 6. Verify") : section.index("### 7.")]
+    assert "access\n   rules, if used)" in verify
+
+
+@pytest.mark.parametrize(
+    ("text", "overclaims"),
+    [
+        ("The `reader` role is read-only.", True),
+        ("Access rules give a read-only credential.", True),
+        ("This is a second read-only layer next to the reader role.", True),
+        ("The `reader` role is not read-only on 17.1.", False),
+        ("Access rules are read-only only if `service_type` is set.", False),
+        ("The wrapper is read-only.", False),
+    ],
+)
+def test_overclaims_read_only(text: str, overclaims: bool) -> None:
+    assert _overclaims_read_only(_sentences(text)[0]) is overclaims
