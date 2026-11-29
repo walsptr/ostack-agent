@@ -55,7 +55,7 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1.md` (issue IDs I-n). One task each.
   Acceptance: wrapper test resolves `placement-api` to the new path;
   `ostack logs placement-api` reads it in fixture tests.
 - Runtime guard for the operator's Claude Code (I-2): ship a runtime
-  permission profile `runtime/claude-settings.json` that allows only
+  permission profile `runtime/claude-settings.json` that allows without a prompt
   `Bash(ostack:*)`, `Bash(ostack-agent:*)`, `Read`, `Grep`, `Glob` and denies
   `Bash(openstack:*)`, `Bash(oc:*)`, `Bash(ssh:*)`, `Bash(scp:*)`,
   `Bash(curl:*)`, `Bash(wget:*)`, `Bash(podman:*)`, `Bash(sudo:*)`, `Edit`,

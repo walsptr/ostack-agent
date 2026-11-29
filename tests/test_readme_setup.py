@@ -302,10 +302,13 @@ def test_setup_ostack_commands_are_valid() -> None:
 def test_setup_verify_order() -> None:
     section = _setup_section()
     verify = section[section.index("### 6. Verify") : section.index("### 7.")]
-    command_lines, _, _ = extract_code(verify)
+    # The first command block holds the checks that must work, in order.
+    first_block = verify[verify.index("```sh\n") : verify.index("\n```\n") + 5]
+    command_lines, _, _ = extract_code(first_block)
     assert [line.strip() for line in command_lines if line.strip()] == [
         "ostack detect",
         "ostack info server",
+        "ostack logs <service> --since 1h",
         "ostack node <node> uptime",
         "ostack cp-health",
     ]

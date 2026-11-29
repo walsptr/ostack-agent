@@ -35,20 +35,56 @@ changes or deletes anything.
 
 ### 1. Install on the director or bastion
 
-Install as an unprivileged user (for example `stack` on the director) in a
-Python 3.9 virtualenv (RHEL 9 `python3`). No root and no system packages are
-needed:
+The agent runs as its own dedicated OS user `ostack-agent`, never as
+`stack` or any other account that can read the director credentials
+(`overcloudrc`, `stackrc`, the `*-passwords.yaml` files, the `tripleo-admin`
+ssh key). A human with sudo creates and hardens this user once with
+`runtime/setup-runtime-user.sh`, run from a checkout of this repository
+(the checkout itself can live anywhere, for example in the admin's home):
 
 ```sh
-git clone <repo-url> ~/ostack-agent
-cd ~/ostack-agent
-python3 -m venv ~/.venvs/ostack
-. ~/.venvs/ostack/bin/activate
-pip install .
+git clone <repo-url> ostack-agent-src
+cd ostack-agent-src
+sudo runtime/setup-runtime-user.sh
 ```
 
-This installs the `ostack-agent` command and its alias `ostack` in the
-virtualenv.
+What the script does:
+
+- Creates the user `ostack-agent` with its own group, no sudo rules and no
+  supplementary groups. If the user already exists with `wheel` or another
+  supplementary group, uid 0, a home other than `/home/ostack-agent`, or a
+  sudoers entry, it stops with exit code 1 and changes nothing about it
+  (it never revokes anything itself).
+- Home `/home/ostack-agent` with mode `0700`; `~/.ssh` and
+  `~/.config/openstack` with mode `0700`.
+- Deploy copy `~/ostack-agent`: only the code, skills, runtime profile and
+  examples (no tests, docs, `.git` or development settings).
+- Virtualenv `~/venv` (Python 3.9, RHEL 9 `python3 -m venv`) with the deploy
+  copy installed by `pip install .`, which provides the `ostack-agent`
+  command and its alias `ostack`. pip needs access to a package index.
+- Dedicated ssh key `~/.ssh/id_ed25519_ostack_ro`; only its public key is
+  printed, for the `ostack-ro` user on the nodes (step 5).
+- `~/.config/openstack/clouds.yaml`: the script never creates, reads or
+  prints its content; the operator fills it (step 3). When the file exists
+  it must be a regular file owned by `ostack-agent` (else exit 1; the script
+  never changes its ownership), and the script sets its mode to `600`.
+- Final check: `ostack-agent` must not be able to read the TripleO secrets
+  of `stack` (`overcloudrc`, `stackrc`, the `stack` ssh key, the passwords
+  files). Otherwise it prints `FAIL` and exits 1; it never changes
+  permissions under `/home/stack`.
+
+Everything inside the home is created by `ostack-agent` itself, and no sudo
+rule or extra group is ever added. The script is safe to run again: existing
+items (user, deploy copy, venv, key, `clouds.yaml`) are kept, never
+overwritten, so a rerun does not upgrade the deploy copy or the venv. Exit
+codes: `0` ok, `1` stopped for safety or final check failed, `2` usage error
+or not run as root.
+
+No root and no system packages are needed to run the agent: only this
+one-time setup runs with sudo. In the rest of this setup, `~` on the agent
+host means the home of `ostack-agent` (`/home/ostack-agent`), and every step
+on the agent host runs as that user (an admin opens a shell with
+`sudo -iu ostack-agent`).
 
 ### 2. Reader application credential (operator, human step)
 
@@ -160,8 +196,14 @@ The choice and its reasons are recorded in `docs/DECISIONS.md`.
 
 ### 3. clouds.yaml
 
-Put the credential in `~/.config/openstack/clouds.yaml` on the agent host
-and make the file readable by its owner only (`chmod 600`):
+Put the credential in `~/.config/openstack/clouds.yaml` in the home of
+`ostack-agent` (`/home/ostack-agent/.config/openstack/clouds.yaml`). The file
+must be owned by `ostack-agent` and readable by its owner only
+(`chmod 600`). Always write it as `ostack-agent`, for example with
+`sudo -u ostack-agent tee /home/ostack-agent/.config/openstack/clouds.yaml`.
+Do not create it as root and then `chown` it: a root `chown` on a path inside
+a home the agent user controls follows symlinks. `setup-runtime-user.sh`
+never changes ownership; a rerun only checks the owner and sets mode `600`:
 
 ```yaml
 clouds:
@@ -199,24 +241,27 @@ not ruled out.
 
 On each overcloud node, install the read-only wrapper and the `ostack-ro`
 user as described in [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md).
-On the agent host, use a dedicated key that is used for nothing else:
+On the agent host, `ostack-agent` uses a dedicated key that is used for
+nothing else: `setup-runtime-user.sh` already created
+`~/.ssh/id_ed25519_ostack_ro` and printed its public key (step 1). Only if
+the script was not used, create the same key as `ostack-agent`:
 
 ```sh
-ssh-keygen -t ed25519 -f ~/.ssh/ostack-ro_ed25519 -C ostack-agent
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ostack_ro -C ostack-agent-ro
 ```
 
 Install its public key on the nodes (INSTALL.md step 3) and tell ssh to use
-it for the node addresses in `~/.ssh/config`:
+it for the node addresses in `~/.ssh/config` of `ostack-agent`:
 
 ```text
 Host 192.0.2.*
-    IdentityFile ~/.ssh/ostack-ro_ed25519
+    IdentityFile ~/.ssh/id_ed25519_ostack_ro
     IdentitiesOnly yes
 ```
 
 The adapter calls ssh with `BatchMode=yes` and `StrictHostKeyChecking=yes`
 and `ssh_user: ostack-ro`, so there is never a prompt: the host keys of all
-nodes must already be in `~/.ssh/known_hosts`. Scan each node's key into a
+nodes must already be in `~/.ssh/known_hosts` of `ostack-agent`. Scan each node's key into a
 temporary file first and print its fingerprint:
 
 ```sh
@@ -241,11 +286,15 @@ rm -f "$keyfile"
 
 ### 6. Verify
 
-Run these in order; each one checks one more layer:
+Run every check in this step **as `ostack-agent`**: an admin opens a shell
+with `sudo -iu ostack-agent`, then runs `. ~/venv/bin/activate` and
+`cd ~/ostack-agent`. These must work; run them in order, each one checks
+one more layer:
 
 ```sh
 ostack detect
 ostack info server
+ostack logs <service> --since 1h
 ostack node <node> uptime
 ostack cp-health
 ```
@@ -253,18 +302,53 @@ ostack cp-health
 1. `ostack detect` prints `rhosp` (config and platform).
 2. `ostack info server` lists servers (clouds.yaml, credential, access
    rules, if used).
-3. `ostack node <node> uptime` answers from one node (ssh key, known_hosts,
+3. `ostack logs <service> --since 1h` prints log lines (or reports that
+   none matched) from the nodes of that service (ssh key, known_hosts,
+   wrapper log access).
+4. `ostack node <node> uptime` answers from one node (ssh key, known_hosts,
    wrapper).
-4. `ostack cp-health` shows the pacemaker and container summary of the
+5. `ostack cp-health` shows the pacemaker and container summary of the
    controllers (wrapper sudoers rules).
+
+Then check the isolation of the user. Still as `ostack-agent`, both of these
+must fail:
+
+```sh
+cat /home/stack/overcloudrc
+ssh tripleo-admin@<node>
+```
+
+- `cat /home/stack/overcloudrc` must fail with `Permission denied`: the
+  agent user cannot read the director credentials.
+- `ssh tripleo-admin@<node>` must fail (`Permission denied`, no shell): the
+  agent key only works for `ostack-ro` and its wrapper. If it asks for a
+  password, press Ctrl-C; that counts as failed too.
+
+Finally an admin (not `ostack-agent`) runs:
+
+```sh
+sudo -l -U ostack-agent
+```
+
+It must show that `ostack-agent` is not allowed to run sudo (no sudo
+rules). This manual check matters because `setup-runtime-user.sh` only
+looks for sudoers entries in `/etc/sudoers` and `/etc/sudoers.d/`; it does
+not see rules from another `@includedir`/`#includedir` path or from
+SSSD/LDAP, while `sudo -l -U` does.
 
 ### 7. Run the agent
 
-Start Claude Code from the root of this repository (or of a project that
-holds a copy of `.claude/skills/`), so the skills in `.claude/skills/` are
-loaded, with the virtualenv active so `ostack` is on `PATH`. Then ask in
+Start Claude Code as `ostack-agent` (in a `sudo -iu ostack-agent` shell)
+from the deploy copy `~/ostack-agent`, so the skills in `.claude/skills/`
+are loaded, with the virtualenv `~/venv` active so `ostack` is on `PATH`.
+Installing the Claude Code CLI for this user is not covered here. Then ask in
 plain language, for example "is the control plane healthy?" or "why is
 server `<id>` in ERROR?". See [Skills](#skills).
+
+The main boundary is the OS user `ostack-agent` (step 1): it cannot read
+the director credentials, has no sudo rules and its ssh key only reaches the
+node wrapper. The runtime permission profile below is the second layer on
+top of that boundary, not a replacement for it.
 
 Always start the operator session with the runtime permission profile
 `runtime/claude-settings.json`. It allows `ostack`/`ostack-agent`
@@ -355,6 +439,12 @@ in this order:
    run inside the deploy copy, which must hold no secrets (step 7).
 3. The node wrapper (`node-wrapper/`): the ssh key of `ostack-ro` can only
    run the wrapper's whitelisted read checks (step 5).
+
+Underneath these layers, the main boundary on the agent host is the OS
+user `ostack-agent` (step 1): the agent never runs as `stack`, cannot read
+the director credentials and has no sudo rules. The runtime profile is the
+second layer on top of that user, and it only applies to sessions started as
+`ostack-agent` from the deploy copy `~/ostack-agent`.
 
 The cloud owner (not the operator session, and never the agent) can add a
 server-side layer. This is an open decision in `docs/DECISIONS.md`

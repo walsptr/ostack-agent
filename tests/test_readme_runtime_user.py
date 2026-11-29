@@ -1,0 +1,212 @@
+"""Checks that the README setup documents the dedicated ``ostack-agent`` user.
+
+The README must match ``runtime/setup-runtime-user.sh`` (user name, key path,
+modes) and tell the operator how to verify the isolation of that user.
+"""
+
+import re
+from pathlib import Path
+from typing import Dict, List
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+README = ROOT / "README.md"
+SCRIPT = ROOT / "runtime" / "setup-runtime-user.sh"
+SETUP_HEADING = "## Setup (RHOSP 17.1)"
+ASSIGN_RE = re.compile(r'^readonly ([A-Z_]+)=("?)([^"\n]*)\2$', re.MULTILINE)
+VAR_RE = re.compile(r"\$([A-Z_]+)")
+NEGATION_RE = re.compile(r"\b(not|never|no)\b", re.IGNORECASE)
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _setup_section() -> str:
+    text = README.read_text(encoding="utf-8")
+    start = text.index(SETUP_HEADING)
+    end = text.index("\n## ", start + len(SETUP_HEADING))
+    return text[start:end]
+
+
+def _subsection(prefix: str) -> str:
+    section = _setup_section()
+    start = section.index(prefix)
+    end = section.find("\n### ", start + len(prefix))
+    return section[start:] if end == -1 else section[start:end]
+
+
+def _script_constants() -> Dict[str, str]:
+    """Simple ``readonly NAME=value`` constants of the script, $VARs expanded."""
+    values: Dict[str, str] = {}
+    for name, _, raw in ASSIGN_RE.findall(SCRIPT.read_text(encoding="utf-8")):
+        values[name] = VAR_RE.sub(lambda m: values[m.group(1)], raw)
+    return values
+
+
+def _script_key_path() -> str:
+    """The script's SSH_KEY as a ``~/`` path relative to the agent home."""
+    constants = _script_constants()
+    home, key = constants["AGENT_HOME"], constants["SSH_KEY"]
+    assert key.startswith(home + "/"), key
+    return "~" + key[len(home) :]
+
+
+def _readme_key_paths(text: str) -> List[str]:
+    paths = re.findall(r"ssh-keygen\b[^\n]*?\s-f\s+(\S+)", text)
+    paths += re.findall(r"^\s*IdentityFile\s+(\S+)\s*$", text, flags=re.MULTILINE)
+    return paths
+
+
+def test_script_constants_parsed() -> None:
+    constants = _script_constants()
+    assert constants["AGENT_USER"] == "ostack-agent"
+    assert constants["AGENT_HOME"] == "/home/ostack-agent"
+    assert _script_key_path() == "~/.ssh/id_ed25519_ostack_ro"
+
+
+def test_readme_key_path_matches_script() -> None:
+    step5 = _subsection("### 5. ssh access to the nodes")
+    paths = _readme_key_paths(step5)
+    # One ssh-keygen -f and one IdentityFile at least.
+    assert len(paths) >= 2, paths
+    assert set(paths) == {_script_key_path()}
+    assert "already created" in _normalized(step5)
+
+
+def test_readme_has_no_old_key_name() -> None:
+    assert "ostack-ro_ed25519" not in README.read_text(encoding="utf-8")
+
+
+def test_readme_key_paths_helper() -> None:
+    text = (
+        "ssh-keygen -t ed25519 -f ~/.ssh/a -C x\n"
+        'ssh-keygen -lf "$keyfile"\n'
+        "    IdentityFile ~/.ssh/b\n"
+    )
+    assert _readme_key_paths(text) == ["~/.ssh/a", "~/.ssh/b"]
+
+
+STEP1_PHRASES = (
+    "`ostack-agent`",
+    "never as `stack`",
+    "sudo runtime/setup-runtime-user.sh",
+    "`0700`",
+    "`600`",
+    "Deploy copy `~/ostack-agent`",
+    "Virtualenv `~/venv`",
+    "`~/.ssh/id_ed25519_ostack_ro`",
+    "`~/.config/openstack/clouds.yaml`",
+    "never creates, reads or prints its content",
+    "no sudo rule or extra group is ever added",
+    "safe to run again",
+    "`0` ok, `1` stopped for safety or final check failed, `2` usage error",
+)
+
+
+@pytest.mark.parametrize("phrase", STEP1_PHRASES)
+def test_step1_documents_runtime_user(phrase: str) -> None:
+    step1 = _subsection("### 1. Install")
+    assert _normalized(phrase) in _normalized(step1)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["for example `stack` on the director", "Install as an unprivileged user"],
+)
+def test_step1_no_longer_installs_as_stack(phrase: str) -> None:
+    assert phrase not in _normalized(README.read_text(encoding="utf-8"))
+
+
+def test_every_as_stack_mention_is_negated() -> None:
+    flat = _normalized(_setup_section())
+    sentences = re.split(r"(?<=[.!?:;])\s+", flat)
+    mentions = [s for s in sentences if "as `stack`" in s]
+    assert mentions
+    for sentence in mentions:
+        assert NEGATION_RE.search(sentence), sentence
+
+
+STEP3_PHRASES = (
+    "`/home/ostack-agent/.config/openstack/clouds.yaml`",
+    "owned by `ostack-agent`",
+    "`chmod 600`",
+    "sudo -u ostack-agent tee /home/ostack-agent/.config/openstack/clouds.yaml",
+    "Do not create it as root and then `chown` it",
+    "never changes ownership",
+)
+
+
+@pytest.mark.parametrize("phrase", STEP3_PHRASES)
+def test_step3_clouds_yaml_owner_and_mode(phrase: str) -> None:
+    assert _normalized(phrase) in _normalized(_subsection("### 3. clouds.yaml"))
+
+
+def test_step3_has_no_root_chown_advice() -> None:
+    assert "sudo chown" not in _subsection("### 3. clouds.yaml")
+
+
+def _verify() -> str:
+    return _subsection("### 6. Verify")
+
+
+def test_verify_runs_as_agent_user() -> None:
+    flat = _normalized(_verify())
+    assert "as `ostack-agent`" in flat
+    assert "`sudo -iu ostack-agent`" in flat
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ostack detect",
+        "ostack info server",
+        "ostack logs <service> --since 1h",
+        "ostack cp-health",
+    ],
+)
+def test_verify_commands_that_must_work(command: str) -> None:
+    verify = _verify()
+    expectation = verify.index("These must work")
+    block = verify.index("```sh\n", expectation)
+    assert f"\n{command}\n" in verify[block : verify.index("\n```\n", block) + 1]
+
+
+@pytest.mark.parametrize("command", ["cat /home/stack/overcloudrc", "ssh tripleo-admin@<node>"])
+def test_verify_commands_that_must_fail(command: str) -> None:
+    verify = _verify()
+    expectation = verify.index("both of these\nmust fail")
+    block = verify.index("```sh\n", expectation)
+    assert f"\n{command}\n" in verify[block : verify.index("\n```\n", block) + 1]
+    assert f"`{command}` must fail" in _normalized(verify)
+
+
+def test_verify_sudo_list_check_and_limitation() -> None:
+    verify = _verify()
+    assert "```sh\nsudo -l -U ostack-agent\n```" in verify
+    flat = _normalized(verify)
+    assert "an admin (not `ostack-agent`) runs" in flat
+    assert "not allowed to run sudo" in flat
+    assert "only looks for sudoers entries in `/etc/sudoers` and `/etc/sudoers.d/`" in flat
+    assert "`@includedir`" in flat
+    assert "SSSD/LDAP" in flat
+
+
+BOUNDARY_PHRASES = (
+    "The main boundary is the OS user `ostack-agent`",
+    "The runtime permission profile below is the second layer",
+    "Start Claude Code as `ostack-agent`",
+    "from the deploy copy `~/ostack-agent`",
+)
+
+
+@pytest.mark.parametrize("phrase", BOUNDARY_PHRASES)
+def test_run_section_names_os_user_as_main_boundary(phrase: str) -> None:
+    assert _normalized(phrase) in _normalized(_subsection("### 7. Run the agent"))
+
+
+def test_owner_section_names_os_user_as_main_boundary() -> None:
+    flat = _normalized(_subsection("### Server-side read-only on RHOSP 17.1 (cloud owner)"))
+    assert "the main boundary on the agent host is the OS user `ostack-agent`" in flat
+    assert "The runtime profile is the second layer on top of that user" in flat
