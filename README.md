@@ -749,6 +749,8 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
   `glance-api`, `cinder-api`, `cinder-scheduler`, `cinder-volume`.
 - `--req-id`: exactly `req-<uuid>` (case-insensitive); only lines whose
   oslo.log request context carries that ID, plus their continuation lines.
+  The node wrapper searches the current log file and its plain rotation
+  `<file>.1`; compressed (`.gz`) and older rotations are not searched.
 - `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
 - `--node`: one node name from `config.yaml` (default: every node).
 

@@ -12,7 +12,9 @@
 #   version                       print "ostack-node-wrapper 2"
 #   list-services                 print allowlisted service names, one per line
 #   tail <service> [N]            last N lines of the service log (default 500, 1..5000)
-#   grep-req <service> <req-id>   lines containing req-id (case-insensitive), max 2000
+#   grep-req <service> <req-id>   lines containing req-id (case-insensitive) from the
+#                                 rotated <log>.1 (plain, if present) then the current
+#                                 log, max 2000 in total (current log has priority)
 #   check <uptime|df|free>        uptime, df -hPl (10 s timeout), free -m
 #   cp pacemaker                  sudo -n crm_mon --one-shot --inactive
 #   cp containers                 sudo -n podman ps --all --format '{{.Names}}|{{.Status}}'
@@ -72,7 +74,8 @@ emit() {
     printf '%s' "${1%x}"
 }
 
-# Fixed service -> log file table. Only the current file, no rotations.
+# Fixed service -> log file table (current file). grep-req also reads the
+# same path with a fixed ".1" suffix; compressed rotations are never read.
 service_log() {
     case "$1" in
         nova-api) echo "$LOG_ROOT/nova/nova-api.log" ;;
@@ -152,12 +155,37 @@ case "$cmd" in
         hex='[0-9a-fA-F]'
         req_re="^req-${hex}{8}-${hex}{4}-${hex}{4}-${hex}{4}-${hex}{12}$"
         [[ "${args[2]}" =~ $req_re ]] || reject "invalid request id"
+        req="${args[2]}"
         file="$(readable_log "${args[1]}")"
-        rc=0
-        grep -a -i -F -m "$MAX_MATCHES" -e "${args[2]}" -- "$file" || rc=$?
+        rotated="$file.1"
         # grep exits 1 when nothing matched: that is a valid empty answer.
-        if (( rc > 1 )); then
+        # The current file has priority: count its matches (capped) first,
+        # then fill the remaining quota from the rotated file. Output is in
+        # chronological order: rotated file first, then the current file.
+        rc=0
+        current="$(grep -a -i -F -c -m "$MAX_MATCHES" -e "$req" -- "$file")" || rc=$?
+        if (( rc > 1 )) || [[ ! "$current" =~ ^[0-9]+$ ]]; then
             fail "read failed"
+        fi
+        current=$(( 10#$current ))
+        remaining=$(( MAX_MATCHES - current ))
+        # An unsafe or missing rotated file (symlink, not a regular file,
+        # unreadable) is silently skipped so the current file is still searched.
+        if (( remaining > 0 )) && [[ ! -L "$rotated" && -f "$rotated" && -r "$rotated" ]]; then
+            rc=0
+            grep -a -h -i -F -m "$remaining" -e "$req" -- "$rotated" || rc=$?
+            if (( rc > 1 )); then
+                fail "read failed"
+            fi
+        fi
+        # -m uses the count taken above so the total stays within
+        # MAX_MATCHES even if the current file grows meanwhile.
+        if (( current > 0 )); then
+            rc=0
+            grep -a -h -i -F -m "$current" -e "$req" -- "$file" || rc=$?
+            if (( rc > 1 )); then
+                fail "read failed"
+            fi
         fi
         ;;
     check)

@@ -422,6 +422,243 @@ def test_grep_req_output_capped_at_2000_lines(wrapper, log_root):
     assert result.stdout.splitlines() == lines[:2000]
 
 
+# 4a. grep-req also searches the plain rotated file <file>.1
+
+
+def _req_lines(tag, count, req=REQ_1):
+    return [
+        f"2026-01-15 10:00:00.000 1 INFO nova.conductor [{req}] {tag}={i}" for i in range(count)
+    ]
+
+
+def _write_lines(path, lines):
+    path.write_text("".join(line + "\n" for line in lines), "utf-8")
+
+
+@pytest.fixture
+def conductor(log_root):
+    return log_root / "nova" / "nova-conductor.log"
+
+
+def test_grep_req_reads_rotated_then_current(wrapper, conductor):
+    old = _req_lines("old", 2)
+    new = _req_lines("new", 3)
+    other = _req_lines("other", 4, req=REQ_3)
+    _write_lines(Path(f"{conductor}.1"), [other[0], old[0], other[1], old[1]])
+    _write_lines(conductor, [new[0], other[2], new[1], new[2], other[3]])
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    # Chronological: rotated lines first, no file name prefix, unchanged lines.
+    assert result.stdout == "".join(line + "\n" for line in old + new)
+
+
+def test_grep_req_rotated_only_match(wrapper, conductor):
+    old = _req_lines("old", 2)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, _req_lines("other", 3, req=REQ_3))
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == old
+
+
+def test_grep_req_rotated_is_case_insensitive(wrapper, conductor):
+    upper = "req-11111111-AAAA-4BBB-8CCC-000000000001"
+    old = _req_lines("old", 1, req=upper)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, [])
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == old
+
+
+@pytest.mark.parametrize("suffix", [".1.gz", ".2", ".gz", ".0", ".1.1", "-1", ".10", ".old"])
+def test_grep_req_other_rotations_never_read(wrapper, conductor, suffix):
+    _write_lines(Path(f"{conductor}{suffix}"), _req_lines("rot", 3))
+    _write_lines(conductor, _req_lines("other", 2, req=REQ_3))
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_grep_req_no_match_in_either_file_is_empty_success(wrapper, conductor):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("rot", 3, req=REQ_3))
+    _write_lines(conductor, _req_lines("cur", 3, req=REQ_3))
+    result = run(wrapper, f"grep-req nova-conductor {REQ_NONE}")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_grep_req_symlinked_rotated_file_ignored(wrapper, conductor, tmp_path):
+    secret = tmp_path / "secret.txt"
+    _write_lines(secret, _req_lines("secret", 2))
+    Path(f"{conductor}.1").symlink_to(secret)
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+def test_grep_req_symlinked_rotated_file_ignored_without_current_match(
+    wrapper, conductor, tmp_path
+):
+    secret = tmp_path / "secret.txt"
+    _write_lines(secret, _req_lines("secret", 2))
+    Path(f"{conductor}.1").symlink_to(secret)
+    _write_lines(conductor, [])
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_grep_req_rotated_directory_ignored(wrapper, conductor):
+    Path(f"{conductor}.1").mkdir()
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+def test_grep_req_unreadable_rotated_file_ignored(wrapper, conductor):
+    rotated = Path(f"{conductor}.1")
+    _write_lines(rotated, _req_lines("old", 2))
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    rotated.chmod(0)
+    try:
+        result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    finally:
+        rotated.chmod(0o644)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink", "directory"])
+def test_grep_req_current_file_unavailable_even_with_rotated(wrapper, conductor, tmp_path, kind):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 2))
+    if kind == "symlink":
+        target = tmp_path / "target.log"
+        _write_lines(target, _req_lines("target", 2))
+        conductor.symlink_to(target)
+    elif kind == "directory":
+        conductor.mkdir()
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "ostack-node-wrapper: log not available"
+    assert str(conductor) not in result.stderr
+
+
+def test_tail_never_reads_rotated_file(wrapper, conductor):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 5))
+    new = _req_lines("new", 2)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor 100")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+
+
+def test_tail_current_missing_with_rotated_present(wrapper, conductor):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 5))
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "ostack-node-wrapper: log not available"
+
+
+def test_grep_req_quota_split_between_rotated_and_current(wrapper, conductor):
+    old = _req_lines("old", 1500)
+    new = _req_lines("new", 1500)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, new)
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout.splitlines()
+    assert len(out) == 2000
+    assert out == old[:500] + new
+
+
+def test_grep_req_current_over_quota_skips_rotated(wrapper, conductor):
+    old = _req_lines("old", 10)
+    new = _req_lines("new", 2500)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, new)
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new[:2000]
+
+
+def test_grep_req_current_exactly_at_quota_skips_rotated(wrapper, conductor):
+    new = _req_lines("new", 2000)
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 10))
+    _write_lines(conductor, new)
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+
+
+def test_grep_req_rotated_over_quota_capped(wrapper, conductor):
+    old = _req_lines("old", 2500)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, [])
+    result = run(wrapper, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == old[:2000]
+
+
+def _fake_grep_env(tmp_path, wrapper, fail_on):
+    """Run the wrapper with a fake grep that fails (rc 2) for one file."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = shutil.which("grep") or "/usr/bin/grep"
+    fake = bindir / "grep"
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'for a in "$@"; do case "$a" in *{fail_on}) exit 2 ;; esac; done\n'
+        f'exec {real} "$@"\n',
+        "utf-8",
+    )
+    fake.chmod(0o755)
+    text = wrapper.read_text(encoding="utf-8")
+    line = "export PATH=/usr/sbin:/usr/bin"
+    assert text.count(line) == 1
+    copy = tmp_path / "wrapper-fake-grep.sh"
+    copy.write_text(text.replace(line, f"export PATH='{bindir}':/usr/sbin:/usr/bin"), "utf-8")
+    copy.chmod(0o755)
+    return copy
+
+
+@pytest.mark.parametrize("fail_on", [".log", ".log.1"])
+def test_grep_req_read_error_in_either_file_fails(wrapper, conductor, tmp_path, fail_on):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 2))
+    _write_lines(conductor, _req_lines("new", 2))
+    script = _fake_grep_env(tmp_path, wrapper, fail_on)
+    result = run(script, f"grep-req nova-conductor {REQ_1}")
+    assert result.returncode == 1
+    assert result.stderr.strip().endswith("ostack-node-wrapper: read failed")
+    assert str(conductor) not in result.stderr
+
+
+def test_grep_req_source_uses_fixed_rotated_suffix():
+    code = "\n".join(_code_lines())
+    assert 'rotated="$file.1"' in code
+    greps = re.findall(r"^\s*(?:\S+=\"\$\()?grep .*$", code, re.MULTILINE)
+    assert len(greps) == 3, greps
+    for line in greps:
+        assert " -a " in line and " -i " in line and " -F " in line, line
+        assert '-e "$req" -- "$' in line, line
+    assert "zcat" not in code and ".gz" not in code
+
+
 # 4b. placement-api reads placement/placement.log (RHOSP 17.1 file name)
 
 PLACEMENT_FIXTURE = ROOT / "tests" / "fixtures" / "rhosp" / "logs" / "placement.log"

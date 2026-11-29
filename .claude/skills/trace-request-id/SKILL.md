@@ -44,10 +44,11 @@ guess: ask the operator for the full ID.
 `start_time` with some margin (action 5 hours ago: `--since 6h`; 2 days ago:
 `--since 3d`). Actions older than 30 days cannot be traced; say so.
 
-Only each service's current log file is searched; rotated files are not.
-Lines older than the last rotation cannot be found, whatever `--since` is.
-For an old action (days), an empty result means "not found in the current
-log", not "did not happen".
+Each service's current log file and its last plain rotation (`<file>.1`)
+are searched; compressed rotations (`.gz`) and older ones are not. Lines
+older than the second-to-last rotation cannot be found, whatever `--since`
+is. For an old action (days), an empty result means "not found in the
+current or previous log", not "did not happen".
 
 ## 3. Search service by service
 
@@ -109,9 +110,9 @@ error: controller-2: ssh failed
   searched. Report the `error:` lines; the result is unknown, not empty.
 
 An empty result is not proof that the request never reached a service: the
-window may be wrong, the lines may be in a rotated file (not searched), the
-service may run elsewhere, or the request may have been handled under
-another ID (see below).
+window may be wrong, the lines may be in an older or compressed rotated file
+(not searched), the service may run elsewhere, or the request may have been
+handled under another ID (see below).
 
 ## 5. Limits
 
