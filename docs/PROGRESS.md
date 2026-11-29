@@ -1,4 +1,4 @@
-STATUS: IN_PROGRESS
+STATUS: DONE
 TARGET: M3
 
 ## Ringkasan
@@ -94,7 +94,21 @@ Skenario M3 "instance ERROR / No valid host" selesai: fixture fiktif `tests/fixt
 README setup RHOSP 17.1 selesai (M3 lengkap): bagian `## Setup (RHOSP 17.1)` di README (install venv Python 3.9 di director/bastion tanpa root; application credential role `reader` dengan `--access-rules` dibuat operator; opsi policy untuk hypervisor/service/agent — override policy oleh pemilik cloud disarankan, kredensial dari user admin "Not recommended" dan wajib bukti lab; `clouds.yaml` placeholder + `chmod 600`; ssh dengan verifikasi fingerprint sebelum menambah `known_hosts`; verifikasi `detect`/`info server`/`node uptime`/`cp-health`; Claude Code + skills). `access-rules.example.yaml` (JSON valid YAML, 20 aturan GET, compute/network/volumev3, tanpa `**`/`action`, termasuk discovery `/v2.1`, `/v2.1/`, `/v3`, `/v3/`). `tests/test_readme_setup.py` (49 test) menguji bentuk aturan, cakupan semua method facade dengan semantik wildcard Keystone, path tulis tetap ditolak, isi README dan scrub. Pertanyaan terbuka di DECISIONS.md: verifikasi access rules di lab 17.1 (trailing slash, path project cinder, `service_type` keystonemiddleware termasuk volumev3/volume/block-storage). 4268 test (1 skip). Semua item M3 selesai; planner berikutnya dapat menetapkan `STATUS: DONE` (TARGET M3).
 
 ## Next task
--
+- (tidak ada — TARGET M3 tercapai, `STATUS: DONE`). Hasil uji lab 2026-11-29 menambah milestone M3.5 di ROADMAP; naikkan `TARGET` ke M3.5 untuk mengerjakannya.
+
+Verifikasi planner 2026-11-29: semua item M0–M3 di ROADMAP dicek terhadap kode. M0: `pyproject.toml`,
+CLI `ostack`/`ostack-agent` dengan 6 subcommand (`detect`, `info`, `events server`, `logs`, `cp-health`,
+`node`), `config.py` + `config.example.yaml`, `readonly.py`, `redact.py`, `Makefile`, `.github/workflows/ci.yml`.
+M1: ketujuh resource `info` punya handler di `_INFO_HANDLERS` (tidak ada stub tersisa; cabang
+`_not_implemented` tak terjangkau, sudah tercatat sebagai follow-up), `events server`, fixture test.
+M2: `platform/base.py`, `platform/rhosp.py`, `normalize.py`, `detect.py`, `cphealth.py`, `logs`/`node`/`cp-health`,
+`node-wrapper/ostack-node-wrapper.sh` + `INSTALL.md` + test, hardening cp-health bagian 1 dan 2.
+M3: empat skill di `.claude/skills/` (lint `tests/test_skills.py` memastikan hanya perintah `ostack`),
+`openstack-rca` dengan `report-template.md` + `references/rhosp.md`, skenario `docs/scenarios/no-valid-host.md`
++ `tests/test_scenario_no_valid_host.py`, README `## Setup (RHOSP 17.1)` + `access-rules.example.yaml`.
+Sisa: bukti CI hijau di GitHub (menunggu push), verifikasi lab (lihat DECISIONS.md, pertanyaan terbuka),
+dan follow-up LOW/Info di Ringkasan. Semua tidak memblokir. Untuk lanjut ke M4, naikkan `TARGET` lalu
+set `STATUS: IN_PROGRESS`.
 
 ## Selesai
 2026-11-28 | M2: node-wrapper perintah control plane (`cp pacemaker`, `cp containers`) + aturan sudoers | sukses setelah 1 putaran perbaikan (reviewer REJECT: grup `haclient` memberi akses tulis CIB karena ACL pacemaker mati secara default → diganti aturan sudoers argv persis untuk `crm_mon`; `NOEXEC` dihapus (bisa merusak podman, tidak efektif untuk biner Go); NUL byte dibuang via `tr`; `timeout -k 5`; langkah verifikasi `runuser`), 3736 test (1 skip shellcheck), ruff/bandit bersih, tester PASS, reviewer APPROVE (1 LOW timeout tidak bisa membunuh proses root + 3 Info jadi follow-up) | M2: node-wrapper cp pacemaker/cp containers (protocol v2) + sudoers docs
@@ -167,3 +181,4 @@ README setup RHOSP 17.1 selesai (M3 lengkap): bagian `## Setup (RHOSP 17.1)` di 
 2026-11-29 | M3: skill `openstack-rca` + report template + `references/rhosp.md` | sukses setelah 1 putaran perbaikan (tester PASS; reviewer APPROVE dengan 2 temuan akurasi: `vif_plugging_timeout` bukan pesan log neutron-server (pola dialihkan ke nova-compute `network-vif-plugged`), quota biasanya 403 di nova-api bukan NoValidHost; plus celah test aturan bukti/baris README, ID test, pesan gagal template, wrap README; semua diperbaiki), 4199 test (1 skip), ruff/bandit bersih | M3: skill openstack-rca + report template + references/rhosp.md
 2026-11-29 | M3: skenario uji manual "instance ERROR / No valid host" berbasis fixture | sukses tanpa putaran perbaikan (tester PASS, 4219 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up) | M3: fixture-based No valid host scenario
 2026-11-29 | M3: README setup RHOSP 17.1 + access rules GET app credential reader + setup ssh wrapper | sukses setelah 1 putaran perbaikan (tester PASS; reviewer APPROVE dengan 2 MEDIUM (opsi kredensial admin, klaim penegakan access rules belum terverifikasi) + 3 LOW (service_type cinder, discovery trailing slash, known_hosts TOFU) — semua diperbaiki), 4268 test (1 skip), ruff/bandit bersih, tester PASS, reviewer APPROVE ulang | M3: README setup RHOSP 17.1 + reader app credential access rules + ssh wrapper setup
+2026-11-29 | uji lab RHOSP 17.1.13 (interaktif, manusia + agent) | 29 baris matrix: mayoritas PASS; FAIL: zona waktu log (I-3), path log placement (I-4), `info agent` kosong (I-5), `cp-health` DEGRADED palsu (I-7); kritis: role reader lolos policy tulis di nova/neutron/cinder dan access rules 401 tanpa `service_type` (I-1, I-2). Skenario RCA No valid host: skill benar menandai `not proven`, akar masalah (trait fiktif) hanya terlihat di controller-2. Isu masuk ROADMAP M3.5 | docs: RHOSP 17.1 lab test results + M3.5 lab fixes

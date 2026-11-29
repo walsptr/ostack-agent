@@ -42,6 +42,52 @@ Acceptance: fixture-based tests pass; wrapper rejects non-whitelisted input.
 Acceptance: skills only reference `ostack` commands; a documented manual test scenario
 (e.g. instance stuck in ERROR / No valid host) is walkable end-to-end with fixtures.
 
+## M3.5 — lab fixes (from RHOSP 17.1 lab test 2026-11-29)
+Source: `docs/lab-tests/2026-11-29-rhosp17.1.md` (issue IDs I-n). One task each.
+- Log timestamps without zone (I-3): `normalize.py` must not label naive
+  timestamps as UTC. Add `log_timezone` (IANA name or `+HH:MM`, default
+  `UTC`) per config (optionally per node) and convert to UTC; `--since` filters
+  on the converted time. Acceptance: fixture lines `2026-11-29 09:44:05.325`
+  with `log_timezone: "+07:00"` normalize to `2026-11-29T02:44:05.325Z`;
+  `--since 1h` excludes lines older than 1h in real UTC; README documents it.
+- Placement log path (I-4): wrapper + adapter use `placement/placement.log`;
+  wrapper protocol stays v2 or bumps with INSTALL.md table updated.
+  Acceptance: wrapper test resolves `placement-api` to the new path;
+  `ostack logs placement-api` reads it in fixture tests.
+- README/DECISIONS honesty on server-side read-only (I-1, I-2): README states
+  that on RHOSP 17.1 defaults (`enforce_new_defaults=False`) the `reader` role
+  passes write policies in nova/neutron/cinder and that access rules need
+  `[keystone_authtoken] service_type` on every service (TripleO hieradata,
+  cloud change); document options (a)/(b)/(c) from DECISIONS and the lab
+  negative-test commands (stop on a stopped VM, create with fake AZ, ...).
+  Acceptance: README test asserts both statements; no claim that reader alone
+  is read-only.
+- `info agent` empty-by-policy warning (I-5): when the agents list is empty,
+  print `(no agents visible; network agents usually need admin, the list may
+  be filtered by policy)`; JSON gets a `note`. Acceptance: fixture test for
+  empty list.
+- `cp-health` 17.1 verdict (I-7): `redis-bundle` and `ovn-dbs-bundle` are
+  optional (reported if present, not "missing"); a clone stopped only on nodes
+  where it is not meant to run (`compute-unfence-trigger` on controllers) is
+  not a problem; add the scrubbed real 17.1.13 `crm_mon` output as fixture.
+  Acceptance: the fixture yields `OK` except for the genuinely stopped VIP,
+  which still yields `DEGRADED` with `stopped: ip-<vip> Stopped`.
+- Rotated logs for `--req-id` (I-6): wrapper `grep-req` optionally searches
+  `<file>.1` (plain) in addition to the current file (no `.gz`, no caller
+  path). Acceptance: wrapper test with a fixture `.1` file; still refuses
+  symlinks; output limit unchanged.
+- Skill notes (I-8, I-9, I-11): trace-request-id/openstack-rca note stale
+  req-ids on nova-api `OPTIONS /` lines; README + skills require all
+  controllers in the inventory (scheduler/conductor/placement run on any of
+  them); add `ostack info flavor <id>` (GET flavor + extra_specs, readonly
+  allowlist + access rule) or record why not. Acceptance: skill lint passes;
+  README config example lists 3 controllers.
+- TripleO sshd persistence (I-10, I-12): INSTALL.md states that TripleO
+  `sshd_config` has no `Include sshd_config.d`, so the Match block goes at the
+  end of `sshd_config` and a later `overcloud deploy` may overwrite it;
+  document the persistent route (TripleO `SshServerOptions`/extra config) and
+  the `/etc/issue` banner on stderr. Acceptance: doc test checks the notes.
+
 ## M4 — RHOSO 18 adapter
 - platform/rhoso.py: oc logs, CR status (OpenStackControlPlane, DataPlaneNodeSet), EDPM ssh
 - RBAC doc: ServiceAccount with view + pods/log, no exec, no secrets
