@@ -102,6 +102,9 @@ Zona waktu log M3.5 (I-3) selesai: kunci `log_timezone` opsional di level atas d
 Path log placement M3.5 (I-4) selesai: wrapper kini membaca `placement/placement.log` untuk service `placement-api` (nama service, perintah dan versi protokol `2` tidak berubah; tanpa fallback ke path lama `placement-api.log`); `INSTALL.md` tabel path diperbarui + catatan upgrade (pasang ulang wrapper di semua node, ACL tetap); test sinkronisasi tabel INSTALL.md ↔ peta path skrip untuk semua 11 service; fixture fiktif `tests/fixtures/rhosp/logs/placement.log` (4 baris `placement.requestlog`, termasuk `status: 400`) dan test CLI `ostack logs placement-api --req-id` (teks + `--json`). 4454 test (1 skip).
 Follow-up placement (reviewer LOW/Info): pindahkan `_assert_scrubbed` ke modul helper test bersama (mis. `tests/scrub.py`) alih-alih impor dari `test_scenario_no_valid_host.py`; ROADMAP baris I-4 menyebut "wrapper + adapter" padahal adapter tidak menyimpan path — ubah jadi "wrapper"; tambah test scrub yang mencakup semua fixture di `tests/fixtures/rhosp/logs/`.
 
+Peringatan `info agent` kosong M3.5 (I-5) selesai: daftar agent kosong (neutron memfilter diam-diam berdasarkan policy untuk role `reader`) kini mencetak `(no agents visible; network agents usually need admin, the list may be filtered by policy)`; `--json` mengembalikan `{"agents": [], "note": ...}` (konstanta `EMPTY_NOTE` di `api/agents.py`). Daftar tidak kosong dan `info agent <ID>` tidak berubah; tanpa panggilan API baru. README dan skill `openstack-info` diperbarui. 4458 test (1 skip).
+Follow-up I-5 (reviewer LOW): bentuk `--json` berbeda (objek bila kosong, list bila ada isi) — bila diseragamkan, catat di DECISIONS.md; `test_agent_list_json_without_note` memakai cek substring `"note" not in json.dumps(rows)` → ganti cek per baris; teks README/skill belum dikunci oleh test.
+
 ## Next task
 -
 
@@ -142,6 +145,7 @@ Follow-up placement (reviewer LOW/Info): pindahkan `_assert_scrubbed` ke modul h
 - M3.5: README kejujuran read-only sisi server + opsi pemilik cloud (I-1/I-2)
 - M3.5: zona waktu log `log_timezone` (I-3) — timestamp naif dikonversi ke UTC
 - M3.5: path log placement `placement/placement.log` (I-4)
+- M3.5: peringatan `info agent` daftar kosong karena policy (I-5)
 
 ## Blocked
 -
@@ -185,3 +189,4 @@ Follow-up placement (reviewer LOW/Info): pindahkan `_assert_scrubbed` ke modul h
 2026-11-29 | M3.5: README kejujuran read-only sisi server + opsi pemilik cloud (I-1/I-2) | sukses tanpa putaran perbaikan (tester PASS, 4386 test (1 skip), ruff/bandit bersih, uji mutasi 9 kasus gagal sesuai harapan; reviewer APPROVE dengan 5 LOW + 1 Info jadi follow-up) | M3.5: README server-side read-only honesty + cloud owner options
 2026-11-29 | M3.5: zona waktu log `log_timezone` (I-3) | sukses tanpa putaran perbaikan (tester PASS, 4446 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: log_timezone — convert naive log timestamps to UTC
 2026-11-29 | M3.5: path log placement `placement/placement.log` (I-4) | sukses tanpa putaran perbaikan (tester PASS, 4454 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: placement log path placement/placement.log
+2026-11-29 | M3.5: peringatan `info agent` daftar kosong karena policy (I-5) | sukses tanpa putaran perbaikan (tester PASS, 4458 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 2 LOW + 1 Info jadi follow-up) | M3.5: info agent empty-list policy warning

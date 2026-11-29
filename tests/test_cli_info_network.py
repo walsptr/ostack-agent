@@ -11,7 +11,7 @@ from ostack_agent.api import agents as ag
 from ostack_agent.api import ports as pt
 from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
-from tests.fake_cloud import FakeConnection
+from tests.fake_cloud import FakeConnection, load_fixture
 
 runner = CliRunner()
 
@@ -77,6 +77,54 @@ def test_agent_list_json(conn: FakeConnection) -> None:
     assert len(rows) == 5 and all(list(r) == list(ag.LIST_COLUMNS) for r in rows)
     assert rows[0]["alive"] is False and rows[0]["admin_state_up"] is True
     _clean(result, conn)
+
+
+EMPTY_NOTE = (
+    "no agents visible; network agents usually need admin, the list may be filtered by policy"
+)
+
+
+@pytest.fixture
+def empty_agents(conn: FakeConnection) -> FakeConnection:
+    # Neutron answers 200 with an empty list when policy hides the agents.
+    conn.network._agents = load_fixture("network_agents_empty.json")
+    return conn
+
+
+def test_agent_list_empty_text_warns_policy(empty_agents: FakeConnection) -> None:
+    result = _invoke(["info", "agent"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f"({EMPTY_NOTE})\n"
+    assert "(no agents)" not in result.output
+    assert result.stderr == ""
+    assert ag.EMPTY_NOTE == EMPTY_NOTE
+    assert empty_agents.network.calls == ["agents"]
+    _clean(result, empty_agents)
+
+
+def test_agent_list_empty_json_has_note(empty_agents: FakeConnection) -> None:
+    result = _invoke(["info", "agent", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"agents": [], "note": EMPTY_NOTE}
+    assert result.stderr == ""
+    assert empty_agents.network.calls == ["agents"]
+    _clean(result, empty_agents)
+
+
+def test_agent_list_json_without_note(conn: FakeConnection) -> None:
+    rows = json.loads(_invoke(["info", "agent", "--json"]).stdout)
+    assert isinstance(rows, list) and rows
+    assert "note" not in json.dumps(rows)
+
+
+def test_agent_show_unchanged_when_list_would_be_empty(empty_agents: FakeConnection) -> None:
+    # The note belongs to the list only; a lookup by ID keeps its own error.
+    result = _invoke(["info", "agent", AGENT_ID])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "agent not found" in result.stderr
+    assert EMPTY_NOTE not in result.output
+    assert empty_agents.network.calls == ["get_agent"]
 
 
 def test_agent_show_text(conn: FakeConnection) -> None:

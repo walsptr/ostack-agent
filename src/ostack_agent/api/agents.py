@@ -21,6 +21,13 @@ LIST_COLUMNS = (
     "binary",
 )
 
+# Neutron filters the agent list by policy and answers 200 with an empty list
+# for a caller that may not see agents (e.g. ``reader`` on RHOSP 17.1), so an
+# empty list does not prove that there are no agents.
+EMPTY_NOTE = (
+    "no agents visible; network agents usually need admin, the list may be filtered by policy"
+)
+
 DETAIL_FIELDS = LIST_COLUMNS + ("topic", "created_at", "heartbeat_timestamp", "description")
 
 # Output field -> source keys, first present non-empty value wins.

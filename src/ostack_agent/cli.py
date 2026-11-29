@@ -235,7 +235,11 @@ def _info_agent(agent_id: Optional[str], json_out: bool) -> None:
     network = _open_cloud().network
     if agent_id is None:
         rows = agent_fields.agent_rows(network.agents())
-        _show_list(rows, agent_fields.LIST_COLUMNS, "(no agents)", json_out)
+        if not rows and json_out:
+            # An empty list may be policy filtering, not "no agents" (I-5).
+            _emit(render_json({"agents": [], "note": agent_fields.EMPTY_NOTE}))
+            return
+        _show_list(rows, agent_fields.LIST_COLUMNS, f"({agent_fields.EMPTY_NOTE})", json_out)
         return
     detail = agent_fields.agent_detail(network.get_agent(agent_id))
     _show_record(detail, agent_fields.DETAIL_FIELDS, json_out)

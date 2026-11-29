@@ -546,6 +546,15 @@ requirement and ID rules as `ostack info server`. Listing agents is
 admin-only under the default Neutron policy; ports are listed for the
 current project only.
 
+Neutron does not refuse the agent list for a caller without the right
+policy: it answers with an empty list (seen with `reader` on RHOSP 17.1).
+An empty list therefore prints
+`(no agents visible; network agents usually need admin, the list may be filtered by policy)`
+instead of claiming there are no agents, and `--json` returns
+`{"agents": [], "note": "no agents visible; network agents usually need admin, the list may be filtered by policy"}`.
+A non-empty list and `ostack info agent <id>` are unchanged (`--json` stays
+a list of rows).
+
 ```console
 $ ostack info agent
 id                                    agent_type          host                   availability_zone  alive  admin_state_up  binary

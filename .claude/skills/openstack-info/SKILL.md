@@ -81,6 +81,10 @@ ostack info port
 ostack info agent
 ```
 
+An empty agent list (`no agents visible; ... filtered by policy`) means the
+agents may be hidden by policy, not that there are no agents: say so, and do
+not conclude that networking agents are missing or down.
+
 Quota exhaustion ("cannot create more instances"):
 
 ```bash
