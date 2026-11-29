@@ -162,6 +162,49 @@ class ReadOnlyCompute:
             raise _api_error(exc) from None
         return None if found is None else to_dict(found)
 
+    def flavors(self) -> List[Dict[str, Any]]:
+        """List flavors with details; extra specs are never fetched per flavor."""
+        try:
+            return [
+                to_dict(item) for item in self._proxy.flavors(details=True, get_extra_specs=False)
+            ]
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def get_flavor(self, flavor_id: str) -> Dict[str, Any]:
+        """Show one flavor by ID; raises :class:`NotFound` if missing.
+
+        ``extra_specs`` is only filled when the API returns it inline
+        (microversion >= 2.61); see :meth:`get_flavor_extra_specs`.
+        """
+        try:
+            return to_dict(self._proxy.get_flavor(flavor_id, get_extra_specs=False))
+        except sdk_exc.NotFoundException:
+            raise NotFound("flavor not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+    def find_flavor(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        """Find a flavor by name or ID; ``None`` if missing."""
+        try:
+            found = self._proxy.find_flavor(name_or_id, ignore_missing=True, get_extra_specs=False)
+        except sdk_exc.NotFoundException:
+            return None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return None if found is None else to_dict(found)
+
+    def get_flavor_extra_specs(self, flavor_id: str) -> Dict[str, Any]:
+        """Extra specs of one flavor (``GET /flavors/{id}/os-extra_specs``)."""
+        try:
+            result = to_dict(self._proxy.fetch_flavor_extra_specs(flavor_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("flavor not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        specs = result.get("extra_specs")
+        return dict(specs) if isinstance(specs, dict) else {}
+
     def services(self) -> List[Dict[str, Any]]:
         """List compute services."""
         try:

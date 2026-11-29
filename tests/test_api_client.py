@@ -104,6 +104,10 @@ def test_no_generic_passthrough_public_surface() -> None:
         "find_hypervisor",
         "services",
         "get_quota_set",
+        "flavors",
+        "get_flavor",
+        "find_flavor",
+        "get_flavor_extra_specs",
     }
     assert {n for n in dir(ReadOnlyCloud) if not n.startswith("_")} == {
         "compute",
@@ -690,3 +694,113 @@ def test_current_project_id_errors_wrapped_and_redacted() -> None:
     with pytest.raises(ApiError) as info:
         cloud.current_project_id()
     assert "FakeFixtureSecret8" not in str(info.value)
+
+
+FLAVOR_DENIED_METHODS = [
+    "create_flavor",
+    "delete_flavor",
+    "update_flavor",
+    "create_flavor_extra_specs",
+    "create_flavor_extra_specs_property",
+    "update_flavor_extra_specs_property",
+    "delete_flavor_extra_specs_property",
+    "get_flavor_extra_specs_property",
+    "flavor_add_tenant_access",
+    "flavor_remove_tenant_access",
+    "get_flavor_access",
+    "fetch_flavor_extra_specs",
+]
+SMALL_ID = "1a2b3c4d-0000-4000-8000-000000000001"
+GPU_ID = "1a2b3c4d-0000-4000-8000-000000000002"
+
+
+@pytest.mark.parametrize("name", FLAVOR_DENIED_METHODS)
+def test_flavor_write_and_non_allowlisted_methods_rejected(name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation):
+        getattr(cloud.compute, name)
+    assert conn.compute.write_calls == []
+    assert conn.compute.calls == []
+
+
+def test_flavor_reads_return_dicts() -> None:
+    cloud, conn = _cloud()
+    rows = cloud.compute.flavors()
+    assert len(rows) == 3 and all(isinstance(r, dict) for r in rows)
+    assert cloud.compute.get_flavor(GPU_ID)["name"] == "gpu.large"
+    assert cloud.compute.find_flavor("m1.small") == {"id": SMALL_ID, "name": "m1.small"}
+    assert cloud.compute.find_flavor("nope") is None
+    assert cloud.compute.get_flavor_extra_specs(SMALL_ID) == {
+        "hw:mem_page_size": "large",
+        "quota:cpu_shares": "1024",
+    }
+    assert conn.compute.calls == [
+        "flavors",
+        "get_flavor",
+        "find_flavor",
+        "find_flavor",
+        "fetch_flavor_extra_specs",
+    ]
+    assert conn.compute.write_calls == []
+
+
+def test_flavor_extra_specs_from_sdk_resource() -> None:
+    from openstack.compute.v2.flavor import Flavor
+
+    cloud, conn = _cloud()
+    conn.compute.fetch_flavor_extra_specs = lambda _id: Flavor(  # type: ignore[method-assign]
+        id=SMALL_ID, extra_specs={"hw:cpu_policy": "dedicated"}
+    )
+    assert cloud.compute.get_flavor_extra_specs(SMALL_ID) == {"hw:cpu_policy": "dedicated"}
+
+
+def test_flavor_extra_specs_non_dict_is_empty() -> None:
+    cloud, conn = _cloud()
+    conn.compute.fetch_flavor_extra_specs = lambda _id: {  # type: ignore[method-assign]
+        "id": SMALL_ID,
+        "extra_specs": None,
+    }
+    assert cloud.compute.get_flavor_extra_specs(SMALL_ID) == {}
+
+
+def test_flavor_not_found_messages() -> None:
+    cloud, _ = _cloud()
+    missing = "00000000-0000-0000-0000-00000000dead"
+    with pytest.raises(NotFound) as info:
+        cloud.compute.get_flavor(missing)
+    assert str(info.value) == "flavor not found"
+    with pytest.raises(NotFound) as info:
+        cloud.compute.get_flavor_extra_specs(missing)
+    assert str(info.value) == "flavor not found"
+
+
+def test_find_flavor_not_found_exception_is_none() -> None:
+    cloud, conn = _cloud()
+    conn.compute.error = sdk_exc.NotFoundException("gone")
+    assert cloud.compute.find_flavor("m1.small") is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.flavors(),
+        lambda c: c.get_flavor(SMALL_ID),
+        lambda c: c.find_flavor("m1.small"),
+        lambda c: c.get_flavor_extra_specs(SMALL_ID),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret9"),
+        ksa_exc.ConnectFailure("unable to connect password=FakeFixtureSecret9"),
+    ],
+)
+def test_flavor_read_errors_wrapped_and_redacted(call: Any, error: Exception) -> None:
+    cloud, conn = _cloud()
+    conn.compute.error = error
+    with pytest.raises(ApiError) as info:
+        call(cloud.compute)
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret9" not in str(info.value)
+    assert str(info.value).startswith(type(error).__name__)

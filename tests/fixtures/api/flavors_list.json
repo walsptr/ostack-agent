@@ -1,0 +1,45 @@
+[
+  {
+    "id": "1a2b3c4d-0000-4000-8000-000000000001",
+    "name": "m1.small",
+    "vcpus": 1,
+    "ram": 2048,
+    "disk": 20,
+    "OS-FLV-EXT-DATA:ephemeral": 0,
+    "swap": "",
+    "rxtx_factor": 1.0,
+    "os-flavor-access:is_public": true,
+    "description": null,
+    "extra_specs": {}
+  },
+  {
+    "id": "1a2b3c4d-0000-4000-8000-000000000002",
+    "name": "gpu.large",
+    "vcpus": 8,
+    "ram": 32768,
+    "disk": 80,
+    "OS-FLV-EXT-DATA:ephemeral": 10,
+    "swap": 1024,
+    "rxtx_factor": 1.0,
+    "os-flavor-access:is_public": false,
+    "description": "GPU nodes in the gpu aggregate",
+    "extra_specs": {
+      "trait:CUSTOM_GPU_A": "required",
+      "aggregate_instance_extra_specs:gpu": "true",
+      "resources:VGPU": "1",
+      "hw:cpu_policy": "dedicated"
+    }
+  },
+  {
+    "id": "1a2b3c4d-0000-4000-8000-000000000003",
+    "name": "m1.tiny",
+    "vcpus": 1,
+    "ram": 512,
+    "disk": 1,
+    "OS-FLV-EXT-DATA:ephemeral": 0,
+    "swap": "",
+    "rxtx_factor": 1.0,
+    "os-flavor-access:is_public": true,
+    "description": null
+  }
+]

@@ -66,6 +66,7 @@ the commands listed (read-only).
 | | compute service down or disabled | `ostack info service`, `ostack info hypervisor` |
 | | placement has no candidates (inventory, allocation ratio, traits) | `ostack logs placement-api --since <window>` |
 | | scheduler filters removed every host | `ostack logs nova-scheduler --since <window>`, `ostack logs nova-conductor --since <window>` |
+| | flavor extra specs no host can satisfy (`trait:*=required`, `aggregate_instance_extra_specs:*`, `resources:*`, `hw:*`) | `ostack info flavor <flavor-id>` (flavor from `ostack info server <id>`) |
 | `VirtualInterfaceCreateException` or `Timeout waiting for ... network-vif-plugged` (`vif_plugging_timeout`) | network agent or OVN controller down | `ostack info agent` |
 | | spawn timed out waiting for network-vif-plugged | `ostack logs nova-compute --since <window> --node <node>` |
 | | port not bound (`binding_vif_type` is `binding_failed` or `unbound`) | `ostack info port <port-id>` |

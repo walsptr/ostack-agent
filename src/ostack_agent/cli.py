@@ -25,6 +25,7 @@ from ostack_agent import __version__
 from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
+from ostack_agent.api import flavors as flavor_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
 from ostack_agent.api import ports as port_fields
 from ostack_agent.api import quotas as quota_fields
@@ -66,7 +67,16 @@ NOT_IMPLEMENTED_EXIT = 2
 ERROR_EXIT = 1
 
 # Resource types accepted by `ostack info`; see _INFO_HANDLERS for implemented ones.
-INFO_RESOURCES = ("server", "hypervisor", "service", "agent", "port", "volume", "quota")
+INFO_RESOURCES = (
+    "server",
+    "hypervisor",
+    "service",
+    "agent",
+    "port",
+    "volume",
+    "flavor",
+    "quota",
+)
 MAX_ID_LEN = 255
 # Characters that could change the request path or query when the ID ends up
 # in a URL.
@@ -267,6 +277,52 @@ def _info_volume(volume_id: Optional[str], json_out: bool) -> None:
     _show_record(detail, volume_fields.DETAIL_FIELDS, json_out)
 
 
+def _flavor_extra_specs(
+    compute: Any, flavor_id: str, record: Mapping[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Extra specs of a flavor, or ``(None, error)`` when they cannot be read.
+
+    A failure here (e.g. 403 from the extra specs policy) must not hide the
+    flavor itself.
+    """
+    inline = flavor_fields.inline_extra_specs(record)
+    if inline is not None:
+        return inline, None
+    try:
+        return compute.get_flavor_extra_specs(flavor_id), None
+    except ApiError as exc:
+        return None, flavor_fields.short_error(str(exc))
+
+
+def _info_flavor(flavor_id: Optional[str], json_out: bool) -> None:
+    compute = _open_cloud().compute
+    if flavor_id is None:
+        rows = [flavor_fields.flavor_summary(item) for item in compute.flavors()]
+        _show_list(rows, flavor_fields.LIST_COLUMNS, "(no flavors)", json_out)
+        return
+    found_id = _found_id(compute.find_flavor(flavor_id), "flavor")
+    record = compute.get_flavor(found_id)
+    detail = flavor_fields.flavor_detail(record)
+    specs, error = _flavor_extra_specs(compute, found_id, record)
+    if json_out:
+        data: Dict[str, Any] = dict(detail)
+        if specs is None:
+            data["extra_specs"] = None
+            data["extra_specs_error"] = error
+        else:
+            items, omitted = flavor_fields.extra_spec_items(specs)
+            data["extra_specs"] = dict(items)
+            data["extra_specs_omitted"] = omitted
+        _emit(render_json(data))
+        return
+    lines = [render_record(detail, flavor_fields.DETAIL_FIELDS)]
+    if specs is None:
+        lines.append(flavor_fields.unavailable_line(error or "unknown error"))
+    else:
+        lines.extend(flavor_fields.extra_spec_lines(specs))
+    _emit(redact_text("\n".join(lines)))
+
+
 def _quota_project_id(cloud: ReadOnlyCloud, project_id: Optional[str]) -> str:
     if project_id is not None:
         return project_id
@@ -316,6 +372,7 @@ _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "agent": _info_agent,
     "port": _info_port,
     "volume": _info_volume,
+    "flavor": _info_flavor,
     "quota": _info_quota,
 }
 

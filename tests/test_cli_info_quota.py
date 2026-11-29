@@ -299,6 +299,7 @@ def test_every_info_resource_is_implemented() -> None:
         "agent",
         "port",
         "volume",
+        "flavor",
         "quota",
     )
 

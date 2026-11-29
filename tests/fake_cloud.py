@@ -26,8 +26,16 @@ class FakeCompute:
         actions: Optional[List[Dict[str, Any]]] = None,
         hypervisors: Optional[List[Dict[str, Any]]] = None,
         services: Optional[List[Dict[str, Any]]] = None,
+        flavors: Optional[List[Dict[str, Any]]] = None,
+        extra_specs: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         self._servers = servers
+        self._flavors = flavors or []
+        # Extra specs per flavor ID as returned by GET /flavors/{id}/os-extra_specs
+        # (flavors with inline extra_specs return those).
+        self._extra_specs = extra_specs or {}
+        # Optional error raised by fetch_flavor_extra_specs only.
+        self.extra_specs_error: Optional[Exception] = None
         self._hypervisors = hypervisors or []
         self._services = services or []
         # Optional override for find_* results (e.g. a record without an ID).
@@ -108,6 +116,45 @@ class FakeCompute:
             return None
         raise sdk_exc.NotFoundException("No Hypervisor found for " + name_or_id)
 
+    def flavors(self, details: bool = True, get_extra_specs: bool = False, **_: Any) -> Any:
+        self.calls.append("flavors")
+        self._maybe_fail()
+        assert details is True and get_extra_specs is False
+        return iter(copy.deepcopy(self._flavors))
+
+    def get_flavor(self, flavor: str, get_extra_specs: bool = False) -> Dict[str, Any]:
+        self.calls.append("get_flavor")
+        self._maybe_fail()
+        assert get_extra_specs is False
+        for item in self._flavors:
+            if item["id"] == flavor:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException("No Flavor found for " + flavor)
+
+    def find_flavor(
+        self, name_or_id: str, ignore_missing: bool = True, get_extra_specs: bool = False, **_: Any
+    ) -> Any:
+        self.calls.append("find_flavor")
+        self._maybe_fail()
+        assert ignore_missing is True and get_extra_specs is False
+        if self.find_result is not None:
+            return copy.deepcopy(self.find_result)
+        for item in self._flavors:
+            if name_or_id in (item["id"], item["name"]):
+                return {"id": item["id"], "name": item["name"]}
+        return None
+
+    def fetch_flavor_extra_specs(self, flavor: str) -> Dict[str, Any]:
+        self.calls.append("fetch_flavor_extra_specs")
+        self._maybe_fail()
+        if self.extra_specs_error is not None:
+            raise self.extra_specs_error
+        for item in self._flavors:
+            if item["id"] == flavor:
+                specs = self._extra_specs.get(flavor, item.get("extra_specs") or {})
+                return {"id": flavor, "extra_specs": copy.deepcopy(specs)}
+        raise sdk_exc.NotFoundException("No Flavor found for " + flavor)
+
     def services(self, **_: Any) -> Any:
         self.calls.append("services")
         self._maybe_fail()
@@ -162,6 +209,33 @@ class FakeCompute:
 
     def revert_quota_set(self, *a: Any, **k: Any) -> Any:
         return self._write("revert_quota_set")
+
+    def create_flavor(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_flavor")
+
+    def delete_flavor(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_flavor")
+
+    def update_flavor(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_flavor")
+
+    def create_flavor_extra_specs(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_flavor_extra_specs")
+
+    def create_flavor_extra_specs_property(self, *a: Any, **k: Any) -> Any:
+        return self._write("create_flavor_extra_specs_property")
+
+    def update_flavor_extra_specs_property(self, *a: Any, **k: Any) -> Any:
+        return self._write("update_flavor_extra_specs_property")
+
+    def delete_flavor_extra_specs_property(self, *a: Any, **k: Any) -> Any:
+        return self._write("delete_flavor_extra_specs_property")
+
+    def flavor_add_tenant_access(self, *a: Any, **k: Any) -> Any:
+        return self._write("flavor_add_tenant_access")
+
+    def flavor_remove_tenant_access(self, *a: Any, **k: Any) -> Any:
+        return self._write("flavor_remove_tenant_access")
 
 
 class FakeNetwork:
@@ -376,6 +450,8 @@ class FakeConnection:
             load_fixture("server_actions.json"),
             load_fixture("hypervisors_list.json"),
             load_fixture("compute_services.json"),
+            load_fixture("flavors_list.json"),
+            load_fixture("flavor_extra_specs.json"),
         )
         self.network = FakeNetwork(
             load_fixture("network_agents.json"),

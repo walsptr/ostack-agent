@@ -4,8 +4,9 @@ description: >-
   Answer read-only information questions about an OpenStack cloud (RHOSP 17.1
   first) with the ostack CLI. Use when the operator asks about the status or
   details of servers, hypervisors, compute services, network agents, ports,
-  volumes or quotas, about the action history of a server and its request IDs,
-  or which platform this is. Not for incident RCA or control plane health.
+  volumes, flavors (extra specs) or quotas, about the action history of a
+  server and its request IDs, or which platform this is. Not for incident
+  RCA or control plane health.
 ---
 
 # openstack-info
@@ -41,10 +42,11 @@ summarizing their output. This agent is strictly read-only.
 | Network agents (alive, admin state) | `ostack info agent` / `ostack info agent <id>` |
 | Ports of the project, one port by ID or name | `ostack info port` / `ostack info port <id>` |
 | Volumes, one volume (status, attachments) | `ostack info volume` / `ostack info volume <id>` |
+| Flavors, one flavor with extra specs (traits, aggregates, resources, hw:) | `ostack info flavor` / `ostack info flavor <id>` |
 | Quota and usage (current or given project) | `ostack info quota` / `ostack info quota <project-id>` |
 | What happened to a server, and request IDs | `ostack events server <id>` |
 
-`<id>` is an ID or a name for `server`, `volume`, `port`, `events server`
+`<id>` is an ID or a name for `server`, `volume`, `port`, `flavor`, `events server`
 (server name) and `hypervisor` (hostname). `service` and `agent` take an
 exact ID only: list them first to find it. Add `--json` only when you need a field that the compact text
 does not show:
@@ -96,6 +98,10 @@ ones that are at or near the limit (`-1` = unlimited, `-` = not returned).
 A project ID is not verified: an unknown ID shows the default quotas, so say
 so when the numbers look like defaults. Do not suggest raising quotas yourself;
 that is an operator change.
+
+Flavor extra specs: `extra_spec: <key>=<value>` lines, sorted by key.
+`extra_specs: (unavailable: ...)` means they could not be read (often
+policy), not that the flavor has none.
 
 ## Answer style
 

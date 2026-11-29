@@ -114,6 +114,9 @@ Follow-up I-6 (reviewer LOW/Info): TOCTOU symlink pada `.1` (gabung dengan harde
 Catatan skill M3.5 (I-8, I-9) selesai: skill `trace-request-id`, `openstack-rca` dan `references/rhosp.md` kini menjelaskan bahwa nova-api bisa menulis request ID basi pada baris `OPTIONS /`/`GET /` berikutnya — abaikan baris yang tidak cocok dengan action/waktu dan jangan jadikan bukti. README dan kedua skill mewajibkan **semua** controller di inventory `nodes` dengan role `controller` (scheduler/conductor/placement bisa menangani request di controller mana pun); "no matching lines" dengan inventory tidak lengkap = Unknown, bukan ruled out; skill membandingkan inventory dengan node pacemaker dari `cp-health`. `config.example.yaml` dan contoh config README kini 3 controller fiktif (`192.0.2.10-12`). Test baru `tests/test_lab_notes.py` + test config. `src/` tidak berubah. 4531 test (1 skip).
 Follow-up I-8/I-9 (reviewer Info): `trace-request-id/SKILL.md` tepat 150 baris (batas lint) — tambahan berikutnya perlu dipangkas/dipindah ke `references/`; test inventory belum mencakup `references/rhosp.md`; regex test terikat kalimat persis. Komentar `config.example.yaml` soal `cp-health` (LOW) sudah diperbaiki.
 
+Flavor M3.5 (I-11) selesai: `ostack info flavor [ID|nama]` — daftar `id | name | vcpus | ram_mb | disk_gb | ephemeral_gb | is_public` (≤ 40 baris, satu panggilan, tanpa extra spec per flavor); detail menambah `swap`, `rxtx_factor`, `description` dan baris `extra_spec: key=value` terurut (maks 30, nilai diredaksi lalu dipotong 200 karakter, `one_line`); extra spec dari respons (microversion ≥ 2.61) atau satu GET `/flavors/{id}/os-extra_specs`; kegagalan extra spec (mis. 403) → `extra_specs: (unavailable: ...)`/`extra_specs_error`, exit 0. Facade `api/flavors.py` + method read-only di `client.py`; 12 method tulis/non-allowlist flavor terbukti `ReadOnlyViolation`. `access-rules.example.yaml` + 3 aturan GET (`/v2.1/flavors`, `/v2.1/flavors/*`, `/v2.1/flavors/*/os-extra_specs`; `/detail` tercakup `*`, dicatat di DECISIONS). README, skill `openstack-info` dan `references/rhosp.md` (No valid host) diperbarui. 4609 test (1 skip).
+Follow-up I-11 (reviewer LOW/Info): kunci extra spec dipotong 99 karakter bisa bertabrakan di dict `--json` (data hilang diam-diam) — jangan potong kunci di jalur JSON atau hitung ke `extra_specs_omitted`; fallback `unknown error` untuk `extra_specs_error` kosong di JSON; detail dengan 30+ extra spec mencetak 41 baris.
+
 ## Next task
 -
 
@@ -158,6 +161,7 @@ Follow-up I-8/I-9 (reviewer Info): `trace-request-id/SKILL.md` tepat 150 baris (
 - M3.5: verdict `cp-health` 17.1 — bundle opsional redis/ovn-dbs + clone `compute-unfence-trigger` di controller (I-7)
 - M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6)
 - M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9)
+- M3.5: `ostack info flavor [ID|nama]` dengan extra_specs (I-11)
 
 ## Blocked
 -
@@ -205,3 +209,4 @@ Follow-up I-8/I-9 (reviewer Info): `trace-request-id/SKILL.md` tepat 150 baris (
 2026-11-29 | M3.5: verdict `cp-health` 17.1 — bundle opsional + clone unfence di controller (I-7) | sukses tanpa putaran perbaikan (tester PASS, 4493 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 1 Info; path fixture di DECISIONS diperbaiki, sisanya follow-up) | M3.5: cp-health 17.1 verdict — optional bundles + controller unfence clone
 2026-11-29 | M3.5: wrapper `grep-req` juga mencari log berotasi `<file>.1` (I-6) | sukses tanpa putaran perbaikan (tester PASS, 4521 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 3 Info jadi follow-up) | M3.5: grep-req also searches rotated <file>.1
 2026-11-29 | M3.5: catatan skill req-id basi `OPTIONS /` (I-8) + wajib semua controller di inventory (I-9) | sukses tanpa putaran perbaikan (tester PASS, 4531 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW (komentar config.example.yaml, langsung diperbaiki) + 3 Info jadi follow-up) | M3.5: skill notes — stale req-id on OPTIONS / lines + all controllers in inventory
+2026-11-29 | M3.5: `ostack info flavor` dengan extra_specs (I-11) | sukses tanpa putaran perbaikan (tester PASS, 4609 test (1 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up) | M3.5: ostack info flavor with extra_specs (I-11)

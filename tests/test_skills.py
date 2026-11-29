@@ -389,7 +389,7 @@ def test_validator_accepts(line: str) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        "ostack info flavor",
+        "ostack info image",
         "ostack node c0 reboot",
         "ostack logs nova-api --follow",
         "openstack server list",
@@ -413,7 +413,7 @@ def test_validator_rejects(line: str) -> None:
     "text",
     [
         "```bash\nopenstack server list\n```\n",
-        "```\nostack info flavor\n```\n",
+        "```\nostack info image\n```\n",
         "```sh\nssh c0 uptime\n```\n",
         "Run `openstack server list` first.\n",
         "Run `ssh c0` first.\n",
@@ -425,7 +425,7 @@ def test_validator_rejects(line: str) -> None:
         "~~~bash\n```\nostack detect\n~~~\n",
         "```shell\nnova-manage db sync\n```\n",
         "```console\n$ openstack server list\n```\n",
-        "```zsh\nostack info flavor\n```\n",
+        "```zsh\nostack info image\n```\n",
         "```bsah\nrm -rf /tmp/x\n```\n",
         "Run `/usr/bin/openstack server list`.\n",
         "```text\n/usr/bin/openstack server delete x\n```\n",

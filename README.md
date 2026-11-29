@@ -422,6 +422,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info agent [id]` | network agent list, or one network agent by exact ID |
 | `ostack info port [id]` | port list (current project), or details of one port by ID or name |
 | `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
+| `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
@@ -646,6 +647,46 @@ A volume can be given by ID or name. A missing volume prints
 migration `name_id` and raw attachment records (`host_name`,
 `attachment_id`) are never printed; attachments are shown only as
 `server_id:device`.
+
+### `ostack info flavor`
+
+Nova flavors visible to the current project. Same `cloud` requirement and ID
+rules as `ostack info server`. The list never reads extra specs (one API
+call, no per-flavor request).
+
+```console
+$ ostack info flavor
+id                                    name       vcpus  ram_mb  disk_gb  ephemeral_gb  is_public
+1a2b3c4d-0000-4000-8000-000000000001  m1.small   1      2048    20       0             true
+1a2b3c4d-0000-4000-8000-000000000002  gpu.large  8      32768   80       10            false
+
+$ ostack info flavor gpu.large
+id: 1a2b3c4d-0000-4000-8000-000000000002
+name: gpu.large
+...
+swap: 1024
+rxtx_factor: 1.0
+description: GPU nodes in the gpu aggregate
+extra_spec: aggregate_instance_extra_specs:gpu=true
+extra_spec: hw:cpu_policy=dedicated
+extra_spec: resources:VGPU=1
+extra_spec: trait:CUSTOM_GPU_A=required
+
+$ ostack info flavor gpu.large --json
+{"id": "1a2b3c4d-...", ..., "extra_specs": {"aggregate_instance_extra_specs:gpu": "true", ...}, "extra_specs_omitted": 0}
+```
+
+A flavor can be given by ID or name. A missing flavor prints
+`flavor not found` and exits with code 1. Extra specs come inline with the
+flavor (compute microversion 2.61 or later) or from
+`GET /flavors/{id}/os-extra_specs`. They are printed sorted by key, one
+`extra_spec: <key>=<value>` line each, at most 30 (then
+`... N more extra specs omitted`; `--json` has `extra_specs_omitted`);
+values are redacted and cut at 200 characters, `extra_specs: -` means none.
+If the extra specs cannot be read (e.g. 403 from the extra specs policy) the
+flavor is still shown with `extra_specs: (unavailable: <short error>)`
+(`--json`: `extra_specs` is `null` and `extra_specs_error` holds the error)
+and the exit code stays 0. Flavor access lists are not read.
 
 ### `ostack info quota`
 
@@ -1028,7 +1069,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
 
 ## Read-only guard
 
