@@ -3,7 +3,8 @@ name: check-control-plane
 description: >-
   Check OpenStack control plane health (RHOSP 17.1: pacemaker cluster, key
   bundles such as galera, rabbitmq, haproxy, redis and ovn-dbs, and the
-  containers on each controller) with the read-only ostack CLI. Use when the
+  containers on each controller; RHOSO 18: status of the control plane and
+  data plane custom resources) with the read-only ostack CLI. Use when the
   operator asks whether the control plane or controllers are healthy, about
   pacemaker, quorum, galera or rabbitmq status, or as the first step when many
   API calls fail at once.
@@ -21,28 +22,20 @@ other command line client.
 
 ## 1. Run the check
 
-```bash
-ostack cp-health
-```
+`ostack cp-health`, or for one controller only (cluster-wide pacemaker view
+plus that node's containers; no controller count check; RHOSP only)
+`ostack cp-health --node <node>`.
 
-To look at one controller only (cluster-wide pacemaker view plus that node's
-containers; the controller count check is skipped):
-
-```bash
-ostack cp-health --node <node>
-```
-
-Add `--json` only if a list ends with `(+N more)`: JSON shows more items, with
-an `omitted` count.
+Add `--json` only if a list ends with `(+N more)` or `... N more`: JSON shows
+more items, with an `omitted` count.
 
 ## 2. Read the verdict (first line)
 
 - `overall: OK` - only when everything was read completely and is healthy:
-  pacemaker quorum, the required bundles (galera, rabbitmq, haproxy)
-  present, every bundle shown healthy, no stopped
-  resource, no failed action or fencing problem, no maintenance mode, every
-  configured controller online and every checked controller's containers
-  healthy, and no check failed.
+  pacemaker quorum, the required bundles (galera, rabbitmq, haproxy) present,
+  every bundle shown healthy, no stopped resource, no failed action or fencing
+  problem, no maintenance mode, every configured controller online and every
+  checked controller's containers healthy, and no check failed.
 - `overall: DEGRADED` - at least one problem was found, or a check failed, or
   the output was truncated. Name every problem line you see.
 - `overall: UNKNOWN` - not enough data: no usable pacemaker view, shown as
@@ -51,14 +44,24 @@ an `omitted` count.
   the `error:` lines that explain why (ssh, wrapper, sudoers).
 
 Exit code 1 happens in two ways:
-
-- No `overall:` line at all, stderr shows `ostack: all nodes failed` and
-  `error: <node>: ...` lines: every check failed. Report those lines.
-- `overall: UNKNOWN` on stdout with `error:` lines and no `containers` line:
-  no pacemaker view and no container result. Report it as unknown.
+- No `overall:` line, stderr shows `ostack: all nodes failed` and
+  `error: <node>: ...` lines (RHOSO: one per CR kind): every check failed.
+- `overall: UNKNOWN` with `error:` lines and no `containers` line (RHOSO: no
+  CR line): nothing usable was read. Report it as unknown.
 
 A config error (no controllers configured, unknown node) is one `ostack:`
 line on stderr; pass it on as is.
+
+RHOSO 18 (`platform: rhoso`): the verdict comes from the status of the
+OpenStackControlPlane and OpenStackDataPlaneNodeSet custom resources (CRs),
+not pacemaker or containers. One line per CR,
+`controlplane|nodeset <name> | ready: yes|no|? | version: ... | deployed: ...`
+(`| stale`: the operator has not processed the latest change yet), then
+`condition: <type>=<status> <reason>: <message>` per condition not True. OK
+needs every CR of both kinds Ready, current and deployed, with no `error:`
+line; any `ready: no` or `deployed: no` is DEGRADED; a missing kind, an empty
+list (`none found`), `output not recognized` or `stale` is UNKNOWN. The
+`node` and `logs` follow-ups below are RHOSP only.
 
 ## 3. Key lines
 
@@ -80,13 +83,11 @@ line on stderr; pass it on as is.
   run outside pacemaker) and is never shown as missing; a present one that
   is unhealthy or has no instance still makes the verdict DEGRADED.
 - `bundles: N more not shown (M unhealthy)`: hidden bundles; M > 0 is bad.
-- `stopped:` stopped or unmanaged resources, including
-  `<clone> stopped on N node(s)`.
+- `stopped:` stopped/unmanaged resources, incl. `<clone> stopped on N node(s)`.
 - `failed actions:` failed resource operations (monitor, start, stop) with
   node and reason; usually the best pointer to the broken service.
-- `fencing:` failed fencing actions; items prefixed `pending: ` are fencing
-  actions in progress. A node may have been or may be about to be
-  power-cycled by the cluster.
+- `fencing:` failed fencing actions; items prefixed `pending: ` are in
+  progress. A node may have been or may be about to be power-cycled.
 - `containers <node>: running R/T | unhealthy ... | exited ... | starting ...`:
   `unhealthy` = failing container health check, `exited` = stopped with a
   non-zero code, `starting` = still in its first health check (re-check
@@ -94,25 +95,23 @@ line on stderr; pass it on as is.
   (created, paused, ...), `malformed N` = N lines of the container list could
   not be parsed, `no containers` = nothing listed. Each of these blocks OK.
   `leftover a,b` = pacemaker bundle replica containers (`Created` or
-  `Exited (0)`) not running on this node (which node pacemaker runs the
-  replica on is not checked); informational when the
-  verdict is OK (pacemaker reports that bundle healthy, or an optional
-  redis/ovn-dbs bundle is not configured). With DEGRADED and no other
-  reason, a leftover of a missing, unknown or unhealthy bundle is the cause.
+  `Exited (0)`) not running on this node (which node runs the replica is not
+  checked); informational when the verdict is OK (pacemaker reports that
+  bundle healthy, or an optional redis/ovn-dbs bundle is not configured).
+  With DEGRADED and no other reason, a leftover of a missing, unknown or
+  unhealthy bundle is the cause.
 - `output truncated`: the source output was cut; the verdict cannot be OK and
   something may be hidden. Say so.
 - `error: <node>: <check>: <reason>`: a check could not run on that node
   (ssh failure, wrapper rejection, missing sudoers rule). That part of the
   picture is missing.
 
-Instance HA: the clone `compute-unfence-trigger-clone` runs only on compute
-nodes, so it is Stopped on controllers by design. `ostack cp-health` already
-ignores its `Stopped: [ ... ]` list when every node in it is a controller
-(a full cluster node in the pacemaker `Online` list). If
-`compute-unfence-trigger-clone` still shows under `stopped:`, it is stopped
-on a compute (remote) node or an unknown/offline node, is disabled, or has
-failed: treat it as a real problem, because unfencing of that compute node
-may have failed.
+Instance HA: `compute-unfence-trigger-clone` runs only on compute nodes, so
+it is Stopped on controllers by design and `ostack cp-health` ignores its
+`Stopped: [ ... ]` list when every node in it is a controller (a full cluster
+node in the pacemaker `Online` list). If it still shows under `stopped:`, it
+is stopped on a compute (remote) or unknown/offline node, is disabled, or has
+failed: a real problem, since unfencing of that compute node may have failed.
 
 ## 4. Read-only follow-up
 

@@ -57,7 +57,7 @@ from ostack_agent.output import (
     render_record,
     truncate,
 )
-from ostack_agent.platform import rhosp
+from ostack_agent.platform import rhoso, rhosp
 from ostack_agent.platform.base import (
     CheckResult,
     CpHealthResult,
@@ -68,6 +68,8 @@ from ostack_agent.platform.base import (
 )
 from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
+from ostack_agent.rhoso_status import CONTROLPLANE_KIND, NODESET_KIND, CrReport, CrStatus
+from ostack_agent.rhoso_status import verdict as cr_verdict
 
 NOT_IMPLEMENTED_EXIT = 2
 ERROR_EXIT = 1
@@ -96,6 +98,17 @@ connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_f
 # runner). Tests replace it with an adapter on a fake runner; nothing else
 # should.
 rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
+
+
+def _default_rhoso_adapter(cfg: Config) -> rhoso.RhosoAdapter:
+    """Real ``oc`` runner; the config holds nothing the adapter needs yet."""
+    return rhoso.RhosoAdapter()
+
+
+# Dependency injection point: Config -> RHOSO adapter (default: real oc
+# runner). Tests replace it with an adapter on a fake runner; nothing else
+# should.
+rhoso_adapter_factory: Callable[[Config], rhoso.RhosoAdapter] = _default_rhoso_adapter
 
 # Dependency injection point: Config -> Detection (default: local markers
 # such as /etc/rhosp-release). Tests replace it so they never read the host
@@ -140,6 +153,13 @@ CP_PART_LEN = 50
 # Same for a line that holds a single list (unhealthy bundle instances,
 # stopped resources, failed actions, fencing).
 CP_WIDE_PART_LEN = 240
+# RHOSO cp-health: at most this many not-True condition lines per CR
+# (including the "... N more conditions" marker, must be >= 2).
+CP_MAX_CONDITION_LINES = 3
+# Short labels of the RHOSO status kinds in cp-health output.
+RHOSO_KIND_LABELS = {CONTROLPLANE_KIND: "controlplane", NODESET_KIND: "nodeset"}
+RHOSO_NOT_PARSED = "output not recognized"
+RHOSO_GUARD_REFUSED = "ostack cp-health: oc command refused by the read-only guard"
 
 
 def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
@@ -650,7 +670,7 @@ def cp_health(
     ),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Summarize control plane health (RHOSP: pacemaker + containers via the node wrapper).
+    """Summarize control plane health (RHOSP: pacemaker + containers; RHOSO: CR status).
 
     The first line is the verdict: "overall: OK|DEGRADED|UNKNOWN". UNKNOWN
     means no usable pacemaker view. Then pacemaker quorum/DC/maintenance,
@@ -658,9 +678,18 @@ def cp_health(
     controller and per-node errors. Without a quorate controller, crm_mon is
     asked on every controller in turn (one ssh call each). Without --node,
     fewer pacemaker online nodes than configured controllers is DEGRADED.
+    RHOSO (platform: rhoso): Ready conditions of the OpenStackControlPlane and
+    OpenStackDataPlaneNodeSet CRs via a read-only "oc get"; --node is not
+    supported.
     """
     try:
         cfg = load_config()
+    except (ConfigError, ValueError) as exc:
+        _fail(str(exc))
+    if cfg.platform == "rhoso":
+        _cp_health_rhoso(cfg, node, json_out)
+        return
+    try:
         adapter = _rhosp_adapter(cfg, node, "cp-health")
         result = adapter.cp_health(node)
     except PlatformError as exc:
@@ -927,6 +956,155 @@ def _cp_json(result: CpHealthResult, verdict: str, count: _ControllerCount) -> D
             for name, status in result.containers_by_node
         ],
         "errors": [{"node": e.node, "message": e.message} for e in result.errors],
+    }
+
+
+def _cp_health_rhoso(cfg: Config, node: Optional[str], json_out: bool) -> None:
+    """``ostack cp-health`` for RHOSO: CR status only (no ssh, no nodes)."""
+    if node is not None:
+        _fail("--node is not supported for rhoso")
+    try:
+        status = rhoso_adapter_factory(cfg).cr_status()
+    except PlatformError as exc:
+        _fail_nodes(str(exc), exc.errors)
+    except ReadOnlyViolation:
+        # Never echo the refused argv.
+        _fail(RHOSO_GUARD_REFUSED)
+    reports = ((CONTROLPLANE_KIND, status.controlplane), (NODESET_KIND, status.nodesets))
+    errors = list(status.errors)
+    errors.extend(
+        NodeError(kind, RHOSO_NOT_PARSED)
+        for kind, report in reports
+        if report is not None and not report.parsed
+    )
+    verdict = _rhoso_verdict(status.controlplane, status.nodesets, errors)
+    _emit(
+        render_json(_rhoso_json(status.controlplane, status.nodesets, errors, verdict))
+        if json_out
+        else _rhoso_text(reports, errors, verdict)
+    )
+    if not any(report is not None and report.parsed for _, report in reports):
+        # Nothing usable was read (every kind failed or was not recognized).
+        raise typer.Exit(code=ERROR_EXIT)
+
+
+def _rhoso_verdict(
+    controlplane: Optional[CrReport],
+    nodesets: Optional[CrReport],
+    errors: Sequence[NodeError],
+) -> str:
+    """Fail closed: DEGRADED wins, OK only when both kinds are OK without errors."""
+    verdicts = [CP_UNKNOWN if r is None else cr_verdict(r) for r in (controlplane, nodesets)]
+    if CP_DEGRADED in verdicts:
+        return CP_DEGRADED
+    if (
+        all(v == CP_OK for v in verdicts)
+        and not errors
+        and controlplane is not None
+        and bool(controlplane.items)
+    ):
+        return CP_OK
+    return CP_UNKNOWN
+
+
+def _cr_flag(value: Optional[bool]) -> str:
+    if value is None:
+        return "?"
+    return "yes" if value else "no"
+
+
+def _cr_lines(label: str, cr: CrStatus) -> List[str]:
+    line = (
+        f"{label} {cr.name} | ready: {_cr_flag(cr.ready)}"
+        f" | version: {cr.deployed_version or EMPTY}"
+        f" | deployed: {EMPTY if cr.deployed is None else _cr_flag(cr.deployed)}"
+    )
+    if cr.stale:
+        line += " | stale"
+    lines = [line]
+    conditions = cr.conditions_not_true
+    hidden = cr.conditions_omitted
+    if len(conditions) + hidden > CP_MAX_CONDITION_LINES:
+        keep = CP_MAX_CONDITION_LINES - 1
+        hidden += len(conditions) - keep
+        conditions = conditions[:keep]
+    lines.extend(f"condition: {c.type}={c.status} {c.reason}: {c.message}" for c in conditions)
+    if hidden:
+        lines.append(f"condition: ... {hidden} more")
+    return lines
+
+
+def _rhoso_text(
+    reports: Sequence[Tuple[str, Optional[CrReport]]],
+    errors: Sequence[NodeError],
+    verdict: str,
+) -> str:
+    body = [f"overall: {verdict}"]
+    for kind, report in reports:
+        if report is None or not report.parsed:
+            continue  # explained by an error line
+        label = RHOSO_KIND_LABELS[kind]
+        if not report.items:
+            body.append(f"{label}: none found")
+        for cr in report.items:
+            body.extend(_cr_lines(label, cr))
+        if report.items_omitted:
+            body.append(f"{label}: ... {report.items_omitted} more")
+    safe = [redact_text(truncate(one_line(line), MAX_VALUE_LEN)) for line in body]
+    # Error lines are bounded, cleaned and redacted by _node_lines and always
+    # kept; the CR lines give way to them.
+    error_lines = _node_lines((), errors, overflow="more errors")
+    room = CP_MAX_LINES - len(error_lines)
+    if len(safe) > room:
+        keep = room - 1
+        safe = safe[:keep] + [f"... {len(safe) - keep} more"]
+    return redact_text("\n".join(safe + error_lines))
+
+
+def _cr_json(cr: CrStatus) -> Dict[str, Any]:
+    return {
+        "name": cr.name,
+        "ready": cr.ready,
+        "stale": cr.stale,
+        "deployed_version": cr.deployed_version,
+        "deployed": cr.deployed,
+        "conditions_not_true": [
+            {
+                "type": c.type,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "severity": c.severity,
+            }
+            for c in cr.conditions_not_true
+        ],
+        "conditions_omitted": cr.conditions_omitted,
+    }
+
+
+def _cr_report_json(report: Optional[CrReport]) -> Optional[Dict[str, Any]]:
+    if report is None:
+        return None
+    return {
+        "verdict": cr_verdict(report),
+        "parsed": report.parsed,
+        "items": [_cr_json(cr) for cr in report.items],
+        "items_omitted": report.items_omitted,
+    }
+
+
+def _rhoso_json(
+    controlplane: Optional[CrReport],
+    nodesets: Optional[CrReport],
+    errors: Sequence[NodeError],
+    verdict: str,
+) -> Dict[str, Any]:
+    return {
+        "overall": verdict,
+        "platform": "rhoso",
+        "controlplane": _cr_report_json(controlplane),
+        "nodesets": _cr_report_json(nodesets),
+        "errors": [{"kind": e.node, "message": e.message} for e in errors],
     }
 
 

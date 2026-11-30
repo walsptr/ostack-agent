@@ -520,14 +520,71 @@ reading it).
 
 ## RHOSO 18 (preview)
 
-RHOSO support in the CLI is not implemented yet. The cluster-side read-only
-boundary is defined first: a cluster admin applies
+RHOSO support in the CLI is partial: only `ostack cp-health` works with
+`platform: rhoso` (set it in `config.yaml`; `platform: auto` does not detect
+RHOSO yet). `ostack logs` and `ostack node` are not available for RHOSO yet.
+The cluster-side read-only boundary comes first: a cluster admin applies
 [`rhoso-rbac.example.yaml`](rhoso-rbac.example.yaml), one ServiceAccount
 bound to a namespaced Role with `get`/`list` only on pods, pod logs, events
 and the OpenStack control plane and data plane CRs (no secrets, no
 `pods/exec`), and issues a short-lived token for the `ostack-agent` user.
 See [`docs/rhoso-rbac.md`](docs/rhoso-rbac.md) for the steps, the token and
 kubeconfig rules and the verification. Not verified in a lab yet.
+
+### `ostack cp-health` on RHOSO
+
+With `platform: rhoso`, `ostack cp-health` reads the status of the
+`OpenStackControlPlane` and `OpenStackDataPlaneNodeSet` custom resources (CRs)
+with two fixed calls, `oc get <kind> --namespace=openstack -o json`, run by
+the agent itself (argument list, no shell, checked by the read-only `oc`
+guard; never `oc exec`/`oc rsh`, no ssh, no `nodes` needed in `config.yaml`).
+`oc` uses the kubeconfig of the `ostack-agent` user. Only CR name,
+`Ready` and other conditions that are not `True`, `observedGeneration`,
+`deployedVersion` and (node sets) `deployed` are read; `spec`, annotations
+and everything else never reach the output. `--node` is not supported
+(exit 1).
+
+```console
+$ ostack cp-health
+overall: DEGRADED
+controlplane openstack | ready: no | version: 18.0.0-fictional.1 | deployed: -
+condition: Ready=False Error: OpenStackControlPlane Nova error occurred NovaAPI deployment not ready
+condition: OpenStackControlPlaneNovaReady=False Error: OpenStackControlPlane Nova error occurred NovaAPI deployment not ready
+condition: OpenStackControlPlaneTelemetryReady=Unknown Init: OpenStackControlPlane Telemetry not started
+nodeset edpm-compute-0 | ready: yes | version: 18.0.0-fictional.1 | deployed: yes
+nodeset edpm-compute-1 | ready: no | version: - | deployed: no
+condition: Ready=False Error: Deployment error occurred in edpm-deployment-1 for the configure-network service
+condition: DeploymentReady=False Error: Deployment error occurred in edpm-deployment-1 for the configure-network service
+condition: NodeSetDNSDataReady=False Requested: NodeSet DNSData not ready
+
+$ ostack cp-health --json
+{"overall": "DEGRADED", "platform": "rhoso", "controlplane": {"verdict": "DEGRADED", "parsed": true, "items": [{"name": "openstack", "ready": false, "stale": false, "deployed_version": "18.0.0-fictional.1", "deployed": null, "conditions_not_true": [{"type": "Ready", "status": "False", "reason": "Error", "message": "...", "severity": "Warning"}, ...], "conditions_omitted": 0}], "items_omitted": 0}, "nodesets": {...}, "errors": []}
+```
+
+One line per CR: `ready` is `yes`/`no`/`?` (no `Ready` condition), `deployed`
+is `-` for the control plane, `| stale` is added when the operator has not
+processed the latest spec change (`observedGeneration` < `generation`).
+At most 3 `condition:` lines per CR (the last becomes `condition: ... N more`),
+at most 32 CRs per kind (`nodeset: ... N more`), at most 40 lines in total
+(CR lines give way first, `error:` lines are always kept). All text is
+redacted.
+
+Verdict (fail closed), from the per-kind verdict of each CR list:
+
+- `DEGRADED` when any CR has `Ready=False` or a node set has `deployed: false`.
+- `OK` only when both kinds were read and recognized, each has at least one
+  CR (none hidden), every CR is `Ready=True` and not stale, and there is no
+  `error:` line.
+- `UNKNOWN` otherwise: a kind could not be read (`error: <kind>: oc failed
+  (exit N): ...`, `oc timed out after 60s`, `oc client not found`), its output
+  was not recognized (`error: <kind>: output not recognized`), an empty list
+  (`controlplane: none found` / `nodeset: none found`), a stale CR, or a CR
+  without a `Ready` condition.
+
+Exit code 1: both kinds failed (stderr `ostack: all nodes failed` plus one
+`error: <kind>: ...` line per kind, no `overall:` line), nothing usable was
+read (`overall: UNKNOWN` with only `error:` lines), `--node` was given, or the
+read-only guard refused an `oc` call (the argv is never echoed).
 
 ## Commands
 
@@ -551,7 +608,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
-| `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP) |
+| `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
 
 ### `ostack detect`
@@ -1018,11 +1075,15 @@ timeout / not found.
 
 ### `ostack cp-health`
 
+For `platform: rhoso` see
+[`ostack cp-health` on RHOSO](#ostack-cp-health-on-rhoso); the rest of this
+section is about RHOSP.
+
 Summarizes control plane health from the controllers over ssh, through the
 [node wrapper](#node-wrapper) (protocol requests `cp pacemaker` and
 `cp containers` only). Platform rules are the same as for `ostack logs`
-(only RHOSP for now: `platform: rhosp`, or `auto` with a detected RHOSP
-17.x). The controllers are the nodes with
+(`platform: rhosp`, or `auto` with a detected RHOSP 17.x; `platform: rhoso`
+takes the RHOSO path above). The controllers are the nodes with
 `roles: [controller]` in `config.yaml`; without any the command exits 1 with
 `no controller nodes configured`. `--node N` checks only that node (it must
 be in `config.yaml`; an unknown name exits 1 without being echoed). On every
@@ -1228,7 +1289,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` only `platform`).
 
 ## Read-only guard
 

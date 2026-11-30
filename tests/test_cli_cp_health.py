@@ -283,7 +283,8 @@ def test_single_node_without_its_containers_is_degraded(
 
 @pytest.mark.parametrize(
     "platform, expected",
-    [("auto", "platform: rhosp"), ("rhoso", "not supported"), ("kolla", "not supported")],
+    # platform: rhoso is covered by tests/test_cli_cp_health_rhoso.py.
+    [("auto", "platform: rhosp"), ("kolla", "not supported")],
 )
 def test_platform_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
