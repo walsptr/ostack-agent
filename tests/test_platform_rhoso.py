@@ -470,12 +470,17 @@ def test_run_oc_refuses_unguarded_argv(monkeypatch: pytest.MonkeyPatch, argv) ->
 # --------------------------------------------------------------------------
 
 
-def test_adapter_public_surface_is_cr_status_and_fetch_logs() -> None:
+def test_adapter_public_surface_is_fixed() -> None:
     public = [name for name in dir(RhosoAdapter) if not name.startswith("_")]
-    assert public == ["cr_status", "fetch_logs"]
+    assert public == ["cr_status", "fetch_logs", "node_check"]
     adapter = RhosoAdapter(runner=both_ok())
     assert [name for name in dir(adapter) if not name.startswith("_")] == public
-    assert list(inspect.signature(RhosoAdapter).parameters) == ["runner", "now"]
+    assert list(inspect.signature(RhosoAdapter).parameters) == [
+        "runner",
+        "now",
+        "config",
+        "ssh_runner",
+    ]
 
 
 def test_run_result_is_shared_not_duplicated() -> None:

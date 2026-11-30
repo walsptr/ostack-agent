@@ -30,6 +30,13 @@ For platform detection, :func:`probe_controlplane` runs the same fixed
 ``oc get openstackcontrolplane`` argv once (only when ``oc`` is on PATH) and
 returns only whether a control plane CR exists and its validated version;
 nothing from stdout/stderr is returned.
+
+For node checks, :meth:`RhosoAdapter.node_check` reuses the RHOSP ssh
+transport to the node wrapper unchanged (:func:`ostack_agent.platform.rhosp.ssh_argv`,
+:func:`ostack_agent.platform.rhosp.check_command`,
+:func:`ostack_agent.platform.rhosp.check_lines`), but only for config nodes
+with the role :data:`EDPM_ROLE`: OpenShift and control plane nodes are never
+reached over ssh, and ``oc`` is not used on this path.
 """
 
 import datetime
@@ -38,6 +45,7 @@ import shutil
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
+from ostack_agent.config import Config, ConfigError
 from ostack_agent.normalize import (
     MAX_SINCE,
     LogRecord,
@@ -46,7 +54,9 @@ from ostack_agent.normalize import (
     validate_req_id,
 )
 from ostack_agent.output import truncate
+from ostack_agent.platform import rhosp
 from ostack_agent.platform.base import (
+    CheckResult,
     LogResult,
     NodeError,
     PlatformError,
@@ -86,6 +96,11 @@ MAX_LOG_TAIL = 2000  # lines per oc logs call
 MAX_LOG_BYTES = 2 * 1024 * 1024  # stdout bytes kept per oc logs call (newest)
 MAX_LOG_RECORDS = 5000  # records kept across every pod (newest)
 NODE_NOT_SUPPORTED = "node selection is not supported for rhoso"
+
+# Config role that marks an EDPM data plane node; `ostack node` on rhoso
+# refuses every node without it (fail closed: never ssh to OpenShift nodes).
+EDPM_ROLE = "edpm"
+NOT_EDPM_NODE = f"node is not an EDPM node (role '{EDPM_ROLE}') for rhoso"
 
 # Detection probe: evidence label and the accepted shape of a deployed
 # version (e.g. "18.0.3" or "18.0.3-20250101.1"); anything else is dropped.
@@ -301,14 +316,51 @@ def _newest(groups: List[List[LogRecord]], limit: int) -> List[List[LogRecord]]:
 
 
 class RhosoAdapter:
-    """RHOSO 18 adapter; ``runner`` and ``now`` are injectable for tests.
+    """RHOSO 18 adapter; ``runner``, ``now`` and ``ssh_runner`` are injectable for tests.
 
-    Deliberately no method that runs an arbitrary ``oc`` command.
+    ``runner`` runs the guarded ``oc`` argv; ``ssh_runner`` runs the ssh argv
+    of :meth:`node_check` (EDPM nodes from ``config`` only). Deliberately no
+    method that runs an arbitrary ``oc`` or ssh command.
     """
 
-    def __init__(self, runner: Runner = run_oc, now: Optional[Clock] = None) -> None:
+    def __init__(
+        self,
+        runner: Runner = run_oc,
+        now: Optional[Clock] = None,
+        config: Optional[Config] = None,
+        ssh_runner: Runner = rhosp.run_ssh,
+    ) -> None:
         self._runner = runner
         self._now: Clock = now or _utc_now
+        self._config = config
+        self._ssh_runner = ssh_runner
+
+    def node_check(self, node: str, check: str) -> CheckResult:
+        """One whitelisted check on an EDPM node through the node wrapper.
+
+        Same request, ssh argv, output caps, cleaning, redaction and errors
+        as :meth:`ostack_agent.platform.rhosp.RhospAdapter.node_check`. A
+        node without the role :data:`EDPM_ROLE` raises :class:`PlatformError`
+        before ssh runs; neither the node name nor the check is echoed.
+        """
+        # Validate everything and build the argv before running anything.
+        remote = rhosp.check_command(check)
+        if not isinstance(node, str):
+            raise ValueError("invalid node name")
+        if self._config is None or not self._config.nodes:
+            raise PlatformError("no nodes configured")
+        try:
+            target = self._config.get_node(node)
+        except ConfigError as exc:
+            raise PlatformError(str(exc)) from None
+        if EDPM_ROLE not in target.roles:
+            raise PlatformError(NOT_EDPM_NODE)
+        argv = rhosp.ssh_argv(target, self._config.ssh_user, remote)
+
+        lines, error = rhosp.check_lines(self._ssh_runner, argv)
+        if lines is None:
+            raise PlatformError(error or "ssh failed")
+        return CheckResult(node=target.name, check=check, lines=tuple(lines))
 
     def cr_status(self) -> RhosoStatusResult:
         """Read both status kinds; one failing kind does not hide the other.

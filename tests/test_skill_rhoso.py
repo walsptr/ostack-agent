@@ -57,7 +57,9 @@ def test_reference_states_unsupported_parts() -> None:
     assert "EDPM" in section
     assert "Unknown, never ruled out" in section
     assert f"`{cli.RHOSO_NODE_NOT_SUPPORTED}`" in section
-    assert "ostack node" in section and cli.NODE_RHOSO_NOT_SUPPORTED in section
+    # The skill reference still tells the agent not to run `ostack node` on
+    # rhoso; EDPM node checks reach the skills in EDPM part 3.
+    assert "ostack node" in section and "ostack node: not supported for rhoso" in section
     # nova-compute is never offered as an rhoso log service.
     assert "nova-compute" not in LOG_SOURCES
     assert "Unknown on rhoso: `nova-compute` logs are not available" in text

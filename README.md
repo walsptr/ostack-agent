@@ -528,11 +528,10 @@ an `OpenStackControlPlane` with its one read-only
 command). Setting `platform: rhoso` in `config.yaml` is still recommended:
 the probe is not verified in a lab yet, it uses the runtime user's active
 kubeconfig, and it can wait up to 60 seconds when the cluster is not
-reachable before the command goes on (or fails). `ostack node` and logs of
-EDPM data plane services (such as `nova-compute`) are not available for
-RHOSO yet: `ostack node` exits 1 with `ostack node: not supported for rhoso`
-(the node name and check are not echoed) for `platform: rhoso` and for a
-detected RHOSO. The runtime skills read
+reachable before the command goes on (or fails). Logs of EDPM data plane
+services (such as `nova-compute`) are not available for RHOSO yet;
+`ostack node` works on EDPM data plane nodes only (see
+[`ostack node` on RHOSO (EDPM)](#ostack-node-on-rhoso-edpm)). The runtime skills read
 [`references/rhoso.md`](.claude/skills/openstack-rca/references/rhoso.md)
 for RHOSO (log services, CR status, what cannot be read yet; not verified in
 a lab).
@@ -598,6 +597,37 @@ Exit code 1: both kinds failed (stderr `ostack: all nodes failed` plus one
 `error: <kind>: ...` line per kind, no `overall:` line), nothing usable was
 read (`overall: UNKNOWN` with only `error:` lines), `--node` was given, or the
 read-only guard refused an `oc` call (the argv is never echoed).
+
+### `ostack node` on RHOSO (EDPM)
+
+Not verified in a lab yet. With `platform: rhoso` (or `auto` with RHOSO
+detected), `ostack node` runs the same whitelisted checks (`uptime`, `df`,
+`free`) over ssh through the same [node wrapper](#node-wrapper), but only on
+EDPM data plane nodes (RHEL 9 compute nodes). There is no `oc exec`,
+`oc rsh` or `oc debug node`, and `oc` is not run for this command. Register
+each EDPM node in `config.yaml` with the role `edpm`; a node without that
+role (for example an OpenShift or control plane node) is refused with
+`ostack node: node is not an EDPM node (role 'edpm') for rhoso` before any
+ssh (the node name and check are not echoed):
+
+```yaml
+platform: rhoso
+ssh_user: ostack-ro
+nodes:
+  - name: edpm-compute-0
+    address: 192.0.2.31
+    roles: [edpm]
+  - name: edpm-compute-1
+    address: edpm-compute-1.example.test
+    roles: [edpm]
+```
+
+Install the node wrapper on each EDPM node with the same
+[`node-wrapper/INSTALL.md`](node-wrapper/INSTALL.md) steps as on RHOSP
+(EDPM-specific details follow later). The ssh options, output limits,
+redaction, text/`--json` format and exit codes are the same as for
+[`ostack node`](#ostack-node) on RHOSP. `ostack logs --node` and
+`ostack cp-health --node` are still not supported for rhoso.
 
 ### `ostack logs` on RHOSO
 
@@ -1115,10 +1145,10 @@ input errors.
 Runs one whitelisted read-only check on one node from `config.yaml` over ssh,
 through the [node wrapper](#node-wrapper) (protocol request `check <name>`
 only; there is no way to run any other command). Platform and node rules are
-the same as for `ostack logs` on RHOSP: only RHOSP for now (`platform: rhosp`, or
-`auto` with a detected RHOSP 17.x; `platform: rhoso` or a detected RHOSO exits 1
-with `ostack node: not supported for rhoso`), and the node must be listed in
-`config.yaml`.
+the same as for `ostack logs` on RHOSP (`platform: rhosp`, or `auto` with a
+detected RHOSP 17.x), and the node must be listed in `config.yaml`. On RHOSO
+only EDPM data plane nodes are accepted, see
+[`ostack node` on RHOSO (EDPM)](#ostack-node-on-rhoso-edpm).
 
 - `<node>`: one node name from `config.yaml`.
 - `<check>`: one of

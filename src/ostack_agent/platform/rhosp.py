@@ -263,6 +263,48 @@ def _exit_error(result: RunResult, failure: str) -> Optional[str]:
     return f"{failure} (exit {code})"
 
 
+def capped_lines(
+    runner: Runner, argv: List[str], max_bytes: int, max_lines: int, max_line_len: int
+) -> Tuple[Optional[List[str]], bool, Optional[str]]:
+    """Run one ssh argv: cleaned + redacted head lines, whether any were cut, or an error.
+
+    A line longer than ``max_line_len`` after cleaning is cut to that
+    length and also counts as cut output.
+    """
+    result, error = _run(runner, argv)
+    if result is None:
+        return None, False, error or "ssh failed"
+    error = _exit_error(result, "check failed")
+    if error is not None:
+        return None, False, error
+    truncated = _exceeds(result.stdout, max_bytes, max_lines)
+    raw = cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
+    lines: List[str] = []
+    for line in raw:
+        # One character over the cap tells a long line from one at the cap;
+        # a long line is cleaned again at the cap (redaction runs inside
+        # clean_line before any cut, and a withheld marker stays whole).
+        cleaned = clean_line(line, max_line_len + 1)
+        if len(cleaned) > max_line_len:
+            truncated = True
+            cleaned = clean_line(line, max_line_len)
+        if cleaned:
+            lines.append(cleaned)
+    return lines, truncated, None
+
+
+def check_lines(runner: Runner, argv: List[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Run one node check argv; cleaned + redacted lines, or a short error.
+
+    Shared by the RHOSP and RHOSO (EDPM) node checks: same caps, cleaning,
+    redaction and exit code mapping.
+    """
+    lines, _, error = capped_lines(
+        runner, argv, MAX_CHECK_BYTES, MAX_CHECK_LINES, MAX_CHECK_LINE_LEN
+    )
+    return lines, error
+
+
 class _NodeOutcome(NamedTuple):
     groups: List[List[LogRecord]]
     skipped: bool
@@ -389,40 +431,12 @@ class RhospAdapter(PlatformAdapter):
         return CheckResult(node=target.name, check=check, lines=tuple(lines))
 
     def _check_lines(self, argv: List[str]) -> Tuple[Optional[List[str]], Optional[str]]:
-        """Run one check argv; cleaned + redacted lines, or a short error."""
-        lines, _, error = self._capped_lines(
-            argv, MAX_CHECK_BYTES, MAX_CHECK_LINES, MAX_CHECK_LINE_LEN
-        )
-        return lines, error
+        return check_lines(self._runner, argv)
 
     def _capped_lines(
         self, argv: List[str], max_bytes: int, max_lines: int, max_line_len: int
     ) -> Tuple[Optional[List[str]], bool, Optional[str]]:
-        """Cleaned + redacted head lines, whether any were cut, or an error.
-
-        A line longer than ``max_line_len`` after cleaning is cut to that
-        length and also counts as cut output.
-        """
-        result, error = _run(self._runner, argv)
-        if result is None:
-            return None, False, error or "ssh failed"
-        error = _exit_error(result, "check failed")
-        if error is not None:
-            return None, False, error
-        truncated = _exceeds(result.stdout, max_bytes, max_lines)
-        raw = cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
-        lines: List[str] = []
-        for line in raw:
-            # One character over the cap tells a long line from one at the cap;
-            # a long line is cleaned again at the cap (redaction runs inside
-            # clean_line before any cut, and a withheld marker stays whole).
-            cleaned = clean_line(line, max_line_len + 1)
-            if len(cleaned) > max_line_len:
-                truncated = True
-                cleaned = clean_line(line, max_line_len)
-            if cleaned:
-                lines.append(cleaned)
-        return lines, truncated, None
+        return capped_lines(self._runner, argv, max_bytes, max_lines, max_line_len)
 
     def _controllers(self, node: Optional[str]) -> Tuple[Node, ...]:
         if node is not None:

@@ -347,7 +347,7 @@ def test_auto_detected_rhoso_node_refused(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(cli, "rhoso_adapter_factory", _must_not_be_called)
     result = runner.invoke(app, ["node", "c0", "uptime"])
     assert result.exit_code == ERROR_EXIT
-    assert result.stderr == f"ostack: {cli.NODE_RHOSO_NOT_SUPPORTED}\n"
+    assert result.stderr == f"ostack: {cli.NODE_RHOSO_NOT_EDPM}\n"
     assert "Traceback" not in result.output
 
 

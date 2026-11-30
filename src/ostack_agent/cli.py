@@ -103,8 +103,8 @@ rhosp_adapter_factory: Callable[[Config], PlatformAdapter] = rhosp.RhospAdapter
 
 
 def _default_rhoso_adapter(cfg: Config) -> rhoso.RhosoAdapter:
-    """Real ``oc`` runner; the config holds nothing the adapter needs yet."""
-    return rhoso.RhosoAdapter()
+    """Real ``oc`` and ssh runners; the config gives the EDPM nodes for ``node``."""
+    return rhoso.RhosoAdapter(config=cfg)
 
 
 # Dependency injection point: Config -> RHOSO adapter (default: real oc
@@ -165,7 +165,7 @@ RHOSO_GUARD_REFUSED = "ostack cp-health: oc command refused by the read-only gua
 RHOSO_LOGS_GUARD_REFUSED = "ostack logs: oc command refused by the read-only guard"
 RHOSO_ALL_PODS_FAILED = "all pods failed"
 RHOSO_NODE_NOT_SUPPORTED = "--node is not supported for rhoso"
-NODE_RHOSO_NOT_SUPPORTED = "ostack node: not supported for rhoso"
+NODE_RHOSO_NOT_EDPM = "ostack node: " + rhoso.NOT_EDPM_NODE
 DETECT_GUARD_REFUSED = "platform detection: oc command refused by the read-only guard"
 UNDETECTED_PLATFORM = (
     "platform could not be detected; set 'platform: rhosp' or 'platform: rhoso' in config.yaml"
@@ -1203,9 +1203,10 @@ def node(
     ),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Run a whitelisted read-only check on a node (RHOSP: via the node wrapper).
+    """Run a whitelisted read-only check on a node via the node wrapper.
 
-    Not supported for RHOSO (exit 1).
+    RHOSP: any node from config. RHOSO: only EDPM data plane nodes (config
+    role "edpm"); any other node exits 1.
 
     Output: a "node: <name> | check: <check>" line, then the check output
     with control characters removed and secrets redacted.
@@ -1216,13 +1217,21 @@ def node(
             raise ValueError("unknown check; expected one of: " + ", ".join(rhosp.NODE_CHECKS))
         cfg = load_config()
         if _resolve_platform(cfg, "node") == "rhoso":
-            # Fixed message: the node name and check are never echoed.
-            raise ConfigError(NODE_RHOSO_NOT_SUPPORTED)
-        adapter = _rhosp_adapter(cfg, node_name)
-        result = adapter.node_check(node_name, check)
+            _require_edpm_node(cfg, node_name)
+            result = rhoso_adapter_factory(cfg).node_check(node_name, check)
+        else:
+            result = _rhosp_adapter(cfg, node_name).node_check(node_name, check)
     except (PlatformError, ConfigError, ValueError, ReadOnlyViolation) as exc:
         _fail(str(exc))
     _emit(render_json(_node_json(result)) if json_out else _node_text(result))
+
+
+def _require_edpm_node(cfg: Config, node_name: str) -> None:
+    """ConfigError unless ``node_name`` is a config node with role "edpm" (not echoed)."""
+    if not cfg.nodes:
+        raise ConfigError("no nodes configured; add nodes to config.yaml")
+    if rhoso.EDPM_ROLE not in cfg.get_node(node_name).roles:
+        raise ConfigError(NODE_RHOSO_NOT_EDPM)
 
 
 def _node_text(result: CheckResult) -> str:

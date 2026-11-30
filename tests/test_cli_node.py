@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import cli
-from ostack_agent.cli import ERROR_EXIT, NODE_MAX_LINES, NODE_RHOSO_NOT_SUPPORTED, app
+from ostack_agent.cli import ERROR_EXIT, NODE_MAX_LINES, NODE_RHOSO_NOT_EDPM, app
 from ostack_agent.detect import Detection
 from ostack_agent.output import MAX_VALUE_LEN
 from ostack_agent.platform.rhosp import NODE_CHECKS, RhospAdapter, RunResult
@@ -250,7 +250,7 @@ def _factory_must_not_run(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
         ),
         (
             "platform: rhoso\nnodes:\n  - name: compute-0\n    address: 192.0.2.1\n",
-            "ostack node: not supported for rhoso",
+            "ostack node: node is not an EDPM node (role 'edpm') for rhoso",
         ),
         (
             "platform: kolla\nnodes:\n  - name: compute-0\n    address: 192.0.2.1\n",
@@ -271,7 +271,8 @@ def test_platform_errors(
 
 
 # ---------------------------------------------------------------------------
-# RHOSO (explicit or detected): fixed refusal, no ssh, nothing echoed
+# RHOSO (explicit or detected), node without role edpm: fixed refusal, no
+# ssh, nothing echoed (EDPM nodes: tests/test_cli_node_rhoso.py)
 # ---------------------------------------------------------------------------
 
 RHOSO_NODE = "ctl-EVIL-node-7"
@@ -294,7 +295,7 @@ def _counting_detector(monkeypatch: pytest.MonkeyPatch, found: Detection) -> Lis
 )
 @pytest.mark.parametrize("check", ["uptime", "df"])
 @pytest.mark.parametrize("json_flag", [[], ["--json"]])
-def test_rhoso_refused_without_ssh(
+def test_rhoso_non_edpm_refused_without_ssh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
@@ -302,7 +303,7 @@ def test_rhoso_refused_without_ssh(
     check: str,
     json_flag: List[str],
 ) -> None:
-    text = f"nodes:\n  - name: {RHOSO_NODE}\n    address: 192.0.2.1\n"
+    text = f"nodes:\n  - name: {RHOSO_NODE}\n    address: 192.0.2.1\n    roles: [controller]\n"
     if platform == "explicit":
         _config(tmp_path, monkeypatch, "platform: rhoso\n" + text)
         found = Detection(platform="rhosp", source="detected", version="17.1")
@@ -315,7 +316,7 @@ def test_rhoso_refused_without_ssh(
     result = _invoke([RHOSO_NODE, check, *json_flag])
     assert result.exit_code == ERROR_EXIT
     assert result.stdout == ""
-    assert result.stderr == f"ostack: {NODE_RHOSO_NOT_SUPPORTED}\n"
+    assert result.stderr == f"ostack: {NODE_RHOSO_NOT_EDPM}\n"
     assert RHOSO_NODE not in result.output
     assert check not in result.output
     assert called == []
