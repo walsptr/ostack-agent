@@ -623,9 +623,12 @@ nodes:
     roles: [edpm]
 ```
 
-Install the node wrapper on each EDPM node with the same
-[`node-wrapper/INSTALL.md`](node-wrapper/INSTALL.md) steps as on RHOSP
-(EDPM-specific details follow later). The ssh options, output limits,
+The role value is case-sensitive: only `edpm` (lower case) marks an EDPM
+node; `EDPM` or `Edpm` does not. Install the node wrapper on each EDPM node
+as described in
+[`node-wrapper/INSTALL.md`, RHOSO 18 EDPM compute nodes](node-wrapper/INSTALL.md#rhoso-18-edpm-compute-nodes)
+(steps 1 to 5 only, `nova` log ACL only, no sudoers file; not verified in a
+lab). The ssh options, output limits,
 redaction, text/`--json` format and exit codes are the same as for
 [`ostack node`](#ostack-node) on RHOSP. `ostack logs --node` works on rhoso
 only for `nova-compute` (EDPM nodes); `ostack cp-health --node` is still not

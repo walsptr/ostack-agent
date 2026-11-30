@@ -1,4 +1,4 @@
-# ostack-node-wrapper — installation (RHOSP 17.1 nodes)
+# ostack-node-wrapper — installation (RHOSP 17.1 nodes, RHOSO 18 EDPM compute nodes)
 
 `ostack-node-wrapper.sh` is an SSH `ForceCommand` wrapper. It gives the
 `ostack-agent` host a small, fixed, read-only command set on overcloud nodes.
@@ -10,6 +10,12 @@ path sent by the caller. The wrapper itself does not run as root. Only the
 two control plane checks (`cp pacemaker`, `cp containers`, step 6) use
 `sudo`, and each is limited by its own sudoers rule to one exact, read-only
 argv.
+
+Steps 1 to 8 are written for RHOSP 17.1 (TripleO) overcloud nodes. On
+RHOSO 18 the wrapper goes only on EDPM data plane compute nodes, with the
+differences listed in
+[RHOSO 18 EDPM compute nodes](#rhoso-18-edpm-compute-nodes) (not verified in
+a lab).
 
 Run every step below as root on each node. Examples use placeholders
 (`192.0.2.10` is a documentation address); replace them with your values.
@@ -302,6 +308,131 @@ is only on stdout. For a manual check add `2>/dev/null` (for example
 `ssh -i <key> ostack-ro@<node> version 2>/dev/null`) or ignore the banner
 text. `ostack` parses stdout only and uses stderr only as a short hint when
 ssh fails (exit 255). Do not turn the banner off for this.
+
+## RHOSO 18 EDPM compute nodes
+
+**Not verified in a lab.** These notes follow the RHOSO 18 design and the
+wrapper code, but no step has been run on a real EDPM node yet. Check every
+result as described below.
+
+### Which nodes
+
+On RHOSO 18 the wrapper is installed only on EDPM data plane compute nodes
+(RHEL 9 hosts managed by an `OpenStackDataPlaneNodeSet`). In the agent's
+`config.yaml`, give the role `edpm` (case-sensitive, lower case; `EDPM` or
+`Edpm` is not accepted as that role) only to EDPM compute hosts that already
+have this wrapper as `ForceCommand` for `ostack-ro`. Never give it to an
+OpenShift node or a control plane node: the agent reaches the control plane
+only through read-only `oc` calls, never over ssh, and the wrapper is never
+installed there.
+
+Example `config.yaml` (placeholder values only):
+
+```yaml
+platform: rhoso
+ssh_user: ostack-ro
+nodes:
+  - name: edpm-compute-0
+    address: 192.0.2.31
+    roles: [edpm]
+  - name: edpm-compute-1
+    address: 192.0.2.32
+    roles: [edpm]
+```
+
+The agent never uses the `cloud-admin` user or its ssh key (the Ansible user
+of EDPM), and never uses `oc debug node`, `oc rsh` or `oc exec` to reach a
+node. It logs in only as `ostack-ro` with its own key, through the wrapper.
+
+Log services that `ostack` reads on EDPM nodes:
+
+- `nova-compute`
+
+The wrapper itself still knows every service in the [protocol](#protocol-version-2)
+table; the other services have no log file on an EDPM node and answer
+`log not available`.
+
+### Steps that apply on EDPM nodes
+
+Run them as root on each EDPM compute node.
+
+1. Install the wrapper exactly as in step 1.
+2. Create the `ostack-ro` user exactly as in step 2. Do not add it to
+   `wheel`, `root`, `libvirt`, `qemu` or any other admin group, and do not
+   reuse `cloud-admin`.
+3. Install the key in a root-owned file exactly as in step 3, with
+   `restrict` and `from="<agent address>"` set to the address of the agent
+   host (for example `from="192.0.2.10"`).
+4. Enforce it in sshd with the `Match User ostack-ro` block from step 4.
+   It is not verified whether the `sshd_config` that edpm-ansible writes has
+   an `Include` line, so check first:
+
+   ```sh
+   grep -i '^Include' /etc/ssh/sshd_config
+   ```
+
+   Use a drop-in in `/etc/ssh/sshd_config.d/` only when this prints an
+   `Include` line for that directory and that `Include` comes before any
+   other `Match` block. Otherwise back up the file and add the `Match` block
+   at the end of `/etc/ssh/sshd_config`, as in step 4. Then run
+   `sshd -t && systemctl reload sshd` and the
+   `sshd -T -C user=ostack-ro,host=agent,addr=192.0.2.10` check from step 4.
+5. Grant read access to the `nova` log directory only. Give no ACL on the
+   other directories under `/var/log/containers`:
+
+   ```sh
+   setfacl -m u:ostack-ro:x /var/log/containers
+   setfacl -R -m u:ostack-ro:rX /var/log/containers/nova
+   setfacl -R -d -m u:ostack-ro:rX /var/log/containers/nova
+   ```
+
+Step 6 does not apply: do not install the sudoers file from step 6 on EDPM
+nodes, and skip step 7. On RHOSO, `ostack cp-health` reads the status of the
+control plane and data plane custom resources through `oc`; it never calls
+the wrapper `cp` checks. Without the sudoers file `cp pacemaker` and
+`cp containers` only answer `check failed`. Check that `ostack-ro` has no
+sudo rights with `sudo -l -U ostack-ro`.
+
+### Data plane deployments may undo the setup
+
+`sshd_config`, users, ssh key files and ACLs on EDPM nodes are managed by
+edpm-ansible. The next `OpenStackDataPlaneDeployment` can overwrite or remove
+the `Match` block, the `ostack-ro` user, the key file in
+`/etc/ssh/authorized_keys/` and the log ACLs. After every
+`OpenStackDataPlaneDeployment`, verify again on each EDPM node with
+`sshd -T -C user=ostack-ro,host=agent,addr=192.0.2.10` (it must show the
+wrapper as `forcecommand`) and `getfacl /var/log/containers/nova`, and redo
+the missing steps.
+
+A persistent route through the Ansible variables of the
+`OpenStackDataPlaneNodeSet` may exist. That is a change to the cloud
+configuration owned by the cloud owner; it is not verified, and this
+document does not name any variable for it.
+
+### Verify on EDPM nodes
+
+The log path `/var/log/containers/nova/nova-compute.log` is not verified in a
+lab on EDPM nodes. Check that it exists, as root on the node:
+
+```sh
+ls -l /var/log/containers/nova/nova-compute.log
+```
+
+From the agent host:
+
+```sh
+ssh -i <key> ostack-ro@<edpm-node> version              # ostack-node-wrapper 2
+ssh -i <key> ostack-ro@<edpm-node> tail nova-compute 20
+ssh -i <key> ostack-ro@<edpm-node> check uptime
+ssh -i <key> ostack-ro@<edpm-node> 'cat /etc/passwd'    # must be rejected (exit 2)
+```
+
+Then, with the `config.yaml` above:
+
+```sh
+ostack node <edpm-node> uptime
+ostack logs nova-compute --since 1h
+```
 
 ## Protocol (version 2)
 
