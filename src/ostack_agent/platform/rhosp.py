@@ -19,7 +19,7 @@ import dataclasses
 import datetime
 import re
 import subprocess  # nosec B404  # fixed ssh argv list without a shell
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 from ostack_agent.config import Config, ConfigError, Node
 from ostack_agent.cphealth import (
@@ -32,7 +32,6 @@ from ostack_agent.normalize import (
     MAX_SINCE,
     LogRecord,
     clean_line,
-    matches_req_id,
     parse_line,
     resolve_timezone,
     validate_req_id,
@@ -47,6 +46,8 @@ from ostack_agent.platform.base import (
     PlatformError,
     Runner,
     RunResult,
+    cap_lines,
+    filter_groups,
 )
 from ostack_agent.redact import redact_text
 
@@ -229,30 +230,8 @@ def _stderr_hint(stderr: bytes) -> str:
     return _short(stderr[:MAX_STDERR_BYTES].decode("utf-8", errors="replace"))
 
 
-def _cap_lines(stdout: bytes, keep_newest: bool, max_bytes: int, max_lines: int) -> List[str]:
-    """Decode at most ``max_bytes`` / ``max_lines``; partial lines dropped."""
-    if len(stdout) > max_bytes:
-        if keep_newest:
-            chunk = stdout[-max_bytes:]
-            stdout = chunk[chunk.find(b"\n") + 1 :] if b"\n" in chunk else b""
-        else:
-            chunk = stdout[:max_bytes]
-            stdout = chunk[: chunk.rfind(b"\n") + 1]
-    # Split on "\n" only: str.splitlines() also breaks on \r, \x0b, \x0c,
-    # \x1c-\x1e, \x85, U+2028/U+2029, which could separate a secret's key
-    # from its value and defeat redaction. Other control characters stay in
-    # the line for parse_line to clean after it sees the whole line.
-    text = stdout.decode("utf-8", errors="replace")
-    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-    if lines and lines[-1] == "":
-        lines.pop()
-    if len(lines) > max_lines:
-        lines = lines[-max_lines:] if keep_newest else lines[:max_lines]
-    return lines
-
-
 def _exceeds(stdout: bytes, max_bytes: int, max_lines: int) -> bool:
-    """True if :func:`_cap_lines` (head kept) would drop any line."""
+    """True if :func:`cap_lines` (head kept) would drop any line."""
     if len(stdout) > max_bytes:
         return True
     lines = stdout.count(b"\n") + (0 if stdout.endswith(b"\n") or not stdout else 1)
@@ -282,27 +261,6 @@ def _exit_error(result: RunResult, failure: str) -> Optional[str]:
         hint = _stderr_hint(result.stderr)
         return _short("ssh failed" + (f": {hint}" if hint else ""))
     return f"{failure} (exit {code})"
-
-
-def _filter(
-    records: Sequence[LogRecord], cutoff: datetime.datetime, req_id: Optional[str]
-) -> List[List[LogRecord]]:
-    """Keep matching records; timestamp-less lines follow the previous record.
-
-    Returns groups (a timestamped record plus its continuation lines) so the
-    merge across nodes keeps continuations attached.
-    """
-    groups: List[List[LogRecord]] = []
-    keep = False
-    for record in records:
-        if record.timestamp is None:
-            if keep:
-                groups[-1].append(record)
-            continue
-        keep = record.timestamp >= cutoff and (req_id is None or matches_req_id(record, req_id))
-        if keep:
-            groups.append([record])
-    return groups
 
 
 class _NodeOutcome(NamedTuple):
@@ -367,14 +325,14 @@ class RhospAdapter(PlatformAdapter):
         error = _exit_error(result, "node request failed")
         if error is not None:
             return _NodeOutcome([], False, error)
-        lines = _cap_lines(
+        lines = cap_lines(
             result.stdout,
             keep_newest=req_id is None,
             max_bytes=MAX_STDOUT_BYTES,
             max_lines=MAX_STDOUT_LINES,
         )
         records = [parse_line(line, node.name, service, tz=zone) for line in lines]
-        return _NodeOutcome(_filter(records, cutoff, req_id), False, None)
+        return _NodeOutcome(filter_groups(records, cutoff, req_id), False, None)
 
     def fetch_logs(
         self,
@@ -452,7 +410,7 @@ class RhospAdapter(PlatformAdapter):
         if error is not None:
             return None, False, error
         truncated = _exceeds(result.stdout, max_bytes, max_lines)
-        raw = _cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
+        raw = cap_lines(result.stdout, keep_newest=False, max_bytes=max_bytes, max_lines=max_lines)
         lines: List[str] = []
         for line in raw:
             # One character over the cap tells a long line from one at the cap;

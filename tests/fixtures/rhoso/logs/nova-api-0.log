@@ -1,0 +1,7 @@
+2026-01-15 09:30:00.000 1 INFO nova.osapi_compute.wsgi.server [req-11111111-aaaa-4bbb-8ccc-000000000001 - - - - -] fictional fixture line older than the cutoff
+2026-01-15 10:05:00.100 1 INFO nova.osapi_compute.wsgi.server [req-aaaaaaaa-1111-4222-8333-000000000001 0a1b2c3d4e5f40718293a4b5c6d7e8f9 f9e8d7c6b5a4438291706f5e4d3c2b1a - default default] 192.0.2.20 "POST /v2.1/servers HTTP/1.1" status: 202 len: 0 time: 0.5
+2026-01-15 10:05:01.000 1 ERROR nova.api.openstack.wsgi [req-aaaaaaaa-1111-4222-8333-000000000001 0a1b2c3d4e5f40718293a4b5c6d7e8f9 f9e8d7c6b5a4438291706f5e4d3c2b1a - default default] Unexpected exception in API method: Traceback (most recent call last):
+  File "/usr/lib/python3.9/site-packages/nova/api/openstack/wsgi.py", line 658, in wrapped
+    raise exception.FictionalFault()
+2026-01-15 10:06:00.000 1 DEBUG oslo_messaging._drivers.impl_rabbit [-] Connecting with transport_url=rabbit://FAKEuser:FAKE-not-a-secret@192.0.2.10:5671/ password=FAKEpass123
+2026-01-15 10:08:00.000 1 INFO nova.osapi_compute.wsgi.server [req-cccccccc-3333-4444-8555-000000000003 - - - - -] 192.0.2.21 "GET /v2.1/flavors HTTP/1.1" status: 200 len: 512 time: 0.1

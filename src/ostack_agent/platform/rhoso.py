@@ -19,18 +19,43 @@ For logs, :func:`oc_pods_argv` and :func:`oc_logs_argv` build the only two
 other argv shapes (``oc get pods`` by a fixed label selector and ``oc logs``
 of one pod and one candidate container from
 :data:`ostack_agent.rhoso_pods.LOG_SOURCES`); both are checked by the same
-namespace-locked guard. Nothing here runs them yet.
+namespace-locked guard. :meth:`RhosoAdapter.fetch_logs` runs them: one
+``oc get pods``, then one ``oc logs`` per target pod (at most
+:data:`ostack_agent.rhoso_pods.MAX_LOG_PODS`). Every log line is size-capped
+in bytes before decoding and passed through
+:func:`ostack_agent.normalize.parse_line` (cleaned and redacted) before it
+leaves this module; ``since``/``req_id`` are filtered on the client side.
 """
 
 import datetime
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
-from ostack_agent.normalize import MAX_SINCE, clean_line
+from ostack_agent.normalize import (
+    MAX_SINCE,
+    LogRecord,
+    clean_line,
+    parse_line,
+    validate_req_id,
+)
 from ostack_agent.output import truncate
-from ostack_agent.platform.base import NodeError, PlatformError, Runner, RunResult
+from ostack_agent.platform.base import (
+    LogResult,
+    NodeError,
+    PlatformError,
+    Runner,
+    RunResult,
+    cap_lines,
+    filter_groups,
+)
 from ostack_agent.readonly import check_oc_argv
-from ostack_agent.rhoso_pods import LOG_CONTAINERS, log_source
+from ostack_agent.rhoso_pods import (
+    LOG_CONTAINERS,
+    MAX_LOG_PODS,
+    log_source,
+    log_targets,
+    parse_pods,
+)
 from ostack_agent.rhoso_status import (
     CONTROLPLANE_KIND,
     MAX_INPUT_CHARS,
@@ -51,6 +76,11 @@ OC_TIMEOUT = 60  # seconds per oc invocation
 MAX_STDERR_BYTES = 4096
 MAX_ERROR_LEN = 200
 MAX_LOG_TAIL = 2000  # lines per oc logs call
+MAX_LOG_BYTES = 2 * 1024 * 1024  # stdout bytes kept per oc logs call (newest)
+MAX_LOG_RECORDS = 5000  # records kept across every pod (newest)
+NODE_NOT_SUPPORTED = "node selection is not supported for rhoso"
+
+Clock = Callable[[], datetime.datetime]
 
 
 @dataclass(frozen=True)
@@ -169,10 +199,17 @@ def _stderr_hint(stderr: bytes) -> str:
     return clean_line(text, MAX_ERROR_LEN)
 
 
-def _read_kind(runner: Runner, kind: str) -> Tuple[Optional[CrReport], Optional[str]]:
-    """``(report, None)`` on success, ``(None, short error)`` otherwise."""
-    argv = oc_get_argv(kind)
-    _guard(argv)  # ReadOnlyViolation propagates: never run an unguarded argv
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _run(runner: Runner, argv: List[str], failure: str) -> Tuple[Optional[bytes], Optional[str]]:
+    """``(stdout, None)`` on exit 0, ``(None, short redacted error)`` otherwise.
+
+    The argv is guarded first; :class:`ReadOnlyViolation` propagates (never
+    run an unguarded argv). ``failure`` prefixes a non-zero exit message.
+    """
+    _guard(argv)
     try:
         result = runner(argv)
     except TimeoutError:
@@ -183,22 +220,43 @@ def _read_kind(runner: Runner, kind: str) -> Tuple[Optional[CrReport], Optional[
         return None, "oc could not be started"
     if result.returncode != 0:
         hint = _stderr_hint(result.stderr or b"")
-        message = f"oc failed (exit {result.returncode})" + (f": {hint}" if hint else "")
+        message = f"{failure} (exit {result.returncode})" + (f": {hint}" if hint else "")
         return None, truncate(message, MAX_ERROR_LEN)
-    stdout = result.stdout or b""
+    return result.stdout or b"", None
+
+
+def _read_kind(runner: Runner, kind: str) -> Tuple[Optional[CrReport], Optional[str]]:
+    """``(report, None)`` on success, ``(None, short error)`` otherwise."""
+    stdout, error = _run(runner, oc_get_argv(kind), "oc failed")
+    if stdout is None:
+        return None, error
     if len(stdout) > MAX_INPUT_CHARS:
         return None, "output too large"
     return parse_cr_status(stdout.decode("utf-8", errors="replace"), kind), None
 
 
+def _newest(groups: List[List[LogRecord]], limit: int) -> List[List[LogRecord]]:
+    """The newest whole groups holding at most ``limit`` records in total."""
+    kept: List[List[LogRecord]] = []
+    total = 0
+    for group in reversed(groups):
+        if total + len(group) > limit:
+            break
+        kept.append(group)
+        total += len(group)
+    kept.reverse()
+    return kept
+
+
 class RhosoAdapter:
-    """RHOSO 18 adapter (CR status only); ``runner`` is injectable for tests.
+    """RHOSO 18 adapter; ``runner`` and ``now`` are injectable for tests.
 
     Deliberately no method that runs an arbitrary ``oc`` command.
     """
 
-    def __init__(self, runner: Runner = run_oc) -> None:
+    def __init__(self, runner: Runner = run_oc, now: Optional[Clock] = None) -> None:
         self._runner = runner
+        self._now: Clock = now or _utc_now
 
     def cr_status(self) -> RhosoStatusResult:
         """Read both status kinds; one failing kind does not hide the other.
@@ -220,3 +278,92 @@ class RhosoAdapter:
             nodesets=reports[NODESET_KIND],
             errors=tuple(errors),
         )
+
+    def _cutoff(self, since: datetime.timedelta) -> datetime.datetime:
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=datetime.timezone.utc)
+        return now - since
+
+    def _pods(self, service: str) -> Tuple[Tuple[Tuple[str, str], ...], List[str], int]:
+        """``(targets, skipped pod names, pods not read over the limit)``."""
+        stdout, error = _run(self._runner, oc_pods_argv(service), "oc get pods failed")
+        if stdout is None:
+            raise PlatformError(error or "oc get pods failed")
+        if len(stdout) > MAX_INPUT_CHARS:
+            raise PlatformError("pod list too large")
+        report = parse_pods(stdout.decode("utf-8", errors="replace"), service)
+        if not report.parsed:
+            raise PlatformError("pod list not recognized")
+        chosen = log_targets(report.pods, service)
+        read = {pod for pod, _ in chosen.targets}
+        # Pods without a candidate container (or with an invalid name); pods
+        # over the limit are reported by count instead.
+        skipped = sorted(
+            {pod.name for pod in report.pods if not log_targets((pod,), service).targets} - read
+        )
+        return chosen.targets, skipped, chosen.omitted + report.items_omitted
+
+    def _read_pod(
+        self,
+        pod: str,
+        container: str,
+        service: str,
+        since: datetime.timedelta,
+        cutoff: datetime.datetime,
+        req_id: Optional[str],
+    ) -> Tuple[List[List[LogRecord]], Optional[str]]:
+        argv = oc_logs_argv(pod, container, since)
+        stdout, error = _run(self._runner, argv, "oc logs failed")
+        if stdout is None:
+            return [], error
+        lines = cap_lines(stdout, keep_newest=True, max_bytes=MAX_LOG_BYTES, max_lines=MAX_LOG_TAIL)
+        records = [parse_line(line, pod, service) for line in lines]
+        return filter_groups(records, cutoff, req_id), None
+
+    def fetch_logs(
+        self,
+        service: str,
+        *,
+        since: datetime.timedelta,
+        req_id: Optional[str] = None,
+        node: Optional[str] = None,
+    ) -> LogResult:
+        """Normalized log records of ``service``'s pods newer than ``now - since``.
+
+        ``node`` must be ``None`` (no node selection on RHOSO). Raises
+        :class:`PlatformError` when the pod list cannot be read or when
+        every pod failed (``errors`` per pod); one failing pod does not hide
+        the others. ``NodeError.node`` is the pod name (``pods`` for the
+        pods over :data:`ostack_agent.rhoso_pods.MAX_LOG_PODS`).
+        """
+        # Validate everything before running anything.
+        log_source(service)
+        if req_id is not None:
+            req_id = validate_req_id(req_id)
+        _since_seconds(since)
+        if node is not None:
+            raise ValueError(NODE_NOT_SUPPORTED)
+        cutoff = self._cutoff(since)
+
+        targets, skipped, omitted = self._pods(service)
+        groups: List[List[LogRecord]] = []
+        errors: List[NodeError] = []
+        for pod, container in targets:
+            pod_groups, error = self._read_pod(pod, container, service, since, cutoff, req_id)
+            if error is not None:
+                errors.append(NodeError(pod, error))
+            groups.extend(pod_groups)
+
+        if targets and len(errors) == len(targets):
+            detail = "; ".join(f"{e.node}: {e.message}" for e in errors)
+            raise PlatformError(
+                truncate(f"all pods failed: {detail}", MAX_ERROR_LEN), tuple(errors)
+            )
+        if omitted:
+            errors.append(NodeError("pods", f"{omitted} more pods not read (limit {MAX_LOG_PODS})"))
+
+        # Stable: equal timestamps keep pod name order, then log order.
+        groups.sort(key=lambda group: group[0].timestamp)  # type: ignore[arg-type, return-value]
+        records = tuple(record for group in _newest(groups, MAX_LOG_RECORDS) for record in group)
+        return LogResult(records=records, skipped=tuple(skipped), errors=tuple(errors))

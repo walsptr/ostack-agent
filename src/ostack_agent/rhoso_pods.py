@@ -66,6 +66,7 @@ LOG_SOURCES: Mapping[str, LogSource] = types.MappingProxyType(
 LOG_CONTAINERS = frozenset(c for source in LOG_SOURCES.values() for c in source.containers)
 
 MAX_CONTAINERS = 16
+MAX_LOG_PODS = 16  # pods whose log one fetch reads
 MAX_INT_DIGITS = 18
 MAX_LABEL_LEN = 63
 POD_PLACEHOLDER = "pod-?"
@@ -105,10 +106,16 @@ class PodReport:
 
 @dataclass(frozen=True)
 class LogTargets:
-    """Result of :func:`log_targets`: ``(pod, container)`` pairs to read."""
+    """Result of :func:`log_targets`: ``(pod, container)`` pairs to read.
+
+    ``skipped`` counts pods that are not read (no candidate container,
+    invalid name or a duplicate name); ``omitted`` counts usable pods beyond
+    :data:`MAX_LOG_PODS`.
+    """
 
     targets: Tuple[Tuple[str, str], ...] = ()
     skipped: int = 0
+    omitted: int = 0
 
 
 def log_source(service: str) -> LogSource:
@@ -223,10 +230,13 @@ def log_targets(pods: Sequence[Pod], service: str) -> LogTargets:
     A pod is used only when its name is valid and its spec lists one of the
     service's candidate containers (the first candidate in
     :data:`LOG_SOURCES` order wins). Every other pod is counted in
-    ``skipped``.
+    ``skipped``, and so is every repeated pod name (each pod is read once;
+    the first pair in sort order wins, whatever the input order). At most
+    :data:`MAX_LOG_PODS` pods are returned; the rest are counted in
+    ``omitted``.
     """
     candidates = log_source(service).containers
-    targets = []
+    found = []
     skipped = 0
     for pod in pods:
         names = pod.containers if isinstance(pod, Pod) else ()
@@ -234,5 +244,15 @@ def log_targets(pods: Sequence[Pod], service: str) -> LogTargets:
         if not isinstance(pod, Pod) or not valid_name(pod.name) or container is None:
             skipped += 1
             continue
-        targets.append((pod.name, container))
-    return LogTargets(targets=tuple(sorted(targets)), skipped=skipped)
+        found.append((pod.name, container))
+    targets: List[Tuple[str, str]] = []
+    for pair in sorted(found):
+        if targets and targets[-1][0] == pair[0]:
+            skipped += 1
+            continue
+        targets.append(pair)
+    return LogTargets(
+        targets=tuple(targets[:MAX_LOG_PODS]),
+        skipped=skipped,
+        omitted=max(len(targets) - MAX_LOG_PODS, 0),
+    )

@@ -531,11 +531,13 @@ def test_non_str_condition_fields_shown_as_dash():
 
 def test_fixtures_are_scrubbed_and_fictional():
     files = sorted(p for p in FIXTURES.rglob("*") if p.is_file())
-    assert {p.name for p in files} == {
+    assert {p.relative_to(FIXTURES).as_posix() for p in files} == {
         "controlplane_ready.json",
         "controlplane_not_ready.json",
         "nodesets_mixed.json",
         "pods_nova_api.json",
+        "logs/nova-api-0.log",
+        "logs/nova-api-1.log",
     }
     for path in files:
         text = path.read_text(encoding="utf-8")
@@ -543,8 +545,16 @@ def test_fixtures_are_scrubbed_and_fictional():
             assert match.group(0).startswith(DOC_NETS[0]), (path.name, match.group(0))
         for match in FQDN_RE.finditer(text.lower()):
             assert match.group(0) in API_GROUPS, (path.name, match.group(0))
-        assert not SECRET_RE.search(text), path.name
         assert "fictional" in text
+        if path.suffix == ".log":
+            # Log fixtures carry fake secrets on purpose (redaction tests);
+            # every secret-looking line must be marked FAKE.
+            for line in text.splitlines():
+                if SECRET_RE.search(line):
+                    assert "FAKE" in line, (path.name, line)
+            assert re.fullmatch(r"nova-api-[0-9]+", path.stem), path.name
+            continue
+        assert not SECRET_RE.search(text), path.name
         doc = json.loads(text)
         items = doc["items"] if doc["kind"] == "List" else [doc]
         for item in items:

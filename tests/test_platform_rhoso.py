@@ -466,12 +466,12 @@ def test_run_oc_refuses_unguarded_argv(monkeypatch: pytest.MonkeyPatch, argv) ->
 # --------------------------------------------------------------------------
 
 
-def test_adapter_public_surface_is_only_cr_status() -> None:
+def test_adapter_public_surface_is_cr_status_and_fetch_logs() -> None:
     public = [name for name in dir(RhosoAdapter) if not name.startswith("_")]
-    assert public == ["cr_status"]
+    assert public == ["cr_status", "fetch_logs"]
     adapter = RhosoAdapter(runner=both_ok())
-    assert [name for name in dir(adapter) if not name.startswith("_")] == ["cr_status"]
-    assert list(inspect.signature(RhosoAdapter).parameters) == ["runner"]
+    assert [name for name in dir(adapter) if not name.startswith("_")] == public
+    assert list(inspect.signature(RhosoAdapter).parameters) == ["runner", "now"]
 
 
 def test_run_result_is_shared_not_duplicated() -> None:

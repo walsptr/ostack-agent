@@ -18,6 +18,7 @@ from ostack_agent.rhoso_pods import (
     MAX_CONTAINERS,
     MAX_INPUT_CHARS,
     MAX_ITEMS,
+    MAX_LOG_PODS,
     POD_PLACEHOLDER,
     ContainerStatus,
     LogTargets,
@@ -399,3 +400,34 @@ def test_targets_deterministic():
     b = log_targets(_parse(reversed_doc).pods, "nova-api")
     assert a == b
     assert [pod for pod, _ in a.targets] == ["nova-api-1", "nova-api-2", "nova-api-3"]
+
+
+def test_duplicate_pod_names_read_once():
+    pods = (
+        Pod(name="nova-api-1", phase="Running", containers=("nova-api-api",)),
+        Pod(name="nova-api-0", phase="Running", containers=("nova-api-log",)),
+        Pod(name="nova-api-1", phase="Running", containers=("nova-api-log",)),
+        Pod(name="nova-api-0", phase="Running", containers=("nova-api-log",)),
+    )
+    result = log_targets(pods, "nova-api")
+    assert result == LogTargets(
+        targets=(("nova-api-0", "nova-api-log"), ("nova-api-1", "nova-api-api")),
+        skipped=2,
+    )
+    assert log_targets(tuple(reversed(pods)), "nova-api") == result
+
+
+def test_targets_capped_at_max_log_pods_and_rest_counted():
+    assert MAX_LOG_PODS == 16
+    count = MAX_LOG_PODS + 5
+    doc = _list(*[_pod_obj(f"nova-api-{i:02d}") for i in range(count)])
+    result = log_targets(_parse(doc).pods, "nova-api")
+    assert len(result.targets) == MAX_LOG_PODS
+    assert result.omitted == 5
+    assert result.skipped == 0
+    assert [pod for pod, _ in result.targets] == [f"nova-api-{i:02d}" for i in range(MAX_LOG_PODS)]
+
+
+def test_no_omitted_at_limit():
+    doc = _list(*[_pod_obj(f"nova-api-{i:02d}") for i in range(MAX_LOG_PODS)])
+    assert log_targets(_parse(doc).pods, "nova-api").omitted == 0

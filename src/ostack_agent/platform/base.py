@@ -8,10 +8,10 @@ allowlisted request built inside the adapter.
 import abc
 import datetime
 from dataclasses import dataclass
-from typing import Callable, List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ostack_agent.cphealth import ContainerStatus, PacemakerStatus
-from ostack_agent.normalize import LogRecord
+from ostack_agent.normalize import LogRecord, matches_req_id
 
 
 class RunResult(NamedTuple):
@@ -57,6 +57,49 @@ class LogResult:
     records: Tuple[LogRecord, ...] = ()
     skipped: Tuple[str, ...] = ()
     errors: Tuple[NodeError, ...] = ()
+
+
+def cap_lines(stdout: bytes, keep_newest: bool, max_bytes: int, max_lines: int) -> List[str]:
+    """Decode at most ``max_bytes`` / ``max_lines``; partial lines dropped."""
+    if len(stdout) > max_bytes:
+        if keep_newest:
+            chunk = stdout[-max_bytes:]
+            stdout = chunk[chunk.find(b"\n") + 1 :] if b"\n" in chunk else b""
+        else:
+            chunk = stdout[:max_bytes]
+            stdout = chunk[: chunk.rfind(b"\n") + 1]
+    # Split on "\n" only: str.splitlines() also breaks on \r, \x0b, \x0c,
+    # \x1c-\x1e, \x85, U+2028/U+2029, which could separate a secret's key
+    # from its value and defeat redaction. Other control characters stay in
+    # the line for parse_line to clean after it sees the whole line.
+    text = stdout.decode("utf-8", errors="replace")
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:] if keep_newest else lines[:max_lines]
+    return lines
+
+
+def filter_groups(
+    records: Sequence[LogRecord], cutoff: datetime.datetime, req_id: Optional[str]
+) -> List[List[LogRecord]]:
+    """Keep matching records; timestamp-less lines follow the previous record.
+
+    Returns groups (a timestamped record plus its continuation lines) so the
+    merge across nodes (or pods) keeps continuations attached.
+    """
+    groups: List[List[LogRecord]] = []
+    keep = False
+    for record in records:
+        if record.timestamp is None:
+            if keep:
+                groups[-1].append(record)
+            continue
+        keep = record.timestamp >= cutoff and (req_id is None or matches_req_id(record, req_id))
+        if keep:
+            groups.append([record])
+    return groups
 
 
 @dataclass(frozen=True)
