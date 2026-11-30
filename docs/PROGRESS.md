@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M4.5
+STATUS: IN_PROGRESS
+TARGET: M4.6
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -191,7 +191,7 @@ Launcher M4.5 bagian 3 selesai: README Setup `### 7. Run the agent` kini `sudo -
 Follow-up launcher bagian 3 (reviewer/tester LOW/Info): pertimbangkan buang juga `OS_*` berakhiran `PASSWORD`/`SECRET`/`TOKEN`/`PASSCODE` (mis. `OS_PASSCODE`); peringatan `~/.claude/settings.json` saat `lstat` gagal non-ENOENT sebaiknya "exists or cannot be checked"; catat sisa risiko TOCTOU `.claude/settings.json` di DECISIONS bagian 3; ganti nama `_read_profile` → `_read_settings_file`; lab retest: pastikan operator tidak bergantung pada kredensial env-only (pakai `clouds.yaml`/`OS_CLOUD`); `test_user_settings_warning_printed_before_launch` belum memeriksa stderr saat hook launch; `.claude/` symlink ke salinan identik diterima (tidak berbahaya).
 
 ## Next task
-- (tidak ada) TARGET M4.5 tercapai, `STATUS: DONE` (planner 2026-11-30, lihat DECISIONS.md). Follow-up LOW/Info launcher di atas bisa dijadwalkan bila TARGET dinaikkan.
+-
 
 ## Selesai
 2026-11-30 | M4.5: launcher bagian 3 — README Setup langkah 7 via `ostack chat` + hardening pemeriksaan awal (tolak `.claude/settings.json` proyek kecuali salinan identik profil, peringatan `~/.claude/settings.json`, buang env rahasia `OS_*`) | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up), 6035 test (2 skip), ruff/bandit bersih | M4.5: launcher part 3 — README step 7 via ostack chat + preflight hardening
@@ -350,3 +350,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-11-30 | M4.5: launcher bagian 1 — `launcher.py` (pemeriksaan awal + argv/env tetap) + kunci config `deploy_root`, tanpa CLI | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 3 Info jadi follow-up), 5941 test (2 skip), ruff/bandit bersih | M4.5: launcher part 1 — preflight checks, fixed argv/env, deploy_root config key
 2026-11-30 | M4.5: launcher bagian 2 — CLI `ostack chat` / `ostack ask [--json] [--allow-user]` | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up), 5988 test (2 skip), ruff/bandit bersih | M4.5: launcher part 2 — ostack chat / ostack ask CLI commands
 2026-11-30 | M4.5: launcher bagian 3 — README Setup langkah 7 via `ostack chat` + hardening pemeriksaan awal (tolak `.claude/settings.json` proyek kecuali salinan identik profil, peringatan `~/.claude/settings.json`, buang env rahasia `OS_*`) | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up), 6035 test (2 skip), ruff/bandit bersih | M4.5: launcher part 3 — README step 7 via ostack chat + preflight hardening
+2026-11-30 | manusia: tambah milestone M4.6 installer Ansible node wrapper (`install.yml`/`uninstall.yml`), TARGET naik ke M4.6 | M4.5 tetap DONE; M4.6 menunggu planner | docs: M4.6 node wrapper Ansible installer, TARGET M4.6

@@ -233,6 +233,61 @@ with `ostack chat` instead of typing the `claude` command line by hand.
   containing `--dangerously-skip-permissions` is not an argv option; an
   AST/import test proves no read-tool module imports `launcher`.
 
+## M4.6 — Node wrapper installer (Ansible)
+One task (split by the planner if needed). The operator installs the node
+wrapper with Ansible instead of following `node-wrapper/INSTALL.md` by hand.
+The agent never runs these playbooks: no `ostack` command, skill or launcher
+path calls `ansible`/`ansible-playbook`, and the runtime profile keeps them
+denied.
+- `node-wrapper/install.yml`, run by the operator as `stack` with the
+  TripleO inventory (`tripleo-ansible-inventory.yaml`). RHOSO 18 EDPM nodes
+  use their own inventory (documented, same playbook).
+- Inputs (variables, all required, fail early with a clear message):
+  - public key of `ostack-agent`: a file path; the content must be exactly
+    one `ssh-ed25519 <base64> [comment]` line (no options, no other key
+    type, no newline injection);
+  - agent source address for `from="..."` (validated as an IP address);
+  - target group (`Controller`, `Compute`, or a group name given by the
+    operator for EDPM).
+- Steps are exactly INSTALL.md (values come from one shared vars file or are
+  checked against INSTALL.md by tests):
+  - user `ostack-ro` (no password, home root-owned as in INSTALL.md);
+  - wrapper `/usr/local/bin/ostack-node-wrapper` copied from the repo,
+    owner/mode as INSTALL.md, sha256 equal to the repo file;
+  - `/etc/ssh/authorized_keys/ostack-ro` owned by root with
+    `restrict,from="<addr>",command="/usr/local/bin/ostack-node-wrapper"`;
+  - ACLs only on the log directories of the INSTALL.md table that exist on
+    the node;
+  - `/etc/sudoers.d/ostack-ro` only on controllers, exactly the two rules,
+    `validate: visudo -cf %s`;
+  - `Match User ostack-ro` block appended at the end of `sshd_config`
+    (TripleO has no `Include`; stop if an `Include` line is present), with
+    `backup: true` and `validate: sshd -t -f %s`.
+- `serial: 1`; sshd reloaded only when its config changed (handler);
+  idempotent (second run = 0 changed); `--check` supported (no task fails
+  or changes anything in check mode).
+- Verification per node at the end: `sshd -T -C user=ostack-ro,...` shows
+  the forcecommand and authorizedkeysfile; `sshd -T -C user=root,...`
+  (passwordauthentication, permitrootlogin, banner, x11forwarding,
+  acceptenv) is identical to the value captured before the change, otherwise
+  restore the backup and fail; wrapper `version` over ssh from the agent
+  host. The `ostack-agent` private key is not readable by `stack`, so this
+  last check runs on the agent host as `ostack-agent` (for example
+  `become_user: ostack-agent` delegated to localhost) and never copies the
+  key.
+- Separate `node-wrapper/uninstall.yml` removes everything: Match block,
+  authorized_keys file, sudoers file, ACLs, wrapper and user, with the same
+  sshd validation and root-settings comparison.
+- INSTALL.md: Ansible section with the command line, inputs, the reminder to
+  re-run after each `overcloud deploy` (it can remove the Match block), and
+  the manual steps kept as reference.
+- Acceptance: `ansible-playbook --syntax-check` on both playbooks (skipped
+  when ansible is absent), `ansible-lint` when present, and tests that the
+  playbook values equal INSTALL.md and the wrapper (log paths, both sudoers
+  rules, Match block lines, authorized_keys options, wrapper path); test that
+  the public key validation rejects a non-ed25519 key, a key with options and
+  a multi-line file.
+
 ## M5 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 
