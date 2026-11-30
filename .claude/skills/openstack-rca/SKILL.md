@@ -32,8 +32,12 @@ ostack detect
 ```
 
 For `platform: rhosp` read `references/rhosp.md` (node roles, log services,
-pacemaker bundles, common failure patterns). Other platforms are not
-supported yet: say so, collect the step 1 symptoms only and stop.
+pacemaker bundles, common failure patterns). For `platform: rhoso` read
+`references/rhoso.md` and use its tables instead: control plane pod logs
+and CR status only, no `--node`, no node checks, no `nova-compute` (the
+compute side is Unknown, never ruled out). Any other platform (not
+`rhosp` or `rhoso`) is not supported yet: say so, collect the step 1
+symptoms only and stop.
 
 ## 1. Symptoms
 
@@ -80,7 +84,7 @@ start with some margin (at most `30d`).
 ## 3. Hypotheses
 
 List 1-4 candidate causes. Use the failure pattern table in
-`references/rhosp.md` to map the first error message to candidates (for
+`references/rhosp.md` (or `references/rhoso.md`) to map the first error message to candidates (for
 example `No valid host`: project quota exceeded (usually rejected at
 nova-api with 403 `Quota exceeded`, not NoValidHost; rule it out first),
 compute service down or disabled,

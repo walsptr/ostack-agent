@@ -22,6 +22,9 @@ summarizing their output. This agent is strictly read-only.
   (status, host, state, timestamps, request_id) instead of pasting everything.
 - Do not guess. If a value is not in the output, say it is not available and
   name the `ostack` command that would show it, if any.
+- RHOSO 18 (`platform: rhoso`): the info and events commands read the
+  OpenStack API and work the same; compute hosts are EDPM data plane nodes.
+  Node checks are not supported for rhoso yet.
 - If a command fails (exit 1, one line on stderr), report the error line as is
   and suggest the likely cause (config, cloud credentials, unknown ID).
 - Output is already redacted. Never try to recover a redacted value (`***`).

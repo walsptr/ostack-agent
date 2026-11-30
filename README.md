@@ -532,7 +532,10 @@ reachable before the command goes on (or fails). `ostack node` and logs of
 EDPM data plane services (such as `nova-compute`) are not available for
 RHOSO yet: `ostack node` exits 1 with `ostack node: not supported for rhoso`
 (the node name and check are not echoed) for `platform: rhoso` and for a
-detected RHOSO.
+detected RHOSO. The runtime skills read
+[`references/rhoso.md`](.claude/skills/openstack-rca/references/rhoso.md)
+for RHOSO (log services, CR status, what cannot be read yet; not verified in
+a lab).
 The cluster-side read-only boundary comes first: a cluster admin applies
 [`rhoso-rbac.example.yaml`](rhoso-rbac.example.yaml), one ServiceAccount
 bound to a namespaced Role with `get`/`list` only on pods, pod logs, events
@@ -1287,7 +1290,7 @@ when a question matches, or the operator names it (for example
 | `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform |
 | `check-control-plane` | control plane health: runs `ostack cp-health`, explains the `OK` / `DEGRADED` / `UNKNOWN` verdict and the key lines, then read-only follow-up checks |
 | `trace-request-id` | follows one `req-<uuid>` (given by the operator or taken from `ostack events server`) through the service logs with `ostack logs --req-id` and answers with a UTC timeline and the first failure point |
-| `openstack-rca` | incident root cause analysis: `ostack detect`, then Symptoms, Timeline, Hypotheses, Evidence, Conclusion with only `ostack` commands; every claim quotes an `ostack` output line, unknowns are listed, and the answer follows `report-template.md`. Platform notes (node roles, log services, key pacemaker bundles, failure pattern table) in `references/rhosp.md` |
+| `openstack-rca` | incident root cause analysis: `ostack detect`, then Symptoms, Timeline, Hypotheses, Evidence, Conclusion with only `ostack` commands; every claim quotes an `ostack` output line, unknowns are listed, and the answer follows `report-template.md`. Platform notes (node roles, log services, key pacemaker bundles, failure pattern table) in `references/rhosp.md` (RHOSP) and `references/rhoso.md` (RHOSO) |
 
 Skills only ever call `ostack` commands (never `openstack`, ssh, `oc`, `pcs`,
 `podman` or a shell pipeline) and refuse change requests: the operator

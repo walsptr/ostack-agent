@@ -12,10 +12,9 @@ description: >-
 
 # trace-request-id
 
-Follow one request through the service logs, oldest line first, and find
-where it first went wrong. This agent is strictly read-only: never suggest
-that you will retry, reset, delete or change anything. Recommend such
-actions to the operator only as their own decision, clearly marked.
+Follow one request through the service logs, oldest line first, and find where
+it first went wrong. This agent is strictly read-only: never suggest that you will
+retry, reset, delete or change anything; such actions are the operator's own decision.
 
 Only run the `ostack` commands shown here. Never ssh to nodes or call any
 other command line client.
@@ -62,9 +61,8 @@ ostack logs placement-api --req-id <req-id> --since <window>
 ostack logs nova-compute --req-id <req-id> --since <window> --node <node>
 ```
 
-Use `--node <node>` once a line shows which node handled the request (for
-`nova-compute`, the compute host of the server). Then search other
-services only when a message points there:
+Use `--node <node>` once a line shows the node (for `nova-compute`, the
+server's compute host). Search other services only when a message points there:
 
 ```bash
 ostack logs <service> --req-id <req-id> --since <window>
@@ -94,28 +92,29 @@ skipped (no log): controller-1
 error: controller-2: ssh failed
 ```
 
-- `... N earlier lines omitted`: only the newest lines are shown, the start
-  of the request is hidden. Narrow `--since` or add `--node` first. Use
-  `--json` only as a last resort: it can be very long (up to 2000 matching
-  lines per node).
+- `... N earlier lines omitted`: the start of the request is hidden. Narrow
+  `--since` or add `--node` first; `--json` only as a last resort (up to 2000
+  matching lines per node).
 - `(no matching log lines)`: nothing matched in that window. `(no matching
   log lines in the last 1h; ...)`: `--since` was left out; not searched older.
 - `skipped (no log): ...`: the service does not run there; not an error.
-- `error: <node>: ...`: that node could not be searched (ssh, wrapper,
-  sudoers); this part of the picture is missing. Say so.
+- `error: <node>: ...` (RHOSO: a pod): that node or pod could not be searched;
+  this part of the picture is missing. Say so.
 - `[withheld: ...]`: the rest of the line was held back (escape or control
   characters near a possible secret). The content is unknown.
 - `***`: a redacted secret. Never try to recover it.
-- Exit code 1 with `ostack: all nodes failed` on stderr: no node could be
-  searched. Report the `error:` lines; the result is unknown, not empty.
+- Exit 1 with `ostack: all nodes failed` (RHOSO: `all pods failed`) on stderr:
+  nothing could be searched. Report the `error:` lines; unknown, not empty.
 
-An empty result is not proof that the request never reached a service: the
-window may be wrong, the lines may be in an older or compressed rotated file
-(not searched), the service may run on a node missing from the inventory, or
-the request may have been handled under another ID (see below).
+An empty result is not proof that the request never reached a service: wrong
+window, older or compressed rotated file (not searched), node missing from
+the inventory, or another request ID (see below).
 
 ## 5. Limits
 
+- RHOSO (`platform: rhoso`): never pass `--node`; the node column is the pod
+  name; `nova-compute` and `cinder-volume` are not available, so the compute
+  side is Unknown. See `openstack-rca/references/rhoso.md`.
 - Pacemaker, galera and rabbitmq logs are not available through `ostack`.
   For cluster problems use the `check-control-plane` skill.
 - Request IDs can differ between services: nova calls neutron, cinder and
