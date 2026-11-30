@@ -6,6 +6,7 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 :data:`ERROR_EXIT`.
 """
 
+import datetime
 from typing import (
     Any,
     Callable,
@@ -68,6 +69,7 @@ from ostack_agent.platform.base import (
 )
 from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
+from ostack_agent.rhoso_pods import LOG_SOURCES
 from ostack_agent.rhoso_status import CONTROLPLANE_KIND, NODESET_KIND, CrReport, CrStatus
 from ostack_agent.rhoso_status import verdict as cr_verdict
 
@@ -160,6 +162,9 @@ CP_MAX_CONDITION_LINES = 3
 RHOSO_KIND_LABELS = {CONTROLPLANE_KIND: "controlplane", NODESET_KIND: "nodeset"}
 RHOSO_NOT_PARSED = "output not recognized"
 RHOSO_GUARD_REFUSED = "ostack cp-health: oc command refused by the read-only guard"
+RHOSO_LOGS_GUARD_REFUSED = "ostack logs: oc command refused by the read-only guard"
+RHOSO_ALL_PODS_FAILED = "all pods failed"
+RHOSO_NODE_NOT_SUPPORTED = "--node is not supported for rhoso"
 
 
 def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
@@ -535,7 +540,13 @@ def events_server(
 def logs(
     service: str = typer.Argument(
         ...,
-        help="Service name, one of: " + ", ".join(rhosp.SERVICES) + ".",
+        help=(
+            "Service name; the list differs per platform. RHOSP: "
+            + ", ".join(rhosp.SERVICES)
+            + ". RHOSO (platform: rhoso, control plane pods only): "
+            + ", ".join(LOG_SOURCES)
+            + "."
+        ),
     ),
     req_id: Optional[str] = typer.Option(
         None, "--req-id", help="Only lines of this request, exactly req-<uuid>."
@@ -549,33 +560,70 @@ def logs(
         ),
     ),
     node: Optional[str] = typer.Option(
-        None, "--node", help="Restrict to one node name from config (default: all nodes)."
+        None,
+        "--node",
+        help="Restrict to one node name from config (default: all nodes). Not for rhoso.",
     ),
     json_out: bool = JsonOpt,
 ) -> None:
-    """Search normalized service logs (RHOSP: over ssh through the node wrapper).
+    """Search normalized service logs.
+
+    RHOSP: over ssh through the node wrapper. RHOSO (platform: rhoso): a
+    read-only "oc get pods" and "oc logs" per service pod in the openstack
+    namespace; the node column holds the pod name.
 
     Output lines: timestamp | node | service | level | message (UTC, oldest
     first, secrets redacted). Text output keeps the newest lines.
     """
+    rhoso_mode = False
     try:
-        # Validate every argument before any config, ssh or adapter work.
-        if service not in rhosp.SERVICES:
-            raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
+        # Validate every argument before any ssh, oc or adapter work.
         valid_req_id = None if req_id is None else validate_req_id(req_id)
         window = parse_since(DEFAULT_SINCE if since is None else since)
-        adapter = _rhosp_adapter(load_config(), node, "logs")
-        result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
+        cfg = load_config()
+        rhoso_mode = cfg.platform == "rhoso"
+        if rhoso_mode:
+            result = _fetch_logs_rhoso(cfg, service, window, valid_req_id, node)
+        else:
+            if service not in rhosp.SERVICES:
+                raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
+            adapter = _rhosp_adapter(cfg, node, "logs")
+            result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
     except PlatformError as exc:
+        if rhoso_mode:
+            _fail_nodes(str(exc), exc.errors, all_failed=RHOSO_ALL_PODS_FAILED, unit="pods")
         _fail_nodes(str(exc), exc.errors)
-    except (ConfigError, ValueError, ReadOnlyViolation) as exc:
+    except ReadOnlyViolation as exc:
+        # RHOSO: never echo the refused oc argv.
+        _fail(RHOSO_LOGS_GUARD_REFUSED if rhoso_mode else str(exc))
+    except (ConfigError, ValueError) as exc:
         _fail(str(exc))
     # Only a req-id search in the implicit window gets the note: an empty
     # result there means "not searched further back", not "never happened".
     note = None
     if since is None and valid_req_id is not None and not result.records:
         note = DEFAULT_WINDOW_NOTE
-    _emit(render_json(_logs_json(result, note)) if json_out else _logs_text(result, note))
+    unit = "pods" if rhoso_mode else "nodes"
+    _emit(render_json(_logs_json(result, note)) if json_out else _logs_text(result, note, unit))
+
+
+def _fetch_logs_rhoso(
+    cfg: Config,
+    service: str,
+    window: datetime.timedelta,
+    req_id: Optional[str],
+    node: Optional[str],
+) -> LogResult:
+    """``ostack logs`` for RHOSO: pod logs via ``oc`` (no ssh, no nodes needed).
+
+    Service and ``--node`` are checked before the adapter is built (input
+    never echoed).
+    """
+    if service not in LOG_SOURCES:
+        raise ValueError("unknown service for rhoso; expected one of: " + ", ".join(LOG_SOURCES))
+    if node is not None:
+        raise ValueError(RHOSO_NODE_NOT_SUPPORTED)
+    return rhoso_adapter_factory(cfg).fetch_logs(service, since=window, req_id=req_id, node=None)
 
 
 def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAdapter:
@@ -625,16 +673,30 @@ def _node_lines(
     return [redact_text(truncate(one_line(line), MAX_VALUE_LEN)) for line in lines]
 
 
-def _fail_nodes(summary: str, errors: Sequence[NodeError]) -> NoReturn:
+def _fail_nodes(
+    summary: str,
+    errors: Sequence[NodeError],
+    all_failed: str = "all nodes failed",
+    unit: str = "nodes",
+) -> NoReturn:
+    """Exit 1; with per-target ``errors`` the summary is ``all_failed``.
+
+    ``unit`` names the targets in the overflow line (``nodes``, ``pods``).
+    """
     if errors:
-        summary = "all nodes failed"
-    lines = [f"ostack: {redact_text(one_line(summary))}"] + _node_lines((), errors)
+        summary = all_failed
+    lines = [f"ostack: {redact_text(one_line(summary))}"] + _node_lines(
+        (), errors, f"more {unit} failed"
+    )
     typer.echo("\n".join(lines), err=True, color=False)
     raise typer.Exit(code=ERROR_EXIT)
 
 
-def _logs_text(result: LogResult, note: Optional[str] = None) -> str:
-    """Text output; ``note`` replaces the generic empty-result line."""
+def _logs_text(result: LogResult, note: Optional[str] = None, unit: str = "nodes") -> str:
+    """Text output; ``note`` replaces the generic empty-result line.
+
+    ``unit`` names the log sources in the error overflow line (``nodes``, ``pods``).
+    """
     _check_log_limits(LOG_MAX_LINES, LOG_MAX_NODE_LINES)
     records = result.records
     omitted: List[str] = []
@@ -646,7 +708,7 @@ def _logs_text(result: LogResult, note: Optional[str] = None) -> str:
     lines = omitted + [format_record(record) for record in records]
     if not lines:
         lines = [f"({note or 'no matching log lines'})"]
-    lines.extend(_node_lines(result.skipped, result.errors))
+    lines.extend(_node_lines(result.skipped, result.errors, f"more {unit} failed"))
     return redact_text("\n".join(lines))
 
 
@@ -962,7 +1024,7 @@ def _cp_json(result: CpHealthResult, verdict: str, count: _ControllerCount) -> D
 def _cp_health_rhoso(cfg: Config, node: Optional[str], json_out: bool) -> None:
     """``ostack cp-health`` for RHOSO: CR status only (no ssh, no nodes)."""
     if node is not None:
-        _fail("--node is not supported for rhoso")
+        _fail(RHOSO_NODE_NOT_SUPPORTED)
     try:
         status = rhoso_adapter_factory(cfg).cr_status()
     except PlatformError as exc:

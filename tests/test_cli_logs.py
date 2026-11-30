@@ -484,7 +484,6 @@ def _factory_must_not_run(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
             "set 'platform: rhosp'",
         ),
         ("nodes:\n  - name: c0\n    address: 192.0.2.1\n", "could not be detected"),
-        ("platform: rhoso\nnodes:\n  - name: c0\n    address: 192.0.2.1\n", "not supported yet"),
         ("platform: kolla\nnodes:\n  - name: c0\n    address: 192.0.2.1\n", "not supported yet"),
         ("platform: rhosp\n", "no nodes configured"),
         ("platform: rhosp\nnodes: []\n", "no nodes configured"),

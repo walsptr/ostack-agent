@@ -520,9 +520,11 @@ reading it).
 
 ## RHOSO 18 (preview)
 
-RHOSO support in the CLI is partial: only `ostack cp-health` works with
-`platform: rhoso` (set it in `config.yaml`; `platform: auto` does not detect
-RHOSO yet). `ostack logs` and `ostack node` are not available for RHOSO yet.
+RHOSO support in the CLI is partial: `ostack cp-health` and `ostack logs`
+(control plane pods only) work with `platform: rhoso` (set it in
+`config.yaml`; `platform: auto` does not detect RHOSO yet). `ostack node` and
+logs of EDPM data plane services (such as `nova-compute`) are not available
+for RHOSO yet.
 The cluster-side read-only boundary comes first: a cluster admin applies
 [`rhoso-rbac.example.yaml`](rhoso-rbac.example.yaml), one ServiceAccount
 bound to a namespaced Role with `get`/`list` only on pods, pod logs, events
@@ -586,6 +588,48 @@ Exit code 1: both kinds failed (stderr `ostack: all nodes failed` plus one
 read (`overall: UNKNOWN` with only `error:` lines), `--node` was given, or the
 read-only guard refused an `oc` call (the argv is never echoed).
 
+### `ostack logs` on RHOSO
+
+With `platform: rhoso`, `ostack logs <service> [--req-id ID] [--since 1h]`
+reads the logs of the service's control plane pods with fixed, read-only
+calls run by the agent itself: one `oc get pods --namespace=openstack
+--selector=<label> -o json`, then one `oc logs <pod> --namespace=openstack
+--container=<c> --since=<N>s --tail=2000` per pod (at most 16 pods; argument
+lists, no shell, checked by the read-only `oc` guard; never `oc exec`/`oc rsh`,
+no ssh, no `nodes` needed in `config.yaml`). Only the pod name, phase and
+container names are read from the pod list. The output format, the 40-line
+limit, `--json`, the `--req-id`/`--since` rules and the default `1h` window
+note are the same as for [`ostack logs`](#ostack-logs) on RHOSP; the node
+column holds the **pod name**. `--req-id` is filtered by the agent, not by
+`oc`.
+
+- `<service>` (RHOSO list, different from RHOSP): `nova-api`,
+  `nova-scheduler`, `nova-conductor`, `placement-api`, `neutron-server`,
+  `cinder-api`, `cinder-scheduler`, `glance-api`, `keystone`. Any other name
+  (including `nova-compute`, which runs on EDPM nodes) exits 1 before `oc`
+  is called. The pod label selectors and container names follow the
+  upstream operators and are not verified in a lab yet.
+- `--node` is not supported (exit 1 with `--node is not supported for rhoso`).
+
+```console
+$ ostack logs nova-api --req-id req-aaaaaaaa-1111-4222-8333-000000000001 --since 2h
+2026-01-15T10:05:00.100Z | nova-api-0 | nova-api | INFO | nova.osapi_compute.wsgi.server [req-aaaaaaaa-1111-4222-8333-000000000001 ...] 192.0.2.20 "POST /v2.1/servers HTTP/1.1" status: 202 len: 0 time: 0.5
+2026-01-15T10:05:01.000Z | nova-api-0 | nova-api | ERROR | nova.api.openstack.wsgi [req-aaaaaaaa-1111-4222-8333-000000000001 ...] Unexpected exception in API method: Traceback (most recent call last):
+- | nova-api-0 | nova-api | - | File "/usr/lib/python3.9/site-packages/nova/api/openstack/wsgi.py", line 658, in wrapped
+- | nova-api-0 | nova-api | - | raise exception.FictionalFault()
+2026-01-15T10:07:00.000Z | nova-api-1 | nova-api | WARNING | nova.compute.api [req-aaaaaaaa-1111-4222-8333-000000000001 ...] fictional warning for the same request
+```
+
+Pods without one of the service's log containers are listed as
+`skipped (no log): <pod>`, a pod whose `oc logs` failed as
+`error: <pod>: oc logs failed (exit N): ...` (exit 0 while another pod was
+read), and pods over the limit as `error: pods: N more pods not read
+(limit 16)`. Exit code 1: the pod list could not be read or recognized
+(`ostack: oc get pods failed (exit N): ...`, `ostack: pod list not
+recognized`, ...), every pod failed (stderr `ostack: all pods failed` plus
+`error: <pod>: ...` lines), invalid input, or the read-only guard refused an
+`oc` call (the argv is never echoed).
+
 ## Commands
 
 The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
@@ -607,7 +651,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
-| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) |
+| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`) |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
 
@@ -961,13 +1005,14 @@ Reads one service's logs from the nodes in `config.yaml` over ssh, through
 the [node wrapper](#node-wrapper) (protocol requests `tail` / `grep-req`
 only), and prints them as normalized lines
 `timestamp | node | service | level | message` (UTC, oldest first, merged
-across nodes, secrets redacted). Only RHOSP is supported for now:
+across nodes, secrets redacted). This section is about RHOSP; for
+`platform: rhoso` see [`ostack logs` on RHOSO](#ostack-logs-on-rhoso).
 `platform: rhosp` runs without any version check; `platform: auto` (or no
 config file) runs [detection](#ostack-detect) and continues only for a
 detected RHOSP 17.x. Nothing detected exits 1 with "platform could not be
 detected; set 'platform: rhosp' in config.yaml", another RHOSP release exits 1
 with "not supported" (set `platform: rhosp` to override), and
-`rhoso`/`kolla` exit 1 with "not supported yet".
+`kolla` (or a detected RHOSO) exits 1 with "not supported yet".
 At least one node must be configured. ssh runs with `BatchMode=yes` and
 `StrictHostKeyChecking=yes`, so the node host keys must already be in
 `known_hosts`.
@@ -994,8 +1039,10 @@ UTC (check `timedatectl` on a node), set `log_timezone`, otherwise every
 time is shifted by the node offset, `--since` keeps or drops the wrong lines
 and timelines across nodes in different zones come out of order.
 
-All arguments are validated before the config is read or ssh is started;
-invalid input exits 1 without echoing it.
+`--req-id` and `--since` are validated before the config is read, the
+service (its list depends on the platform) and `--node` right after; ssh or
+`oc` starts only when every argument is valid. Invalid input exits 1 without
+echoing it.
 
 ```console
 $ ostack logs nova-compute --req-id req-33333333-cccc-4ddd-8eee-000000000003
@@ -1038,8 +1085,8 @@ input errors.
 Runs one whitelisted read-only check on one node from `config.yaml` over ssh,
 through the [node wrapper](#node-wrapper) (protocol request `check <name>`
 only; there is no way to run any other command). Platform and node rules are
-the same as for `ostack logs`: only RHOSP for now (`platform: rhosp`, or
-`auto` with a detected RHOSP 17.x), and the node
+the same as for `ostack logs` on RHOSP: only RHOSP for now (`platform: rhosp`, or
+`auto` with a detected RHOSP 17.x; `rhoso` exits 1 with "not supported yet"), and the node
 must be listed in `config.yaml`.
 
 - `<node>`: one node name from `config.yaml`.
@@ -1289,7 +1336,7 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` only `platform`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` and `logs` only `platform`).
 
 ## Read-only guard
 
