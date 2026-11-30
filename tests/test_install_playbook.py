@@ -1,16 +1,19 @@
-"""Checks for the node wrapper Ansible installer (M4.6 parts 1 and 2a).
+"""Checks for the node wrapper Ansible installer (M4.6 parts 1, 2a and 2b).
 
 ``node-wrapper/install-vars.yml`` must hold exactly the values of the manual
 steps in ``node-wrapper/INSTALL.md`` and the log map of the wrapper, and
 ``node-wrapper/install.yml`` must validate its three required inputs before
-any other task, then install the wrapper, the read-only user, its key file
-and (controllers only) the sudoers file exactly as INSTALL.md does. The agent
-itself never runs ansible.
+any other task, then install the wrapper, the read-only user, its key file,
+the log ACLs and (controllers only) the sudoers file exactly as INSTALL.md
+does. The agent itself never runs ansible.
 """
 
 import base64
+import functools
 import ipaddress
+import json
 import os
+import pwd
 import re
 import shutil
 import subprocess  # nosec B404 - fixed argv, test only
@@ -28,6 +31,8 @@ INSTALL = NODE_WRAPPER / "INSTALL.md"
 WRAPPER = NODE_WRAPPER / "ostack-node-wrapper.sh"
 REQUIRED_INPUTS = ("ostack_agent_pubkey_file", "ostack_agent_addr", "ostack_target_group")
 FORBIDDEN_MODULES = ("shell", "command", "raw", "script")
+# The only module outside ansible.builtin, used by the log ACL tasks only.
+ACL_MODULE = "ansible.posix.acl"
 VALIDATION_MODULES = ("ansible.builtin.assert", "ansible.builtin.fail", "ansible.builtin.set_fact")
 TASK_KEYWORDS = frozenset(
     (
@@ -345,7 +350,7 @@ def test_modules_are_builtin_and_no_shell() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8")
     for task in _tasks():
         module = _module(task)
-        assert module.startswith("ansible.builtin."), module
+        assert module.startswith("ansible.builtin.") or module == ACL_MODULE, module
         assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
     for name in FORBIDDEN_MODULES:
         # A module key sits at task level ("- name:" items are indented 4, keys
@@ -387,6 +392,9 @@ NODE_MODULES = frozenset(
         "ansible.builtin.user",
         "ansible.builtin.stat",
         "ansible.builtin.assert",
+        "ansible.builtin.find",
+        "ansible.builtin.getent",
+        ACL_MODULE,
     )
 )
 WRAPPER_SRC = "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
@@ -590,30 +598,455 @@ def test_playbook_has_no_duplicated_literals() -> None:
 
 def test_idempotent_and_check_mode_structure() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8")
-    registered = [t["register"] for t in _tasks() if "register" in t]
+    # Log lookups (stat/find without checksum) are read-only and run in check
+    # mode too, so the ACL tasks can report what they would change.
+    lookups = [t for t in _tasks() if str(t.get("register", "")).startswith("ostack_log_")]
+    assert len(lookups) == 3
+    for task in lookups:
+        module = _module(task)
+        assert module in ("ansible.builtin.stat", "ansible.builtin.find", "ansible.builtin.getent")
+        if module == "ansible.builtin.getent":
+            assert _body(task) == USER_LOOKUP
+        else:
+            assert _body(task)["get_checksum"] is False
+        assert "when" not in task or NOT_CHECK_MODE not in str(task["when"])
+    registered = [t["register"] for t in _tasks() if "register" in t and t not in lookups]
     assert registered
     for task in _tasks():
         assert task.get("changed_when") is not True
         assert "changed_when" not in task or task["changed_when"] is False
         assert "check_mode" not in task
-        # Every task reading a registered result is skipped in check mode.
+        # Every task reading another registered result is skipped in check mode.
         if any(name in str(task[_module(task)]) for name in registered):
             assert task.get("when") == NOT_CHECK_MODE, task
-        if "register" in task:
+        if "register" in task and task not in lookups:
             assert task.get("when") == NOT_CHECK_MODE, task
     # The run_once key fact reaches every host only because serial is 1.
     assert _plays()[0]["serial"] == 1
     assert "once per batch" in text
 
 
-def test_no_sshd_acl_or_handlers_yet() -> None:
+def test_no_sshd_or_handlers_yet() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8").lower()
-    for word in ("sshd_config", "setfacl", "acl", "handlers", "notify", "match user"):
+    for word in ("sshd_config", "setfacl", "getfacl", "handlers", "notify", "match user"):
         assert word not in text, word
     play = _plays()[0]
     assert "handlers" not in play
     for task in _tasks():
         assert "notify" not in task
+
+
+# --- 5c. install.yml part 2b: log ACLs (INSTALL.md step 5) -------------------
+
+LOG_DIR_PATH = "{{ ostack_log_root }}/{{ item.item }}"
+STAT_RESULTS = "{{ ostack_log_dir_stat.results }}"
+FOUND_FILES = (
+    "{{ ostack_log_find.results | selectattr('files', 'defined') "
+    "| map(attribute='files') | flatten(levels=1) }}"
+)
+# In check mode the user task does not create the user and setfacl rejects
+# an unknown user, so every acl task is skipped in check mode until it exists.
+USER_LOOKUP = {"database": "passwd", "key": "{{ ostack_ro_user }}", "fail_key": False}
+USER_GATE = (
+    "not ansible_check_mode or "
+    "ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none"
+)
+EXISTING_DIR_WHEN = ["item.stat.exists", "item.stat.isdir", "not item.stat.islnk"]
+ACL_TASK_MODULES = frozenset(
+    (ACL_MODULE, "ansible.builtin.stat", "ansible.builtin.find", "ansible.builtin.getent")
+)
+
+
+def _log_tasks() -> List[Dict[str, Any]]:
+    return [t for t in _node_tasks() if "ostack_log_" in str(t)]
+
+
+def _acls() -> List[Dict[str, Any]]:
+    return [t for t in _tasks() if _module(t) == ACL_MODULE]
+
+
+def test_log_acl_tasks_are_contiguous_and_ordered() -> None:
+    tasks = _node_tasks()
+    log = _log_tasks()
+    assert len(log) == 8
+    # The user lookup comes first, so every acl task can read it.
+    assert _module(log[0]) == "ansible.builtin.getent"
+    assert _body(log[0]) == USER_LOOKUP
+    assert log[0]["register"] == "ostack_log_user"
+    first = tasks.index(log[0])
+    assert tasks[first : first + len(log)] == log
+    key = _one("ansible.builtin.copy", "dest", _ref("ostack_key_file"))
+    sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
+    assert tasks.index(key) < first
+    assert first + len(log) <= tasks.index(sudoers)
+    # Independent of the sudoers task: no controller condition on ACL tasks.
+    for task in log:
+        assert "ostack_controller_group" not in str(task)
+
+
+def test_log_acl_modules_only_posix_acl_and_builtin() -> None:
+    log = _log_tasks()
+    assert {_module(t) for t in log} <= ACL_TASK_MODULES
+    # ansible.posix.acl is used by the log ACL tasks and nowhere else.
+    acls = _acls()
+    assert acls and all(t in log for t in acls)
+    non_builtin = {_module(t) for t in _tasks() if not _module(t).startswith("ansible.builtin.")}
+    assert non_builtin == {ACL_MODULE}
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    for word in ("recursive:", "follow: true", "follow: yes", "setfacl", "getfacl"):
+        assert word not in text, word
+    # "recurse" only appears on the find task (listing, not acl recursion).
+    recurse = [t for t in _tasks() if "recurse" in _body(t) or "recursive" in _body(t)]
+    assert [_module(t) for t in recurse] == ["ansible.builtin.find"]
+
+
+def test_log_acl_entries() -> None:
+    acls = _acls()
+    assert len(acls) == 5
+    for task in acls:
+        body = _body(task)
+        assert body["entity"] == _ref("ostack_ro_user")
+        assert body["etype"] == "user"
+        assert body["state"] == "present"
+        assert body["follow"] is False
+        for key in ("entry", "recursive", "recurse", "owner", "group", "mode"):
+            assert key not in body, key
+    (root,) = [t for t in acls if _body(t)["path"] == _ref("ostack_log_root")]
+    assert _body(root)["permissions"] == "x"
+    assert "default" not in _body(root)
+    assert "loop" not in root
+    assert root["when"] == [USER_GATE]
+    for task in acls:
+        # The check mode user gate is the first condition of every acl task.
+        assert task["when"][0] == USER_GATE, task
+        if task is not root:
+            assert _body(task)["permissions"] == "rX"
+
+
+def test_log_acl_touches_only_the_configured_dirs() -> None:
+    (stat,) = [t for t in _log_tasks() if _module(t) == "ansible.builtin.stat"]
+    assert stat["loop"] == _ref("ostack_log_dirs")
+    assert _body(stat)["path"] == "{{ ostack_log_root }}/{{ item }}"
+    assert _body(stat)["follow"] is False
+    assert stat["register"] == "ostack_log_dir_stat"
+    (find,) = [t for t in _log_tasks() if _module(t) == "ansible.builtin.find"]
+    body = _body(find)
+    assert body["paths"] == LOG_DIR_PATH
+    assert body["recurse"] is True
+    assert body["follow"] is False
+    assert body["file_type"] == "any"
+    assert body["hidden"] is True
+    assert find["register"] == "ostack_log_find"
+    assert find["loop"] == STAT_RESULTS
+    assert find["when"] == EXISTING_DIR_WHEN
+    paths = {_body(t)["path"] for t in _acls()}
+    assert paths == {_ref("ostack_log_root"), LOG_DIR_PATH, "{{ item.path }}"}
+    # The log root and its subdirectories appear nowhere else.
+    for task in _tasks():
+        if task not in _log_tasks():
+            assert "ostack_log_" not in str(task)
+
+
+def test_log_acl_service_dirs_access_and_default() -> None:
+    dirs = [t for t in _acls() if _body(t)["path"] == LOG_DIR_PATH]
+    assert len(dirs) == 2
+    assert sorted(bool(_body(t).get("default")) for t in dirs) == [False, True]
+    for task in dirs:
+        assert task["loop"] == STAT_RESULTS
+        assert task["when"] == [USER_GATE] + EXISTING_DIR_WHEN
+        assert "default" not in _body(task) or _body(task)["default"] is True
+
+
+def test_log_acl_existing_content() -> None:
+    content = [t for t in _acls() if _body(t)["path"] == "{{ item.path }}"]
+    assert len(content) == 2
+    for task in content:
+        assert " ".join(task["loop"].split()) == " ".join(FOUND_FILES.split())
+        assert "not item.islnk" in task["when"]
+        assert task["when"][0] == USER_GATE
+    (access,) = [t for t in content if not _body(t).get("default")]
+    (default,) = [t for t in content if _body(t).get("default")]
+    assert _body(default)["default"] is True
+    assert access["when"] == [USER_GATE, "not item.islnk", "item.isdir or item.isreg"]
+    assert default["when"] == [USER_GATE, "not item.islnk", "item.isdir"]
+
+
+@pytest.mark.parametrize(
+    ("stat", "expected"),
+    (
+        ({"exists": True, "isdir": True, "islnk": False}, True),
+        ({"exists": True, "isdir": False, "islnk": True}, False),
+        ({"exists": True, "isdir": False, "islnk": False}, False),
+        ({"exists": False}, False),
+    ),
+)
+def test_existing_dir_condition(stat: Dict[str, Any], expected: bool) -> None:
+    # Python equivalent of EXISTING_DIR_WHEN (Ansible evaluates the list in
+    # order and stops at the first false item, like "and").
+    result = stat["exists"] and stat["isdir"] and not stat["islnk"]
+    assert bool(result) is expected
+
+
+@functools.cache
+def _have_posix_acl() -> bool:
+    doc = shutil.which("ansible-doc")
+    if doc is None:
+        return False
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [doc, "-t", "module", "-j", ACL_MODULE],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return result.returncode == 0 and ACL_MODULE in result.stdout
+
+
+def _require_posix_acl() -> None:
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not found")
+    if not _have_posix_acl():
+        pytest.skip("ansible.posix collection (ansible.posix.acl) not installed")
+
+
+def _run(argv: List[str], env: Dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        argv, capture_output=True, text=True, timeout=300, check=False, env=env
+    )
+
+
+def _getfacl(*paths: Path) -> str:
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("getfacl")), "-R", "-P", "--absolute-names", *map(str, paths)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _entries(path: Path) -> List[str]:
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("getfacl")), "-P", "--omit-header", "--absolute-names", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+
+
+def _owners_modes(*roots: Path) -> Dict[str, Any]:
+    found = {}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(str(root)):
+            for name in [""] + dirnames + filenames:
+                path = os.path.join(dirpath, name) if name else dirpath
+                st = os.lstat(path)
+                found[path] = (st.st_uid, st.st_gid, st.st_mode)
+    return found
+
+
+def _changed(output: str) -> int:
+    counts = re.findall(r"\schanged=(\d+)\s", output)
+    assert counts, output
+    return sum(int(c) for c in counts)
+
+
+def _build_tree(tmp_path: Path, dirs: List[str]) -> Dict[str, Path]:
+    """Log root with every service dir but one missing and one symlinked."""
+    root = tmp_path / "containers"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target.log"
+    target.write_text("outside\n", encoding="utf-8")
+    outside_dir = outside / "dir"
+    outside_dir.mkdir()
+    (outside_dir / "x.log").write_text("x\n", encoding="utf-8")
+    root.mkdir()
+    real = dirs[0]
+    missing = dirs[-1]
+    linked = dirs[-2]
+    for name in dirs:
+        if name in (missing, linked):
+            continue
+        (root / name).mkdir()
+        (root / name / f"{name}.log").write_text("log\n", encoding="utf-8")
+    sub = root / real / "old"
+    sub.mkdir()
+    (sub / "rotated.log.1").write_text("old\n", encoding="utf-8")
+    (root / real / ".hidden.log").write_text("hidden\n", encoding="utf-8")
+    (root / real / "link.log").symlink_to(target)
+    (root / linked).symlink_to(outside_dir, target_is_directory=True)
+    other = root / "other"
+    other.mkdir()
+    (other / "other.log").write_text("other\n", encoding="utf-8")
+    for path in (root, outside, outside_dir, sub, other, *root.iterdir()):
+        if not path.is_symlink():
+            path.chmod(0o755)
+    for path in root.rglob("*.log*"):
+        if not path.is_symlink():
+            path.chmod(0o644)
+    (sub / "rotated.log.1").chmod(0o640)
+    return {
+        "root": root,
+        "outside": outside,
+        "target": target,
+        "outside_dir": outside_dir,
+        "real": root / real,
+        "sub": sub,
+        "missing": root / missing,
+        "linked": root / linked,
+        "other": other,
+    }
+
+
+def _acl_playbook(tmp_path: Path) -> Path:
+    play = {
+        "name": "log acl",
+        "hosts": "localhost",
+        "gather_facts": False,
+        "vars_files": [str(VARS_FILE)],
+        "tasks": _log_tasks(),
+    }
+    path = tmp_path / "acl.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    return path
+
+
+def _acl_run_setup(tmp_path: Path, user: str) -> Any:
+    """Skips without the tools; returns (tree, argv, env) for the ACL tasks."""
+    _require_posix_acl()
+    if shutil.which("setfacl") is None or shutil.which("getfacl") is None:
+        pytest.skip("setfacl/getfacl not found")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    probe = tmp_path / "probe"
+    probe.write_text("", encoding="utf-8")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("setfacl")), "-m", f"u:{me}:r", str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip("filesystem of tmp_path does not support POSIX ACLs")
+    probe.unlink()
+
+    dirs = list(_vars()["ostack_log_dirs"])
+    (tmp_path / "data").mkdir()
+    t = _build_tree(tmp_path / "data", dirs)
+    env = dict(os.environ)
+    env.update(
+        {
+            "ANSIBLE_LOCAL_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_REMOTE_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_NOCOLOR": "1",
+        }
+    )
+    extra = json.dumps({"ostack_log_root": str(t["root"]), "ostack_ro_user": user})
+    argv = [
+        str(shutil.which("ansible-playbook")),
+        "-i",
+        "localhost,",
+        "-c",
+        "local",
+        "-e",
+        extra,
+        str(_acl_playbook(tmp_path)),
+    ]
+    return t, argv, env
+
+
+def test_log_acl_check_mode_with_missing_user(tmp_path: Path) -> None:
+    # Fresh node in --check: the user task did not create the user, so the
+    # acl tasks must be skipped instead of failing in setfacl --test.
+    missing = "ostack-ro-missing-test"
+    try:
+        pwd.getpwnam(missing)
+    except KeyError:
+        pass
+    else:
+        pytest.skip(f"user {missing} exists on this host")
+    t, argv, env = _acl_run_setup(tmp_path, missing)
+    trees = (t["root"], t["outside"])
+    acl_before = _getfacl(*trees)
+    check = _run(argv + ["--check"], env)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert _changed(check.stdout) == 0, check.stdout
+    assert _getfacl(*trees) == acl_before
+    assert not t["missing"].exists() and not t["missing"].is_symlink()
+    # Outside check mode a missing user is still an error (never skipped).
+    real = _run(argv, env)
+    assert real.returncode != 0
+    assert _getfacl(*trees) == acl_before
+
+
+def test_log_acl_tasks_run_on_a_tmp_tree(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, argv, env = _acl_run_setup(tmp_path, me)
+    dirs = list(_vars()["ostack_log_dirs"])
+    trees = (t["root"], t["outside"])
+    acl_before = _getfacl(*trees)
+    owners_before = _owners_modes(*trees)
+
+    # Check mode on the fresh tree: no failure and no ACL change.
+    check = _run(argv + ["--check"], env)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert _getfacl(*trees) == acl_before
+    assert not t["missing"].exists()
+
+    first = _run(argv, env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _changed(first.stdout) > 0
+
+    def access(path: Path) -> List[str]:
+        return [e for e in _entries(path) if not e.startswith("default:")]
+
+    def default(path: Path) -> List[str]:
+        return [e for e in _entries(path) if e.startswith("default:")]
+
+    named = f"user:{me}:"
+    # Log root: access "x" only, no default ACL.
+    assert [e for e in access(t["root"]) if e.startswith(named)] == [named + "--x"]
+    assert default(t["root"]) == []
+    # Existing real service dirs: access and default "rX" (r-x on dirs).
+    for name in dirs:
+        path = t["root"] / name
+        if path in (t["missing"], t["linked"]):
+            continue
+        assert named + "r-x" in access(path), name
+        assert "default:" + named + "r-x" in default(path), name
+        assert named + "r--" in access(path / f"{name}.log"), name
+        assert default(path / f"{name}.log") == []
+    # Existing content: files "r", subdirectories access and default "rX".
+    assert named + "r--" in access(t["real"] / ".hidden.log")
+    assert named + "r-x" in access(t["sub"])
+    assert "default:" + named + "r-x" in default(t["sub"])
+    assert named + "r--" in access(t["sub"] / "rotated.log.1")
+    # Missing dir not created; symlinks never followed; other dirs untouched.
+    assert not t["missing"].exists() and not t["missing"].is_symlink()
+    for path in (t["target"], t["outside"], t["outside_dir"], t["outside_dir"] / "x.log"):
+        assert not any(e.startswith(named) for e in _entries(path)), path
+        assert default(path) == []
+    for path in (t["other"], t["other"] / "other.log"):
+        assert not any(e.startswith(named) for e in _entries(path)), path
+        assert default(path) == []
+    # Owners and modes are unchanged (group bits already cover the mask).
+    assert _owners_modes(*trees) == owners_before
+
+    # Idempotent: second run and check mode on the converged tree change nothing.
+    converged = _getfacl(*trees)
+    second = _run(argv, env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _changed(second.stdout) == 0, second.stdout
+    again = _run(argv + ["--check"], env)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 0, again.stdout
+    assert _getfacl(*trees) == converged
 
 
 def _render_playbook(tmp_path: Path) -> Path:
@@ -687,8 +1120,8 @@ def _ansible_args(tmp_path: Path) -> List[str]:
     ]
 
 
-@pytest.mark.skipif(shutil.which("ansible-playbook") is None, reason="ansible-playbook not found")
 def test_ansible_syntax_check(tmp_path: Path) -> None:
+    _require_posix_acl()
     inventory = tmp_path / "inventory"
     inventory.write_text("[lab]\nnode-0.example.com\n", encoding="utf-8")
     argv = [

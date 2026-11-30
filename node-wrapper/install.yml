@@ -10,7 +10,9 @@
 #
 # Tasks: input validation first (part 1), then the wrapper, the read-only
 # user, its root-owned key file and, on controllers only, the sudoers file
-# (part 2a). Every task uses an ansible.builtin module and is idempotent.
+# (part 2a), and the log ACLs (part 2b). Every task uses an ansible.builtin
+# module, except the ACL tasks (ansible.posix.acl, shipped with
+# tripleo-ansible on the director), and is idempotent.
 #
 # run_once with serial: 1 runs once per batch of one host, so facts set by
 # run_once tasks (ostack_agent_pubkey) and their registered results exist for
@@ -161,6 +163,125 @@
         owner: "{{ ostack_key_file_owner }}"
         group: "{{ ostack_key_file_group }}"
         mode: "{{ ostack_key_file_mode }}"
+
+    # Step 5: log ACLs. Only "x" on the log root; "rX" plus default "rX" on
+    # each service directory that exists as a real directory (missing ones are
+    # skipped, never created), and "rX" on its current content. No recursive
+    # mode and no symlink is followed: find lists entries one by one and acl
+    # acts on each path with follow: false. Owners and modes are not touched.
+    # In check mode the user task does not create the user, and the acl module
+    # rejects an unknown user, so a read-only getent lookup (run in check mode
+    # too) skips the ACL tasks in check mode while the user does not exist.
+    - name: Look up the read-only user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ ostack_ro_user }}"
+        fail_key: false
+      register: ostack_log_user
+
+    - name: Allow the read-only user to traverse the log root
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        permissions: x
+        state: present
+        follow: false
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+
+    - name: Look up the service log directories
+      ansible.builtin.stat:
+        path: "{{ ostack_log_root }}/{{ item }}"
+        follow: false
+        get_checksum: false
+      loop: "{{ ostack_log_dirs }}"
+      register: ostack_log_dir_stat
+
+    - name: Grant read access on the service log directories
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}/{{ item.item }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        permissions: rX
+        state: present
+        follow: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+
+    - name: Grant default read access on the service log directories
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}/{{ item.item }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        permissions: rX
+        default: true
+        state: present
+        follow: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+
+    - name: Find the current content of the service log directories
+      ansible.builtin.find:
+        paths: "{{ ostack_log_root }}/{{ item.item }}"
+        recurse: true
+        file_type: any
+        hidden: true
+        follow: false
+        get_checksum: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+      register: ostack_log_find
+
+    - name: Grant read access on the current log files and subdirectories
+      ansible.posix.acl:
+        path: "{{ item.path }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        permissions: rX
+        state: present
+        follow: false
+      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - not item.islnk
+        - item.isdir or item.isreg
+
+    - name: Grant default read access on the current log subdirectories
+      ansible.posix.acl:
+        path: "{{ item.path }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        permissions: rX
+        default: true
+        state: present
+        follow: false
+      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - not item.islnk
+        - item.isdir
 
     # Step 6: two exact-argv sudo rules, controllers only (compute and EDPM
     # nodes never get a sudoers file).
