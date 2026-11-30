@@ -188,6 +188,51 @@ Source: `docs/lab-tests/2026-11-29-rhosp17.1-retest.md` (issue IDs N-n). One tas
 - RBAC doc: ServiceAccount with view + pods/log, no exec, no secrets
 - references/rhoso.md, detection, fixtures
 
+## M4.5 — Operator launcher (`ostack chat`, `ostack ask`)
+One task (split by the planner if needed). The operator starts the agent
+with `ostack chat` instead of typing the `claude` command line by hand.
+- Separate module `src/ostack_agent/launcher.py`. The read tools (`api/`,
+  `platform/`, `normalize`, `cphealth`, `readonly`, `redact`, ...) never
+  import it. No new LLM library or dependency: it only runs the `claude`
+  binary.
+- Deploy root: the directory that holds `.claude/skills/` and
+  `runtime/claude-settings.json` (default `~/ostack-agent`, configurable in
+  `config.yaml`); both must exist, otherwise fail.
+- `ostack chat`: `os.execvp` of `claude --settings
+  <deploy-root>/runtime/claude-settings.json`, cwd = deploy root, `PATH`
+  starts with the venv `bin` directory (the one holding the running
+  `ostack`) so the skills can call `ostack`.
+- `ostack ask "<question>"`: `claude -p --settings <profile>` with the
+  question; stdout passed through, exit code passed through. `--json` adds
+  `--output-format json`. The question must never be parsed by `claude` as
+  an option: pass it on stdin (or after a `--` separator verified to work
+  with the installed CLI); a question starting with `-` is a test case.
+- Checks before running (failure = clear message on stderr, exit 1,
+  `claude` never started):
+  - `claude` binary found on `PATH` (resolved with `shutil.which`, run by
+    absolute path);
+  - the runtime profile exists and its sha256 equals the expected hash of
+    the repo version (constant in `launcher.py`, a test asserts it matches
+    `runtime/claude-settings.json`);
+  - no `<deploy-root>/.claude/settings.local.json`;
+  - not running as root (euid 0) or as user `stack`. `--allow-user <name>`
+    only for lab tests: prints a warning on stderr, only allows that exact
+    user name, and never allows root.
+- No way to pass free arguments to `claude`: argv is built from a fixed
+  list; `--dangerously-skip-permissions`, `--permission-mode`, another
+  `--settings`, `--add-dir`, `--allowedTools` can never be sent (no
+  passthrough option, no env var such as `CLAUDE_ARGS` read).
+- README step 7 replaced: `sudo -iu ostack-agent` then `ostack chat`
+  (plus `ostack ask` example); the manual `claude --settings ...` line stays
+  only as background. CLI help and the Commands section list both.
+- Acceptance: tests with `os.execvp` and `subprocess` mocked assert the
+  exact argv, cwd and `PATH` for `chat`, `ask` and `ask --json`; one test
+  per failing check (no claude, missing profile, hash mismatch,
+  `settings.local.json` present, root, `stack`, `--allow-user root`) proves
+  `claude` is not started and exit code is 1; question starting with `-` or
+  containing `--dangerously-skip-permissions` is not an argv option; an
+  AST/import test proves no read-tool module imports `launcher`.
+
 ## M5 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 

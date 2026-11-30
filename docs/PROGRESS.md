@@ -1,5 +1,5 @@
 STATUS: IN_PROGRESS
-TARGET: M4
+TARGET: M4.5
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -181,7 +181,16 @@ Follow-up skill EDPM (reviewer LOW/Info): `trace-request-id/SKILL.md:115-117` me
 Follow-up INSTALL EDPM (reviewer LOW/Info): langkah 4 EDPM — urutan file drop-in di `sshd_config.d/` (Match di file berikutnya bisa mengubah setelan user lain), rujuk juga perbandingan `sshd -T -C user=root,...` atau jadikan append ke akhir `sshd_config` default; langkah 5 — catat alasan ACL seluruh direktori `nova` (bukan hanya `nova-compute.log`); `test_edpm_verify_commands` cek jumlah baris sebelum `zip`; beberapa assert mencocokkan kalimat persis (rapuh).
 
 ## Next task
--
+- (tidak ada) 2026-11-30 planner: semua milestone hingga TARGET M4 selesai dan diverifikasi
+  terhadap kode — `runtime/setup-runtime-user.sh` + README user `ostack-agent` (cek
+  `cat /home/stack/overcloudrc`, `ssh tripleo-admin@<node>`, `sudo -l -U ostack-agent`,
+  profil runtime = lapisan kedua); `platform/rhoso.py` (`cr_status`, `fetch_logs` via `oc logs`,
+  `node_check`/`_fetch_edpm_logs` via EDPM ssh, `probe_controlplane`); `rhoso-rbac.example.yaml`
+  + `docs/rhoso-rbac.md`; `references/rhoso.md`; deteksi RHOSO di `detect.py`; fixture
+  `tests/fixtures/rhoso/`; 13 file test RHOSO. STATUS diset `DONE`. Untuk melanjutkan, manusia
+  menaikkan TARGET ke M5 (kolla-ansible). Follow-up LOW/Info di atas tetap terbuka (bukan
+  penghalang); catatan: `prompts/lab-*.md` (untracked) berisi hostname lab nyata — jangan
+  di-commit (pertimbangkan menambah `prompts/lab-*.md` ke `.gitignore`).
 
 ## Selesai
 2026-11-30 | M4: EDPM ssh bagian 3b — `node-wrapper/INSTALL.md` untuk node EDPM RHOSO 18 | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 5874 test (2 skip), ruff/bandit bersih | M4: EDPM ssh part 3b — node-wrapper INSTALL.md for RHOSO 18 EDPM nodes
@@ -333,3 +342,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-11-30 | M4: EDPM ssh bagian 2 — `ostack logs nova-compute` RHOSO lewat ssh ke node ber-role `edpm` | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up), 5854 test (2 skip), ruff/bandit bersih | M4: EDPM ssh part 2 — ostack logs nova-compute for RHOSO on edpm-role nodes
 2026-11-30 | M4: EDPM ssh bagian 3a — skill dan `references/rhoso.md` untuk EDPM (`ostack node` + `ostack logs nova-compute` rhoso) | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 3 Info jadi follow-up), 5862 test (2 skip), ruff/bandit bersih | M4: EDPM ssh part 3a — skill and references/rhoso.md updates for EDPM
 2026-11-30 | M4: EDPM ssh bagian 3b — `node-wrapper/INSTALL.md` untuk node EDPM RHOSO 18 | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 5874 test (2 skip), ruff/bandit bersih | M4: EDPM ssh part 3b — node-wrapper INSTALL.md for RHOSO 18 EDPM nodes
+2026-11-30 | manusia: tambah milestone M4.5 launcher `ostack chat` / `ostack ask`, TARGET naik ke M4.5 | M4 tetap DONE; M4.5 menunggu planner | docs: M4.5 operator launcher (ostack chat/ask), TARGET M4.5
