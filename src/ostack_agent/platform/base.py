@@ -8,10 +8,22 @@ allowlisted request built inside the adapter.
 import abc
 import datetime
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 from ostack_agent.cphealth import ContainerStatus, PacemakerStatus
 from ostack_agent.normalize import LogRecord
+
+
+class RunResult(NamedTuple):
+    """Exit code and raw output of one fixed, guarded argv (ssh or oc)."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
+# A runner executes one already-validated argv list (never through a shell).
+Runner = Callable[[List[str]], RunResult]
 
 
 @dataclass(frozen=True)

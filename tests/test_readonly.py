@@ -492,3 +492,109 @@ def test_no_bypass_switch() -> None:
     public = {name.lower() for name in dir(readonly)}
     for word in ("bypass", "disable", "unsafe", "allow_write", "force"):
         assert not any(word in name for name in public)
+
+
+# --------------------------------------------------------------------------
+# oc: namespace lock (check_oc_argv(..., namespace=...))
+# --------------------------------------------------------------------------
+
+OC_NS_ALLOWED = [
+    "get pods -n openstack",
+    "get pods -nopenstack",
+    "get pods -n=openstack",
+    "get pods --namespace openstack",
+    "get pods --namespace=openstack",
+    "get -n openstack pods -o json",
+    "get openstackcontrolplane --namespace=openstack -o json",
+    "describe pod nova-api-0 -n openstack",
+    "logs nova-api-0 -n openstack -c nova-api --since=1h",
+    "logs -pn openstack nova-api-0",
+    # not namespaced: the lock does not apply
+    "version",
+    "version --client -o json",
+    "api-resources",
+    "api-resources --namespaced -o wide",
+]
+
+
+@pytest.mark.parametrize("cmd", OC_NS_ALLOWED)
+def test_oc_namespace_lock_allows_exact_namespace(cmd: str) -> None:
+    check_oc_argv(_argv(cmd), namespace="openstack")
+
+
+OC_NS_DENIED = [
+    # no namespace option
+    "get pods",
+    "describe pod nova-api-0",
+    "logs nova-api-0",
+    # two namespace options, even if equal
+    "get pods -n openstack -n openstack",
+    "get pods -n openstack --namespace=openstack",
+    "logs nova-api-0 -n openstack --namespace openstack",
+    "get pods -n kube-system -n openstack",
+    # different value (exact match, case-sensitive)
+    "get pods -n kube-system",
+    "get pods --namespace=openstack-x",
+    "get pods -nOpenstack",
+    "describe pod nova-api-0 --namespace default",
+    "logs nova-api-0 -n=default",
+]
+
+
+@pytest.mark.parametrize("cmd", OC_NS_DENIED)
+def test_oc_namespace_lock_rejects(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_oc_argv(_argv(cmd), namespace="openstack")
+
+
+@pytest.mark.parametrize("cmd", OC_NS_DENIED)
+def test_oc_without_namespace_lock_keeps_old_behaviour(cmd: str) -> None:
+    check_oc_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["get", "pods", "-n", "hunter2"],
+        ["get", "pods", "--namespace=hunter2"],
+        ["get", "pods", "-nhunter2", "-n", "hunter2"],
+    ],
+)
+def test_oc_namespace_violation_does_not_echo(argv: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_oc_argv(argv, namespace="openstack")
+    assert "hunter2" not in str(exc.value).lower()
+    assert "openstack" not in str(exc.value).lower()
+
+
+@pytest.mark.parametrize("namespace", ["", 1, b"openstack"])
+def test_oc_namespace_lock_must_be_non_empty_string(namespace) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ReadOnlyViolation):
+        check_oc_argv(["get", "pods", "-n", "openstack"], namespace=namespace)
+
+
+# --------------------------------------------------------------------------
+# oc: version / api-resources take no positional arguments
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "version foo",
+        "version --client foo",
+        "version -o json foo",
+        "api-resources pods",
+        "api-resources --namespaced pods",
+        "api-resources -o wide secrets",
+    ],
+)
+def test_oc_version_and_api_resources_reject_positional(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_oc_argv(_argv(cmd))
+
+
+def test_oc_version_positional_violation_does_not_echo() -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_oc_argv(["version", "hunter2"])
+    assert "hunter2" not in str(exc.value)

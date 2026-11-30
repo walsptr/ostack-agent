@@ -9,7 +9,7 @@ These are pure functions: no process spawning, no I/O, and deliberately no switc
 turn the guard off.
 """
 
-from typing import Dict, FrozenSet, List, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 
 class ReadOnlyViolation(Exception):
@@ -409,17 +409,19 @@ def _check_oc_value(option: str, value: str) -> None:
         _check_oc_output(value)
 
 
-def _scan_oc_options(sub: str, tokens: List[str]) -> List[str]:
-    """Validate options in ``tokens`` and return the positional arguments.
+def _scan_oc_options(sub: str, tokens: List[str]) -> Tuple[List[str], List[str]]:
+    """Validate options in ``tokens``; return (positional args, namespace values).
 
     Only options in OC_LONG_OPTIONS/OC_SHORT_OPTIONS for ``sub`` are
     accepted; their values are consumed (and -o/--output is validated), so
-    no option value is ever taken as a resource kind.
+    no option value is ever taken as a resource kind. Every ``-n``/
+    ``--namespace`` value is collected, in any accepted form.
     """
     longs = OC_LONG_OPTIONS[sub]
     shorts = OC_SHORT_OPTIONS[sub]
     denied = "oc option is not allowed in read-only mode"
     positional = []
+    namespaces = []
     i = 0
     while i < len(tokens):
         arg = tokens[i]
@@ -438,6 +440,8 @@ def _scan_oc_options(sub: str, tokens: List[str]) -> List[str]:
                     inline = _next_value(tokens, i)
                     i += 1
                 _check_oc_value(name, inline)
+                if name == "--namespace":
+                    namespaces.append(inline)
             elif eq and inline.lower() not in _BOOL_VALUES:
                 raise ReadOnlyViolation("oc flag value must be true or false")
             continue
@@ -457,8 +461,10 @@ def _scan_oc_options(sub: str, tokens: List[str]) -> List[str]:
                     value = _next_value(tokens, i)
                     i += 1
                 _check_oc_value(name, value)
+                if name == "--namespace":
+                    namespaces.append(value)
                 break
-    return positional
+    return positional, namespaces
 
 
 _DNS1123_CHARS: FrozenSet[str] = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
@@ -533,13 +539,31 @@ def _check_oc_logs(positional: List[str]) -> None:
     _check_oc_name(name)
 
 
-def check_oc_argv(argv: Sequence[str]) -> None:
+# Subcommands that read namespaced objects and must name the namespace
+# when check_oc_argv() is given one.
+OC_NAMESPACED_SUBCOMMANDS: FrozenSet[str] = frozenset({"get", "describe", "logs"})
+
+
+def _check_oc_namespace(namespaces: List[str], namespace: str) -> None:
+    """Require exactly one namespace option whose value is ``namespace``."""
+    if len(namespaces) != 1:
+        raise ReadOnlyViolation("oc command must name the allowed namespace exactly once")
+    if namespaces[0] != namespace:
+        raise ReadOnlyViolation("oc namespace is not the allowed namespace")
+
+
+def check_oc_argv(argv: Sequence[str], namespace: Optional[str] = None) -> None:
     """Allow only read-only ``oc`` invocations (argv without "oc").
 
     The first token must be an allowlisted subcommand; global options must
     come after it. ``get``/``describe`` read only the kinds in
     OC_ALLOWED_KINDS (the RHOSO RBAC manifest), ``logs`` reads one pod, and
-    reads across namespaces are rejected.
+    reads across namespaces are rejected. ``version`` and ``api-resources``
+    take no positional arguments.
+
+    With ``namespace`` set, ``get``/``describe``/``logs`` must carry exactly
+    one ``-n``/``--namespace`` option equal to it (``version`` and
+    ``api-resources`` are not namespaced and accept no namespace option).
     """
     tokens = _as_tokens(argv, "oc")
     sub = tokens[0]
@@ -548,11 +572,17 @@ def check_oc_argv(argv: Sequence[str]) -> None:
     if sub not in OC_ALLOWED_SUBCOMMANDS:
         raise ReadOnlyViolation("oc subcommand is not in the read-only allowlist")
 
-    positional = _scan_oc_options(sub, tokens[1:])
+    if namespace is not None and (not isinstance(namespace, str) or not namespace):
+        raise ReadOnlyViolation("oc namespace lock must be a non-empty string")
+    positional, namespaces = _scan_oc_options(sub, tokens[1:])
     if sub in ("get", "describe"):
         _check_oc_get(positional)
     elif sub == "logs":
         _check_oc_logs(positional)
+    elif positional:
+        raise ReadOnlyViolation(f"oc '{sub}' takes no arguments")
+    if namespace is not None and sub in OC_NAMESPACED_SUBCOMMANDS:
+        _check_oc_namespace(namespaces, namespace)
 
 
 # --------------------------------------------------------------------------

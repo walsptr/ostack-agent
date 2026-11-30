@@ -29,11 +29,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from ostack_agent.normalize import clean_line
 from ostack_agent.output import EMPTY
 
-KINDS: Dict[str, str] = {
-    "openstackcontrolplane": "OpenStackControlPlane",
-    "openstackdataplanenodeset": "OpenStackDataPlaneNodeSet",
-}
+CONTROLPLANE_KIND = "openstackcontrolplane"
 NODESET_KIND = "openstackdataplanenodeset"
+KINDS: Dict[str, str] = {
+    CONTROLPLANE_KIND: "OpenStackControlPlane",
+    NODESET_KIND: "OpenStackDataPlaneNodeSet",
+}
 
 MAX_INPUT_CHARS = 4 * 1024 * 1024
 MAX_ITEMS = 32
