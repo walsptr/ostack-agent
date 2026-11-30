@@ -1,19 +1,25 @@
-"""Checks for the node wrapper Ansible uninstaller (M4.6 part 4a).
+"""Checks for the node wrapper Ansible uninstaller (M4.6 parts 4a and 4b).
 
 ``node-wrapper/uninstall.yml`` reuses ``install-vars.yml``, validates its two
 inputs in a first play on localhost, then on every node of the target group
 removes the sshd Match block of ``install.yml`` (backup, ``sshd -t``, root
 settings compared before and after with restore), checks that the read-only
 user no longer gets the forced command, and removes the key file, the sudoers
-file and the wrapper. The read-only user and the log ACLs stay (part 4b). The
-only command tasks run the read-only ``/usr/sbin/sshd -T`` with a fixed argv.
+file and the wrapper (part 4a). Then, gated by a getent lookup of the user,
+it removes the log ACL entries of the user on the paths of ``install.yml``
+step 5, the user's home (only when the passwd home is exactly
+``ostack_ro_home`` and a real directory) and the user (part 4b). The only
+command tasks run the read-only ``/usr/sbin/sshd -T`` with a fixed argv.
 """
 
+import grp
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterator, List
 
@@ -31,6 +37,18 @@ RO_CHECK_NAME = "Verify that the read-only user no longer gets the forced comman
 RO_THAT = "('forcecommand ' ~ ostack_wrapper_path) not in ostack_sshd_ro.stdout_lines"
 GROUP_MSG = inst.GROUP_MSG
 ADDR_MSG = "ostack_agent_addr must be one IPv4 address of the agent host"
+ACL = inst.ACL_MODULE
+USER_EXISTS = "ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none"
+USER_MISSING = "ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is none"
+REMIND_NAME = "Remind to remove numeric ACL entries left by a removed user"
+HOME_WHEN = [
+    USER_EXISTS,
+    "ostack_ro_home is match(ostack_ro_home_regex)",
+    "ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user][4] == ostack_ro_home",
+    "ostack_ro_home_stat.stat.exists",
+    "ostack_ro_home_stat.stat.isdir",
+    "not ostack_ro_home_stat.stat.islnk",
+]
 # (module, register or None, name) of every node task, in order.
 SEQUENCE = (
     ("ansible.builtin.file", None, "Remove the agent key file"),
@@ -46,6 +64,22 @@ SEQUENCE = (
     ("ansible.builtin.assert", None, RO_CHECK_NAME),
     ("ansible.builtin.file", None, "Remove the sudoers rules"),
     ("ansible.builtin.file", None, "Remove the wrapper"),
+    ("ansible.builtin.getent", "ostack_log_user", "Look up the read-only user"),
+    (ACL, None, "Remove the traverse access of the read-only user on the log root"),
+    ("ansible.builtin.stat", "ostack_log_dir_stat", "Look up the service log directories"),
+    (ACL, None, "Remove read access on the service log directories"),
+    (ACL, None, "Remove default read access on the service log directories"),
+    (
+        "ansible.builtin.find",
+        "ostack_log_find",
+        "Find the current content of the service log directories",
+    ),
+    (ACL, None, "Remove read access on the current log files and subdirectories"),
+    (ACL, None, "Remove default read access on the current log subdirectories"),
+    ("ansible.builtin.stat", "ostack_ro_home_stat", "Look up the home of the read-only user"),
+    ("ansible.builtin.file", None, "Remove the home of the read-only user"),
+    ("ansible.builtin.user", None, "Remove the read-only user"),
+    ("ansible.builtin.debug", None, REMIND_NAME),
 )
 # Tasks that must be identical to their install.yml counterparts.
 SAME_AS_INSTALL = (
@@ -56,11 +90,15 @@ SAME_AS_INSTALL = (
     "Restore sshd_config when the global settings changed",
     "Reload sshd after the restore",
     "Read the effective sshd settings of the read-only user",
+    "Look up the read-only user",
+    "Look up the service log directories",
+    "Find the current content of the service log directories",
 )
 # Values of install-vars.yml that must never be written again as literals.
 NO_LITERALS = (
     "ostack_wrapper_path",
     "ostack_ro_user",
+    "ostack_ro_home",
     "ostack_keys_dir",
     "ostack_key_file",
     "ostack_sshd_config",
@@ -211,7 +249,14 @@ def test_header_comment() -> None:
     assert "-e ostack_target_group=" in header
     assert "-e ostack_agent_addr=" in header
     assert "agent public key is not needed" in header
-    assert "not yet removed" in header
+    assert "not yet removed" not in header
+    assert "read-only getent lookup" in header
+    assert "log ACL entries are removed first" in header
+    assert "exactly ostack_ro_home" in header
+    assert 'without "remove" or "force"' in header
+    assert "running processes" in header
+    assert "numeric uid" in header
+    assert "ansible.posix.acl" in header
 
 
 # --- 2. node tasks -----------------------------------------------------------
@@ -266,8 +311,18 @@ def test_ro_check() -> None:
     assert read["when"] == RO_WHEN
 
 
+def _part_4a() -> List[Dict[str, Any]]:
+    tasks = _tasks()
+    return tasks[: tasks.index(_task("Look up the read-only user"))]
+
+
+def _part_4b() -> List[Dict[str, Any]]:
+    tasks = _tasks()
+    return tasks[tasks.index(_task("Look up the read-only user")) :]
+
+
 def test_files_are_removed_on_every_host() -> None:
-    files = [t for t in _tasks() if inst._module(t) == "ansible.builtin.file"]
+    files = [t for t in _part_4a() if inst._module(t) == "ansible.builtin.file"]
     assert [t["ansible.builtin.file"] for t in files] == [
         {"path": inst._ref("ostack_key_file"), "state": "absent"},
         {"path": inst._ref("ostack_sudoers_file"), "state": "absent"},
@@ -276,16 +331,16 @@ def test_files_are_removed_on_every_host() -> None:
     for task in files:
         assert set(task) == {"name", "ansible.builtin.file"}
     # The key file goes first, before the sshd block; sudoers and the
-    # wrapper go last, after the sshd checks.
+    # wrapper go last in part 4a, after the sshd checks, before the user.
     assert _tasks()[0] == files[0]
-    assert _tasks()[-2:] == files[1:]
+    assert _part_4a()[-2:] == files[1:]
     # Neither the key directory nor the controller group is used.
     text = str(_plays())
     assert "ostack_keys_dir" not in text
     assert "ostack_controller_group" not in text
-    # User and log ACLs are left for part 4b.
-    for word in ("ostack_log", "ansible.builtin.user", "ansible.posix", "acl"):
-        assert word not in text, word
+    # Part 4a never touches the user or the log ACLs.
+    for word in ("ostack_log", "ostack_ro_home", "ansible.builtin.user", "ansible.posix", "acl"):
+        assert word not in str(_part_4a()), word
 
 
 def test_key_file_is_removed_before_the_match_block() -> None:
@@ -313,7 +368,7 @@ def test_modules_are_builtin_and_no_shell() -> None:
     for play in _plays():
         for task in play["tasks"] + play.get("handlers", []):
             module = inst._module(task)
-            assert module.startswith("ansible.builtin."), module
+            assert module.startswith("ansible.builtin.") or module == ACL, module
             if module == SSHD_T:
                 assert inst._is_sshd_t(task), task
             else:
@@ -518,7 +573,7 @@ def test_files_are_removed_with_ansible(tmp_path: Path) -> None:
     for path in paths.values():
         path.write_text("x\n", encoding="utf-8")
     extra = {name: str(path) for name, path in paths.items()}
-    tasks = [t for t in _tasks() if "ansible.builtin.file" in t]
+    tasks = [t for t in _part_4a() if "ansible.builtin.file" in t]
     run = inst._sshd_run(tmp_path, tasks, extra)
     check = run("--check")
     assert check.returncode == 0, check.stdout + check.stderr
@@ -592,7 +647,9 @@ def test_input_play_accepts_good_inputs(tmp_path: Path) -> None:
 
 
 def test_ansible_syntax_check(tmp_path: Path) -> None:
+    # install.yml has its own syntax check in tests/test_install_playbook.py.
     ansible = _require_ansible()
+    inst._require_posix_acl()
     inv = tmp_path / "inventory"
     inv.write_text("[lab]\nnode-0.example.com\n", encoding="utf-8")
     argv = [ansible, "--syntax-check", "-i", str(inv), str(PLAYBOOK), *_inputs("lab", ADDR)]
@@ -607,3 +664,440 @@ def test_ansible_lint() -> None:
         dict(os.environ),
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- 5. part 4b: log ACLs, home and user --------------------------------------
+
+ACL_PAIRS = (
+    (
+        "Remove the traverse access of the read-only user on the log root",
+        "Allow the read-only user to traverse the log root",
+    ),
+    (
+        "Remove read access on the service log directories",
+        "Grant read access on the service log directories",
+    ),
+    (
+        "Remove default read access on the service log directories",
+        "Grant default read access on the service log directories",
+    ),
+    (
+        "Remove read access on the current log files and subdirectories",
+        "Grant read access on the current log files and subdirectories",
+    ),
+    (
+        "Remove default read access on the current log subdirectories",
+        "Grant default read access on the current log subdirectories",
+    ),
+)
+HOME_STAT_NAME = "Look up the home of the read-only user"
+HOME_NAME = "Remove the home of the read-only user"
+USER_NAME = "Remove the read-only user"
+# Read-only tasks of part 4b that are not gated (identical to install.yml).
+UNGATED = (
+    "Look up the read-only user",
+    "Look up the service log directories",
+    "Find the current content of the service log directories",
+)
+
+
+def _acls() -> List[Dict[str, Any]]:
+    return [t for t in _tasks() if inst._module(t) == ACL]
+
+
+def test_acl_tasks_mirror_install_step_5() -> None:
+    assert [t["name"] for t in _acls()] == [u for u, _ in ACL_PAIRS]
+    for un_name, in_name in ACL_PAIRS:
+        un, ins = _task(un_name), _install_task(in_name)
+        assert set(un) == set(ins), un_name
+        expected = dict(ins[ACL])
+        del expected["permissions"]
+        expected["state"] = "absent"
+        assert un[ACL] == expected, un_name
+        for key in ("loop", "loop_control"):
+            assert un.get(key) == ins.get(key), (un_name, key)
+        # Same conditions, but the check mode gate of install.yml becomes
+        # "the user exists" (in every mode).
+        assert ins["when"][0] == inst.USER_GATE
+        assert un["when"] == [USER_EXISTS] + ins["when"][1:], un_name
+    # Same set of (path, default) as install.yml.
+    paths = {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in _acls()}
+    assert paths == {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in inst._acls()}
+
+
+def test_acl_tasks_never_recurse_or_follow() -> None:
+    for task in _acls():
+        body = task[ACL]
+        assert body["follow"] is False
+        assert body["etype"] == "user"
+        assert body["entity"] == inst._ref("ostack_ro_user")
+        assert body["state"] == "absent"
+        for key in ("recursive", "recurse", "permissions", "entry", "owner", "group", "mode"):
+            assert key not in body, key
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    for word in ("recursive:", "follow: true", "follow: yes", "setfacl", "getfacl"):
+        assert word not in text, word
+    recurse = [t for t in _tasks() if {"recurse", "recursive"} & set(inst._params(t))]
+    assert [inst._module(t) for t in recurse] == ["ansible.builtin.find"]
+
+
+def test_part_4b_is_gated_by_the_user_lookup() -> None:
+    lookup = _task("Look up the read-only user")
+    assert lookup["ansible.builtin.getent"] == inst.USER_LOOKUP
+    # Runs in check mode too (no check_mode override, no condition).
+    assert set(lookup) == {"name", "ansible.builtin.getent", "register"}
+    # It comes right after the wrapper removal (ssh access already revoked).
+    tasks = _tasks()
+    assert tasks[tasks.index(lookup) - 1] == _task("Remove the wrapper")
+    for task in _part_4b():
+        if task["name"] in UNGATED:
+            assert inst._module(task) in (
+                "ansible.builtin.getent",
+                "ansible.builtin.stat",
+                "ansible.builtin.find",
+            )
+            continue
+        if task["name"] == REMIND_NAME:
+            assert task["when"] == [USER_MISSING]
+        else:
+            assert task["when"][0] == USER_EXISTS, task["name"]
+
+
+def test_acls_go_before_the_home_and_the_user() -> None:
+    tasks = _tasks()
+    acl = [tasks.index(t) for t in _acls()]
+    home_stat = tasks.index(_task(HOME_STAT_NAME))
+    home = tasks.index(_task(HOME_NAME))
+    user = tasks.index(_task(USER_NAME))
+    assert tasks.index(_task("Look up the read-only user")) < min(acl)
+    assert max(acl) < home_stat < home < user
+    assert [inst._module(t) for t in tasks].count("ansible.builtin.user") == 1
+
+
+def test_home_is_removed_only_when_it_matches() -> None:
+    stat = _task(HOME_STAT_NAME)
+    assert stat["ansible.builtin.stat"] == {
+        "path": inst._ref("ostack_ro_home"),
+        "follow": False,
+        "get_checksum": False,
+    }
+    assert stat["register"] == "ostack_ro_home_stat"
+    assert stat["when"] == [USER_EXISTS]
+    home = _task(HOME_NAME)
+    assert home["ansible.builtin.file"] == {"path": inst._ref("ostack_ro_home"), "state": "absent"}
+    assert home["when"] == HOME_WHEN
+    assert set(home) == {"name", "ansible.builtin.file", "when"}
+
+
+def test_user_is_removed_without_remove_or_force() -> None:
+    user = _task(USER_NAME)
+    assert user["ansible.builtin.user"] == {
+        "name": inst._ref("ostack_ro_user"),
+        "state": "absent",
+        "remove": False,
+    }
+    assert user["when"] == [USER_EXISTS]
+    assert set(user) == {"name", "ansible.builtin.user", "when"}
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    assert not re.search(r"^\s*force:", text, re.MULTILINE)
+    assert re.findall(r"^.*\bremove:.*$", text, re.MULTILINE) == ["        remove: false"]
+    for word in ("userdel", "groupdel"):
+        assert word not in text
+
+
+def test_reminder_is_static() -> None:
+    remind = _task(REMIND_NAME)
+    msg = remind["ansible.builtin.debug"]["msg"]
+    assert "{{" not in msg
+    assert "numeric uid" in msg
+    assert "by hand" in msg
+    assert _tasks()[-1] == remind
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    (
+        ("/var/lib/ostack-ro", True),
+        ("/srv/ostack-ro", True),
+        ("/", False),
+        ("/etc", False),
+        ("/var", False),
+        ("", False),
+        ("var/lib/ostack-ro", False),
+        ("/var/lib/", False),
+        ("//var/lib", False),
+        ("/var/../etc", False),
+        ("/var/./lib", False),
+        ("/var/lib/.ssh", False),
+        ("/var/lib/ostack ro", False),
+        ("/var/lib/ostack-ro\n", False),
+    ),
+)
+def test_home_regex(value: str, ok: bool) -> None:
+    regex = inst._vars()["ostack_ro_home_regex"]
+    assert bool(re.fullmatch(regex.replace(r"\A", "").replace(r"\Z", ""), value)) is ok
+    assert bool(re.search(regex, value)) is ok
+    assert re.search(regex, inst._vars()["ostack_ro_home"])
+
+
+# --- 5b. part 4b dynamic runs on localhost -----------------------------------
+
+
+def _passwd(home: str) -> List[str]:
+    return ["x", "990", "990", "ostack-agent read-only", home, "/bin/bash"]
+
+
+def _lookup(user: str, entry: Any) -> Dict[str, Any]:
+    return {"ansible_facts": {"getent_passwd": {user: entry}}}
+
+
+def _home_tasks() -> List[Dict[str, Any]]:
+    """Home lookup and removal, the user task as a debug marker, the reminder."""
+    tasks = []
+    for name in (HOME_STAT_NAME, HOME_NAME, USER_NAME, REMIND_NAME):
+        task = dict(_task(name))
+        if "ansible.builtin.user" in task:
+            del task["ansible.builtin.user"]
+            task["ansible.builtin.debug"] = {"msg": "fake user removal"}
+        tasks.append(task)
+    return tasks
+
+
+TEST_USER = "ostack-ro-test"
+
+
+@pytest.mark.parametrize(
+    ("kind", "passwd_home", "removed", "user_removed"),
+    (
+        ("dir", "same", True, True),
+        ("dir", "/var/lib/ostack-ro", False, True),
+        ("dir", "same/", False, True),
+        ("symlink", "same", False, True),
+        ("file", "same", False, True),
+        ("missing", "same", False, True),
+        ("dir", None, False, False),
+    ),
+)
+def test_home_and_user_conditions_with_ansible(
+    tmp_path: Path, kind: str, passwd_home: Any, removed: bool, user_removed: bool
+) -> None:
+    _require_ansible()
+    home = tmp_path / "data" / "ostack-ro"
+    (tmp_path / "data").mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "keep").write_text("keep\n", encoding="utf-8")
+    if kind == "dir":
+        home.mkdir()
+        (home / ".bashrc").write_text("# skel\n", encoding="utf-8")
+    elif kind == "symlink":
+        home.symlink_to(target, target_is_directory=True)
+    elif kind == "file":
+        home.write_text("file\n", encoding="utf-8")
+    if passwd_home is None:
+        entry = None
+    else:
+        entry = _passwd(passwd_home.replace("same", str(home)))
+    extra = {
+        "ostack_ro_user": TEST_USER,
+        "ostack_ro_home": str(home),
+        "ostack_log_user": _lookup(TEST_USER, entry),
+    }
+    run = inst._sshd_run(tmp_path, _home_tasks(), extra)
+    present = home.exists() or home.is_symlink()
+    check = run("--check")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert (home.exists() or home.is_symlink()) is present
+    assert inst._changed(check.stdout) == int(removed), check.stdout
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert inst._changed(first.stdout) == int(removed), first.stdout
+    assert ("fake user removal" in first.stdout) is user_removed
+    assert ("numeric uid" in first.stdout) is (entry is None)
+    if removed:
+        assert not home.exists() and not home.is_symlink()
+    else:
+        assert (home.exists() or home.is_symlink()) is present
+    # A symlinked home is never followed.
+    assert (target / "keep").read_text(encoding="utf-8") == "keep\n"
+    second = run()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert inst._changed(second.stdout) == 0, second.stdout
+
+
+def _task_output(stdout: str, name: str) -> str:
+    """Output lines of one task of an ansible-playbook run."""
+    after = stdout.split(f"TASK [{name}]", 1)[1]
+    after = after.split("\n", 1)[1]
+    return re.split(r"^(?:TASK \[|PLAY RECAP)", after, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+@pytest.mark.parametrize(
+    ("home", "passwd_home"),
+    (
+        ("/etc", "/var/lib/ostack-ro"),
+        # Even when the passwd home matches, a top-level path is refused.
+        ("/etc", "/etc"),
+        ("/", "/"),
+        ("/var/lib/../../etc", "/var/lib/../../etc"),
+    ),
+)
+def test_home_override_removes_nothing(tmp_path: Path, home: str, passwd_home: str) -> None:
+    # "-e ostack_ro_home=/etc": the removal task is skipped in both modes.
+    _require_ansible()
+    extra = {
+        "ostack_ro_user": TEST_USER,
+        "ostack_ro_home": home,
+        "ostack_log_user": _lookup(TEST_USER, _passwd(passwd_home)),
+    }
+    run = inst._sshd_run(tmp_path, _home_tasks()[:2], extra)
+    for args in (("--check",), ()):
+        result = run(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert inst._changed(result.stdout) == 0, result.stdout
+        section = _task_output(result.stdout, HOME_NAME)
+        assert section.strip().startswith("skipping: [localhost]"), result.stdout
+    assert Path("/etc").is_dir()
+
+
+def _setfacl(*args: str) -> None:
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("setfacl")), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _acl_slice() -> List[Dict[str, Any]]:
+    """Part 4b from the lookup to the last ACL task (no home, no user)."""
+    part = _part_4b()
+    last = max(part.index(t) for t in _acls())
+    return part[: last + 1]
+
+
+def test_acl_removal_on_a_tmp_tree(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    group = grp.getgrgid(os.getgid()).gr_name
+    t, install_argv, env = inst._acl_run_setup(tmp_path, me)
+    trees = (t["root"], t["outside"])
+    granted = inst._run(install_argv, env)
+    assert granted.returncode == 0, granted.stdout + granted.stderr
+    # Entries of another entity (a group) must stay.
+    _setfacl("-m", f"g:{group}:r-x", str(t["root"]))
+    _setfacl("-m", f"g:{group}:r-x,d:g:{group}:r-x", str(t["real"]))
+    _setfacl("-m", f"g:{group}:r--", str(t["sub"] / "rotated.log.1"))
+    named = f"user:{me}:"
+    assert any(e.startswith(named) for e in inst._entries(t["real"]))
+    assert any(e.startswith("default:" + named) for e in inst._entries(t["sub"]))
+    acl_before = inst._getfacl(*trees)
+    owners_before = inst._owners_modes(*trees)
+    outside_before = inst._getfacl(t["outside"])
+
+    run = inst._sshd_run(
+        tmp_path, _acl_slice(), {"ostack_log_root": str(t["root"]), "ostack_ro_user": me}
+    )
+    check = run("--check")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert inst._changed(check.stdout) > 0, check.stdout
+    assert inst._getfacl(*trees) == acl_before
+
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert inst._changed(first.stdout) > 0, first.stdout
+    for dirpath, dirnames, filenames in os.walk(str(t["root"])):
+        for name in [""] + dirnames + filenames:
+            path = Path(dirpath) / name if name else Path(dirpath)
+            if path.is_symlink():
+                continue
+            entries = inst._entries(path)
+            assert not any(e.startswith((named, "default:" + named)) for e in entries), path
+    # Other entities keep their entries; symlink targets were never touched.
+    assert f"group:{group}:r-x" in inst._entries(t["root"])
+    assert f"group:{group}:r-x" in inst._entries(t["real"])
+    assert f"default:group:{group}:r-x" in inst._entries(t["real"])
+    assert f"group:{group}:r--" in inst._entries(t["sub"] / "rotated.log.1")
+    assert inst._getfacl(t["outside"]) == outside_before
+    assert not t["missing"].exists() and not t["missing"].is_symlink()
+    assert inst._owners_modes(*trees) == owners_before
+
+    converged = inst._getfacl(*trees)
+    for args in ((), ("--check",)):
+        again = run(*args)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert inst._changed(again.stdout) == 0, again.stdout
+    assert inst._getfacl(*trees) == converged
+
+
+def test_missing_user_skips_part_4b(tmp_path: Path) -> None:
+    missing = "ostack-ro-missing-test"
+    try:
+        pwd.getpwnam(missing)
+    except KeyError:
+        pass
+    else:
+        pytest.skip(f"user {missing} exists on this host")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, install_argv, env = inst._acl_run_setup(tmp_path, me)
+    granted = inst._run(install_argv, env)
+    assert granted.returncode == 0, granted.stdout + granted.stderr
+    home = tmp_path / "home"
+    home.mkdir()
+    trees = (t["root"], t["outside"])
+    acl_before = inst._getfacl(*trees)
+    extra = {
+        "ostack_log_root": str(t["root"]),
+        "ostack_ro_user": missing,
+        "ostack_ro_home": str(home),
+    }
+    run = inst._sshd_run(tmp_path, _part_4b(), extra)
+    for args in (("--check",), ()):
+        result = run(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert inst._changed(result.stdout) == 0, result.stdout
+        assert "numeric uid" in result.stdout
+        assert inst._getfacl(*trees) == acl_before
+        assert home.is_dir()
+
+
+def test_real_user_is_removed(tmp_path: Path) -> None:
+    # Needs root and useradd; creates and removes a throwaway system user.
+    if os.geteuid() != 0 or shutil.which("useradd") is None:
+        pytest.skip("needs root and useradd")
+    user = "ostack-ro-pytest"
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        pass
+    else:
+        pytest.skip(f"user {user} exists on this host")
+    t, install_argv, env = inst._acl_run_setup(tmp_path, user)
+    home = tmp_path / "home" / "ostack-ro"
+    home.parent.mkdir()
+    names = ("Create the read-only user", "Make the read-only user's home root-owned")
+    create = [task for task in inst._tasks() if task["name"] in names]
+    extra = {"ostack_ro_user": user, "ostack_ro_home": str(home), "ostack_log_root": str(t["root"])}
+    try:
+        made = inst._sshd_run(tmp_path, create, extra)()
+        assert made.returncode == 0, made.stdout + made.stderr
+        granted = inst._run(install_argv, env)
+        assert granted.returncode == 0, granted.stdout + granted.stderr
+        run = inst._sshd_run(tmp_path, _part_4b(), extra)
+        check = run("--check")
+        assert check.returncode == 0, check.stdout + check.stderr
+        assert home.is_dir()
+        pwd.getpwnam(user)
+        first = run()
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert not home.exists()
+        with pytest.raises(KeyError):
+            pwd.getpwnam(user)
+        assert f"user:{user}:" not in inst._getfacl(t["root"])
+        second = run()
+        assert second.returncode == 0, second.stdout + second.stderr
+        assert inst._changed(second.stdout) == 0, second.stdout
+    finally:
+        cleanup = [{"name": "cleanup", "ansible.builtin.user": {"name": user, "state": "absent"}}]
+        inst._sshd_run(tmp_path, cleanup, {})()

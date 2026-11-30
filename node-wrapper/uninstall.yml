@@ -22,10 +22,21 @@
 # host that left the controller group is cleaned too) and the wrapper. The
 # key directory stays (others may use it).
 #
-# The read-only user and the log ACLs are not yet removed (next part of the
-# uninstaller; the ACLs must go while the user still exists).
+# Last, a read-only getent lookup of the read-only user (also in check mode)
+# gates the rest. When the user exists: its log ACL entries are removed
+# first (named entries only resolve while the user exists), on exactly the
+# paths of install.yml step 5 (log root; access and default entries on each
+# service directory that is a real directory; the current content found
+# without following symlinks); then its home, only when the passwd home is
+# exactly ostack_ro_home and it is a real directory (not a symlink); then the
+# user itself, without "remove" or "force": when the user still has running
+# processes, the user task fails with the Ansible error and nothing is
+# forced (stop them, then run the uninstaller again). When the user does not
+# exist these tasks are skipped and a reminder says that ACL entries left
+# with a numeric uid (user removed by hand) must be removed by hand.
 #
-# Every task uses an ansible.builtin module and is idempotent. The only
+# Every task uses an ansible.builtin module, except the ACL tasks
+# (ansible.posix.acl, as in install.yml), and is idempotent. The only
 # ansible.builtin.command tasks run the read-only "/usr/sbin/sshd -T" with a
 # fixed argv (no shell), also in check mode.
 - name: Validate the uninstaller inputs on localhost
@@ -187,6 +198,161 @@
       ansible.builtin.file:
         path: "{{ ostack_wrapper_path }}"
         state: absent
+
+    # Step 5 and step 2 reversed: log ACLs while the user still exists, then
+    # its home and the user. Everything below depends on this lookup.
+    - name: Look up the read-only user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ ostack_ro_user }}"
+        fail_key: false
+      register: ostack_log_user
+
+    # The same paths and options as install.yml step 5, with state: absent
+    # and without permissions. No recursive mode, no symlink is followed,
+    # owners and modes are not touched.
+    - name: Remove the traverse access of the read-only user on the log root
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        state: absent
+        follow: false
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+
+    - name: Look up the service log directories
+      ansible.builtin.stat:
+        path: "{{ ostack_log_root }}/{{ item }}"
+        follow: false
+        get_checksum: false
+      loop: "{{ ostack_log_dirs }}"
+      register: ostack_log_dir_stat
+
+    - name: Remove read access on the service log directories
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}/{{ item.item }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        state: absent
+        follow: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+
+    - name: Remove default read access on the service log directories
+      ansible.posix.acl:
+        path: "{{ ostack_log_root }}/{{ item.item }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        default: true
+        state: absent
+        follow: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+
+    - name: Find the current content of the service log directories
+      ansible.builtin.find:
+        paths: "{{ ostack_log_root }}/{{ item.item }}"
+        recurse: true
+        file_type: any
+        hidden: true
+        follow: false
+        get_checksum: false
+      loop: "{{ ostack_log_dir_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+      register: ostack_log_find
+
+    - name: Remove read access on the current log files and subdirectories
+      ansible.posix.acl:
+        path: "{{ item.path }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        state: absent
+        follow: false
+      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - not item.islnk
+        - item.isdir or item.isreg
+
+    - name: Remove default read access on the current log subdirectories
+      ansible.posix.acl:
+        path: "{{ item.path }}"
+        etype: user
+        entity: "{{ ostack_ro_user }}"
+        default: true
+        state: absent
+        follow: false
+      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - not item.islnk
+        - item.isdir
+
+    # The home goes before the user (the passwd entry is still there) and
+    # only when the passwd home (item 4 of the getent result) is exactly
+    # ostack_ro_home, a plain absolute path, and a real directory; so
+    # "-e ostack_ro_home=/etc" or a user with another home removes nothing.
+    - name: Look up the home of the read-only user
+      ansible.builtin.stat:
+        path: "{{ ostack_ro_home }}"
+        follow: false
+        get_checksum: false
+      register: ostack_ro_home_stat
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+
+    - name: Remove the home of the read-only user
+      ansible.builtin.file:
+        path: "{{ ostack_ro_home }}"
+        state: absent
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - ostack_ro_home is match(ostack_ro_home_regex)
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user][4] == ostack_ro_home
+        - ostack_ro_home_stat.stat.exists
+        - ostack_ro_home_stat.stat.isdir
+        - not ostack_ro_home_stat.stat.islnk
+
+    # No remove (the home is handled above) and no force: a user with running
+    # processes makes this task fail instead of being removed by force.
+    - name: Remove the read-only user
+      ansible.builtin.user:
+        name: "{{ ostack_ro_user }}"
+        state: absent
+        remove: false
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+
+    - name: Remind to remove numeric ACL entries left by a removed user
+      ansible.builtin.debug:
+        msg: >-
+          The read-only user does not exist, so its log ACL entries were not checked.
+          When the user was removed by hand, entries with its numeric uid may remain
+          under the log root; remove them by hand.
+      when:
+        - ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is none
 
   handlers:
     - name: Reload sshd
