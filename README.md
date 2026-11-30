@@ -240,7 +240,9 @@ not ruled out.
 ### 5. ssh access to the nodes
 
 On each overcloud node, install the read-only wrapper and the `ostack-ro`
-user as described in [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md).
+user as described in [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md);
+on RHOSP 17.1 the operator (never the agent) can do that with the playbook in
+[Install with Ansible (recommended)](node-wrapper/INSTALL.md#install-with-ansible-recommended).
 On the agent host, `ostack-agent` uses a dedicated key that is used for
 nothing else: `setup-runtime-user.sh` already created
 `~/.ssh/id_ed25519_ostack_ro` and printed its public key (step 1). Only if

@@ -1,5 +1,6 @@
 """Checks for node-wrapper/INSTALL.md: TripleO sshd notes (I-10, I-12), RHOSO 18 EDPM."""
 
+import json
 import re
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import yaml
 
 from ostack_agent import config as config_mod
 from ostack_agent.platform import rhoso, rhosp
+from tests.test_install_playbook import ANSIBLE_CMD_RE, _agent_files
+from tests.test_install_playbook import _vars as install_vars
 from tests.test_skills import DOC_NETS, IPV4_RE, SECRET_RE, extract_code, validate_ostack_command
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -312,3 +315,244 @@ def test_readme_points_to_edpm_install_section() -> None:
     assert f"only `{rhoso.EDPM_ROLE}` (lower case) marks an EDPM node" in section
     assert "case-sensitive" in section
     assert "EDPM-specific details follow later" not in readme
+
+
+# Install with Ansible (M4.6 part 5)
+
+ANSIBLE_HEADING = "## Install with Ansible (recommended)"
+MANUAL_HEADING = "## Manual steps (reference)"
+PLAYBOOKS = {
+    "node-wrapper/install.yml": "install",
+    "node-wrapper/uninstall.yml": "uninstall",
+}
+INVENTORY = "~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml"
+OPTIONAL_INSTALL_VARS = {"ostack_skip_ssh_verify", "ostack_controller_group"}
+E_KV_RE = re.compile(r"-e ([a-z_]+)=")
+E_JSON_RE = re.compile(r"""-e '\{"([a-z_]+)": [^}]*\}'""")
+REQUIRED_RE = re.compile(r"^#\s+-e ([a-z_]+)=")
+
+
+def _ansible() -> str:
+    return _section(ANSIBLE_HEADING, MANUAL_HEADING)
+
+
+def _ansible_part(heading: str) -> str:
+    text = _ansible()
+    begin = text.index(heading)
+    end = text.find("\n### ", begin + len(heading))
+    return text[begin:] if end < 0 else text[begin:end]
+
+
+def _required_inputs(playbook: str) -> set:
+    """Names listed under "Required inputs" in the playbook header comment."""
+    lines = (ROOT / playbook).read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("# Required inputs"))
+    names = []
+    for line in lines[start + 1 :]:
+        match = REQUIRED_RE.match(line)
+        if not match:
+            break
+        names.append(match.group(1))
+    assert names, playbook
+    return set(names)
+
+
+def _e_vars(text: str) -> set:
+    return set(E_KV_RE.findall(text)) | set(E_JSON_RE.findall(text))
+
+
+def _playbook_commands() -> list:
+    """(playbook, joined command) for every ansible-playbook line in sh blocks."""
+    blocks = re.findall(r"^```sh\n(.*?)^```", _ansible(), re.MULTILINE | re.DOTALL)
+    commands = []
+    for block in blocks:
+        joined = re.sub(r"\\\n\s*", "", block)
+        for line in joined.splitlines():
+            words = line.split()
+            if words[:1] != ["ansible-playbook"]:
+                continue
+            books = [w for w in words if w in PLAYBOOKS]
+            assert len(books) == 1, line
+            commands.append((books[0], line))
+    return commands
+
+
+def test_ansible_section_before_manual_steps() -> None:
+    doc = _doc()
+    assert doc.count(ANSIBLE_HEADING + "\n") == 1
+    assert doc.count(MANUAL_HEADING + "\n") == 1
+    assert doc.index(ANSIBLE_HEADING) < doc.index(MANUAL_HEADING) < doc.index("## 1. ")
+    intro = _flat(doc[: doc.index(ANSIBLE_HEADING)])
+    assert "(#install-with-ansible-recommended)" in intro
+    # The manual steps stay as the reference.
+    for number in range(1, 9):
+        assert f"\n## {number}. " in doc, number
+
+
+def test_playbook_paths_exist() -> None:
+    text = _ansible()
+    for path in PLAYBOOKS:
+        assert (ROOT / path).is_file(), path
+        assert f"`{path}`" in text, path
+    assert "`node-wrapper/install-vars.yml`" in text
+    assert (ROOT / "node-wrapper" / "install-vars.yml").is_file()
+
+
+def test_commands_match_required_inputs_both_ways() -> None:
+    commands = _playbook_commands()
+    optional = {"install": OPTIONAL_INSTALL_VARS, "uninstall": set()}
+    seen = set()
+    for playbook, line in commands:
+        kind = PLAYBOOKS[playbook]
+        required = _required_inputs(playbook)
+        names = _e_vars(line)
+        # Every required input of the header is in each command ...
+        assert required <= names, line
+        # ... and every -e name is a required (or documented optional) input.
+        assert names - required <= optional[kind], line
+        assert line.startswith(f"ansible-playbook -i {INVENTORY} {playbook} "), line
+        if names == required:
+            seen.add(kind)
+    # Each playbook has a command with exactly its required inputs.
+    assert seen == {"install", "uninstall"}
+    uninstall = [line for book, line in commands if PLAYBOOKS[book] == "uninstall"]
+    assert uninstall
+    for line in uninstall:
+        assert "pubkey" not in line, line
+
+
+def test_check_run_comes_before_real_run() -> None:
+    for playbook in PLAYBOOKS:
+        lines = [line for book, line in _playbook_commands() if book == playbook]
+        assert lines[0].endswith(" --check"), playbook
+        assert any(not line.endswith(" --check") for line in lines[1:]), playbook
+
+
+def test_example_values_are_placeholders() -> None:
+    for _, line in _playbook_commands():
+        for addr in re.findall(r"ostack_agent_addr=(\S+)", line):
+            assert addr.startswith("192.0.2."), line
+        for path in re.findall(r"ostack_agent_pubkey_file=(\S+)", line):
+            assert path.startswith("/"), line
+            assert path.endswith(".pub"), line
+
+
+def test_documented_variable_names_exist() -> None:
+    known = set(install_vars())
+    for playbook in PLAYBOOKS:
+        known |= _required_inputs(playbook)
+    named = set(re.findall(r"\bostack_[a-z_]+\b", _ansible()))
+    assert OPTIONAL_INSTALL_VARS <= named
+    for name in named:
+        assert name in known, name
+    assert OPTIONAL_INSTALL_VARS <= known
+
+
+def test_inputs_are_explained() -> None:
+    text = _flat(_ansible_part("### Inputs"))
+    assert "absolute path" in text
+    assert "exactly one line `ssh-ed25519 <key> [comment]`, without key options" in text
+    assert "IPv4 address of the agent host" in text
+    assert '`from="..."`' in text
+    assert "exists and is not empty" in text
+    for group in ("`Controller`", "`Compute`", "`ControllerSriov`", "EDPM"):
+        assert group in text, group
+    assert """-e '{"ostack_skip_ssh_verify": true}'""" in text
+    assert "JSON boolean" in text
+    assert "-e ostack_controller_group=ControllerSriov" in text
+
+
+def test_recommended_order() -> None:
+    text = _flat(_ansible_part("### Install"))
+    assert "`--check` first" in text
+    assert "the ACL tasks" in text
+    assert "ssh `version`" in text
+    assert "do not exist yet" in text
+    assert "`serial: 1`" in text
+    assert "must report 0 changed" in text
+    assert "as `stack`" in text
+
+
+def test_prerequisites_and_limits() -> None:
+    text = _flat(_ansible_part("### Prerequisites and limits"))
+    # (a) re-run after deploy, old block not moved automatically.
+    assert "Run `install.yml` again after every `openstack overcloud deploy`" in text
+    assert "update or upgrade" in text
+    assert "is not moved automatically" in text
+    assert "by hand as in step 4" in text
+    # (b) sudoers only on the controller group.
+    assert "only on hosts of the controller group" in text
+    assert "`cp containers` and `cp pacemaker` answer `check failed`" in text
+    # (c) ssh check on localhost as ostack-agent.
+    assert "as the `ostack-agent` user" in text
+    assert "`become`" in text
+    assert "`acl` package (`setfacl`) or Ansible pipelining" in text
+    assert "not verified in a lab" in text
+    assert """`-e '{"ostack_skip_ssh_verify": true}'`""" in text
+    assert "`ssh ostack-ro@<node> version` by hand as `ostack-agent`" in text
+    assert "`known_hosts` of `ostack-agent`" in text
+    assert "`StrictHostKeyChecking=yes`" in text
+    # (d) backups.
+    assert "`/etc/ssh/sshd_config.<pid>.<timestamp>~`" in text
+    assert "Remove old ones by hand" in text
+    # (e) restore and manual recovery.
+    assert "restores the backup, reloads sshd and stops" in text
+    assert "interrupted" in text
+    assert "`sshd -t`" in text
+    assert "`systemctl reload sshd`" in text
+    assert "`sshd -T -C user=root,host=agent,addr=192.0.2.10`" in text
+    # (f) uninstall limits.
+    assert "removes the key file before anything else" in text
+    assert "SSSD/LDAP" in text
+    assert "`userdel` fails" in text
+    assert "running processes" in text
+    assert "(no `force`)" in text
+    assert "numeric uid" in text
+
+
+def test_ansible_edpm_subsection() -> None:
+    text = _flat(_ansible_part("### With Ansible on RHOSO 18 EDPM nodes"))
+    assert text.startswith("### With Ansible on RHOSO 18 EDPM nodes **Not verified in a lab.**")
+    assert "same `install.yml` and `uninstall.yml`" in text
+    assert "data plane inventory" in text
+    assert "the group of EDPM compute nodes" in text
+    assert "never uses the `cloud-admin` user or its ssh key" in text
+    assert "(#rhoso-18-edpm-compute-nodes)" in text
+    commands, _, _ = extract_code(_ansible())
+    for line in commands:
+        assert "cloud-admin" not in line, line
+
+
+def test_agent_never_runs_the_playbooks() -> None:
+    text = _flat(_ansible())
+    assert "Only the operator runs them" in text
+    assert "The agent never runs these playbooks" in text
+    assert "denies `ansible` and `ansible-playbook`" in text
+    settings = json.loads((ROOT / "runtime" / "claude-settings.json").read_text("utf-8"))
+    deny = settings["permissions"]["deny"]
+    assert "Bash(ansible:*)" in deny
+    assert "Bash(ansible-playbook:*)" in deny
+    # Same file set as test_install_playbook.py (src/ostack_agent, .claude/skills).
+    files = _agent_files()
+    assert files
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert "ansible-playbook" not in text, path
+        assert not ANSIBLE_CMD_RE.search(text), path
+
+
+def test_ansible_section_is_scrubbed() -> None:
+    text = _ansible()
+    for match in IPV4_RE.finditer(text):
+        assert match.group(0).startswith("192.0.2."), match.group(0)
+    assert not SECRET_RE.search(text)
+    assert not HOST_RE.search(text)
+    assert "ssh-ed25519 AAAA" not in text
+
+
+def test_readme_points_to_ansible_section() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    start = readme.index("### 5. ssh access to the nodes")
+    section = _flat(readme[start : readme.index("\n### ", start + 1)])
+    assert "node-wrapper/INSTALL.md#install-with-ansible-recommended" in section
+    assert "never the agent" in section

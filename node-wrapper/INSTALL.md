@@ -17,6 +17,177 @@ differences listed in
 [RHOSO 18 EDPM compute nodes](#rhoso-18-edpm-compute-nodes) (not verified in
 a lab).
 
+On RHOSP 17.1 the recommended way is the Ansible playbook in
+[Install with Ansible (recommended)](#install-with-ansible-recommended); it
+does steps 1 to 6 and the `version` check of step 8 on every node of one
+inventory group, but not the sudo checks of step 7. The manual steps 1 to 8
+stay below as the reference for what it does.
+
+## Install with Ansible (recommended)
+
+`node-wrapper/install.yml` installs the wrapper and `node-wrapper/uninstall.yml`
+removes it again. Both read their fixed values from
+`node-wrapper/install-vars.yml` (the same values as the manual steps below).
+Only the operator runs them, as the TripleO `stack` user on the director, from
+a checkout of this repository. The agent never runs these playbooks: its
+runtime profile denies `ansible` and `ansible-playbook`, and no skill or
+`ostack` command calls them.
+
+### Inputs
+
+- `ostack_target_group`: one inventory group that exists and is not empty,
+  for example `Controller`, `Compute` or a custom role such as
+  `ControllerSriov` (on RHOSO 18, the group of EDPM compute nodes, see
+  below). Not `all`, `ungrouped` or a pattern.
+- `ostack_agent_addr`: the IPv4 address of the agent host as the nodes see it
+  (one dotted quad, no host name, CIDR or list). It goes into the
+  `from="..."` option of the key line (step 3).
+- `ostack_agent_pubkey_file` (`install.yml` only): the absolute path of a file
+  on the director with exactly one line `ssh-ed25519 <key> [comment]`, without
+  key options: the public half of the agent's dedicated key
+  `~/.ssh/id_ed25519_ostack_ro.pub` of `ostack-agent`, copied to the director.
+
+Optional inputs of `install.yml`:
+
+- `-e '{"ostack_skip_ssh_verify": true}'` skips the ssh check at the end
+  (`ssh ... ostack-ro@<node> version`) when the agent host is not the
+  director. It must be a JSON boolean as written here;
+  `-e ostack_skip_ssh_verify=true` is a string and the playbook stops. Then run the check by hand, see the limits below.
+- `-e ostack_controller_group=<group>` names the controller group that gets
+  the sudoers file (step 6). The default is `Controller`; set it for a custom
+  controller role, for example `-e ostack_controller_group=ControllerSriov`.
+
+### Install
+
+Run as `stack` on the director, from the root of the repository checkout
+(`<stack>` is the overcloud stack name, `overcloud` by default). First a dry
+run with `--check`, then the real run:
+
+```sh
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
+    -e ostack_target_group=Controller \
+    -e ostack_agent_addr=192.0.2.10 \
+    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub \
+    --check
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
+    -e ostack_target_group=Controller \
+    -e ostack_agent_addr=192.0.2.10 \
+    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub
+```
+
+Repeat with `-e ostack_target_group=Compute` (and every other role whose
+nodes the agent should reach). For a custom controller role:
+
+```sh
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
+    -e ostack_target_group=ControllerSriov \
+    -e ostack_agent_addr=192.0.2.10 \
+    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub \
+    -e ostack_controller_group=ControllerSriov
+```
+
+The recommended order:
+
+1. `--check` first. On a new node some tasks are skipped in check mode
+   because `ostack-ro` and the wrapper do not exist yet: the ACL tasks
+   (step 5), the `sshd -T` check of `ostack-ro` while the `Match` block is
+   only predicted, the sha256 check of the wrapper and the ssh `version`
+   check. A clean `--check` is therefore not the full proof.
+2. The real run. The play uses `serial: 1` and `any_errors_fatal`: one node
+   at a time, and the first failure stops the run, so at most one node is
+   left half done.
+3. A second real run must report 0 changed on every node (`changed=0` in the
+   play recap). Anything else means something on the node changed the setup
+   again.
+4. On controllers, run step 7 on the node (the playbook only checks the
+   sudoers syntax with `visudo -cf`). Then check from the agent host with
+   step 8 (`ssh ostack-ro@<node> version` and the `ostack` commands).
+
+### Remove
+
+`uninstall.yml` takes the same group and agent address, no public key:
+
+```sh
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/uninstall.yml \
+    -e ostack_target_group=Controller \
+    -e ostack_agent_addr=192.0.2.10 \
+    --check
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/uninstall.yml \
+    -e ostack_target_group=Controller \
+    -e ostack_agent_addr=192.0.2.10
+```
+
+It removes the key file first (so the key never works without the forced
+command), then the `Match` block, the sudoers file and the wrapper, then the
+log ACL entries, the home and the `ostack-ro` user.
+
+### Prerequisites and limits
+
+- **Re-run after every deploy.** Run `install.yml` again after every
+  `openstack overcloud deploy`, minor update or upgrade: TripleO can rewrite
+  `sshd_config` and remove or move the `Match` block (see
+  [Overcloud deploy may remove the block](#overcloud-deploy-may-remove-the-block)).
+  An old block that is no longer the last block of `sshd_config` is not moved
+  automatically: the playbook stops and leaves `sshd_config` unchanged. Fix it
+  by hand as in step 4 (move the block to the end), then run the playbook
+  again. When `sshd_config` has an `Include` line the playbook refuses to
+  change anything; use the manual step 4 then.
+- **sudoers only on controllers.** The sudoers file of step 6 is installed
+  only on hosts of the controller group (`ostack_controller_group`). On
+  compute nodes `cp containers` and `cp pacemaker` answer `check failed`;
+  that is expected.
+- **The ssh check runs on the director.** The last check runs
+  `ssh ... ostack-ro@<node> version` on localhost (the director) as the
+  `ostack-agent` user, with `become` from `stack` to that non-root user. That
+  needs the `acl` package (`setfacl`) or Ansible pipelining on the control
+  node; this is not verified in a lab. The `known_hosts` of `ostack-agent`
+  must already have the host key of every node under the address in the
+  inventory (`StrictHostKeyChecking=yes`), and its ssh configuration must
+  select the agent key for that address (README, ssh access). If the agent
+  host is not the director, or this check cannot work, use
+  `-e '{"ostack_skip_ssh_verify": true}'` and run
+  `ssh ostack-ro@<node> version` by hand as `ostack-agent` on the agent host
+  (it must print `ostack-node-wrapper 2`).
+- **Backups pile up.** Every run that changes `sshd_config` leaves a backup
+  `/etc/ssh/sshd_config.<pid>.<timestamp>~` next to it. Remove old ones by
+  hand after you have verified the node.
+- **sshd check with restore.** After the reload the playbook compares the
+  global sshd settings of `root` before and after (`sshd -T`). If they
+  differ, the playbook restores the backup, reloads sshd and stops. If
+  `sshd -T` itself fails after the reload, or the run is interrupted between
+  the change and that check, the playbook stops without a restore; recover
+  by hand as root on the node: restore the newest backup
+  (`cp -a /etc/ssh/sshd_config.<pid>.<timestamp>~ /etc/ssh/sshd_config`), run
+  `sshd -t`, then `systemctl reload sshd`, and compare
+  `sshd -T -C user=root,host=agent,addr=192.0.2.10` with step 4.
+- **Uninstall limits.** `uninstall.yml` removes the key file before anything
+  else. A `ostack-ro` user that comes from SSSD/LDAP and not from
+  `/etc/passwd` cannot be removed: `userdel` fails and the run stops, nothing
+  else is forced. A user with running processes also makes the run fail
+  (no `force`); stop the processes and run it again. When the user was
+  already removed by hand, its ACL entries remain with a numeric uid and must
+  be removed by hand (`getfacl`/`setfacl -x`).
+
+### With Ansible on RHOSO 18 EDPM nodes
+
+**Not verified in a lab.** The same `install.yml` and `uninstall.yml` can
+run against EDPM compute nodes with the data plane inventory that the
+operator already uses for those nodes, and the group of EDPM compute nodes
+in that inventory as `ostack_target_group`. No sudoers file is installed
+as long as these nodes are not in the group named by
+`ostack_controller_group` (`Controller` by default), as required in
+[RHOSO 18 EDPM compute nodes](#rhoso-18-edpm-compute-nodes). If the
+`sshd_config` that edpm-ansible writes has an `Include` line, the playbook
+changes nothing and the manual EDPM steps apply. The playbook
+grants the log ACLs on every directory of step 5 that exists on the node,
+which can be more than the `nova` directory alone of the manual EDPM steps;
+use the manual EDPM steps when that matters. The inventory and its
+Ansible user belong to the operator: the agent never uses the `cloud-admin`
+user or its ssh key, it only logs in as `ostack-ro` with its own key. An `OpenStackDataPlaneDeployment` can undo the setup, so run the
+playbook again after every deployment.
+
+## Manual steps (reference)
+
 Run every step below as root on each node. Examples use placeholders
 (`192.0.2.10` is a documentation address); replace them with your values.
 
