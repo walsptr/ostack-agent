@@ -8,7 +8,13 @@
 #   -e ostack_agent_addr=<IPv4 address of the agent host>
 #   -e ostack_agent_pubkey_file=<absolute path of the agent ed25519 .pub file>
 #
-# Part 1: input validation only; no task changes a node yet.
+# Tasks: input validation first (part 1), then the wrapper, the read-only
+# user, its root-owned key file and, on controllers only, the sudoers file
+# (part 2a). Every task uses an ansible.builtin module and is idempotent.
+#
+# run_once with serial: 1 runs once per batch of one host, so facts set by
+# run_once tasks (ostack_agent_pubkey) and their registered results exist for
+# every host.
 - name: Install ostack-node-wrapper (read-only ssh access for ostack-agent)
   hosts: "{{ ostack_target_group }}"
   serial: 1
@@ -81,3 +87,89 @@
       run_once: true
       delegate_to: localhost
       become: false
+
+    # Step 1: wrapper.
+    - name: Install the wrapper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
+        dest: "{{ ostack_wrapper_path }}"
+        owner: "{{ ostack_wrapper_owner }}"
+        group: "{{ ostack_wrapper_group }}"
+        mode: "{{ ostack_wrapper_mode }}"
+
+    - name: Compute the sha256 of the wrapper in the repository
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: ostack_wrapper_src_stat
+      run_once: true
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
+
+    - name: Compute the sha256 of the installed wrapper
+      ansible.builtin.stat:
+        path: "{{ ostack_wrapper_path }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: ostack_wrapper_node_stat
+      when: not ansible_check_mode
+
+    - name: Verify the installed wrapper matches the repository
+      ansible.builtin.assert:
+        that:
+          - ostack_wrapper_src_stat.stat.exists
+          - ostack_wrapper_node_stat.stat.exists
+          - ostack_wrapper_node_stat.stat.checksum == ostack_wrapper_src_stat.stat.checksum
+        fail_msg: The installed wrapper does not match the repository copy (sha256).
+        quiet: true
+      when: not ansible_check_mode
+
+    # Step 2: read-only system user without password or extra groups; the
+    # home is owned by root so the user cannot change anything in it.
+    - name: Create the read-only user
+      ansible.builtin.user:
+        name: "{{ ostack_ro_user }}"
+        comment: "{{ ostack_ro_comment }}"
+        shell: "{{ ostack_ro_shell }}"
+        home: "{{ ostack_ro_home }}"
+        system: true
+        create_home: true
+
+    - name: Make the read-only user's home root-owned
+      ansible.builtin.file:
+        path: "{{ ostack_ro_home }}"
+        state: directory
+        owner: "{{ ostack_ro_home_owner }}"
+        group: "{{ ostack_ro_home_group }}"
+        mode: "{{ ostack_ro_home_mode }}"
+
+    # Step 3: one key line in a root-owned file, outside the user's home.
+    - name: Create the root-owned key directory
+      ansible.builtin.file:
+        path: "{{ ostack_keys_dir }}"
+        state: directory
+        owner: "{{ ostack_keys_dir_owner }}"
+        group: "{{ ostack_keys_dir_group }}"
+        mode: "{{ ostack_keys_dir_mode }}"
+
+    - name: Install the agent key with its forced command
+      ansible.builtin.copy:
+        content: "{{ ostack_key_options_template | replace('{addr}', ostack_agent_addr) }} {{ ostack_agent_pubkey }}\n"
+        dest: "{{ ostack_key_file }}"
+        owner: "{{ ostack_key_file_owner }}"
+        group: "{{ ostack_key_file_group }}"
+        mode: "{{ ostack_key_file_mode }}"
+
+    # Step 6: two exact-argv sudo rules, controllers only (compute and EDPM
+    # nodes never get a sudoers file).
+    - name: Install the sudoers rules on controllers
+      ansible.builtin.copy:
+        content: "{{ ostack_sudoers_rules | join('\n') }}\n"
+        dest: "{{ ostack_sudoers_file }}"
+        owner: "{{ ostack_sudoers_owner }}"
+        group: "{{ ostack_sudoers_group }}"
+        mode: "{{ ostack_sudoers_mode }}"
+        validate: /usr/sbin/visudo -cf %s
+      when: inventory_hostname in groups.get(ostack_controller_group, [])

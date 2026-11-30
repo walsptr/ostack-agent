@@ -62,7 +62,9 @@ ostack_log_dirs:
   - glance
   - cinder
 
-# Step 6: exactly two exact-argv sudoers rules.
+# Step 6: exactly two exact-argv sudoers rules, installed only on hosts of
+# this inventory group (TripleO role name; compute/EDPM never get the file).
+ostack_controller_group: Controller
 ostack_sudoers_file: /etc/sudoers.d/ostack-ro
 ostack_sudoers_owner: root
 ostack_sudoers_group: root

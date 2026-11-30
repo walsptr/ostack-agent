@@ -1,13 +1,16 @@
-"""Checks for the node wrapper Ansible installer (M4.6 part 1).
+"""Checks for the node wrapper Ansible installer (M4.6 parts 1 and 2a).
 
 ``node-wrapper/install-vars.yml`` must hold exactly the values of the manual
 steps in ``node-wrapper/INSTALL.md`` and the log map of the wrapper, and
 ``node-wrapper/install.yml`` must validate its three required inputs before
-any other task. The agent itself never runs ansible.
+any other task, then install the wrapper, the read-only user, its key file
+and (controllers only) the sudoers file exactly as INSTALL.md does. The agent
+itself never runs ansible.
 """
 
 import base64
 import ipaddress
+import os
 import re
 import shutil
 import subprocess  # nosec B404 - fixed argv, test only
@@ -345,7 +348,13 @@ def test_modules_are_builtin_and_no_shell() -> None:
         assert module.startswith("ansible.builtin."), module
         assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
     for name in FORBIDDEN_MODULES:
-        assert not re.search(rf"^\s*-?\s*(?:ansible\.builtin\.)?{name}:", text, re.MULTILINE)
+        # A module key sits at task level ("- name:" items are indented 4, keys
+        # 6); "shell:" deeper down is the user module's login shell parameter.
+        task_key = rf"^(?:\s*-\s*|\s{{0,6}})(?:ansible\.(?:builtin|legacy)\.)?{name}:"
+        assert not re.search(task_key, text, re.MULTILINE), name
+        assert not re.search(rf"ansible\.(?:builtin|legacy)\.{name}\b", text), name
+    shells = re.findall(r"^\s*shell:.*$", text, re.MULTILINE)
+    assert shells == ['        shell: "{{ ostack_ro_shell }}"']
 
 
 def test_required_inputs_have_no_default() -> None:
@@ -367,6 +376,299 @@ def test_key_is_read_without_logging_and_never_echoed() -> None:
         if isinstance(body, dict) and "fail_msg" in body:
             assert "{{" not in body["fail_msg"]
             assert "ostack_agent_pubkey }}" not in body["fail_msg"]
+
+
+# --- 5b. install.yml part 2a: wrapper, user, key file, sudoers ---------------
+
+NODE_MODULES = frozenset(
+    (
+        "ansible.builtin.copy",
+        "ansible.builtin.file",
+        "ansible.builtin.user",
+        "ansible.builtin.stat",
+        "ansible.builtin.assert",
+    )
+)
+WRAPPER_SRC = "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
+KEY_CONTENT = (
+    "{{ ostack_key_options_template | replace('{addr}', ostack_agent_addr) }}"
+    " {{ ostack_agent_pubkey }}\n"
+)
+SUDOERS_CONTENT = "{{ ostack_sudoers_rules | join('\n') }}\n"
+CONTROLLER_WHEN = "inventory_hostname in groups.get(ostack_controller_group, [])"
+NOT_CHECK_MODE = "not ansible_check_mode"
+FORBIDDEN_LITERALS = (
+    "/usr/local/bin/",
+    "/etc/ssh/",
+    "/etc/sudoers",
+    "/var/lib/ostack-ro",
+    "ostack-ro ALL=",
+)
+
+
+def _node_tasks() -> List[Dict[str, Any]]:
+    tasks = _tasks()
+    flags = [_is_validation(t) for t in tasks]
+    return tasks[flags.index(False) :]
+
+
+def _body(task: Dict[str, Any]) -> Dict[str, Any]:
+    body = task[_module(task)]
+    assert isinstance(body, dict), task
+    return body
+
+
+def _one(module: str, key: str, value: str) -> Dict[str, Any]:
+    found = [t for t in _node_tasks() if _module(t) == module and _body(t).get(key) == value]
+    assert len(found) == 1, (module, key, value)
+    return found[0]
+
+
+def _ref(name: str) -> str:
+    return "{{ " + name + " }}"
+
+
+def _assert_owner_mode(body: Dict[str, Any], prefix: str) -> None:
+    for attr in ("owner", "group", "mode"):
+        assert body[attr] == _ref(f"{prefix}_{attr}"), (prefix, attr)
+
+
+def _render_key(v: Dict[str, Any], addr: str, pubkey: str) -> str:
+    # Python equivalent of KEY_CONTENT (Jinja "replace" is str.replace).
+    return v["ostack_key_options_template"].replace("{addr}", addr) + " " + pubkey + "\n"
+
+
+def _render_sudoers(v: Dict[str, Any]) -> str:
+    # Python equivalent of SUDOERS_CONTENT.
+    return "\n".join(v["ostack_sudoers_rules"]) + "\n"
+
+
+def test_node_tasks_use_only_allowed_builtin_modules() -> None:
+    tasks = _node_tasks()
+    assert tasks
+    modules = {_module(t) for t in tasks}
+    assert modules <= NODE_MODULES, modules
+    assert {"ansible.builtin.copy", "ansible.builtin.user", "ansible.builtin.file"} <= modules
+
+
+def test_wrapper_is_copied_and_sha256_verified() -> None:
+    tasks = _node_tasks()
+    copy = _one("ansible.builtin.copy", "src", WRAPPER_SRC)
+    body = _body(copy)
+    assert body["dest"] == _ref("ostack_wrapper_path")
+    _assert_owner_mode(body, "ostack_wrapper")
+    local = _one("ansible.builtin.stat", "path", WRAPPER_SRC)
+    node = _one("ansible.builtin.stat", "path", _ref("ostack_wrapper_path"))
+    for stat in (local, node):
+        assert _body(stat)["checksum_algorithm"] == "sha256"
+        assert _body(stat)["get_checksum"] is True
+        assert stat["when"] == NOT_CHECK_MODE
+    assert local["delegate_to"] == "localhost"
+    assert local["become"] is False
+    assert local["run_once"] is True
+    assert "delegate_to" not in node and "become" not in node
+    checks = [
+        t
+        for t in tasks
+        if _module(t) == "ansible.builtin.assert" and "checksum" in str(_body(t)["that"])
+    ]
+    assert len(checks) == 1
+    (check,) = checks
+    assert check["when"] == NOT_CHECK_MODE
+    expected = f"{node['register']}.stat.checksum == {local['register']}.stat.checksum"
+    assert expected in _body(check)["that"]
+    assert "{{" not in _body(check)["fail_msg"]
+    order = [tasks.index(t) for t in (copy, local, node, check)]
+    assert order == sorted(order)
+
+
+def test_user_is_system_user_without_password_or_groups() -> None:
+    tasks = _node_tasks()
+    (user,) = [t for t in tasks if _module(t) == "ansible.builtin.user"]
+    body = _body(user)
+    assert body == {
+        "name": _ref("ostack_ro_user"),
+        "comment": _ref("ostack_ro_comment"),
+        "shell": _ref("ostack_ro_shell"),
+        "home": _ref("ostack_ro_home"),
+        "system": True,
+        "create_home": True,
+    }
+    home = _one("ansible.builtin.file", "path", _ref("ostack_ro_home"))
+    assert _body(home)["state"] == "directory"
+    _assert_owner_mode(_body(home), "ostack_ro_home")
+    assert tasks.index(user) < tasks.index(home)
+
+
+def test_key_dir_and_key_file() -> None:
+    tasks = _node_tasks()
+    keys_dir = _one("ansible.builtin.file", "path", _ref("ostack_keys_dir"))
+    assert _body(keys_dir)["state"] == "directory"
+    _assert_owner_mode(_body(keys_dir), "ostack_keys_dir")
+    key = _one("ansible.builtin.copy", "dest", _ref("ostack_key_file"))
+    body = _body(key)
+    assert body["content"] == KEY_CONTENT
+    assert "src" not in body
+    _assert_owner_mode(body, "ostack_key_file")
+    assert tasks.index(keys_dir) < tasks.index(key)
+    user = [t for t in tasks if _module(t) == "ansible.builtin.user"][0]
+    assert tasks.index(user) < tasks.index(key)
+
+
+def test_rendered_key_line_matches_install_doc() -> None:
+    v = _vars()
+    step3 = _doc_section("## 3. Install the SSH key", "## 4. ")
+    (doc_line,) = _text_blocks(step3)
+    _, _, doc_key = doc_line.rstrip("\n").partition(" ")
+    assert _render_key(v, "192.0.2.10", doc_key) == doc_line
+    rendered = _render_key(v, "192.0.2.10", _fake_key() + " ostack-agent")
+    assert rendered.count("\n") == 1 and rendered.endswith("\n")
+    options, _, rest = rendered.rstrip("\n").partition(" ")
+    assert options == doc_line.partition(" ")[0]
+    assert _key_ok(rest)
+
+
+def test_sudoers_only_on_controllers_and_validated() -> None:
+    v = _vars()
+    assert v["ostack_controller_group"] == "Controller"
+    assert re.fullmatch(v["ostack_group_regex"], v["ostack_controller_group"])
+    sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
+    body = _body(sudoers)
+    assert body["content"] == SUDOERS_CONTENT
+    assert "src" not in body
+    assert body["validate"] == "/usr/sbin/visudo -cf %s"
+    _assert_owner_mode(body, "ostack_sudoers")
+    assert sudoers["when"] == CONTROLLER_WHEN
+    # Only this task mentions sudoers or the controller group.
+    for task in _tasks():
+        if task != sudoers:
+            assert "sudoers" not in str(task[_module(task)])
+            assert "ostack_controller_group" not in str(task)
+
+
+@pytest.mark.parametrize(
+    ("host", "groups", "expected"),
+    (
+        ("ctl-0", {"Controller": ["ctl-0", "ctl-1"], "Compute": ["cmp-0"]}, True),
+        ("cmp-0", {"Controller": ["ctl-0"], "Compute": ["cmp-0"]}, False),
+        ("edpm-0", {"edpm": ["edpm-0"]}, False),
+        ("ctl-0", {"Controllers": ["ctl-0"]}, False),
+    ),
+)
+def test_controller_condition(host: str, groups: Dict[str, List[str]], expected: bool) -> None:
+    # Python equivalent of CONTROLLER_WHEN.
+    group = _vars()["ostack_controller_group"]
+    assert (host in groups.get(group, [])) is expected
+
+
+def test_rendered_sudoers_matches_install_doc() -> None:
+    step6 = _doc_section("## 6. Control plane status", "## 7. ")
+    heredoc = re.search(r"<<'SUDOERS'\n(.*?\nSUDOERS\n)", step6, re.DOTALL)
+    assert heredoc is not None
+    assert _render_sudoers(_vars()) == heredoc.group(1)[: -len("SUDOERS\n")]
+
+
+@pytest.mark.skipif(shutil.which("visudo") is None, reason="visudo not found")
+def test_rendered_sudoers_passes_visudo(tmp_path: Path) -> None:
+    path = tmp_path / "ostack-ro"
+    path.write_text(_render_sudoers(_vars()), encoding="utf-8")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("visudo")), "-cf", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_playbook_has_no_duplicated_literals() -> None:
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    for literal in FORBIDDEN_LITERALS:
+        assert literal not in text, literal
+
+
+def test_idempotent_and_check_mode_structure() -> None:
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    registered = [t["register"] for t in _tasks() if "register" in t]
+    assert registered
+    for task in _tasks():
+        assert task.get("changed_when") is not True
+        assert "changed_when" not in task or task["changed_when"] is False
+        assert "check_mode" not in task
+        # Every task reading a registered result is skipped in check mode.
+        if any(name in str(task[_module(task)]) for name in registered):
+            assert task.get("when") == NOT_CHECK_MODE, task
+        if "register" in task:
+            assert task.get("when") == NOT_CHECK_MODE, task
+    # The run_once key fact reaches every host only because serial is 1.
+    assert _plays()[0]["serial"] == 1
+    assert "once per batch" in text
+
+
+def test_no_sshd_acl_or_handlers_yet() -> None:
+    text = PLAYBOOK.read_text(encoding="utf-8").lower()
+    for word in ("sshd_config", "setfacl", "acl", "handlers", "notify", "match user"):
+        assert word not in text, word
+    play = _plays()[0]
+    assert "handlers" not in play
+    for task in _tasks():
+        assert "notify" not in task
+
+
+def _render_playbook(tmp_path: Path) -> Path:
+    key = _one("ansible.builtin.copy", "dest", _ref("ostack_key_file"))
+    sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
+    play = {
+        "name": "render",
+        "hosts": "localhost",
+        "gather_facts": False,
+        "vars_files": [str(VARS_FILE)],
+        "vars": {"ostack_agent_addr": "192.0.2.10", "ostack_agent_pubkey": _fake_key()},
+        "tasks": [
+            {
+                "ansible.builtin.copy": {
+                    "content": _body(task)["content"],
+                    "dest": str(tmp_path / name),
+                    "mode": "0600",
+                }
+            }
+            for name, task in (("key", key), ("sudoers", sudoers))
+        ],
+    }
+    path = tmp_path / "render.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    return path
+
+
+@pytest.mark.skipif(shutil.which("ansible-playbook") is None, reason="ansible-playbook not found")
+def test_ansible_renders_key_and_sudoers_like_python(tmp_path: Path) -> None:
+    # Renders the exact content expressions of install.yml with real Ansible,
+    # writing only into tmp_path on localhost.
+    env = dict(os.environ)
+    env.update(
+        {
+            "ANSIBLE_LOCAL_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_REMOTE_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_NOCOLOR": "1",
+        }
+    )
+    argv = [
+        str(shutil.which("ansible-playbook")),
+        "-i",
+        "localhost,",
+        "-c",
+        "local",
+        str(_render_playbook(tmp_path)),
+    ]
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        argv, capture_output=True, text=True, timeout=180, check=False, env=env
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    v = _vars()
+    key = (tmp_path / "key").read_text(encoding="utf-8")
+    assert key == _render_key(v, "192.0.2.10", _fake_key())
+    assert (tmp_path / "sudoers").read_text(encoding="utf-8") == _render_sudoers(v)
 
 
 # --- 6. ansible syntax check / lint when available --------------------------
