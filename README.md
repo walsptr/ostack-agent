@@ -338,19 +338,49 @@ SSSD/LDAP, while `sudo -l -U` does.
 
 ### 7. Run the agent
 
-Start Claude Code as `ostack-agent` (in a `sudo -iu ostack-agent` shell)
-from the deploy copy `~/ostack-agent`, so the skills in `.claude/skills/`
-are loaded, with the virtualenv `~/venv` active so `ostack` is on `PATH`.
-Installing the Claude Code CLI for this user is not covered here. Then ask in
-plain language, for example "is the control plane healthy?" or "why is
-server `<id>` in ERROR?". See [Skills](#skills).
+Start the agent with `ostack chat` as the user `ostack-agent`, with the
+virtualenv `~/venv` active so `ostack` is on `PATH`:
+
+```sh
+sudo -iu ostack-agent
+source ~/venv/bin/activate
+ostack chat
+```
+
+`ostack chat` runs the preflight checks first and refuses to start (one line
+on stderr, exit code 1) when one fails: it refuses root and the TripleO
+`stack` user, checks that `runtime/claude-settings.json` in the deploy root
+is byte-identical to this version (profile hash, no symlink), and that there
+is no `.claude/settings.local.json` (and no `.claude/settings.json` other
+than an exact copy of the profile). It then starts Claude Code as
+`ostack-agent` from the deploy copy `~/ostack-agent` (`deploy_root` in
+`config.yaml`) with `runtime/claude-settings.json` from that deploy root, so
+the skills in `.claude/skills/` are loaded. Then ask in plain language, for
+example "is the control plane healthy?" or "why is server `<id>` in ERROR?".
+See [Skills](#skills) and
+[`ostack chat` and `ostack ask`](#ostack-chat-and-ostack-ask). For one
+question without an interactive session:
+
+```sh
+ostack ask "is the control plane healthy?"
+```
+
+`ostack chat` and `ostack ask` print a warning on stderr (and still start)
+when `~/.claude/settings.json` of `ostack-agent` exists, and they never pass
+`OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
+`OS_APPLICATION_CREDENTIAL_SECRET` or `OS_CLIENT_SECRET` to Claude Code
+(the warning names the variable, never its value); `ostack` reads the
+credential from `clouds.yaml` (`OS_CLOUD`). Installing the Claude Code CLI
+for this user is not covered here. The deploy root and its `runtime/`
+directory belong to `ostack-agent` and must not be writable by group or
+other.
 
 The main boundary is the OS user `ostack-agent` (step 1): it cannot read
 the director credentials, has no sudo rules and its ssh key only reaches the
 node wrapper. The runtime permission profile below is the second layer on
 top of that boundary, not a replacement for it.
 
-Always start the operator session with the runtime permission profile
+The operator session always runs with the runtime permission profile
 `runtime/claude-settings.json`. It allows `ostack`/`ostack-agent`
 commands without a prompt and the `Read`, `Grep` and `Glob` tools inside the
 directory the session starts from (`Read(./**)` and so on, that is the
@@ -370,6 +400,9 @@ server side (step 2), so the client-side guard `ostack_agent.readonly`, this
 profile and the node wrapper are the real read-only layers (see the cloud
 owner section below).
 
+For background, this is what `ostack chat` runs from the deploy root (with
+the absolute path of the profile); do not start `claude` by hand:
+
 ```sh
 claude --settings runtime/claude-settings.json
 ```
@@ -384,7 +417,9 @@ workspace trust.
 Alternatively, copy the profile to `.claude/settings.json` only in the
 operator's deploy copy of the repository (the directory the operator session
 runs from), never in a development checkout: the development agents need
-`Edit`, `Write` and `pytest`.
+`Edit`, `Write` and `pytest`. `ostack chat` accepts that
+`.claude/settings.json` only as a regular file byte-identical to the profile
+and refuses to start otherwise.
 
 The profile is not an "`ostack` only" allowlist. Claude Code also approves
 its own built-in read-only commands without a prompt, such as `id`, `ls` and
@@ -1348,8 +1383,14 @@ running as root (euid 0) or as the TripleO `stack` user, deploy root
 (`deploy_root` in `config.yaml`, default `~/ostack-agent`) or its
 `.claude/skills` missing, `runtime/claude-settings.json` missing, a symlink
 or not byte-identical to this version (sha256), a
-`.claude/settings.local.json` present, or no `claude` on `PATH` (the venv
-`bin` is put first on `PATH`). An invalid `config.yaml` also exits 1.
+`.claude/settings.local.json` present, a `.claude/settings.json` that is a
+symlink or not byte-identical to the profile (an exact copy is allowed), or
+no `claude` on `PATH` (the venv `bin` is put first on `PATH`). An invalid
+`config.yaml` also exits 1. A `~/.claude/settings.json` of the running user
+only prints a warning on stderr. `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
+`OS_APPLICATION_CREDENTIAL_SECRET` and `OS_CLIENT_SECRET` are removed from
+the environment of `claude`, with one stderr warning that names them (never
+their values); `OS_CLOUD` and all other variables are passed on.
 
 - `ostack chat` replaces itself with `claude --settings
   <deploy-root>/runtime/claude-settings.json`, started in the deploy root.

@@ -292,10 +292,19 @@ def _ostack_commands(section: str) -> List[str]:
     return commands
 
 
+# Operator launcher commands (step 7): run by the human, never by a skill,
+# so they are not in the skill command validator.
+LAUNCHER_COMMANDS = ("ostack chat", 'ostack ask "is the control plane healthy?"')
+
+
 def test_setup_ostack_commands_are_valid() -> None:
     commands = _ostack_commands(_setup_section())
     assert commands
+    for launcher_command in LAUNCHER_COMMANDS:
+        assert launcher_command in commands
     for command in commands:
+        if command.split()[1:2] in (["chat"], ["ask"]):
+            continue
         assert validate_ostack_command(command) is None, command
 
 

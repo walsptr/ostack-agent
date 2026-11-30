@@ -1347,9 +1347,22 @@ def _launch_preflight(allow_user: Optional[str]) -> launcher.Preflight:
         pre = launcher_preflight(cfg.deploy_root, allow_user)
     except (ConfigError, launcher.LaunchError) as exc:
         _fail(str(exc))
-    if pre.warning:
-        typer.echo(redact_text(pre.warning), err=True, color=False)
+    for warning in pre.warnings:
+        typer.echo(redact_text(warning), err=True, color=False)
     return pre
+
+
+def _claude_env() -> Dict[str, str]:
+    """Environment for claude; warn (names only) about removed secret variables."""
+    dropped = launcher.secret_env_names(os.environ)
+    if dropped:
+        typer.echo(
+            "WARNING: not passing " + ", ".join(dropped) + " to claude; "
+            "ostack reads the credential from clouds.yaml (OS_CLOUD)",
+            err=True,
+            color=False,
+        )
+    return launcher.launch_env(os.environ)
 
 
 def _question_bytes(question: str) -> bytes:
@@ -1373,13 +1386,16 @@ def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
     """Start an interactive agent session (claude with the read-only profile).
 
     Preflight checks first (user, deploy root, profile hash, no
-    settings.local.json, claude on PATH); then claude replaces this process
-    with a fixed argv, in the deploy root. No other options are passed.
+    settings.local.json, project settings.json only as a profile copy,
+    claude on PATH). OpenStack secret variables are not passed on. Then
+    claude replaces this process with a fixed argv, in the deploy root. No
+    other options are passed.
     """
     pre = _launch_preflight(allow_user)
+    env = _claude_env()
     try:
         os.chdir(pre.deploy_root)
-        launcher_exec(pre.claude, launcher.chat_argv(pre), launcher.launch_env(os.environ))
+        launcher_exec(pre.claude, launcher.chat_argv(pre), env)
     except OSError as exc:
         _fail(f"cannot start claude: {type(exc).__name__}")
 
@@ -1399,13 +1415,9 @@ def ask(
     """
     data = _question_bytes(question)
     pre = _launch_preflight(allow_user)
+    env = _claude_env()
     try:
-        code = launcher_run(
-            launcher.ask_argv(pre, json_out),
-            data,
-            pre.deploy_root,
-            launcher.launch_env(os.environ),
-        )
+        code = launcher_run(launcher.ask_argv(pre, json_out), data, pre.deploy_root, env)
     except KeyboardInterrupt:
         raise typer.Exit(code=INTERRUPTED_EXIT) from None
     except OSError as exc:

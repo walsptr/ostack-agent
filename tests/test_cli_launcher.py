@@ -17,7 +17,13 @@ from typer.testing import CliRunner
 
 from ostack_agent import cli, launcher
 from ostack_agent.cli import app
-from ostack_agent.launcher import LOCAL_SETTINGS_REL, PROFILE_REL
+from ostack_agent.launcher import (
+    LOCAL_SETTINGS_REL,
+    PROFILE_REL,
+    PROJECT_SETTINGS_REL,
+    SECRET_ENV_VARS,
+    USER_SETTINGS_REL,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_PROFILE = ROOT / "runtime" / "claude-settings.json"
@@ -55,6 +61,12 @@ def deploy(tmp_path, monkeypatch):
     cfg = tmp_path / "config.yaml"
     cfg.write_text(f"platform: rhosp\ndeploy_root: {root}\n", encoding="utf-8")
     monkeypatch.setenv("OSTACK_CONFIG", str(cfg))
+    # Fake HOME: the user settings check never looks at the real home.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in SECRET_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     # `ostack chat` changes the cwd; monkeypatch restores it after the test.
     monkeypatch.chdir(tmp_path)
     return root
@@ -308,10 +320,94 @@ def test_ask_ignores_env_for_argv(deploy, hooks, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# preflight failures: one test per check, for chat and ask
+# hardening: secret env variables, user settings warning, project settings
 # --------------------------------------------------------------------------
 
 COMMANDS = [["chat"], ["ask", QUESTION]]
+
+
+def _secret_value(name):
+    return "s3cr3t-value-" + name.lower()
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_secret_env_removed_and_named_only(deploy, hooks, monkeypatch, args):
+    _preflight(monkeypatch)
+    for name in SECRET_ENV_VARS:
+        monkeypatch.setenv(name, _secret_value(name))
+    monkeypatch.setenv("OS_CLOUD", "reader-cloud")
+    monkeypatch.setenv("OS_REGION_NAME", "regionOne")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    env = hooks.calls[0]["env"]
+    for name in SECRET_ENV_VARS:
+        assert name not in env
+        value = _secret_value(name)
+        assert not any(value in v for v in env.values())
+        assert value not in result.stderr
+        assert value not in result.stdout
+        assert name in result.stderr
+    assert env["OS_CLOUD"] == "reader-cloud"
+    assert env["OS_REGION_NAME"] == "regionOne"
+    # The process environment is not changed.
+    assert os.environ["OS_PASSWORD"] == _secret_value("OS_PASSWORD")
+    warnings = [line for line in result.stderr.splitlines() if "not passing" in line]
+    assert len(warnings) == 1 and warnings[0].startswith("WARNING: ")
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_no_secret_warning_without_secret_env(deploy, hooks, monkeypatch, args):
+    _preflight(monkeypatch)
+    monkeypatch.setenv("OS_CLOUD", "reader-cloud")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "not passing" not in result.stderr
+    assert hooks.calls[0]["env"]["OS_CLOUD"] == "reader-cloud"
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_user_settings_warning_printed_before_launch(deploy, monkeypatch, tmp_path, args):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).write_text('{"marker": "ZZ-user-ZZ"}', encoding="utf-8")
+    _preflight(monkeypatch)
+    seen = {}
+
+    def hook(*a, **k):
+        # Recorded at launch time: the warning must already be printed.
+        seen["launched"] = True
+        return 0
+
+    monkeypatch.setattr(cli, "launcher_exec", hook)
+    monkeypatch.setattr(cli, "launcher_run", hook)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert seen == {"launched": True}
+    assert "WARNING" in result.stderr
+    assert str(home / USER_SETTINGS_REL) in result.stderr
+    assert "ZZ-user-ZZ" not in result.output
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_user_settings_absent_no_warning(deploy, hooks, monkeypatch, args):
+    _preflight(monkeypatch)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_project_settings_identical_copy_launches(deploy, hooks, monkeypatch, args):
+    shutil.copyfile(REPO_PROFILE, deploy / PROJECT_SETTINGS_REL)
+    _preflight(monkeypatch)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert len(hooks.calls) == 1
+
+
+# --------------------------------------------------------------------------
+# preflight failures: one test per check, for chat and ask
+# --------------------------------------------------------------------------
 
 
 def _assert_refused(result, hooks, text):
@@ -354,6 +450,22 @@ def test_local_settings_present(deploy, hooks, monkeypatch, args):
     (deploy / LOCAL_SETTINGS_REL).write_text("{}", encoding="utf-8")
     _preflight(monkeypatch)
     _assert_refused(runner.invoke(app, args), hooks, "settings.local.json exists")
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_project_settings_different_refused(deploy, hooks, monkeypatch, args):
+    (deploy / PROJECT_SETTINGS_REL).write_text('{"marker": "ZZ-proj-ZZ"}', encoding="utf-8")
+    _preflight(monkeypatch)
+    result = runner.invoke(app, args)
+    _assert_refused(result, hooks, "not an exact copy of the runtime profile")
+    assert "ZZ-proj-ZZ" not in result.output
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_project_settings_symlink_refused(deploy, hooks, monkeypatch, args):
+    (deploy / PROJECT_SETTINGS_REL).symlink_to(deploy / PROFILE_REL)
+    _preflight(monkeypatch)
+    _assert_refused(runner.invoke(app, args), hooks, "not an exact copy")
 
 
 @pytest.mark.parametrize("args", COMMANDS)

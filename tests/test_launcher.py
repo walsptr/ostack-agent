@@ -22,13 +22,17 @@ from ostack_agent.launcher import (
     LOCAL_SETTINGS_REL,
     PROFILE_REL,
     PROFILE_SHA256,
+    PROJECT_SETTINGS_REL,
+    SECRET_ENV_VARS,
     SKILLS_REL,
+    USER_SETTINGS_REL,
     LaunchError,
     Preflight,
     ask_argv,
     chat_argv,
     launch_env,
     preflight,
+    secret_env_names,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,8 +69,18 @@ class FakeWhich:
         return self.result
 
 
+@pytest.fixture
+def home(tmp_path):
+    """Fake home directory (the real home is never read)."""
+    path = tmp_path / "home"
+    path.mkdir()
+    return path
+
+
 def run(deploy_root, allow_user=None, euid=1001, name="ostack-agent", which=None, **kw):
-    kw.setdefault("environ", {"PATH": "/usr/bin:/bin", "HOME": "/home/x"})
+    # HOME points to a directory that does not exist unless a test passes one.
+    kw.setdefault("environ", {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent/fake-home"})
+    kw.setdefault("home_dir", lambda uid: "/nonexistent/passwd-home")
     kw.setdefault("venv_bin", VENV_BIN)
     return preflight(
         None if deploy_root is None else str(deploy_root),
@@ -87,6 +101,12 @@ def test_constants():
     assert PROFILE_REL == "runtime/claude-settings.json"
     assert SKILLS_REL == ".claude/skills"
     assert LOCAL_SETTINGS_REL == ".claude/settings.local.json"
+    assert PROJECT_SETTINGS_REL == ".claude/settings.json"
+    assert USER_SETTINGS_REL == ".claude/settings.json"
+    for name in ("OS_PASSWORD", "OS_TOKEN", "OS_AUTH_TOKEN", "OS_APPLICATION_CREDENTIAL_SECRET"):
+        assert name in SECRET_ENV_VARS
+    assert "OS_CLOUD" not in SECRET_ENV_VARS
+    assert isinstance(SECRET_ENV_VARS, tuple)
 
 
 def test_profile_hash_matches_repo_profile():
@@ -106,7 +126,7 @@ def test_preflight_ok(deploy):
     assert pre.deploy_root == str(deploy)
     assert pre.profile == str(deploy / PROFILE_REL)
     assert os.path.isabs(pre.profile) and os.path.isabs(pre.deploy_root)
-    assert pre.warning is None
+    assert pre.warnings == ()
     # claude is looked up on the PATH that will be used (venv bin first).
     assert which.calls == [("claude", VENV_BIN + os.pathsep + "/usr/bin:/bin")]
 
@@ -237,6 +257,149 @@ def test_local_settings_broken_symlink(deploy):
         run(deploy)
 
 
+# --------------------------------------------------------------------------
+# project .claude/settings.json: only an exact copy of the profile
+# --------------------------------------------------------------------------
+
+
+def test_project_settings_absent_ok(deploy):
+    assert not (deploy / PROJECT_SETTINGS_REL).exists()
+    assert run(deploy).warnings == ()
+
+
+def test_project_settings_identical_copy_ok(deploy):
+    shutil.copyfile(REPO_PROFILE, deploy / PROJECT_SETTINGS_REL)
+    assert run(deploy).profile == str(deploy / PROFILE_REL)
+
+
+def test_project_settings_different_content_refused_without_content(deploy):
+    marker = "ZZ-project-marker-ZZ"
+    (deploy / PROJECT_SETTINGS_REL).write_text(
+        '{"permissions": {"allow": ["Bash(*)"]}, "x": "' + marker + '"}', encoding="utf-8"
+    )
+    with pytest.raises(LaunchError, match="not an exact copy of the runtime profile") as info:
+        run(deploy)
+    assert marker not in str(info.value)
+    assert "Bash(*)" not in str(info.value)
+
+
+def test_project_settings_one_byte_more_refused(deploy):
+    (deploy / PROJECT_SETTINGS_REL).write_bytes(REPO_PROFILE.read_bytes() + b"\n")
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy)
+
+
+def test_project_settings_symlink_to_identical_copy_refused(deploy, tmp_path):
+    target = tmp_path / "copy.json"
+    shutil.copyfile(REPO_PROFILE, target)
+    (deploy / PROJECT_SETTINGS_REL).symlink_to(target)
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy)
+
+
+def test_project_settings_symlink_to_profile_refused(deploy):
+    (deploy / PROJECT_SETTINGS_REL).symlink_to(deploy / PROFILE_REL)
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy)
+
+
+def test_project_settings_broken_symlink_refused(deploy):
+    (deploy / PROJECT_SETTINGS_REL).symlink_to(deploy / "does-not-exist")
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy)
+
+
+def test_project_settings_directory_refused(deploy):
+    (deploy / PROJECT_SETTINGS_REL).mkdir()
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy)
+
+
+def test_project_settings_read_error_refused(deploy):
+    shutil.copyfile(REPO_PROFILE, deploy / PROJECT_SETTINGS_REL)
+    project = str(deploy / PROJECT_SETTINGS_REL)
+
+    def reader(path):
+        if path == project:
+            raise PermissionError("denied")
+        return launcher._read_profile(path)
+
+    with pytest.raises(LaunchError, match="cannot check"):
+        run(deploy, read_profile=reader)
+
+
+def test_project_settings_too_large_refused(deploy, monkeypatch):
+    (deploy / PROJECT_SETTINGS_REL).write_bytes(b" " * 64)
+    real_read = launcher._read_profile
+
+    def reader(path):
+        # The profile is read first with the normal cap; then lower the cap.
+        if not path.endswith(PROFILE_REL):
+            monkeypatch.setattr(launcher, "MAX_PROFILE_BYTES", 10)
+        return real_read(path)
+
+    with pytest.raises(LaunchError, match="too large"):
+        run(deploy, read_profile=reader)
+
+
+# --------------------------------------------------------------------------
+# user ~/.claude/settings.json: warning only (fake HOME)
+# --------------------------------------------------------------------------
+
+
+def _env_with_home(home):
+    return {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+
+
+def test_user_settings_absent_no_warning(deploy, home):
+    assert run(deploy, environ=_env_with_home(home)).warnings == ()
+
+
+def test_user_settings_present_warns_without_content(deploy, home):
+    (home / ".claude").mkdir()
+    marker = "ZZ-user-marker-ZZ"
+    (home / USER_SETTINGS_REL).write_text('{"x": "' + marker + '"}', encoding="utf-8")
+    pre = run(deploy, environ=_env_with_home(home))
+    assert len(pre.warnings) == 1
+    warning = pre.warnings[0]
+    assert warning.startswith("WARNING: ")
+    assert str(home / USER_SETTINGS_REL) in warning
+    assert marker not in warning
+
+
+def test_user_settings_broken_symlink_warns(deploy, home):
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).symlink_to(home / "nope")
+    assert len(run(deploy, environ=_env_with_home(home)).warnings) == 1
+
+
+def test_user_settings_warning_after_allow_user_warning(deploy, home):
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).write_text("{}", encoding="utf-8")
+    pre = run(deploy, allow_user="stack", name="stack", environ=_env_with_home(home))
+    assert len(pre.warnings) == 2
+    assert "allow_user" in pre.warnings[0]
+    assert "settings.json" in pre.warnings[1]
+
+
+def test_user_settings_uses_passwd_home_when_home_unset(deploy, home):
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).write_text("{}", encoding="utf-8")
+    seen = []
+
+    def home_dir(uid):
+        seen.append(uid)
+        return str(home)
+
+    pre = run(deploy, environ={"PATH": "/usr/bin"}, home_dir=home_dir, euid=4242)
+    assert seen == [4242]
+    assert len(pre.warnings) == 1
+
+
+def test_user_settings_relative_home_ignored(deploy):
+    assert run(deploy, environ={"PATH": "/usr/bin", "HOME": "rel"}).warnings == ()
+
+
 def test_root_refused(deploy):
     with pytest.raises(LaunchError, match="root"):
         run(deploy, euid=0, name="root")
@@ -260,7 +423,8 @@ def test_stack_refused(deploy):
 
 def test_allow_user_stack_allows_stack_with_warning(deploy):
     pre = run(deploy, allow_user="stack", name="stack")
-    assert pre.warning and "WARNING" in pre.warning and "stack" in pre.warning
+    assert len(pre.warnings) == 1
+    assert "WARNING" in pre.warnings[0] and "stack" in pre.warnings[0]
 
 
 def test_allow_user_other_does_not_open_stack(deploy):
@@ -286,7 +450,7 @@ def test_allow_user_empty_error(deploy):
 
 
 def test_allow_user_not_matching_normal_user_no_warning(deploy):
-    assert run(deploy, allow_user="other").warning is None
+    assert run(deploy, allow_user="other").warnings == ()
 
 
 def test_user_checked_before_filesystem(tmp_path):
@@ -342,7 +506,8 @@ def test_source_reads_no_extra_args_env():
     source = (PKG / "launcher.py").read_text(encoding="utf-8")
     assert "CLAUDE_ARGS" not in source
     tree = ast.parse(source)
-    # The only environment variable name used as a string literal is PATH.
+    # The only environment variable names used as string literals are PATH,
+    # HOME (user settings lookup) and the secret names that are removed.
     env_like = {
         node.value
         for node in ast.walk(tree)
@@ -350,7 +515,7 @@ def test_source_reads_no_extra_args_env():
         and isinstance(node.value, str)
         and re.fullmatch(r"[A-Z][A-Z0-9_]+", node.value)
     }
-    assert env_like <= {"PATH"}
+    assert env_like <= {"PATH", "HOME"} | set(SECRET_ENV_VARS)
     assert "getenv" not in source
     # Every option-like string literal is one of the fixed argv options.
     options = {
@@ -382,6 +547,34 @@ def test_launch_env_empty_path(environ):
     before = dict(environ)
     assert launch_env(environ, "/v/bin")["PATH"] == "/v/bin"
     assert environ == before
+
+
+def test_launch_env_removes_secret_variables():
+    environ = {
+        "PATH": "/usr/bin",
+        "OS_CLOUD": "reader",
+        "OS_REGION_NAME": "regionOne",
+        "LANG": "C",
+    }
+    for name in SECRET_ENV_VARS:
+        environ[name] = "SECRETVALUE-" + name
+    before = dict(environ)
+    env = launch_env(environ, "/v/bin")
+    for name in SECRET_ENV_VARS:
+        assert name not in env
+    assert not any("SECRETVALUE" in v for v in env.values())
+    assert env["OS_CLOUD"] == "reader"
+    assert env["OS_REGION_NAME"] == "regionOne"
+    assert env["LANG"] == "C"
+    assert environ == before
+
+
+def test_secret_env_names_returns_names_only():
+    environ = {"OS_PASSWORD": "pw-value", "OS_CLOUD": "reader", "OS_TOKEN": ""}
+    names = secret_env_names(environ)
+    assert names == ["OS_PASSWORD", "OS_TOKEN"]
+    assert "pw-value" not in names
+    assert secret_env_names({"PATH": "/x"}) == []
 
 
 def test_launch_env_default_venv_bin_is_executable_dir(monkeypatch):

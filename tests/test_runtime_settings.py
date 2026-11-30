@@ -195,6 +195,19 @@ RUN_PHRASES = (
     'not an "`ostack` only" allowlist',
     "The deploy copy must hold no secrets",
     "Always start the session from the deploy copy",
+    # M4.5 part 3: `ostack chat` is the primary step; claude is background.
+    "Start the agent with `ostack chat` as the user `ostack-agent`",
+    "`ostack chat` runs the preflight checks first",
+    "refuses root and the TripleO `stack` user",
+    "byte-identical to this version (profile hash, no symlink)",
+    "no `.claude/settings.local.json`",
+    "with `runtime/claude-settings.json` from that deploy root",
+    "this is what `ostack chat` runs",
+    "do not start `claude` by hand",
+    "when `~/.claude/settings.json` of `ostack-agent` exists",
+    "`OS_PASSWORD`",
+    "never its value",
+    "must not be writable by group or other",
 )
 
 # Overstated claims removed in M3.6 (N-4); checked over the whole README.
@@ -211,8 +224,41 @@ def test_readme_run_section_phrases(phrase: str) -> None:
 
 
 def test_readme_run_command_in_code_block() -> None:
+    # The manual claude command stays, but only as background after the
+    # primary `ostack chat` step.
     section = _run_section()
     assert "```sh\nclaude --settings runtime/claude-settings.json\n```" in section
+
+
+def _code_blocks(text: str) -> list:
+    return re.findall(r"```sh\n(.*?)```", text, flags=re.S)
+
+
+def test_readme_run_primary_step_is_ostack_chat() -> None:
+    section = _run_section()
+    blocks = _code_blocks(section)
+    first = blocks[0].splitlines()
+    assert first[0] == "sudo -iu ostack-agent"
+    assert "ostack chat" in first
+    assert first.index("sudo -iu ostack-agent") < first.index("ostack chat")
+    assert not any("claude" in line for line in first)
+    claude_line = section.index("\nclaude --settings runtime/claude-settings.json\n")
+    assert section.index("\nsudo -iu ostack-agent\n") < claude_line
+    assert section.index("\nostack chat\n") < claude_line
+
+
+def test_readme_run_has_one_ask_example() -> None:
+    blocks = _code_blocks(_run_section())
+    asks = [line for b in blocks for line in b.splitlines() if line.startswith("ostack ask ")]
+    assert len(asks) == 1
+    assert re.fullmatch(r'ostack ask "[^"]+"', asks[0])
+
+
+def test_readme_run_claude_only_as_background() -> None:
+    section = _run_section()
+    claude_line = section.index("\nclaude --settings runtime/claude-settings.json\n")
+    background = section.index("this is what `ostack chat` runs")
+    assert background < claude_line
 
 
 def _normalized(text: str) -> str:

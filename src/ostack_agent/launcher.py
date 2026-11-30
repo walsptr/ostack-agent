@@ -15,7 +15,13 @@ Security properties:
 - the profile must be a regular file (not a symlink) whose sha256 equals
   :data:`PROFILE_SHA256`, the hash of the repository version;
 - a ``.claude/settings.local.json`` in the deploy root (which could widen
-  the permissions) refuses the launch;
+  the permissions) refuses the launch; so does a ``.claude/settings.json``
+  there unless it is a regular file (not a symlink) byte-identical to the
+  profile (the documented "copy the profile" alternative);
+- a user-level ``~/.claude/settings.json`` only produces a warning (it is
+  merged by Claude Code and could allow again what the profile does not);
+- OpenStack secrets in the environment (:data:`SECRET_ENV_VARS`) are never
+  passed to ``claude``; ``ostack`` reads the credential from clouds.yaml;
 - never as root (euid 0) and not as the TripleO ``stack`` user, which holds
   admin credentials; ``allow_user`` lifts the ``stack`` refusal for one
   exact user name (lab tests only) and never allows root.
@@ -32,11 +38,13 @@ import shutil
 import stat
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 PROFILE_REL = "runtime/claude-settings.json"
 SKILLS_REL = ".claude/skills"
 LOCAL_SETTINGS_REL = ".claude/settings.local.json"
+PROJECT_SETTINGS_REL = ".claude/settings.json"
+USER_SETTINGS_REL = ".claude/settings.json"  # relative to the user's home
 # sha256 of runtime/claude-settings.json in this repository version.
 # tests/test_launcher.py asserts it matches; update both together.
 PROFILE_SHA256 = "4df191d79ec1eba6fe015746f0e546ed1aa18f177d99e848b930317402a81506"
@@ -46,6 +54,15 @@ CLAUDE_BIN = "claude"
 REFUSED_USERS = ("root", "stack")
 # The profile is a small JSON file; refuse to hash anything much larger.
 MAX_PROFILE_BYTES = 1024 * 1024
+# OpenStack secret variables removed from the environment of ``claude``.
+# Only their names are ever reported, never their values.
+SECRET_ENV_VARS = (
+    "OS_PASSWORD",
+    "OS_TOKEN",
+    "OS_AUTH_TOKEN",
+    "OS_APPLICATION_CREDENTIAL_SECRET",
+    "OS_CLIENT_SECRET",
+)
 
 
 class LaunchError(Exception):
@@ -59,8 +76,9 @@ class Preflight:
     claude: str  # absolute path of the claude binary
     profile: str  # absolute path of the runtime profile
     deploy_root: str  # absolute deploy root (cwd for claude)
-    # Set when allow_user lifted a refusal; the caller prints it on stderr.
-    warning: Optional[str] = None
+    # Non-fatal findings (allow_user used, user settings present); the
+    # caller prints each on stderr before starting claude.
+    warnings: Tuple[str, ...] = ()
 
 
 def default_venv_bin() -> str:
@@ -72,11 +90,20 @@ def default_venv_bin() -> str:
     return os.path.dirname(sys.executable)
 
 
+def secret_env_names(environ: Mapping[str, str]) -> List[str]:
+    """Names (never values) of the :data:`SECRET_ENV_VARS` set in ``environ``."""
+    return [name for name in SECRET_ENV_VARS if name in environ]
+
+
 def launch_env(environ: Mapping[str, str], venv_bin: Optional[str] = None) -> Dict[str, str]:
-    """Copy of ``environ`` with ``venv_bin`` prepended to ``PATH``."""
+    """Copy of ``environ`` for ``claude``.
+
+    ``venv_bin`` is prepended to ``PATH`` and every :data:`SECRET_ENV_VARS`
+    entry is removed. ``environ`` itself is not changed.
+    """
     if venv_bin is None:
         venv_bin = default_venv_bin()
-    env = dict(environ)
+    env = {k: v for k, v in environ.items() if k not in SECRET_ENV_VARS}
     old_path = env.get("PATH", "")
     env["PATH"] = venv_bin + os.pathsep + old_path if old_path else venv_bin
     return env
@@ -103,12 +130,12 @@ def _username(uid: int) -> str:
 
 
 def _read_profile(path: str) -> bytes:
-    """Read the profile without following a symlink, capped in size."""
+    """Read a settings file without following a symlink, capped in size."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise LaunchError(f"runtime profile is not a regular file: {path}")
+            raise LaunchError(f"not a regular file: {path}")
         chunks = []
         size = 0
         while True:
@@ -117,7 +144,7 @@ def _read_profile(path: str) -> bytes:
                 break
             size += len(chunk)
             if size > MAX_PROFILE_BYTES:
-                raise LaunchError(f"runtime profile is too large: {path}")
+                raise LaunchError(f"file is too large: {path}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -146,6 +173,53 @@ def _check_user(euid: int, name: str, allow_user: Optional[str]) -> Optional[str
     return None
 
 
+def _home_dir(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_dir
+    except KeyError:
+        return ""
+
+
+def _check_project_settings(
+    path: str,
+    lstat_fn: Callable[[str], os.stat_result],
+    read_profile: Callable[[str], bytes],
+) -> None:
+    """Allow ``.claude/settings.json`` only as an exact copy of the profile."""
+    try:
+        mode = lstat_fn(path).st_mode
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise LaunchError(f"cannot check {path}; refusing to start") from None
+    refusal = f"{path} exists and is not an exact copy of the runtime profile; remove it to start"
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        raise LaunchError(refusal)
+    try:
+        data = read_profile(path)
+    except OSError:
+        raise LaunchError(f"cannot check {path}; refusing to start") from None
+    if hashlib.sha256(data).hexdigest() != PROFILE_SHA256:
+        raise LaunchError(refusal)
+
+
+def _user_settings_warning(home: str, lstat_fn: Callable[[str], os.stat_result]) -> Optional[str]:
+    """Warning text when the user-level settings file exists (or cannot be checked)."""
+    if not home or not os.path.isabs(home):
+        return None
+    path = os.path.join(home, USER_SETTINGS_REL)
+    try:
+        lstat_fn(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    return (
+        f"WARNING: {path} exists; Claude Code merges it with the runtime profile and "
+        "its allow rules can widen the permissions; keep no allow rules there"
+    )
+
+
 def _is_dir(stat_fn: Callable[[str], os.stat_result], path: str) -> bool:
     try:
         return stat.S_ISDIR(stat_fn(path).st_mode)
@@ -165,15 +239,23 @@ def preflight(
     stat_fn: Callable[[str], os.stat_result] = os.stat,
     lstat_fn: Callable[[str], os.stat_result] = os.lstat,
     read_profile: Callable[[str], bytes] = _read_profile,
+    home_dir: Callable[[int], str] = _home_dir,
 ) -> Preflight:
     """Run every check before starting ``claude``; raise :class:`LaunchError`.
 
     ``deploy_root`` is the validated ``config.yaml`` value (``None`` means
     :data:`DEFAULT_DEPLOY_ROOT`). ``claude`` is looked up on the ``PATH``
-    that :func:`launch_env` builds from ``environ`` and ``venv_bin``.
+    that :func:`launch_env` builds from ``environ`` and ``venv_bin``; the
+    user settings file is looked up below ``HOME`` from ``environ`` (or the
+    passwd home directory when ``HOME`` is unset).
     """
+    if environ is None:
+        environ = os.environ
     euid = geteuid()
-    warning = _check_user(euid, username(euid), allow_user)
+    warnings: List[str] = []
+    user_warning = _check_user(euid, username(euid), allow_user)
+    if user_warning:
+        warnings.append(user_warning)
 
     root = os.path.expanduser(deploy_root if deploy_root is not None else DEFAULT_DEPLOY_ROOT)
     if not os.path.isabs(root):
@@ -215,12 +297,18 @@ def preflight(
         raise LaunchError(
             f"{local_settings} exists and could widen the permissions; remove it to start"
         )
+    _check_project_settings(os.path.join(root, PROJECT_SETTINGS_REL), lstat_fn, read_profile)
 
-    env = launch_env(environ if environ is not None else os.environ, venv_bin)
+    home = environ.get("HOME") or home_dir(euid)
+    settings_warning = _user_settings_warning(home, lstat_fn)
+    if settings_warning:
+        warnings.append(settings_warning)
+
+    env = launch_env(environ, venv_bin)
     claude = which(CLAUDE_BIN, path=env["PATH"])
     if not claude:
         raise LaunchError("claude CLI not found on PATH; install Claude Code for this user")
     if not os.path.isabs(claude):
         raise LaunchError("claude CLI resolved to a relative path; fix PATH")
 
-    return Preflight(claude=claude, profile=profile, deploy_root=root, warning=warning)
+    return Preflight(claude=claude, profile=profile, deploy_root=root, warnings=tuple(warnings))

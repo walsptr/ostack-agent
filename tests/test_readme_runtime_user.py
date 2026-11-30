@@ -196,7 +196,8 @@ def test_verify_sudo_list_check_and_limitation() -> None:
 BOUNDARY_PHRASES = (
     "The main boundary is the OS user `ostack-agent`",
     "The runtime permission profile below is the second layer",
-    "Start Claude Code as `ostack-agent`",
+    # Step 7 now starts the agent with `ostack chat` (M4.5 part 3).
+    "starts Claude Code as `ostack-agent`",
     "from the deploy copy `~/ostack-agent`",
 )
 
