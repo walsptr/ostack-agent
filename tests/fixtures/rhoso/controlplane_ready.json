@@ -1,0 +1,57 @@
+{
+    "apiVersion": "core.openstack.org/v1beta1",
+    "kind": "OpenStackControlPlane",
+    "metadata": {
+        "annotations": {
+            "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"secret\":\"ANNOTATION-MARKER-osp-secret\"}}"
+        },
+        "creationTimestamp": "2026-01-10T08:00:00Z",
+        "generation": 3,
+        "managedFields": [
+            {
+                "manager": "MANAGED-MARKER-kubectl",
+                "operation": "Update"
+            }
+        ],
+        "name": "openstack",
+        "namespace": "openstack",
+        "resourceVersion": "100001",
+        "uid": "00000000-0000-4000-8000-000000000001"
+    },
+    "spec": {
+        "secret": "SPEC-MARKER-osp-secret",
+        "storageClass": "SPEC-MARKER-storage",
+        "nova": {
+            "template": {
+                "customServiceConfig": "[DEFAULT]\nSPEC-MARKER-nova-config"
+            }
+        }
+    },
+    "status": {
+        "conditions": [
+            {
+                "lastTransitionTime": "2026-01-10T08:30:00Z",
+                "message": "Setup complete",
+                "reason": "Ready",
+                "status": "True",
+                "type": "Ready"
+            },
+            {
+                "lastTransitionTime": "2026-01-10T08:20:00Z",
+                "message": "Setup complete",
+                "reason": "Ready",
+                "status": "True",
+                "type": "OpenStackControlPlaneKeystoneAPIReady"
+            },
+            {
+                "lastTransitionTime": "2026-01-10T08:25:00Z",
+                "message": "Setup complete",
+                "reason": "Ready",
+                "status": "True",
+                "type": "OpenStackControlPlaneNovaReady"
+            }
+        ],
+        "deployedVersion": "18.0.0-fictional.1",
+        "observedGeneration": 3
+    }
+}

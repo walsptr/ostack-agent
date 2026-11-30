@@ -1,0 +1,58 @@
+{
+    "apiVersion": "core.openstack.org/v1beta1",
+    "kind": "OpenStackControlPlane",
+    "metadata": {
+        "annotations": {
+            "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"secret\":\"ANNOTATION-MARKER-osp-secret\"}}"
+        },
+        "generation": 5,
+        "managedFields": [
+            {
+                "manager": "MANAGED-MARKER-operator",
+                "operation": "Update"
+            }
+        ],
+        "name": "openstack",
+        "namespace": "openstack"
+    },
+    "spec": {
+        "secret": "SPEC-MARKER-osp-secret"
+    },
+    "status": {
+        "conditions": [
+            {
+                "lastTransitionTime": "2026-01-11T09:00:00Z",
+                "message": "OpenStackControlPlane Nova error occurred NovaAPI deployment not ready",
+                "reason": "Error",
+                "severity": "Warning",
+                "status": "False",
+                "type": "Ready"
+            },
+            {
+                "lastTransitionTime": "2026-01-10T08:20:00Z",
+                "message": "Setup complete",
+                "reason": "Ready",
+                "status": "True",
+                "type": "OpenStackControlPlaneKeystoneAPIReady"
+            },
+            {
+                "lastTransitionTime": "2026-01-11T09:00:00Z",
+                "message": "OpenStackControlPlane Nova error occurred NovaAPI deployment not ready",
+                "reason": "Error",
+                "severity": "Warning",
+                "status": "False",
+                "type": "OpenStackControlPlaneNovaReady"
+            },
+            {
+                "lastTransitionTime": "2026-01-11T08:55:00Z",
+                "message": "OpenStackControlPlane Telemetry not started",
+                "reason": "Init",
+                "severity": "Info",
+                "status": "Unknown",
+                "type": "OpenStackControlPlaneTelemetryReady"
+            }
+        ],
+        "deployedVersion": "18.0.0-fictional.1",
+        "observedGeneration": 5
+    }
+}
