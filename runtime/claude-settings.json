@@ -17,6 +17,8 @@
       "Bash(wget:*)",
       "Bash(podman:*)",
       "Bash(sudo:*)",
+      "Bash(ansible:*)",
+      "Bash(ansible-playbook:*)",
       "Edit",
       "Write",
       "NotebookEdit",

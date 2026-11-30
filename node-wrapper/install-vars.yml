@@ -1,0 +1,82 @@
+---
+# Fixed values for install.yml (and later uninstall.yml). Single source of
+# truth; tests/test_install_playbook.py checks every value against
+# node-wrapper/INSTALL.md and ostack-node-wrapper.sh.
+#
+# The three required inputs are NOT defined here and have no default:
+#   ostack_target_group       inventory group to install on
+#   ostack_agent_addr         source address of the agent host (key from="...")
+#   ostack_agent_pubkey_file  absolute path of the agent's ed25519 public key
+#
+# Values that contain "{{" are tagged !unsafe so Ansible never templates them.
+
+# Step 1: wrapper.
+ostack_wrapper_src: ostack-node-wrapper.sh
+ostack_wrapper_path: /usr/local/bin/ostack-node-wrapper
+ostack_wrapper_owner: root
+ostack_wrapper_group: root
+ostack_wrapper_mode: "0755"
+
+# Step 2: read-only user; the home is owned by root.
+ostack_ro_user: ostack-ro
+ostack_ro_comment: ostack-agent read-only
+ostack_ro_shell: /bin/bash
+ostack_ro_home: /var/lib/ostack-ro
+ostack_ro_home_owner: root
+ostack_ro_home_group: root
+ostack_ro_home_mode: "0755"
+
+# Step 3: root-owned key file. "{addr}" is replaced with ostack_agent_addr.
+ostack_keys_dir: /etc/ssh/authorized_keys
+ostack_keys_dir_owner: root
+ostack_keys_dir_group: root
+ostack_keys_dir_mode: "0755"
+ostack_key_file: /etc/ssh/authorized_keys/ostack-ro
+ostack_key_file_owner: root
+ostack_key_file_group: root
+ostack_key_file_mode: "0644"
+ostack_key_options_template: 'restrict,from="{addr}",command="/usr/local/bin/ostack-node-wrapper"'
+
+# Step 4: sshd Match block, appended at the end of /etc/ssh/sshd_config.
+ostack_sshd_match_lines:
+  - Match User ostack-ro
+  - "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u"
+  - "    ForceCommand /usr/local/bin/ostack-node-wrapper"
+  - "    AuthenticationMethods publickey"
+  - "    PermitTTY no"
+  - "    DisableForwarding yes"
+  - "    AllowTcpForwarding no"
+  - "    AllowAgentForwarding no"
+  - "    AllowStreamLocalForwarding no"
+  - "    X11Forwarding no"
+  - "    PermitTunnel no"
+  - "    PermitUserRC no"
+
+# Step 5: log ACLs. "x" on the root, "rX" (and default "rX") on each dir.
+ostack_log_root: /var/log/containers
+ostack_log_dirs:
+  - nova
+  - placement
+  - neutron
+  - keystone
+  - glance
+  - cinder
+
+# Step 6: exactly two exact-argv sudoers rules.
+ostack_sudoers_file: /etc/sudoers.d/ostack-ro
+ostack_sudoers_owner: root
+ostack_sudoers_group: root
+ostack_sudoers_mode: "0440"
+ostack_sudoers_rules:
+  - "ostack-ro ALL=(root) NOPASSWD: /usr/sbin/crm_mon --one-shot --inactive"
+  - !unsafe "ostack-ro ALL=(root) NOPASSWD: /usr/bin/podman ps --all --format {{.Names}}|{{.Status}}"
+
+# Input validation. Every regex is anchored with \A and \Z, so Ansible's
+# "match" test behaves like Python re.fullmatch (no trailing newline).
+# Public key: exactly "ssh-ed25519 <base64 of an ed25519 key> [comment]";
+# no key options, one line, no control characters.
+ostack_pubkey_regex: '\Assh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(?: [^\x00-\x1f\x7f]+)?\Z'
+# Agent address: one IPv4 dotted-quad (no leading zeros, no CIDR, no name).
+ostack_agent_addr_regex: '\A(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\Z'
+# Target group: one plain group name, never "all" or "ungrouped" or a pattern.
+ostack_group_regex: '\A(?!(?:all|ungrouped)\Z)[A-Za-z0-9_-]+\Z'

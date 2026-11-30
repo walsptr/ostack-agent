@@ -39,6 +39,9 @@ REQUIRED_DENY = (
     "Bash(wget:*)",
     "Bash(podman:*)",
     "Bash(sudo:*)",
+    # The agent never runs the node installer playbooks (M4.6).
+    "Bash(ansible:*)",
+    "Bash(ansible-playbook:*)",
     "Edit",
     "Write",
     "NotebookEdit",

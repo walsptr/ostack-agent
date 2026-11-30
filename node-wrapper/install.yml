@@ -1,0 +1,83 @@
+---
+# Install ostack-node-wrapper on RHOSP 17.1 overcloud nodes, following
+# node-wrapper/INSTALL.md. Run by the operator as the TripleO "stack" user,
+# never by the agent. Fixed values live in install-vars.yml.
+#
+# Required inputs (no defaults):
+#   -e ostack_target_group=<inventory group>
+#   -e ostack_agent_addr=<IPv4 address of the agent host>
+#   -e ostack_agent_pubkey_file=<absolute path of the agent ed25519 .pub file>
+#
+# Part 1: input validation only; no task changes a node yet.
+- name: Install ostack-node-wrapper (read-only ssh access for ostack-agent)
+  hosts: "{{ ostack_target_group }}"
+  serial: 1
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files:
+    - install-vars.yml
+  tasks:
+    - name: Validate ostack_target_group
+      ansible.builtin.assert:
+        that:
+          - ostack_target_group is defined
+          - ostack_target_group is string
+          - ostack_target_group is match(ostack_group_regex)
+          - ostack_target_group in groups
+        fail_msg: >-
+          ostack_target_group must be one existing inventory group name
+          (letters, digits, '_' or '-'; not 'all', 'ungrouped' or a pattern).
+        quiet: true
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Validate ostack_agent_addr
+      ansible.builtin.assert:
+        that:
+          - ostack_agent_addr is defined
+          - ostack_agent_addr is string
+          - ostack_agent_addr is match(ostack_agent_addr_regex)
+        fail_msg: >-
+          ostack_agent_addr must be one IPv4 address of the agent host
+          (dotted quad, no hostname, CIDR, wildcard or list).
+        quiet: true
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Validate ostack_agent_pubkey_file
+      ansible.builtin.assert:
+        that:
+          - ostack_agent_pubkey_file is defined
+          - ostack_agent_pubkey_file is string
+          - ostack_agent_pubkey_file is abs
+          - ostack_agent_pubkey_file is file
+        fail_msg: ostack_agent_pubkey_file must be the absolute path of an existing file.
+        quiet: true
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Read the agent public key
+      ansible.builtin.set_fact:
+        ostack_agent_pubkey: >-
+          {{ lookup('ansible.builtin.file', ostack_agent_pubkey_file, rstrip=false)
+             | ansible.builtin.regex_replace('\n\Z', '') }}
+      no_log: true
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Validate the agent public key
+      ansible.builtin.assert:
+        that:
+          - ostack_agent_pubkey is match(ostack_pubkey_regex)
+        fail_msg: >-
+          ostack_agent_pubkey_file must hold exactly one line
+          "ssh-ed25519 <key> [comment]" without key options.
+        quiet: true
+      run_once: true
+      delegate_to: localhost
+      become: false
