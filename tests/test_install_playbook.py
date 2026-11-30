@@ -1,11 +1,12 @@
-"""Checks for the node wrapper Ansible installer (M4.6 parts 1, 2a and 2b).
+"""Checks for the node wrapper Ansible installer (M4.6 parts 1, 2a, 2b, 3a).
 
 ``node-wrapper/install-vars.yml`` must hold exactly the values of the manual
 steps in ``node-wrapper/INSTALL.md`` and the log map of the wrapper, and
 ``node-wrapper/install.yml`` must validate its three required inputs before
 any other task, then install the wrapper, the read-only user, its key file,
-the log ACLs and (controllers only) the sudoers file exactly as INSTALL.md
-does. The agent itself never runs ansible.
+the log ACLs, (controllers only) the sudoers file and the sshd Match block
+exactly as INSTALL.md does. The only command tasks run the read-only
+``/usr/sbin/sshd -T`` with a fixed argv. The agent itself never runs ansible.
 """
 
 import base64
@@ -31,6 +32,9 @@ INSTALL = NODE_WRAPPER / "INSTALL.md"
 WRAPPER = NODE_WRAPPER / "ostack-node-wrapper.sh"
 REQUIRED_INPUTS = ("ostack_agent_pubkey_file", "ostack_agent_addr", "ostack_target_group")
 FORBIDDEN_MODULES = ("shell", "command", "raw", "script")
+# ansible.builtin.command is allowed only for the read-only "sshd -T" checks.
+SSHD_T_MODULE = "ansible.builtin.command"
+SSHD_BIN = "/usr/sbin/sshd"
 # The only module outside ansible.builtin, used by the log ACL tasks only.
 ACL_MODULE = "ansible.posix.acl"
 VALIDATION_MODULES = ("ansible.builtin.assert", "ansible.builtin.fail", "ansible.builtin.set_fact")
@@ -351,8 +355,14 @@ def test_modules_are_builtin_and_no_shell() -> None:
     for task in _tasks():
         module = _module(task)
         assert module.startswith("ansible.builtin.") or module == ACL_MODULE, module
-        assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
+        if module == SSHD_T_MODULE:
+            # The one exception: read-only "/usr/sbin/sshd -T" with a fixed argv.
+            assert _is_sshd_t(task), task
+        else:
+            assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
     for name in FORBIDDEN_MODULES:
+        if name == "command":
+            continue
         # A module key sits at task level ("- name:" items are indented 4, keys
         # 6); "shell:" deeper down is the user module's login shell parameter.
         task_key = rf"^(?:\s*-\s*|\s{{0,6}})(?:ansible\.(?:builtin|legacy)\.)?{name}:"
@@ -360,6 +370,13 @@ def test_modules_are_builtin_and_no_shell() -> None:
         assert not re.search(rf"ansible\.(?:builtin|legacy)\.{name}\b", text), name
     shells = re.findall(r"^\s*shell:.*$", text, re.MULTILINE)
     assert shells == ['        shell: "{{ ostack_ro_shell }}"']
+    # Every "command" key anywhere is the FQCN task key of an sshd -T task.
+    commands = re.findall(
+        r"^.*(?<![\w.-])(?:ansible\.(?:builtin|legacy)\.)?command:.*$", text, re.MULTILINE
+    )
+    assert commands == ["      ansible.builtin.command:"] * len(_sshd_t_tasks())
+    for word in ("ansible.legacy.", "cmd:", "_raw_params", "free_form", "creates:", "removes:"):
+        assert word not in text, word
 
 
 def test_required_inputs_have_no_default() -> None:
@@ -373,14 +390,15 @@ def test_required_inputs_have_no_default() -> None:
 
 
 def test_key_is_read_without_logging_and_never_echoed() -> None:
-    (read,) = [t for t in _tasks() if _module(t).endswith("set_fact")]
+    (read,) = [t for t in _tasks() if _module(t).endswith("set_fact") and _is_validation(t)]
     assert read["no_log"] is True
     assert "rstrip=false" in read["ansible.builtin.set_fact"]["ostack_agent_pubkey"]
     for task in _tasks():
         body = task[_module(task)]
-        if isinstance(body, dict) and "fail_msg" in body:
-            assert "{{" not in body["fail_msg"]
-            assert "ostack_agent_pubkey }}" not in body["fail_msg"]
+        for key in ("fail_msg", "msg"):
+            if isinstance(body, dict) and key in body:
+                assert "{{" not in body[key]
+                assert "ostack_agent_pubkey }}" not in body[key]
 
 
 # --- 5b. install.yml part 2a: wrapper, user, key file, sudoers ---------------
@@ -395,6 +413,14 @@ NODE_MODULES = frozenset(
         "ansible.builtin.find",
         "ansible.builtin.getent",
         ACL_MODULE,
+        # Step 4 (sshd).
+        "ansible.builtin.slurp",
+        "ansible.builtin.blockinfile",
+        "ansible.builtin.set_fact",
+        "ansible.builtin.meta",
+        "ansible.builtin.systemd",
+        "ansible.builtin.fail",
+        SSHD_T_MODULE,
     )
 )
 WRAPPER_SRC = "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
@@ -418,6 +444,12 @@ def _node_tasks() -> List[Dict[str, Any]]:
     tasks = _tasks()
     flags = [_is_validation(t) for t in tasks]
     return tasks[flags.index(False) :]
+
+
+def _params(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Module parameters; {} for a free-form string (meta: flush_handlers)."""
+    body = task[_module(task)]
+    return body if isinstance(body, dict) else {}
 
 
 def _body(task: Dict[str, Any]) -> Dict[str, Any]:
@@ -610,12 +642,22 @@ def test_idempotent_and_check_mode_structure() -> None:
         else:
             assert _body(task)["get_checksum"] is False
         assert "when" not in task or NOT_CHECK_MODE not in str(task["when"])
-    registered = [t["register"] for t in _tasks() if "register" in t and t not in lookups]
+    # The sshd tasks have their own check mode rules (test_sshd_check_mode).
+    sshd = _sshd_tasks()
+    registered = [
+        t["register"] for t in _tasks() if "register" in t and t not in lookups and t not in sshd
+    ]
     assert registered
     for task in _tasks():
         assert task.get("changed_when") is not True
         assert "changed_when" not in task or task["changed_when"] is False
-        assert "check_mode" not in task
+        if _module(task) == SSHD_T_MODULE:
+            # Read-only sshd -T runs in check mode too and never reports a change.
+            assert task["changed_when"] is False and task["check_mode"] is False
+        else:
+            assert "changed_when" not in task and "check_mode" not in task, task
+        if task in sshd:
+            continue
         # Every task reading another registered result is skipped in check mode.
         if any(name in str(task[_module(task)]) for name in registered):
             assert task.get("when") == NOT_CHECK_MODE, task
@@ -624,16 +666,6 @@ def test_idempotent_and_check_mode_structure() -> None:
     # The run_once key fact reaches every host only because serial is 1.
     assert _plays()[0]["serial"] == 1
     assert "once per batch" in text
-
-
-def test_no_sshd_or_handlers_yet() -> None:
-    text = PLAYBOOK.read_text(encoding="utf-8").lower()
-    for word in ("sshd_config", "setfacl", "getfacl", "handlers", "notify", "match user"):
-        assert word not in text, word
-    play = _plays()[0]
-    assert "handlers" not in play
-    for task in _tasks():
-        assert "notify" not in task
 
 
 # --- 5c. install.yml part 2b: log ACLs (INSTALL.md step 5) -------------------
@@ -696,7 +728,7 @@ def test_log_acl_modules_only_posix_acl_and_builtin() -> None:
     for word in ("recursive:", "follow: true", "follow: yes", "setfacl", "getfacl"):
         assert word not in text, word
     # "recurse" only appears on the find task (listing, not acl recursion).
-    recurse = [t for t in _tasks() if "recurse" in _body(t) or "recursive" in _body(t)]
+    recurse = [t for t in _tasks() if {"recurse", "recursive"} & set(_params(t))]
     assert [_module(t) for t in recurse] == ["ansible.builtin.find"]
 
 
@@ -1102,6 +1134,556 @@ def test_ansible_renders_key_and_sudoers_like_python(tmp_path: Path) -> None:
     key = (tmp_path / "key").read_text(encoding="utf-8")
     assert key == _render_key(v, "192.0.2.10", _fake_key())
     assert (tmp_path / "sudoers").read_text(encoding="utf-8") == _render_sudoers(v)
+
+
+# --- 5d. install.yml part 3a: sshd Match block (INSTALL.md step 4) ----------
+
+SSHD_CONFIG = _ref("ostack_sshd_config")
+ROOT_SPEC = "user=root,host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}"
+RO_SPEC = "user={{ ostack_ro_user }},host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}"
+BLOCK = "{{ ostack_sshd_match_lines | join('\n') }}"
+BACKUP_FILE = "{{ ostack_sshd_block.backup_file }}"
+HAS_BACKUP = "ostack_sshd_block.backup_file is defined"
+RO_WHEN = "not ansible_check_mode or not ostack_sshd_block.changed"
+# (module, register or None, name fragment) of every sshd task, in order.
+SSHD_SEQUENCE = (
+    ("ansible.builtin.slurp", "ostack_sshd_config_before", "Read sshd_config"),
+    ("ansible.builtin.assert", None, "Include"),
+    (SSHD_T_MODULE, "ostack_sshd_root_before", "root before"),
+    ("ansible.builtin.blockinfile", "ostack_sshd_block", "Add the Match block"),
+    ("ansible.builtin.slurp", "ostack_sshd_config_after", "after the change"),
+    ("ansible.builtin.set_fact", None, "last block"),
+    ("ansible.builtin.copy", None, "not the last block"),
+    ("ansible.builtin.assert", None, "last block"),
+    ("ansible.builtin.meta", None, "Reload sshd"),
+    (SSHD_T_MODULE, "ostack_sshd_root_after", "root after"),
+    ("ansible.builtin.set_fact", None, "Compare"),
+    ("ansible.builtin.copy", None, "global settings changed"),
+    ("ansible.builtin.systemd", None, "after the restore"),
+    ("ansible.builtin.fail", None, "global settings changed"),
+    (SSHD_T_MODULE, "ostack_sshd_ro", "read-only user"),
+    ("ansible.builtin.assert", None, "read-only user"),
+)
+
+
+def _is_sshd_t(task: Dict[str, Any]) -> bool:
+    """Only "/usr/sbin/sshd -T -C <spec>" with argv, never free-form."""
+    body = task.get(SSHD_T_MODULE)
+    if not isinstance(body, dict) or set(body) != {"argv"}:
+        return False
+    argv = body["argv"]
+    return (
+        isinstance(argv, list)
+        and len(argv) == 4
+        and argv[:3] == [SSHD_BIN, "-T", "-C"]
+        and argv[3] in (ROOT_SPEC, RO_SPEC)
+        and task.get("changed_when") is False
+        and task.get("check_mode") is False
+    )
+
+
+def _sshd_t_tasks() -> List[Dict[str, Any]]:
+    return [t for t in _tasks() if _module(t) == SSHD_T_MODULE]
+
+
+def _sshd_tasks() -> List[Dict[str, Any]]:
+    """Step 4 tasks: everything after the sudoers task."""
+    tasks = _tasks()
+    sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
+    return tasks[tasks.index(sudoers) + 1 :]
+
+
+def _sshd_task(name: str) -> Dict[str, Any]:
+    found = [t for t in _sshd_tasks() if t["name"] == name]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def _root_settings(lines: List[str], keys: List[str]) -> List[str]:
+    # Python equivalent of select('match', '(?:' ~ keys | join('|') ~ ') ').
+    regex = "(?:" + "|".join(keys) + ") "
+    return [line for line in lines if re.match(regex, line)]
+
+
+def _ro_expected(v: Dict[str, Any]) -> List[str]:
+    # Python equivalent of ostack_sshd_ro_lines / ostack_sshd_ro_expected.
+    regex = "(?i)(?:" + "|".join(v["ostack_sshd_ro_check_keys"]) + ") "
+    lines = [line.strip() for line in v["ostack_sshd_match_lines"]]
+    lines = [line for line in lines if re.match(regex, line)]
+    return [line.split(" ", 1)[0].lower() + " " + line.split(" ", 1)[1] for line in lines]
+
+
+def _marker(v: Dict[str, Any], mark: str) -> str:
+    return v["ostack_sshd_marker"].replace("{mark}", mark)
+
+
+def _rendered_block(v: Dict[str, Any]) -> str:
+    lines = [_marker(v, "BEGIN"), *v["ostack_sshd_match_lines"], _marker(v, "END")]
+    return "\n".join(lines) + "\n"
+
+
+def test_sshd_vars_match_install_doc() -> None:
+    v = _vars()
+    step4 = _doc_section("## 4. Enforce it in sshd", "### Overcloud deploy")
+    assert v["ostack_sshd_config"] == "/etc/ssh/sshd_config"
+    assert f"`{v['ostack_sshd_config']}`" in step4
+    assert v["ostack_sshd_service"] == "sshd"
+    assert f"systemctl reload {v['ostack_sshd_service']}" in step4
+    assert f"{SSHD_BIN.rsplit('/', 1)[-1]} -t && systemctl reload" in step4
+    host, addr = v["ostack_sshd_check_host"], "192.0.2.10"
+    assert host == "agent"
+    # Root: the global settings grep plus the AcceptEnv check.
+    root = re.search(
+        rf"^sshd -T -C user=root,host={host},addr={addr} \| grep -Ei '([a-z0-9|]+)'$",
+        step4,
+        re.MULTILINE,
+    )
+    assert root is not None
+    accept = f"sshd -T -C user={v['ostack_ro_user']},host={host},addr={addr} | grep -i acceptenv"
+    assert accept in step4
+    assert v["ostack_sshd_root_keys"] == root.group(1).split("|") + ["acceptenv"]
+    assert v["ostack_sshd_root_keys"] == [
+        "passwordauthentication",
+        "permitrootlogin",
+        "banner",
+        "x11forwarding",
+        "acceptenv",
+    ]
+    ro = re.search(
+        rf"^sshd -T -C user={v['ostack_ro_user']},host={host},addr={addr} "
+        r"\| grep -Ei '([a-z0-9|]+)'$",
+        step4,
+        re.MULTILINE,
+    )
+    assert ro is not None
+    assert v["ostack_sshd_ro_check_keys"] == ro.group(1).split("|")
+
+
+def test_sshd_ro_expected_lines_come_from_the_block() -> None:
+    v = _vars()
+    expected = _ro_expected(v)
+    assert expected == [
+        f"authorizedkeysfile {v['ostack_keys_dir']}/%u",
+        f"forcecommand {v['ostack_wrapper_path']}",
+    ]
+    assert sorted(expected) == [
+        "authorizedkeysfile /etc/ssh/authorized_keys/%u",
+        "forcecommand /usr/local/bin/ostack-node-wrapper",
+    ]
+    assert len(expected) == len(v["ostack_sshd_ro_check_keys"])
+
+
+@pytest.mark.parametrize(
+    ("line", "included"),
+    (
+        ("Include /etc/ssh/sshd_config.d/*.conf", True),
+        ("include /etc/ssh/sshd_config.d/*.conf", True),
+        ("  INCLUDE /etc/ssh/extra", True),
+        ("\tInclude x", True),
+        ("# Include /etc/ssh/sshd_config.d/*.conf", False),
+        ("IncludeX y", False),
+        ("PermitRootLogin no", False),
+    ),
+)
+def test_sshd_include_regex(line: str, included: bool) -> None:
+    # Python equivalent of search(regex, multiline=True, ignorecase=True).
+    regex = _vars()["ostack_sshd_include_regex"]
+    text = "Port 22\n" + line + "\nUsePAM yes\n"
+    assert (re.search(regex, text, re.MULTILINE | re.IGNORECASE) is not None) is included
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changed"),
+    (
+        (["port 22", "banner none"], ["port 22", "banner none"], False),
+        (["port 22", "banner none"], ["port 2222", "banner none"], False),
+        (["passwordauthentication no"], ["passwordauthentication yes"], True),
+        (["acceptenv LANG", "acceptenv LC_ALL"], ["acceptenv LANG"], True),
+        (["banner none"], ["banner /etc/issue"], True),
+        (["x11forwarding no"], ["x11forwardingx no", "x11forwarding no"], False),
+    ),
+)
+def test_sshd_root_comparison(before: List[str], after: List[str], changed: bool) -> None:
+    keys = _vars()["ostack_sshd_root_keys"]
+    assert (_root_settings(after, keys) != _root_settings(before, keys)) is changed
+
+
+def test_sshd_tasks_sequence() -> None:
+    sshd = _sshd_tasks()
+    assert [_module(t) for t in sshd] == [m for m, _, _ in SSHD_SEQUENCE]
+    for task, (_, register, fragment) in zip(sshd, SSHD_SEQUENCE):
+        assert task.get("register") == register, task
+        assert fragment in task["name"], task
+    # Every sshd_config or sshd mention lives in the step 4 tasks.
+    for task in _tasks():
+        if task not in sshd:
+            assert "sshd" not in str(task), task
+    # The Include check and the first root sshd -T come before any change.
+    first_change = sshd.index(_sshd_task("Add the Match block at the end of sshd_config"))
+    assert first_change == 3
+
+
+def test_sshd_t_commands_use_a_fixed_argv() -> None:
+    commands = _sshd_t_tasks()
+    assert len(commands) == 3
+    for task in commands:
+        assert _is_sshd_t(task), task
+        assert set(task) <= {
+            "name",
+            "register",
+            "changed_when",
+            "check_mode",
+            "when",
+            SSHD_T_MODULE,
+        }
+    before, after, ro = commands
+    assert before[SSHD_T_MODULE]["argv"][3] == ROOT_SPEC
+    assert after[SSHD_T_MODULE] == before[SSHD_T_MODULE]
+    assert ro[SSHD_T_MODULE]["argv"][3] == RO_SPEC
+    assert "when" not in before
+    assert after["when"] == NOT_CHECK_MODE
+    assert ro["when"] == RO_WHEN
+
+
+@pytest.mark.parametrize(
+    "task",
+    (
+        {SSHD_T_MODULE: "/usr/sbin/sshd -T", "changed_when": False, "check_mode": False},
+        {SSHD_T_MODULE: {"cmd": "/usr/sbin/sshd -T"}, "changed_when": False, "check_mode": False},
+        {SSHD_T_MODULE: {"argv": ["/usr/sbin/sshd", "-t"]}, "changed_when": False},
+        {SSHD_T_MODULE: {"argv": [SSHD_BIN, "-T", "-C", ROOT_SPEC]}, "check_mode": False},
+        {SSHD_T_MODULE: {"argv": [SSHD_BIN, "-T", "-C", ROOT_SPEC]}, "changed_when": False},
+        {
+            SSHD_T_MODULE: {"argv": ["/bin/sh", "-T", "-C", ROOT_SPEC]},
+            "changed_when": False,
+            "check_mode": False,
+        },
+        {
+            SSHD_T_MODULE: {"argv": [SSHD_BIN, "-T", "-C", ROOT_SPEC, "-f", "sshd_config.test"]},
+            "changed_when": False,
+            "check_mode": False,
+        },
+        {
+            SSHD_T_MODULE: {"argv": [SSHD_BIN, "-T", "-C", ROOT_SPEC], "chdir": "/"},
+            "changed_when": False,
+            "check_mode": False,
+        },
+    ),
+)
+def test_sshd_t_rule_rejects(task: Dict[str, Any]) -> None:
+    assert not _is_sshd_t(task)
+
+
+def test_sshd_include_and_last_block_checks() -> None:
+    read = _sshd_task("Read sshd_config")
+    assert _body(read) == {"src": SSHD_CONFIG}
+    assert "when" not in read
+    include = _sshd_task("Refuse an sshd_config with an Include line")
+    (that,) = _body(include)["that"]
+    assert " ".join(that.split()) == (
+        "ostack_sshd_config_before.content | b64decode is not "
+        "search(ostack_sshd_include_regex, multiline=True, ignorecase=True)"
+    )
+    assert "when" not in include
+    after = _sshd_task("Read sshd_config after the change")
+    assert _body(after) == {"src": SSHD_CONFIG}
+    assert after["when"] == NOT_CHECK_MODE
+    last = _sshd_task("Check that the Match block is the last block of sshd_config")
+    expr = " ".join(_body(last)["ostack_sshd_block_last"].split())
+    # Line lists, not strings: no escape sequence inside the expression.
+    assert "\\" not in expr
+    begin = "ostack_sshd_marker | replace('{mark}', 'BEGIN')"
+    end = "ostack_sshd_marker | replace('{mark}', 'END')"
+    assert expr == (
+        "{{ (ostack_sshd_config_after.content | b64decode).rstrip().splitlines() "
+        "[-(ostack_sshd_match_lines | length + 2):] "
+        f"== [{begin}] + ostack_sshd_match_lines + [{end}] "
+        "and (ostack_sshd_config_after.content | b64decode).splitlines() "
+        f"| select('equalto', {begin}) | list | length == 1 }}}}"
+    )
+    assert last["when"] == NOT_CHECK_MODE
+    restore = _sshd_task("Restore sshd_config when the Match block is not the last block")
+    assert restore["when"] == [NOT_CHECK_MODE, HAS_BACKUP, "not ostack_sshd_block_last | bool"]
+    verify = _sshd_task("Verify that the Match block is the last block of sshd_config")
+    assert _body(verify)["that"] == ["ostack_sshd_block_last | bool"]
+    assert verify["when"] == NOT_CHECK_MODE
+
+
+def test_sshd_blockinfile_and_handler() -> None:
+    block = _sshd_task("Add the Match block at the end of sshd_config")
+    assert _body(block) == {
+        "path": SSHD_CONFIG,
+        "block": BLOCK,
+        "marker": _ref("ostack_sshd_marker"),
+        "insertafter": "EOF",
+        "backup": True,
+        "validate": f"{SSHD_BIN} -t -f %s",
+    }
+    assert block["notify"] == "Reload sshd"
+    assert "when" not in block
+    play = _plays()[0]
+    assert play["handlers"] == [
+        {
+            "name": "Reload sshd",
+            "ansible.builtin.systemd": {"name": _ref("ostack_sshd_service"), "state": "reloaded"},
+        }
+    ]
+    notifying = [t for t in _tasks() if "notify" in t]
+    assert notifying == [block]
+    flush = _sshd_task("Reload sshd now")
+    assert flush == {"name": "Reload sshd now", "ansible.builtin.meta": "flush_handlers"}
+    v = _vars()
+    assert "{mark}" in v["ostack_sshd_marker"] and v["ostack_sshd_marker"].startswith("# ")
+
+
+def test_sshd_restore_after_root_change() -> None:
+    compare = _sshd_task("Compare the global sshd settings of root before and after")
+    expr = " ".join(_body(compare)["ostack_sshd_root_changed"].split())
+    select = "| select('match', '(?:' ~ ostack_sshd_root_keys | join('|') ~ ') ') | list)"
+    assert expr == (
+        f"{{{{ (ostack_sshd_root_after.stdout_lines {select} "
+        f"!= (ostack_sshd_root_before.stdout_lines {select} }}}}"
+    )
+    assert compare["when"] == NOT_CHECK_MODE
+    changed = "ostack_sshd_root_changed | bool"
+    restore = _sshd_task("Restore sshd_config when the global settings changed")
+    reload = _sshd_task("Reload sshd after the restore")
+    stop = _sshd_task("Stop when the global settings changed")
+    for task in (restore, reload):
+        assert task["when"] == [NOT_CHECK_MODE, HAS_BACKUP, changed]
+    assert stop["when"] == [NOT_CHECK_MODE, changed]
+    assert _body(reload) == {"name": _ref("ostack_sshd_service"), "state": "reloaded"}
+    for task in (
+        restore,
+        _sshd_task("Restore sshd_config when the Match block is not the last block"),
+    ):
+        # Same file back from the blockinfile backup; owner and mode untouched.
+        assert _body(task) == {"src": BACKUP_FILE, "dest": SSHD_CONFIG, "remote_src": True}
+    assert "{{" not in _body(stop)["msg"]
+
+
+def test_sshd_ro_check() -> None:
+    verify = _sshd_task("Verify the forced command and key file of the read-only user")
+    assert _body(verify)["that"] == [
+        "ostack_sshd_ro_expected | length == ostack_sshd_ro_check_keys | length",
+        "ostack_sshd_ro_expected is subset(ostack_sshd_ro.stdout_lines)",
+    ]
+    assert verify["when"] == RO_WHEN
+    assert set(verify["vars"]) == {"ostack_sshd_ro_lines", "ostack_sshd_ro_expected"}
+    assert "ostack_sshd_match_lines" in verify["vars"]["ostack_sshd_ro_lines"]
+
+
+def test_sshd_rendered_block_matches_install_doc() -> None:
+    v = _vars()
+    step4 = _doc_section("## 4. Enforce it in sshd", "## 5. ")
+    (doc_block,) = [b for b in _text_blocks(step4) if b.startswith("Match ")]
+    rendered = _rendered_block(v)
+    assert rendered.split("\n")[1:-2] == doc_block.rstrip("\n").split("\n")
+    assert "\\n" not in rendered
+
+
+def _sshd_env(tmp_path: Path) -> Dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "ANSIBLE_LOCAL_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_REMOTE_TEMP": str(tmp_path / "tmp"),
+            "ANSIBLE_NOCOLOR": "1",
+        }
+    )
+    return env
+
+
+def _sshd_run(tmp_path: Path, tasks: List[Dict[str, Any]], extra: Dict[str, Any]) -> Any:
+    """Runs the given step 4 tasks on localhost against files in tmp_path."""
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not found")
+    play = {
+        "name": "sshd",
+        "hosts": "localhost",
+        "gather_facts": False,
+        "vars_files": [str(VARS_FILE)],
+        "tasks": tasks,
+    }
+    path = tmp_path / "sshd.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    argv = [
+        str(shutil.which("ansible-playbook")),
+        "-i",
+        "localhost,",
+        "-c",
+        "local",
+        "-e",
+        json.dumps(extra),
+        str(path),
+    ]
+
+    def run(*more: str) -> subprocess.CompletedProcess:
+        return _run(argv + list(more), _sshd_env(tmp_path))
+
+    return run
+
+
+def _block_tasks() -> List[Dict[str, Any]]:
+    """Include check, blockinfile and the last-block check, without sshd."""
+    tasks = []
+    for task in _sshd_tasks():
+        if _module(task) in (SSHD_T_MODULE, "ansible.builtin.meta"):
+            continue
+        if task["name"] == "Compare the global sshd settings of root before and after":
+            break
+        task = dict(task)
+        if _module(task) == "ansible.builtin.blockinfile":
+            # No sshd -t validation and no reload handler on the test host.
+            body = dict(_body(task))
+            del body["validate"]
+            task[_module(task)] = body
+            del task["notify"]
+        tasks.append(task)
+    assert len(tasks) == 7
+    return tasks
+
+
+SSHD_CONFIG_SAMPLE = "# sample\nPort 22\nPasswordAuthentication no\nUsePAM yes\n"
+
+
+def test_sshd_block_is_appended_once_at_the_end(tmp_path: Path) -> None:
+    config = tmp_path / "sshd_config"
+    config.write_text(SSHD_CONFIG_SAMPLE, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    check = run("--check")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert config.read_text(encoding="utf-8") == SSHD_CONFIG_SAMPLE
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _changed(first.stdout) == 1, first.stdout
+    content = config.read_text(encoding="utf-8")
+    assert content == SSHD_CONFIG_SAMPLE + _rendered_block(_vars())
+    assert "\\n" not in content
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith("sshd_config.")]
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == SSHD_CONFIG_SAMPLE
+    second = run()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _changed(second.stdout) == 0, second.stdout
+    again = run("--check")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("line", ("Include /etc/ssh/sshd_config.d/*.conf", "  include extra"))
+def test_sshd_include_stops_before_any_change(tmp_path: Path, line: str) -> None:
+    config = tmp_path / "sshd_config"
+    original = SSHD_CONFIG_SAMPLE + line + "\n"
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    for args in (("--check",), ()):
+        result = run(*args)
+        assert result.returncode != 0
+        assert "has an Include line" in result.stdout, result.stdout
+        assert "Add the Match block" not in result.stdout
+        assert config.read_text(encoding="utf-8") == original
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("sshd_config")) == [
+        "sshd_config"
+    ]
+
+
+def test_sshd_block_not_last_is_restored(tmp_path: Path) -> None:
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    # An older block in the middle, followed by a global setting.
+    old = "\n".join([_marker(v, "BEGIN"), "Match User ostack-ro", _marker(v, "END")])
+    original = SSHD_CONFIG_SAMPLE + old + "\nBanner none\n"
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    result = run()
+    assert result.returncode != 0
+    assert "is not the last block" in result.stdout, result.stdout
+    assert config.read_text(encoding="utf-8") == original
+
+
+def _compare_tasks() -> List[Dict[str, Any]]:
+    """Comparison and restore tasks; the systemd reload becomes a debug task."""
+    names = (
+        "Compare the global sshd settings of root before and after",
+        "Restore sshd_config when the global settings changed",
+        "Reload sshd after the restore",
+        "Stop when the global settings changed",
+    )
+    tasks = []
+    for name in names:
+        task = dict(_sshd_task(name))
+        if _module(task) == "ansible.builtin.systemd":
+            del task["ansible.builtin.systemd"]
+            task["ansible.builtin.debug"] = {"msg": "fake sshd reload"}
+        tasks.append(task)
+    return tasks
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "backup", "restored", "fails"),
+    (
+        (["port 22", "banner none"], ["port 22", "banner none"], True, False, False),
+        (["port 22", "banner none"], ["port 2222", "banner none"], True, False, False),
+        (["passwordauthentication no"], ["passwordauthentication yes"], True, True, True),
+        (["acceptenv LANG LC_*"], ["acceptenv LANG LC_* BASH_ENV"], True, True, True),
+        (["passwordauthentication no"], ["passwordauthentication yes"], False, False, True),
+        (["banner none"], ["banner none"], False, False, False),
+    ),
+)
+def test_sshd_root_comparison_with_ansible(
+    tmp_path: Path, before: List[str], after: List[str], backup: bool, restored: bool, fails: bool
+) -> None:
+    config = tmp_path / "sshd_config"
+    config.write_text("new\n", encoding="utf-8")
+    saved = tmp_path / "sshd_config.backup"
+    saved.write_text("old\n", encoding="utf-8")
+    block: Dict[str, Any] = {"changed": backup}
+    if backup:
+        block["backup_file"] = str(saved)
+    extra = {
+        "ostack_sshd_config": str(config),
+        "ostack_sshd_root_before": {"stdout_lines": before},
+        "ostack_sshd_root_after": {"stdout_lines": after},
+        "ostack_sshd_block": block,
+    }
+    result = _sshd_run(tmp_path, _compare_tasks(), extra)()
+    assert (result.returncode != 0) is fails, result.stdout + result.stderr
+    assert config.read_text(encoding="utf-8") == ("old\n" if restored else "new\n")
+    assert ("fake sshd reload" in result.stdout) is restored
+    if fails:
+        assert "global sshd settings of other users changed" in result.stdout
+        assert "passwordauthentication" not in result.stdout.split("Stop when")[-1]
+
+
+@pytest.mark.parametrize(
+    ("lines", "ok"),
+    (
+        (
+            [
+                "port 22",
+                "authorizedkeysfile /etc/ssh/authorized_keys/%u",
+                "forcecommand /usr/local/bin/ostack-node-wrapper",
+            ],
+            True,
+        ),
+        (["authorizedkeysfile /etc/ssh/authorized_keys/%u"], False),
+        (
+            [
+                "authorizedkeysfile .ssh/authorized_keys",
+                "forcecommand /usr/local/bin/ostack-node-wrapper",
+            ],
+            False,
+        ),
+        ([], False),
+    ),
+)
+def test_sshd_ro_check_with_ansible(tmp_path: Path, lines: List[str], ok: bool) -> None:
+    task = _sshd_task("Verify the forced command and key file of the read-only user")
+    extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_block": {"changed": False}}
+    result = _sshd_run(tmp_path, [task], extra)()
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
 
 
 # --- 6. ansible syntax check / lint when available --------------------------

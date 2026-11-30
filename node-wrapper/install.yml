@@ -10,9 +10,11 @@
 #
 # Tasks: input validation first (part 1), then the wrapper, the read-only
 # user, its root-owned key file and, on controllers only, the sudoers file
-# (part 2a), and the log ACLs (part 2b). Every task uses an ansible.builtin
-# module, except the ACL tasks (ansible.posix.acl, shipped with
-# tripleo-ansible on the director), and is idempotent.
+# (part 2a), the log ACLs (part 2b) and the sshd Match block with its checks
+# (part 3a). Every task uses an ansible.builtin module, except the ACL tasks
+# (ansible.posix.acl, shipped with tripleo-ansible on the director), and is
+# idempotent. The only ansible.builtin.command tasks run the read-only
+# "/usr/sbin/sshd -T" with a fixed argv (no shell), also in check mode.
 #
 # run_once with serial: 1 runs once per batch of one host, so facts set by
 # run_once tasks (ostack_agent_pubkey) and their registered results exist for
@@ -294,3 +296,178 @@
         mode: "{{ ostack_sudoers_mode }}"
         validate: /usr/sbin/visudo -cf %s
       when: inventory_hostname in groups.get(ostack_controller_group, [])
+
+    # Step 4: sshd Match block at the end of sshd_config. Read-only checks
+    # first (no Include line, global settings of root), then the block with a
+    # backup and "sshd -t" validation. A block that is not the last one is
+    # restored from the backup before any reload; after the reload the global
+    # settings of root are compared again and restored on any difference.
+    - name: Read sshd_config
+      ansible.builtin.slurp:
+        src: "{{ ostack_sshd_config }}"
+      register: ostack_sshd_config_before
+
+    - name: Refuse an sshd_config with an Include line
+      ansible.builtin.assert:
+        that:
+          - >-
+            ostack_sshd_config_before.content | b64decode
+            is not search(ostack_sshd_include_regex, multiline=True, ignorecase=True)
+        fail_msg: >-
+          sshd_config has an Include line; the installer only supports the Match
+          block at the end of sshd_config (see INSTALL.md step 4). Nothing was changed.
+        quiet: true
+
+    - name: Read the global sshd settings of root before the change
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -C
+          - user=root,host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}
+      register: ostack_sshd_root_before
+      changed_when: false
+      check_mode: false
+
+    - name: Add the Match block at the end of sshd_config
+      ansible.builtin.blockinfile:
+        path: "{{ ostack_sshd_config }}"
+        block: "{{ ostack_sshd_match_lines | join('\n') }}"
+        marker: "{{ ostack_sshd_marker }}"
+        insertafter: EOF
+        backup: true
+        validate: /usr/sbin/sshd -t -f %s
+      register: ostack_sshd_block
+      notify: Reload sshd
+
+    - name: Read sshd_config after the change
+      ansible.builtin.slurp:
+        src: "{{ ostack_sshd_config }}"
+      register: ostack_sshd_config_after
+      when: not ansible_check_mode
+
+    - name: Check that the Match block is the last block of sshd_config
+      ansible.builtin.set_fact:
+        ostack_sshd_block_last: >-
+          {{ (ostack_sshd_config_after.content | b64decode).rstrip().splitlines()
+               [-(ostack_sshd_match_lines | length + 2):]
+             == [ostack_sshd_marker | replace('{mark}', 'BEGIN')] + ostack_sshd_match_lines
+                + [ostack_sshd_marker | replace('{mark}', 'END')]
+             and (ostack_sshd_config_after.content | b64decode).splitlines()
+               | select('equalto', ostack_sshd_marker | replace('{mark}', 'BEGIN'))
+               | list | length == 1 }}
+      when: not ansible_check_mode
+
+    - name: Restore sshd_config when the Match block is not the last block
+      ansible.builtin.copy:
+        src: "{{ ostack_sshd_block.backup_file }}"
+        dest: "{{ ostack_sshd_config }}"
+        remote_src: true
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_block.backup_file is defined
+        - not ostack_sshd_block_last | bool
+
+    - name: Verify that the Match block is the last block of sshd_config
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_block_last | bool
+        fail_msg: >-
+          The Match block is not the last block of sshd_config (another line follows
+          it, or it is there twice). A changed sshd_config was restored from the
+          backup; sshd was not reloaded.
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Reload sshd now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the global sshd settings of root after the change
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -C
+          - user=root,host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}
+      register: ostack_sshd_root_after
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Compare the global sshd settings of root before and after
+      ansible.builtin.set_fact:
+        ostack_sshd_root_changed: >-
+          {{ (ostack_sshd_root_after.stdout_lines
+              | select('match', '(?:' ~ ostack_sshd_root_keys | join('|') ~ ') ') | list)
+             != (ostack_sshd_root_before.stdout_lines
+              | select('match', '(?:' ~ ostack_sshd_root_keys | join('|') ~ ') ') | list) }}
+      when: not ansible_check_mode
+
+    - name: Restore sshd_config when the global settings changed
+      ansible.builtin.copy:
+        src: "{{ ostack_sshd_block.backup_file }}"
+        dest: "{{ ostack_sshd_config }}"
+        remote_src: true
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_root_changed | bool
+
+    - name: Reload sshd after the restore
+      ansible.builtin.systemd:
+        name: "{{ ostack_sshd_service }}"
+        state: reloaded
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_root_changed | bool
+
+    - name: Stop when the global settings changed
+      ansible.builtin.fail:
+        msg: >-
+          The global sshd settings of other users changed after the Match block was
+          added. sshd_config was restored from the backup and sshd reloaded when the
+          block had been changed; check sshd_config by hand.
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_root_changed | bool
+
+    # In check mode the block is only predicted, so the check runs only when
+    # the block is already in place (blockinfile reports no change).
+    - name: Read the effective sshd settings of the read-only user
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -C
+          - user={{ ostack_ro_user }},host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}
+      register: ostack_sshd_ro
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or not ostack_sshd_block.changed
+
+    - name: Verify the forced command and key file of the read-only user
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_ro_expected | length == ostack_sshd_ro_check_keys | length
+          - ostack_sshd_ro_expected is subset(ostack_sshd_ro.stdout_lines)
+        fail_msg: >-
+          sshd -T for the read-only user does not show the forced command and key
+          file of the Match block.
+        quiet: true
+      vars:
+        ostack_sshd_ro_lines: >-
+          {{ ostack_sshd_match_lines | map('trim')
+             | select('match', '(?i)(?:' ~ ostack_sshd_ro_check_keys | join('|') ~ ') ')
+             | list }}
+        ostack_sshd_ro_expected: >-
+          {{ ostack_sshd_ro_lines | map('regex_replace', ' .*$', '') | map('lower')
+             | zip(ostack_sshd_ro_lines | map('regex_replace', '^[^ ]* ', ''))
+             | map('join', ' ') | list }}
+      when: not ansible_check_mode or not ostack_sshd_block.changed
+
+  handlers:
+    - name: Reload sshd
+      ansible.builtin.systemd:
+        name: "{{ ostack_sshd_service }}"
+        state: reloaded

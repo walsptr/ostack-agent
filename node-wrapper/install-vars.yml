@@ -38,6 +38,29 @@ ostack_key_file_mode: "0644"
 ostack_key_options_template: 'restrict,from="{addr}",command="/usr/local/bin/ostack-node-wrapper"'
 
 # Step 4: sshd Match block, appended at the end of /etc/ssh/sshd_config.
+# The sshd binary itself (/usr/sbin/sshd) is a literal in install.yml, never
+# a variable, so "-e" cannot turn the sshd -T tasks into another command.
+ostack_sshd_config: /etc/ssh/sshd_config
+ostack_sshd_service: sshd
+# blockinfile marker; "{mark}" becomes BEGIN or END.
+ostack_sshd_marker: "# {mark} ostack-agent read-only access (node-wrapper/install.yml)"
+# Stop before any change when sshd_config has an Include line (matched
+# case-insensitively, per line): a drop-in or included Match block is not
+# supported by the installer.
+ostack_sshd_include_regex: '^\s*Include\b'
+# Fixed host name for "sshd -T -C user=<user>,host=<name>,addr=<agent addr>".
+ostack_sshd_check_host: agent
+# Global settings (sshd -T keys) of other users that must not change.
+ostack_sshd_root_keys:
+  - passwordauthentication
+  - permitrootlogin
+  - banner
+  - x11forwarding
+  - acceptenv
+# sshd -T keys whose values for ostack-ro must come from the Match block.
+ostack_sshd_ro_check_keys:
+  - forcecommand
+  - authorizedkeysfile
 ostack_sshd_match_lines:
   - Match User ostack-ro
   - "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u"
