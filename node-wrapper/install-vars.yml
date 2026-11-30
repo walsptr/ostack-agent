@@ -1,5 +1,5 @@
 ---
-# Fixed values for install.yml (and later uninstall.yml). Single source of
+# Fixed values for install.yml and uninstall.yml. Single source of
 # truth; tests/test_install_playbook.py checks every value against
 # node-wrapper/INSTALL.md and ostack-node-wrapper.sh.
 #
