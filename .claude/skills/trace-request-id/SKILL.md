@@ -112,9 +112,9 @@ the inventory, or another request ID (see below).
 
 ## 5. Limits
 
-- RHOSO (`platform: rhoso`): never pass `--node`; the node column is the pod
-  name; `nova-compute` and `cinder-volume` are not available, so the compute
-  side is Unknown. See `openstack-rca/references/rhoso.md`.
+- RHOSO (`platform: rhoso`): never pass `--node` (except `nova-compute`, EDPM
+  nodes only); pod name in the node column; `cinder-volume` is not available,
+  other EDPM logs are Unknown. See `openstack-rca/references/rhoso.md`.
 - Pacemaker, galera and rabbitmq logs are not available through `ostack`.
   For cluster problems use the `check-control-plane` skill.
 - Request IDs can differ between services: nova calls neutron, cinder and

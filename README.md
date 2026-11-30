@@ -724,7 +724,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
-| `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
+| `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
 
 ### `ostack detect`
 

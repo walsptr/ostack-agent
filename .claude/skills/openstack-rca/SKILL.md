@@ -34,8 +34,8 @@ ostack detect
 For `platform: rhosp` read `references/rhosp.md` (node roles, log services,
 pacemaker bundles, common failure patterns). For `platform: rhoso` read
 `references/rhoso.md` and use its tables instead: control plane pod logs
-and CR status only, no `--node`, no node checks, no `nova-compute` (the
-compute side is Unknown, never ruled out). Any other platform (not
+and CR status; `nova-compute` logs and node checks only on EDPM nodes (role
+`edpm`); other EDPM logs are Unknown, never ruled out. Any other platform (not
 `rhosp` or `rhoso`) is not supported yet: say so, collect the step 1
 symptoms only and stop.
 

@@ -24,7 +24,7 @@ summarizing their output. This agent is strictly read-only.
   name the `ostack` command that would show it, if any.
 - RHOSO 18 (`platform: rhoso`): the info and events commands read the
   OpenStack API and work the same; compute hosts are EDPM data plane nodes.
-  Node checks are not supported for rhoso yet.
+  On rhoso, node checks work only on config nodes with the role `edpm`.
 - If a command fails (exit 1, one line on stderr), report the error line as is
   and suggest the likely cause (config, cloud credentials, unknown ID).
 - Output is already redacted. Never try to recover a redacted value (`***`).
