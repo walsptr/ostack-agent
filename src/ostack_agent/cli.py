@@ -7,6 +7,9 @@ that exit with :data:`NOT_IMPLEMENTED_EXIT`; runtime errors exit with
 """
 
 import datetime
+import os
+import subprocess  # nosec B404  # fixed claude argv list without a shell (ostack ask)
+import sys
 from typing import (
     Any,
     Callable,
@@ -22,7 +25,7 @@ from typing import (
 
 import typer
 
-from ostack_agent import __version__
+from ostack_agent import __version__, launcher
 from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
@@ -95,6 +98,37 @@ _ID_FORBIDDEN_CHARS = frozenset("/\\?#%")
 # Dependency injection point: Config -> zero-argument connection factory.
 # Tests replace it with a fixture-backed fake; nothing else should.
 connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_factory
+
+
+def _default_launcher_exec(path: str, argv: List[str], env: Dict[str, str]) -> None:
+    """Replace this process with ``claude`` (``ostack chat``); returns only in tests."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(path, argv, env)  # noqa: S606  # nosec B606  # fixed argv, absolute path
+
+
+def _default_launcher_run(argv: List[str], input: bytes, cwd: str, env: Dict[str, str]) -> int:
+    """Run ``claude`` (``ostack ask``) and return its exit status.
+
+    stdout and stderr are inherited (not captured): the answer goes to the
+    operator unchanged. The question is the only stdin.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proc = subprocess.run(  # noqa: S603  # nosec B603  # fixed argv, no shell
+        argv, input=input, cwd=cwd, env=env, check=False
+    )
+    return proc.returncode
+
+
+# Dependency injection points for ostack chat / ostack ask. Tests replace
+# them (tests/conftest.py installs hooks that fail hard, so no test ever runs
+# a real claude); nothing else should.
+launcher_preflight: Callable[[Optional[str], Optional[str]], launcher.Preflight] = (
+    launcher.preflight
+)
+launcher_exec: Callable[[str, List[str], Dict[str, str]], None] = _default_launcher_exec
+launcher_run: Callable[[List[str], bytes, str, Dict[str, str]], int] = _default_launcher_run
 
 # Dependency injection point: Config -> RHOSP adapter (default: real ssh
 # runner). Tests replace it with an adapter on a fake runner; nothing else
@@ -1286,3 +1320,96 @@ def _node_text(result: CheckResult) -> str:
 
 def _node_json(result: CheckResult) -> Dict[str, Any]:
     return {"node": result.node, "check": result.check, "lines": list(result.lines)}
+
+
+# ---------------------------------------------------------------------------
+# ostack chat / ostack ask (operator launcher)
+# ---------------------------------------------------------------------------
+
+# Longest accepted `ostack ask` question, in characters.
+MAX_QUESTION_LEN = 8000
+USAGE_EXIT = 2
+# 128 + SIGINT, the usual shell status for an interrupted command.
+INTERRUPTED_EXIT = 130
+
+AllowUserOpt = typer.Option(
+    None,
+    "--allow-user",
+    metavar="NAME",
+    help="Lab tests only: allow this exact user name (e.g. stack). Never allows root.",
+)
+
+
+def _launch_preflight(allow_user: Optional[str]) -> launcher.Preflight:
+    """Config + preflight checks; on failure print one line to stderr and exit 1."""
+    try:
+        cfg = load_config()
+        pre = launcher_preflight(cfg.deploy_root, allow_user)
+    except (ConfigError, launcher.LaunchError) as exc:
+        _fail(str(exc))
+    if pre.warning:
+        typer.echo(redact_text(pre.warning), err=True, color=False)
+    return pre
+
+
+def _question_bytes(question: str) -> bytes:
+    """Validated UTF-8 question; exit 2 (without echoing it) when invalid."""
+    problem = None
+    if not question.strip():
+        problem = "question is empty"
+    elif len(question) > MAX_QUESTION_LEN:
+        problem = f"question is too long (max {MAX_QUESTION_LEN} characters)"
+    else:
+        try:
+            return question.encode("utf-8")
+        except UnicodeEncodeError:
+            problem = "question is not valid UTF-8"
+    typer.echo(f"ostack ask: {problem}", err=True, color=False)
+    raise typer.Exit(code=USAGE_EXIT)
+
+
+@app.command()
+def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
+    """Start an interactive agent session (claude with the read-only profile).
+
+    Preflight checks first (user, deploy root, profile hash, no
+    settings.local.json, claude on PATH); then claude replaces this process
+    with a fixed argv, in the deploy root. No other options are passed.
+    """
+    pre = _launch_preflight(allow_user)
+    try:
+        os.chdir(pre.deploy_root)
+        launcher_exec(pre.claude, launcher.chat_argv(pre), launcher.launch_env(os.environ))
+    except OSError as exc:
+        _fail(f"cannot start claude: {type(exc).__name__}")
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(
+        ..., help="The question; sent to claude on stdin only (use -- before a leading '-')."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="claude JSON output."),
+    allow_user: Optional[str] = AllowUserOpt,
+) -> None:
+    """Ask the agent one question (claude -p with the read-only profile).
+
+    The question is sent on stdin, never as an argument; claude's output is
+    printed unchanged and its exit code is returned.
+    """
+    data = _question_bytes(question)
+    pre = _launch_preflight(allow_user)
+    try:
+        code = launcher_run(
+            launcher.ask_argv(pre, json_out),
+            data,
+            pre.deploy_root,
+            launcher.launch_env(os.environ),
+        )
+    except KeyboardInterrupt:
+        raise typer.Exit(code=INTERRUPTED_EXIT) from None
+    except OSError as exc:
+        _fail(f"cannot start claude: {type(exc).__name__}")
+    if code < 0:
+        code = 128 - code
+    raise typer.Exit(code=code)

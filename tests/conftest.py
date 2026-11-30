@@ -6,6 +6,10 @@ test depends on (or reads) the host's /etc; tests that need detection
 replace ``cli.platform_detector``. The default RHOSO probe of ``detect`` is
 also replaced by one that finds nothing, so a test calling ``detect`` without
 ``rhoso_probe`` never runs a real ``oc``.
+
+The ``ostack chat`` / ``ostack ask`` launch hooks are replaced by ones that
+fail hard, so no test can ever start a real ``claude``; tests that need a
+launch install recording fakes.
 """
 
 import pytest
@@ -25,3 +29,13 @@ def _unknown_detector(cfg):  # type: ignore[no-untyped-def]
 def _no_host_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "platform_detector", _unknown_detector)
     monkeypatch.setattr(platform_detect, "default_rhoso_probe", lambda: None)
+
+
+def _no_real_claude(*args, **kwargs):  # type: ignore[no-untyped-def]
+    pytest.fail("a test tried to start the real claude CLI", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_claude_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "launcher_exec", _no_real_claude)
+    monkeypatch.setattr(cli, "launcher_run", _no_real_claude)

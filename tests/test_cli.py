@@ -5,7 +5,7 @@ from ostack_agent.cli import app
 
 runner = CliRunner()
 
-COMMANDS = ["detect", "info", "events", "logs", "cp-health", "node"]
+COMMANDS = ["detect", "info", "events", "logs", "cp-health", "node", "chat", "ask"]
 
 
 def test_help_lists_all_commands() -> None:

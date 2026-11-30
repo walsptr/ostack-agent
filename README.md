@@ -706,8 +706,8 @@ is not echoed) or an unknown node, or no node has the role `edpm`
 
 ## Commands
 
-The CLI is installed as `ostack-agent` with the alias `ostack`. Every command
-accepts `--json`. Output is plain text without colors, at most 40 lines by
+The CLI is installed as `ostack-agent` with the alias `ostack`. Every read
+command accepts `--json` (`ostack chat` does not). Output is plain text without colors, at most 40 lines by
 default (overflow becomes one `... N more` line); `--json` prints valid JSON
 with the same selected fields and no line limit. All output is redacted.
 Runtime errors (config problems, cloud not set, resource not found,
@@ -728,6 +728,8 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
+| `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
+| `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
 
 ### `ostack detect`
 
@@ -1337,6 +1339,37 @@ pacemaker output while no bundle was left out of the view. Where pacemaker
 runs that replica is not compared with the ssh node name. Any other leftover
 (required bundle missing, unknown bundle, unhealthy bundle, index out of
 range) keeps the verdict `DEGRADED`.
+
+### `ostack chat` and `ostack ask`
+
+Operator launcher for the runtime agent. Both run the same preflight checks
+first and refuse to start (one line on stderr, exit code 1) when any fails:
+running as root (euid 0) or as the TripleO `stack` user, deploy root
+(`deploy_root` in `config.yaml`, default `~/ostack-agent`) or its
+`.claude/skills` missing, `runtime/claude-settings.json` missing, a symlink
+or not byte-identical to this version (sha256), a
+`.claude/settings.local.json` present, or no `claude` on `PATH` (the venv
+`bin` is put first on `PATH`). An invalid `config.yaml` also exits 1.
+
+- `ostack chat` replaces itself with `claude --settings
+  <deploy-root>/runtime/claude-settings.json`, started in the deploy root.
+- `ostack ask QUESTION` runs `claude -p --settings <profile>` in the deploy
+  root (`--json` adds exactly `--output-format json`). The question is sent
+  on stdin, never as an argument, so it can never become a `claude` option.
+  The answer is printed unchanged and `claude`'s exit code is returned
+  (killed by a signal: 128+N; Ctrl-C: 130). An empty question or one longer
+  than 8000 characters exits 2 without running `claude`.
+
+There are no passthrough options and no environment variable adds `claude`
+arguments. `--allow-user NAME` (lab tests only) lifts the `stack` refusal for
+that exact user name and prints a warning; it never allows root.
+
+```
+$ ostack chat
+$ ostack ask "why is vm1 in ERROR?"
+$ ostack ask --json "which hypervisors are down?"
+$ ostack ask -- "-p is a flag; what does it do?"   # question starting with '-'
+```
 
 `ostack --version` prints the installed version.
 
