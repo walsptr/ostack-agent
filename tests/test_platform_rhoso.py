@@ -5,6 +5,7 @@ bytes from tests/fixtures/rhoso/.
 """
 
 import ast
+import datetime
 import inspect
 import subprocess  # nosec B404 - only to fake TimeoutExpired / patch run
 from pathlib import Path
@@ -14,18 +15,23 @@ import pytest
 import yaml
 
 from ostack_agent import rhoso_status
+from ostack_agent.normalize import MAX_SINCE
 from ostack_agent.platform import base, rhoso, rhosp
 from ostack_agent.platform.base import PlatformError, RunResult
 from ostack_agent.platform.rhoso import (
     CR_KINDS,
+    MAX_LOG_TAIL,
     NAMESPACE,
     OC_TIMEOUT,
     RhosoAdapter,
     RhosoStatusResult,
     oc_get_argv,
+    oc_logs_argv,
+    oc_pods_argv,
     run_oc,
 )
 from ostack_agent.readonly import ReadOnlyViolation, check_oc_argv
+from ostack_agent.rhoso_pods import LOG_SOURCES
 from ostack_agent.rhoso_status import CONTROLPLANE_KIND, NODESET_KIND, verdict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -101,6 +107,134 @@ def test_oc_get_argv_rejects_other_kinds_without_echo(kind) -> None:  # type: ig
         oc_get_argv(kind)
     assert "hunter2" not in str(exc.value)
     assert "secrets" not in str(exc.value)
+
+
+# --------------------------------------------------------------------------
+# log argv builders (not run in this task)
+# --------------------------------------------------------------------------
+
+HOUR = datetime.timedelta(hours=1)
+ALL_CONTAINERS = sorted({c for src in LOG_SOURCES.values() for c in src.containers})
+
+
+@pytest.mark.parametrize("service", sorted(LOG_SOURCES))
+def test_oc_pods_argv_is_fixed_and_guarded(service: str) -> None:
+    argv = oc_pods_argv(service)
+    assert argv == [
+        "oc",
+        "get",
+        "pods",
+        "--namespace=openstack",
+        f"--selector={LOG_SOURCES[service].selector}",
+        "-o",
+        "json",
+    ]
+    check_oc_argv(argv[1:], namespace=NAMESPACE)
+
+
+@pytest.mark.parametrize(
+    "service", ["nova-compute", "hunter2", "Keystone", "keystone,x", "", None, 1]
+)
+def test_oc_pods_argv_rejects_unknown_service_without_echo(service) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError) as exc:
+        oc_pods_argv(service)
+    assert "hunter2" not in str(exc.value)
+    assert "keystone,x" not in str(exc.value)
+
+
+def test_oc_logs_argv_shape_is_locked() -> None:
+    argv = oc_logs_argv("nova-api-0", "nova-api-log", HOUR)
+    assert argv == [
+        "oc",
+        "logs",
+        "nova-api-0",
+        "--namespace=openstack",
+        "--container=nova-api-log",
+        "--since=3600s",
+        f"--tail={MAX_LOG_TAIL}",
+    ]
+    assert MAX_LOG_TAIL == 2000
+
+
+@pytest.mark.parametrize("container", ALL_CONTAINERS)
+def test_oc_logs_argv_guarded_for_every_container(container: str) -> None:
+    argv = oc_logs_argv("pod-0.x", container, HOUR)
+    check_oc_argv(argv[1:], namespace=NAMESPACE)
+
+
+@pytest.mark.parametrize(
+    ("since", "seconds"),
+    [
+        (datetime.timedelta(seconds=1), 1),
+        (datetime.timedelta(microseconds=1), 1),
+        (datetime.timedelta(seconds=90, microseconds=500000), 91),
+        (datetime.timedelta(days=2, minutes=1), 2 * 86400 + 60),
+        (MAX_SINCE, int(MAX_SINCE.total_seconds())),
+    ],
+)
+def test_oc_logs_argv_since_rounded_up_to_seconds(since: datetime.timedelta, seconds: int) -> None:
+    argv = oc_logs_argv("nova-api-0", "nova-api-log", since)
+    assert argv[5] == f"--since={seconds}s"
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        "-x",
+        "pod/../x",
+        "pod/x",
+        "nova api-0",
+        "nova=api",
+        "Nova-api-0",
+        "nova-api-0\n",
+        "x" * 254,
+        "",
+        "hunter2 --all-namespaces",
+        None,
+        1,
+    ],
+)
+def test_oc_logs_argv_rejects_bad_pod_without_echo(pod) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError) as exc:
+        oc_logs_argv(pod, "nova-api-log", HOUR)
+    assert "hunter2" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "container", ["hunter2", "nova-compute", "Nova-api-log", "nova-api-log ", "", None, 1]
+)
+def test_oc_logs_argv_rejects_container_outside_table(container) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError) as exc:
+        oc_logs_argv("nova-api-0", container, HOUR)
+    assert "hunter2" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        datetime.timedelta(0),
+        datetime.timedelta(seconds=-1),
+        datetime.timedelta(microseconds=-1),
+        MAX_SINCE + datetime.timedelta(microseconds=1),
+        datetime.timedelta(days=31),
+        3600,
+        "1h",
+        None,
+    ],
+)
+def test_oc_logs_argv_rejects_bad_since(since) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError):
+        oc_logs_argv("nova-api-0", "nova-api-log", since)
+
+
+def test_log_argv_builders_never_run_oc(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    oc_pods_argv("keystone")
+    oc_logs_argv("keystone-0", "keystone-api", HOUR)
 
 
 # --------------------------------------------------------------------------

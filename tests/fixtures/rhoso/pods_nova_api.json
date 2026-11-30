@@ -1,0 +1,136 @@
+{
+    "apiVersion": "v1",
+    "kind": "List",
+    "items": [
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "annotations": {
+                    "scc-annotation": "ANNOTATION-MARKER-scc",
+                    "kubectl.kubernetes.io/default-container": "ANNOTATION-MARKER-default"
+                },
+                "creationTimestamp": "2026-01-10T08:00:00Z",
+                "labels": {
+                    "fixture": "fictional",
+                    "service": "nova-api"
+                },
+                "managedFields": [
+                    {
+                        "manager": "MANAGED-MARKER-kube-controller-manager",
+                        "operation": "Update"
+                    }
+                ],
+                "name": "nova-api-1",
+                "namespace": "openstack",
+                "uid": "00000000-0000-4000-8000-000000000102"
+            },
+            "spec": {
+                "containers": [
+                    {
+                        "args": ["SPEC-MARKER-args-log"],
+                        "command": ["/usr/bin/SPEC-MARKER-command"],
+                        "image": "SPEC-MARKER-image",
+                        "name": "nova-api-log"
+                    },
+                    {
+                        "args": ["SPEC-MARKER-args-api"],
+                        "env": [
+                            {
+                                "name": "SPEC-MARKER-ENV-NAME",
+                                "value": "SPEC-MARKER-env-value-not-a-real-secret"
+                            }
+                        ],
+                        "name": "nova-api-api",
+                        "volumeMounts": [
+                            {
+                                "mountPath": "/var/lib/SPEC-MARKER-mount",
+                                "name": "config-data"
+                            }
+                        ]
+                    }
+                ],
+                "nodeName": "SPEC-MARKER-worker",
+                "volumes": [
+                    {
+                        "name": "config-data",
+                        "secret": {
+                            "secretName": "SPEC-MARKER-config-data"
+                        }
+                    }
+                ]
+            },
+            "status": {
+                "containerStatuses": [
+                    {
+                        "image": "SPEC-MARKER-status-image",
+                        "name": "nova-api-api",
+                        "ready": false,
+                        "restartCount": 7,
+                        "state": {
+                            "waiting": {
+                                "message": "SPEC-MARKER-waiting-message",
+                                "reason": "CrashLoopBackOff"
+                            }
+                        }
+                    },
+                    {
+                        "name": "nova-api-log",
+                        "ready": true,
+                        "restartCount": 0
+                    }
+                ],
+                "hostIP": "192.0.2.21",
+                "phase": "Pending",
+                "podIP": "192.0.2.121"
+            }
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "labels": {
+                    "fixture": "fictional",
+                    "service": "nova-api"
+                },
+                "name": "nova-api-0",
+                "namespace": "openstack",
+                "uid": "00000000-0000-4000-8000-000000000101"
+            },
+            "spec": {
+                "containers": [
+                    {
+                        "args": ["SPEC-MARKER-args-log"],
+                        "name": "nova-api-log"
+                    },
+                    {
+                        "env": [
+                            {
+                                "name": "SPEC-MARKER-ENV-NAME",
+                                "value": "SPEC-MARKER-env-value-not-a-real-secret"
+                            }
+                        ],
+                        "name": "nova-api-api"
+                    }
+                ]
+            },
+            "status": {
+                "containerStatuses": [
+                    {
+                        "name": "nova-api-api",
+                        "ready": true,
+                        "restartCount": 0
+                    },
+                    {
+                        "name": "nova-api-log",
+                        "ready": true,
+                        "restartCount": 0
+                    }
+                ],
+                "hostIP": "192.0.2.20",
+                "phase": "Running",
+                "podIP": "192.0.2.120"
+            }
+        }
+    ]
+}

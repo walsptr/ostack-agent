@@ -14,21 +14,30 @@ argv (``--kubeconfig``/``--token``/``--context`` are denied by the guard).
 in :mod:`ostack_agent.rhoso_status` (which cleans and redacts every field);
 stderr is capped, cleaned and redacted before it reaches an error message.
 Raw stdout/stderr are never returned.
+
+For logs, :func:`oc_pods_argv` and :func:`oc_logs_argv` build the only two
+other argv shapes (``oc get pods`` by a fixed label selector and ``oc logs``
+of one pod and one candidate container from
+:data:`ostack_agent.rhoso_pods.LOG_SOURCES`); both are checked by the same
+namespace-locked guard. Nothing here runs them yet.
 """
 
+import datetime
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from ostack_agent.normalize import clean_line
+from ostack_agent.normalize import MAX_SINCE, clean_line
 from ostack_agent.output import truncate
 from ostack_agent.platform.base import NodeError, PlatformError, Runner, RunResult
 from ostack_agent.readonly import check_oc_argv
+from ostack_agent.rhoso_pods import LOG_CONTAINERS, log_source
 from ostack_agent.rhoso_status import (
     CONTROLPLANE_KIND,
     MAX_INPUT_CHARS,
     NODESET_KIND,
     CrReport,
     parse_cr_status,
+    valid_name,
 )
 
 # Same namespace as the Role/RoleBinding in rhoso-rbac.example.yaml
@@ -41,6 +50,7 @@ OC_BINARY = "oc"
 OC_TIMEOUT = 60  # seconds per oc invocation
 MAX_STDERR_BYTES = 4096
 MAX_ERROR_LEN = 200
+MAX_LOG_TAIL = 2000  # lines per oc logs call
 
 
 @dataclass(frozen=True)
@@ -63,6 +73,63 @@ def oc_get_argv(kind: str) -> List[str]:
             "unsupported custom resource kind; expected one of: " + ", ".join(CR_KINDS)
         )
     return [OC_BINARY, "get", kind, f"--namespace={NAMESPACE}", "-o", "json"]
+
+
+def oc_pods_argv(service: str) -> List[str]:
+    """Fixed argv ``oc get pods --namespace=openstack --selector=<sel> -o json``.
+
+    ``service`` must be a key of :data:`ostack_agent.rhoso_pods.LOG_SOURCES` (``ValueError``
+    otherwise, the value is not echoed). The argv passes the guard.
+    """
+    selector = log_source(service).selector
+    argv = [
+        OC_BINARY,
+        "get",
+        "pods",
+        f"--namespace={NAMESPACE}",
+        f"--selector={selector}",
+        "-o",
+        "json",
+    ]
+    _guard(argv)
+    return argv
+
+
+def _since_seconds(since: datetime.timedelta) -> int:
+    """Whole seconds of ``since`` (rounded up), in ``1..MAX_SINCE``."""
+    if not isinstance(since, datetime.timedelta) or since <= datetime.timedelta(0):
+        raise ValueError("invalid since; expected a positive duration")
+    if since > MAX_SINCE:
+        raise ValueError("invalid since; maximum is 30d")
+    return since.days * 86400 + since.seconds + (1 if since.microseconds else 0)
+
+
+def oc_logs_argv(pod: str, container: str, since: datetime.timedelta) -> List[str]:
+    """Argv ``oc logs <pod> --namespace=openstack --container=<c> --since=<N>s --tail=<MAX>``.
+
+    ``pod`` must be a valid object name (DNS-1123 subdomain, at most 253
+    characters), ``container`` one of the candidate containers in
+    :data:`ostack_agent.rhoso_pods.LOG_SOURCES` and ``since`` a positive :class:`datetime.timedelta`
+    of at most ``normalize.MAX_SINCE`` (rounded up to whole seconds).
+    Invalid input raises ``ValueError`` without echoing it; the argv passes
+    the guard.
+    """
+    if not isinstance(pod, str) or not valid_name(pod):
+        raise ValueError("invalid pod name")
+    if not isinstance(container, str) or container not in LOG_CONTAINERS:
+        raise ValueError("container is not a known log container")
+    seconds = _since_seconds(since)
+    argv = [
+        OC_BINARY,
+        "logs",
+        pod,
+        f"--namespace={NAMESPACE}",
+        f"--container={container}",
+        f"--since={seconds}s",
+        f"--tail={MAX_LOG_TAIL}",
+    ]
+    _guard(argv)
+    return argv
 
 
 def _guard(argv: List[str]) -> None:

@@ -535,6 +535,7 @@ def test_fixtures_are_scrubbed_and_fictional():
         "controlplane_ready.json",
         "controlplane_not_ready.json",
         "nodesets_mixed.json",
+        "pods_nova_api.json",
     }
     for path in files:
         text = path.read_text(encoding="utf-8")
@@ -548,4 +549,5 @@ def test_fixtures_are_scrubbed_and_fictional():
         items = doc["items"] if doc["kind"] == "List" else [doc]
         for item in items:
             name = item["metadata"]["name"]
-            assert name == "openstack" or re.fullmatch(r"edpm-compute-[0-9]+", name), name
+            pattern = r"(edpm-compute|nova-api)-[0-9]+"
+            assert name == "openstack" or re.fullmatch(pattern, name), name

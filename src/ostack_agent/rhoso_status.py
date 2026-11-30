@@ -92,7 +92,7 @@ class CrReport:
     items_omitted: int = 0
 
 
-def _valid_name(name: str) -> bool:
+def valid_name(name: str) -> bool:
     """DNS-1123 subdomain: lower-case labels of ``[a-z0-9-]``, at most 253 chars."""
     if not name or len(name) > MAX_NAME_LEN or not set(name) <= _NAME_CHARS:
         return False
@@ -104,7 +104,7 @@ def _valid_name(name: str) -> bool:
 
 def _name(metadata: Any) -> str:
     name = metadata.get("name") if isinstance(metadata, dict) else None
-    if isinstance(name, str) and _valid_name(name):
+    if isinstance(name, str) and valid_name(name):
         return name
     return NAME_PLACEHOLDER
 
