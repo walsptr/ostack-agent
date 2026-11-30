@@ -1,12 +1,14 @@
-"""Checks for the node wrapper Ansible installer (M4.6 parts 1, 2a, 2b, 3a).
+"""Checks for the node wrapper Ansible installer (M4.6 parts 1, 2a, 2b, 3a, 3b).
 
 ``node-wrapper/install-vars.yml`` must hold exactly the values of the manual
 steps in ``node-wrapper/INSTALL.md`` and the log map of the wrapper, and
-``node-wrapper/install.yml`` must validate its three required inputs before
-any other task, then install the wrapper, the read-only user, its key file,
-the log ACLs, (controllers only) the sudoers file and the sshd Match block
-exactly as INSTALL.md does. The only command tasks run the read-only
-``/usr/sbin/sshd -T`` with a fixed argv. The agent itself never runs ansible.
+``node-wrapper/install.yml`` must validate its inputs before any other task
+(the target group in a first play on localhost), then install the wrapper,
+the read-only user, its key file, the log ACLs, (controllers only) the
+sudoers file and the sshd Match block exactly as INSTALL.md does, and last
+check the wrapper ``version`` over ssh as the agent user. The only command
+tasks run the read-only ``/usr/sbin/sshd -T`` and ``/usr/bin/ssh ...
+version`` with a fixed argv. The agent itself never runs ansible.
 """
 
 import base64
@@ -24,6 +26,8 @@ from typing import Any, Dict, List
 import pytest
 import yaml
 
+from ostack_agent.platform import rhosp
+
 ROOT = Path(__file__).resolve().parent.parent
 NODE_WRAPPER = ROOT / "node-wrapper"
 VARS_FILE = NODE_WRAPPER / "install-vars.yml"
@@ -32,9 +36,11 @@ INSTALL = NODE_WRAPPER / "INSTALL.md"
 WRAPPER = NODE_WRAPPER / "ostack-node-wrapper.sh"
 REQUIRED_INPUTS = ("ostack_agent_pubkey_file", "ostack_agent_addr", "ostack_target_group")
 FORBIDDEN_MODULES = ("shell", "command", "raw", "script")
-# ansible.builtin.command is allowed only for the read-only "sshd -T" checks.
+# ansible.builtin.command is allowed only for the read-only "sshd -T" checks
+# and the one ssh "version" check from the agent host.
 SSHD_T_MODULE = "ansible.builtin.command"
 SSHD_BIN = "/usr/sbin/sshd"
+SSH_BIN = "/usr/bin/ssh"
 # The only module outside ansible.builtin, used by the log ACL tasks only.
 ACL_MODULE = "ansible.posix.acl"
 VALIDATION_MODULES = ("ansible.builtin.assert", "ansible.builtin.fail", "ansible.builtin.set_fact")
@@ -44,6 +50,7 @@ TASK_KEYWORDS = frozenset(
         "run_once",
         "delegate_to",
         "become",
+        "become_user",
         "no_log",
         "when",
         "tags",
@@ -84,8 +91,22 @@ def _plays() -> List[Dict[str, Any]]:
     return data
 
 
+def _check_play() -> Dict[str, Any]:
+    """Play 1: input checks on localhost."""
+    return _plays()[0]
+
+
+def _node_play() -> Dict[str, Any]:
+    """Play 2: the install on the target group."""
+    return _plays()[1]
+
+
 def _tasks() -> List[Dict[str, Any]]:
-    return _plays()[0]["tasks"]
+    return _node_play()["tasks"]
+
+
+def _all_tasks() -> List[Dict[str, Any]]:
+    return [task for play in _plays() for task in play["tasks"]]
 
 
 def _module(task: Dict[str, Any]) -> str:
@@ -311,10 +332,17 @@ def test_group_rejected(value: str) -> None:
 # --- 5. install.yml structure ------------------------------------------------
 
 
-def test_single_play_settings() -> None:
+def test_play_settings() -> None:
     plays = _plays()
-    assert len(plays) == 1
-    play = plays[0]
+    assert len(plays) == 2
+    check = _check_play()
+    assert check["hosts"] == "localhost"
+    assert check["gather_facts"] is False
+    assert check["become"] is False
+    assert check["vars_files"] == ["install-vars.yml"]
+    assert set(check) == {"name", "hosts", "gather_facts", "become", "vars_files", "tasks"}
+    assert {_module(t) for t in check["tasks"]} == {"ansible.builtin.assert"}
+    play = _node_play()
     assert play["hosts"] == "{{ ostack_target_group }}"
     assert play["serial"] == 1
     assert play["become"] is True
@@ -331,6 +359,25 @@ def _is_validation(task: Dict[str, Any]) -> bool:
     )
 
 
+def test_check_play_validates_group_and_opt_out() -> None:
+    group, skip = _check_play()["tasks"]
+    assert _body(group)["that"] == [
+        "ostack_target_group is defined",
+        "ostack_target_group is string",
+        "ostack_target_group is match(ostack_group_regex)",
+        "ostack_target_group in groups",
+        "groups[ostack_target_group] | length > 0",
+    ]
+    assert _body(skip)["that"] == ["ostack_skip_ssh_verify is boolean"]
+    for task in (group, skip):
+        assert set(task) == {"name", "ansible.builtin.assert"}
+        assert _body(task)["quiet"] is True
+        assert "{{" not in _body(task)["fail_msg"]
+    assert _vars()["ostack_skip_ssh_verify"] is False
+    # The group is validated only here; the node play no longer repeats it.
+    assert "ostack_group_regex" not in str(_tasks())
+
+
 def test_validation_tasks_come_first() -> None:
     tasks = _tasks()
     flags = [_is_validation(t) for t in tasks]
@@ -339,6 +386,7 @@ def test_validation_tasks_come_first() -> None:
     assert not any(flags[first_other:])
     validation = tasks[:first_other]
     asserts = " ".join(str(t) for t in validation if _module(t) == "ansible.builtin.assert")
+    asserts += " " + str(_check_play()["tasks"])
     for name in REQUIRED_INPUTS:
         assert f"{name} is defined" in asserts
     assert "ostack_target_group in groups" in asserts
@@ -352,12 +400,13 @@ def test_validation_tasks_come_first() -> None:
 
 def test_modules_are_builtin_and_no_shell() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8")
-    for task in _tasks():
+    for task in _all_tasks():
         module = _module(task)
         assert module.startswith("ansible.builtin.") or module == ACL_MODULE, module
         if module == SSHD_T_MODULE:
-            # The one exception: read-only "/usr/sbin/sshd -T" with a fixed argv.
-            assert _is_sshd_t(task), task
+            # The exceptions: read-only "/usr/sbin/sshd -T" and the ssh
+            # "version" check, each with a fixed argv.
+            assert _is_sshd_t(task) or _is_ssh_version(task), task
         else:
             assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
     for name in FORBIDDEN_MODULES:
@@ -370,21 +419,24 @@ def test_modules_are_builtin_and_no_shell() -> None:
         assert not re.search(rf"ansible\.(?:builtin|legacy)\.{name}\b", text), name
     shells = re.findall(r"^\s*shell:.*$", text, re.MULTILINE)
     assert shells == ['        shell: "{{ ostack_ro_shell }}"']
-    # Every "command" key anywhere is the FQCN task key of an sshd -T task.
+    # Every "command" key anywhere is the FQCN task key of an sshd -T task or
+    # of the one ssh version task.
     commands = re.findall(
         r"^.*(?<![\w.-])(?:ansible\.(?:builtin|legacy)\.)?command:.*$", text, re.MULTILINE
     )
-    assert commands == ["      ansible.builtin.command:"] * len(_sshd_t_tasks())
+    assert len(_sshd_t_tasks()) == 3
+    assert len([t for t in _all_tasks() if _is_ssh_version(t)]) == 1
+    assert commands == ["      ansible.builtin.command:"] * (len(_sshd_t_tasks()) + 1)
     for word in ("ansible.legacy.", "cmd:", "_raw_params", "free_form", "creates:", "removes:"):
         assert word not in text, word
 
 
 def test_required_inputs_have_no_default() -> None:
     v = _vars()
-    play = _plays()[0]
     for name in REQUIRED_INPUTS:
         assert name not in v
-        assert name not in play.get("vars", {})
+        for play in _plays():
+            assert name not in play.get("vars", {})
         assert f"{name} | default" not in PLAYBOOK.read_text(encoding="utf-8")
         assert f"{name}|default" not in PLAYBOOK.read_text(encoding="utf-8")
 
@@ -393,7 +445,7 @@ def test_key_is_read_without_logging_and_never_echoed() -> None:
     (read,) = [t for t in _tasks() if _module(t).endswith("set_fact") and _is_validation(t)]
     assert read["no_log"] is True
     assert "rstrip=false" in read["ansible.builtin.set_fact"]["ostack_agent_pubkey"]
-    for task in _tasks():
+    for task in _all_tasks():
         body = task[_module(task)]
         for key in ("fail_msg", "msg"):
             if isinstance(body, dict) and key in body:
@@ -421,6 +473,8 @@ NODE_MODULES = frozenset(
         "ansible.builtin.systemd",
         "ansible.builtin.fail",
         SSHD_T_MODULE,
+        # Step 7 (ssh version check).
+        "ansible.builtin.debug",
     )
 )
 WRAPPER_SRC = "{{ playbook_dir }}/{{ ostack_wrapper_src }}"
@@ -642,21 +696,24 @@ def test_idempotent_and_check_mode_structure() -> None:
         else:
             assert _body(task)["get_checksum"] is False
         assert "when" not in task or NOT_CHECK_MODE not in str(task["when"])
-    # The sshd tasks have their own check mode rules (test_sshd_check_mode).
-    sshd = _sshd_tasks()
+    # The sshd and ssh check tasks have their own check mode rules
+    # (test_sshd_* and test_ssh_version_*).
+    own = _sshd_tasks() + _verify_tasks()
     registered = [
-        t["register"] for t in _tasks() if "register" in t and t not in lookups and t not in sshd
+        t["register"] for t in _tasks() if "register" in t and t not in lookups and t not in own
     ]
     assert registered
     for task in _tasks():
         assert task.get("changed_when") is not True
         assert "changed_when" not in task or task["changed_when"] is False
-        if _module(task) == SSHD_T_MODULE:
+        if _is_sshd_t(task):
             # Read-only sshd -T runs in check mode too and never reports a change.
             assert task["changed_when"] is False and task["check_mode"] is False
+        elif _is_ssh_version(task):
+            assert task["changed_when"] is False and "check_mode" not in task
         else:
             assert "changed_when" not in task and "check_mode" not in task, task
-        if task in sshd:
+        if task in own:
             continue
         # Every task reading another registered result is skipped in check mode.
         if any(name in str(task[_module(task)]) for name in registered):
@@ -664,7 +721,7 @@ def test_idempotent_and_check_mode_structure() -> None:
         if "register" in task and task not in lookups:
             assert task.get("when") == NOT_CHECK_MODE, task
     # The run_once key fact reaches every host only because serial is 1.
-    assert _plays()[0]["serial"] == 1
+    assert _node_play()["serial"] == 1
     assert "once per batch" in text
 
 
@@ -1154,7 +1211,8 @@ SSHD_SEQUENCE = (
     ("ansible.builtin.slurp", "ostack_sshd_config_after", "after the change"),
     ("ansible.builtin.set_fact", None, "last block"),
     ("ansible.builtin.copy", None, "not the last block"),
-    ("ansible.builtin.assert", None, "last block"),
+    ("ansible.builtin.assert", None, "last block of sshd_config (changed)"),
+    ("ansible.builtin.assert", None, "last block of sshd_config (unchanged)"),
     ("ansible.builtin.meta", None, "Reload sshd"),
     (SSHD_T_MODULE, "ostack_sshd_root_after", "root after"),
     ("ansible.builtin.set_fact", None, "Compare"),
@@ -1183,14 +1241,25 @@ def _is_sshd_t(task: Dict[str, Any]) -> bool:
 
 
 def _sshd_t_tasks() -> List[Dict[str, Any]]:
-    return [t for t in _tasks() if _module(t) == SSHD_T_MODULE]
+    return [t for t in _sshd_tasks() if _module(t) == SSHD_T_MODULE]
+
+
+RO_CHECK_NAME = "Verify the forced command and key file of the read-only user"
 
 
 def _sshd_tasks() -> List[Dict[str, Any]]:
-    """Step 4 tasks: everything after the sudoers task."""
+    """Step 4 tasks: after the sudoers task up to the ostack-ro sshd -T check."""
     tasks = _tasks()
     sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
-    return tasks[tasks.index(sudoers) + 1 :]
+    (ro_check,) = [t for t in tasks if t["name"] == RO_CHECK_NAME]
+    return tasks[tasks.index(sudoers) + 1 : tasks.index(ro_check) + 1]
+
+
+def _verify_tasks() -> List[Dict[str, Any]]:
+    """Step 7 tasks: everything after the ostack-ro sshd -T check."""
+    tasks = _tasks()
+    (ro_check,) = [t for t in tasks if t["name"] == RO_CHECK_NAME]
+    return tasks[tasks.index(ro_check) + 1 :]
 
 
 def _sshd_task(name: str) -> Dict[str, Any]:
@@ -1315,7 +1384,7 @@ def test_sshd_tasks_sequence() -> None:
         assert task.get("register") == register, task
         assert fragment in task["name"], task
     # Every sshd_config or sshd mention lives in the step 4 tasks.
-    for task in _tasks():
+    for task in _all_tasks():
         if task not in sshd:
             assert "sshd" not in str(task), task
     # The Include check and the first root sshd -T come before any change.
@@ -1404,9 +1473,17 @@ def test_sshd_include_and_last_block_checks() -> None:
     assert last["when"] == NOT_CHECK_MODE
     restore = _sshd_task("Restore sshd_config when the Match block is not the last block")
     assert restore["when"] == [NOT_CHECK_MODE, HAS_BACKUP, "not ostack_sshd_block_last | bool"]
-    verify = _sshd_task("Verify that the Match block is the last block of sshd_config")
-    assert _body(verify)["that"] == ["ostack_sshd_block_last | bool"]
-    assert verify["when"] == NOT_CHECK_MODE
+    changed = _sshd_task("Verify that the Match block is the last block of sshd_config (changed)")
+    same = _sshd_task("Verify that the Match block is the last block of sshd_config (unchanged)")
+    for verify in (changed, same):
+        assert _body(verify)["that"] == ["ostack_sshd_block_last | bool"]
+        assert "{{" not in _body(verify)["fail_msg"]
+    # "restored from the backup" only when blockinfile wrote a backup.
+    assert changed["when"] == [NOT_CHECK_MODE, HAS_BACKUP]
+    assert same["when"] == [NOT_CHECK_MODE, "ostack_sshd_block.backup_file is not defined"]
+    assert "restored from the backup" in _body(changed)["fail_msg"]
+    assert "restored" not in _body(same)["fail_msg"]
+    assert "did not change sshd_config" in _body(same)["fail_msg"]
 
 
 def test_sshd_blockinfile_and_handler() -> None:
@@ -1421,7 +1498,7 @@ def test_sshd_blockinfile_and_handler() -> None:
     }
     assert block["notify"] == "Reload sshd"
     assert "when" not in block
-    play = _plays()[0]
+    play = _node_play()
     assert play["handlers"] == [
         {
             "name": "Reload sshd",
@@ -1540,7 +1617,7 @@ def _block_tasks() -> List[Dict[str, Any]]:
             task[_module(task)] = body
             del task["notify"]
         tasks.append(task)
-    assert len(tasks) == 7
+    assert len(tasks) == 8
     return tasks
 
 
@@ -1600,7 +1677,28 @@ def test_sshd_block_not_last_is_restored(tmp_path: Path) -> None:
     result = run()
     assert result.returncode != 0
     assert "is not the last block" in result.stdout, result.stdout
+    assert "restored from the backup" in result.stdout, result.stdout
     assert config.read_text(encoding="utf-8") == original
+
+
+def test_sshd_block_not_last_and_unchanged_is_not_called_restored(tmp_path: Path) -> None:
+    # The current block is already there but a line follows it: blockinfile
+    # changes nothing and writes no backup, so nothing was restored.
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    original = SSHD_CONFIG_SAMPLE + _rendered_block(v) + "Banner none\n"
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    result = run()
+    assert result.returncode != 0
+    assert "is not the last block" in result.stdout, result.stdout
+    assert "did not change sshd_config" in result.stdout, result.stdout
+    assert "restored" not in result.stdout, result.stdout
+    assert _changed(result.stdout) == 0, result.stdout
+    assert config.read_text(encoding="utf-8") == original
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("sshd_config")) == [
+        "sshd_config"
+    ]
 
 
 def _compare_tasks() -> List[Dict[str, Any]]:
@@ -1680,10 +1778,459 @@ def test_sshd_root_comparison_with_ansible(
     ),
 )
 def test_sshd_ro_check_with_ansible(tmp_path: Path, lines: List[str], ok: bool) -> None:
-    task = _sshd_task("Verify the forced command and key file of the read-only user")
+    task = _sshd_task(RO_CHECK_NAME)
     extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_block": {"changed": False}}
     result = _sshd_run(tmp_path, [task], extra)()
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
+
+
+# --- 5e. install.yml part 3b: ssh version check, input play -----------------
+
+SSH_ARGV = (
+    "{{ ['/usr/bin/ssh'] + ostack_ssh_options"
+    " + ['-l', ostack_ro_user, '--', ostack_node_addr, 'version'] }}"
+)
+NODE_ADDR = "{{ ansible_host | default(inventory_hostname) }}"
+VERIFY_WHEN = [NOT_CHECK_MODE, "not ostack_skip_ssh_verify"]
+SSH_TASK_KEYS = frozenset(
+    (
+        "name",
+        "register",
+        "delegate_to",
+        "become",
+        "become_user",
+        "changed_when",
+        "failed_when",
+        "when",
+        SSHD_T_MODULE,
+    )
+)
+GROUP_MSG = "must be one existing, non-empty inventory group name"
+SKIP_MSG = "ostack_skip_ssh_verify must be a real boolean"
+ADDR_MSG = "of this node must be one host name or"
+VERSION_MSG = "did not print the expected wrapper version"
+REMINDER = "ssh ostack-ro@<node> version"
+
+
+def _is_ssh_version(task: Dict[str, Any]) -> bool:
+    """Only the fixed "/usr/bin/ssh <agent options> -l ostack-ro -- <node> version"."""
+    body = task.get(SSHD_T_MODULE)
+    return (
+        isinstance(body, dict)
+        and set(body) == {"argv"}
+        and body["argv"] == SSH_ARGV
+        and set(task) <= SSH_TASK_KEYS
+        and task.get("register") == "ostack_wrapper_version"
+        and task.get("delegate_to") == "localhost"
+        and task.get("become") is True
+        and task.get("become_user") == "{{ ostack_agent_user }}"
+        and task.get("changed_when") is False
+        and task.get("failed_when") is False
+        and task.get("when") == VERIFY_WHEN
+    )
+
+
+def _ssh_task(**changes: Any) -> Dict[str, Any]:
+    task: Dict[str, Any] = {
+        "name": "ssh",
+        SSHD_T_MODULE: {"argv": SSH_ARGV},
+        "register": "ostack_wrapper_version",
+        "delegate_to": "localhost",
+        "become": True,
+        "become_user": "{{ ostack_agent_user }}",
+        "changed_when": False,
+        "failed_when": False,
+        "when": list(VERIFY_WHEN),
+    }
+    for key, value in changes.items():
+        if value is None:
+            task.pop(key, None)
+        else:
+            task[key] = value
+    return task
+
+
+def _expected_argv(v: Dict[str, Any], addr: str) -> List[str]:
+    # Python equivalent of SSH_ARGV, built like rhosp.ssh_argv.
+    return [SSH_BIN, *v["ostack_ssh_options"], "-l", v["ostack_ro_user"], "--", addr, "version"]
+
+
+def test_ssh_check_vars() -> None:
+    v = _vars()
+    assert v["ostack_agent_user"] == "ostack-agent"
+    assert v["ostack_ssh_options"] == list(rhosp.SSH_OPTIONS)
+    assert v["ostack_skip_ssh_verify"] is False
+    wrapper = WRAPPER.read_text(encoding="utf-8")
+    version = re.search(r"^readonly VERSION=(\d+)$", wrapper, re.MULTILINE)
+    assert version is not None and version.group(1) == "2"
+    echo = re.search(r'^\s*echo "(ostack-node-wrapper) \$VERSION"$', wrapper, re.MULTILINE)
+    assert echo is not None
+    assert v["ostack_wrapper_version_output"] == f"{echo.group(1)} {version.group(1)}"
+    assert v["ostack_wrapper_version_output"] == "ostack-node-wrapper 2"
+    # Same argv shape as the agent itself (rhosp.ssh_argv) between "ssh" and
+    # the request (the agent never sends "version"; "cp pacemaker" is one).
+    node = rhosp.Node(name="node-0", address="192.0.2.21")
+    agent = rhosp.ssh_argv(node, v["ostack_ro_user"], "cp pacemaker")
+    assert agent[-1] == "cp pacemaker"
+    assert _expected_argv(v, "192.0.2.21")[1:-1] == agent[1:-1]
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "192.0.2.21",
+        "node-0.example.com",
+        "overcloud-controller-0",
+        "Compute-1",
+        "a",
+        "a" * 63 + ".example.com",
+    ),
+)
+def test_node_addr_accepted(value: str) -> None:
+    assert re.fullmatch(_vars()["ostack_node_addr_regex"], value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "-oProxyCommand=x",
+        "-node",
+        "node 0",
+        " node-0",
+        "node-0 ",
+        "ostack-ro@node-0",
+        "node-0:22",
+        "2001:db8::1",
+        "[192.0.2.21]",
+        "node-.example.com",
+        "node..example.com",
+        ".node",
+        "node.",
+        "node_0",
+        "node/0",
+        "node;id",
+        "node-0\n",
+        "",
+        "a" * 64,
+        ".".join(["a" * 63] * 4) + ".a",
+    ),
+)
+def test_node_addr_rejected(value: str) -> None:
+    assert re.fullmatch(_vars()["ostack_node_addr_regex"], value) is None
+
+
+def test_ssh_verify_tasks_sequence() -> None:
+    tasks = _verify_tasks()
+    assert [_module(t) for t in tasks] == [
+        "ansible.builtin.set_fact",
+        "ansible.builtin.assert",
+        SSHD_T_MODULE,
+        "ansible.builtin.assert",
+        "ansible.builtin.debug",
+    ]
+    addr, check, ssh, result, reminder = tasks
+    # The address is set without delegation (the exact expression), then
+    # checked, before the ssh task uses it.
+    assert addr == {
+        "name": "Set the node address for the ssh check",
+        "ansible.builtin.set_fact": {"ostack_node_addr": NODE_ADDR},
+        "when": VERIFY_WHEN,
+    }
+    assert _body(check)["that"] == [
+        "ostack_node_addr is string",
+        "ostack_node_addr is match(ostack_node_addr_regex)",
+    ]
+    assert check["when"] == VERIFY_WHEN
+    assert set(check) == {"name", "ansible.builtin.assert", "when"}
+    assert _is_ssh_version(ssh), ssh
+    assert _body(result)["that"] == [
+        "ostack_wrapper_version.rc == 0",
+        "ostack_wrapper_version.stdout == ostack_wrapper_version_output",
+    ]
+    assert result["when"] == VERIFY_WHEN
+    for task in (check, result):
+        assert _body(task)["quiet"] is True
+        assert "{{" not in _body(task)["fail_msg"]
+        assert "stdout" not in _body(task)["fail_msg"]
+        assert "stderr" not in _body(task)["fail_msg"]
+        assert "delegate_to" not in task and "become" not in task
+    assert reminder["when"] == "ostack_skip_ssh_verify"
+    msg = _body(reminder)["msg"]
+    assert "{{" not in msg
+    assert REMINDER in msg and "ostack-agent" in msg
+    assert _vars()["ostack_wrapper_version_output"] in msg
+    # Last tasks of the play: after the reload and the ostack-ro sshd -T check.
+    all_tasks = _tasks()
+    assert all_tasks[-len(tasks) :] == tasks
+    flush = _sshd_task("Reload sshd now")
+    ro = _sshd_task(RO_CHECK_NAME)
+    assert all_tasks.index(flush) < all_tasks.index(ro) < all_tasks.index(ssh)
+
+
+def test_ssh_version_is_the_only_ssh_command_and_uses_no_key_file() -> None:
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    ssh = [t for t in _all_tasks() if _module(t) == SSHD_T_MODULE and not _is_sshd_t(t)]
+    assert len(ssh) == 1 and _is_ssh_version(ssh[0])
+    # /usr/bin/ssh is a literal in the playbook, never a variable.
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert code.count(SSH_BIN) == 1
+    assert SSH_ARGV.startswith("{{ ['" + SSH_BIN + "'] + ")
+    assert "ssh_bin" not in text
+    for word in ("IdentityFile", "id_ed25519", "id_rsa", "'-i'", '"-i"', "private", ".ssh/"):
+        assert word not in text, word
+    for task in _all_tasks():
+        assert task.get("become_user") in (None, "{{ ostack_agent_user }}")
+    v = _vars()
+    assert "-i" not in v["ostack_ssh_options"]
+    assert not any("identity" in o.lower() for o in v["ostack_ssh_options"])
+
+
+@pytest.mark.parametrize(
+    "task",
+    (
+        _ssh_task(**{SSHD_T_MODULE: "/usr/bin/ssh -l ostack-ro node version"}),
+        _ssh_task(**{SSHD_T_MODULE: {"cmd": "/usr/bin/ssh node version"}}),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/bin/ssh'", "ssh_bin")}}),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'version']", "'version', 'x']")}}),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("['-l'", "['-i', 'k', '-l'")}}),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV, "chdir": "/"}}),
+        _ssh_task(delegate_to=None),
+        _ssh_task(become=None),
+        _ssh_task(become_user="root"),
+        _ssh_task(changed_when=None),
+        _ssh_task(when=NOT_CHECK_MODE),
+        _ssh_task(when=None),
+        _ssh_task(check_mode=False),
+        _ssh_task(no_log=False),
+        _ssh_task(register="other"),
+    ),
+)
+def test_ssh_version_rule_rejects(task: Dict[str, Any]) -> None:
+    assert not _is_ssh_version(task)
+    assert not _is_sshd_t(task)
+
+
+def test_ssh_version_rule_accepts_the_reference_task() -> None:
+    assert _is_ssh_version(_ssh_task())
+
+
+def _ansible_env(tmp_path: Path) -> Dict[str, str]:
+    env = _sshd_env(tmp_path)
+    env["ANSIBLE_RETRY_FILES_ENABLED"] = "0"
+    return env
+
+
+def _verify_render_tasks(tmp_path: Path) -> List[Dict[str, Any]]:
+    """Step 7 tasks of install.yml; the ssh task writes its rendered argv."""
+    tasks = []
+    for task in _verify_tasks():
+        task = dict(task)
+        if _is_ssh_version(task):
+            argv = _body(task)["argv"]
+            assert argv.startswith("{{ ") and argv.endswith(" }}")
+            for key in (SSHD_T_MODULE, "register", "become", "become_user", "failed_when"):
+                del task[key]
+            # No ssh: the same argv expression is rendered into a file.
+            task["ansible.builtin.copy"] = {
+                "content": "{{ (" + argv[3:-3] + ") | to_json }}",
+                "dest": str(tmp_path / "argv-") + "{{ inventory_hostname }}",
+                "mode": "0600",
+            }
+            del task["changed_when"]
+        elif _module(task) == "ansible.builtin.assert" and "ostack_wrapper_version" in str(task):
+            continue
+        tasks.append(task)
+    assert len(tasks) == 4
+    return tasks
+
+
+# Inventory names and addresses; None = no ansible_host (inventory name used).
+GOOD_NODES = {"node-0.example.com": "192.0.2.21", "node-1.example.com": None}
+BAD_NODES = {
+    "bad-dash": "-oProxyCommand=touch_x",
+    "bad-space": "node 0.example.com",
+    "bad-at": "ostack-ro@node-0.example.com",
+    "bad-colon": "node-0.example.com:22",
+    "bad-empty": "",
+}
+
+
+def _verify_run(tmp_path: Path, nodes: Dict[str, Any], *more: str) -> subprocess.CompletedProcess:
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not found")
+    hosts: Dict[str, Any] = {}
+    for name, addr in nodes.items():
+        hosts[name] = {"ansible_connection": "local"}
+        if addr is not None:
+            hosts[name]["ansible_host"] = addr
+    inventory = tmp_path / "inventory.yml"
+    inventory.write_text(yaml.safe_dump({"all": {"hosts": hosts}}), encoding="utf-8")
+    play = {
+        "name": "verify",
+        "hosts": "all",
+        "gather_facts": False,
+        "vars_files": [str(VARS_FILE)],
+        "tasks": _verify_render_tasks(tmp_path),
+    }
+    path = tmp_path / "verify.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    argv = [str(shutil.which("ansible-playbook")), "-i", str(inventory), str(path), *more]
+    return _run(argv, _ansible_env(tmp_path))
+
+
+def _argv_files(tmp_path: Path) -> Dict[str, List[str]]:
+    return {
+        p.name[len("argv-") :]: json.loads(p.read_text(encoding="utf-8"))
+        for p in tmp_path.iterdir()
+        if p.name.startswith("argv-")
+    }
+
+
+def test_ssh_argv_rendered_by_ansible(tmp_path: Path) -> None:
+    result = _verify_run(tmp_path, GOOD_NODES)
+    assert result.returncode == 0, result.stdout + result.stderr
+    v = _vars()
+    # ansible_host when set, else the inventory name (never localhost's).
+    assert _argv_files(tmp_path) == {
+        "node-0.example.com": _expected_argv(v, "192.0.2.21"),
+        "node-1.example.com": _expected_argv(v, "node-1.example.com"),
+    }
+    assert REMINDER not in result.stdout
+
+
+def test_bad_node_addresses_are_rejected_before_ssh(tmp_path: Path) -> None:
+    result = _verify_run(tmp_path, {**GOOD_NODES, **BAD_NODES})
+    assert result.returncode != 0
+    failed = re.findall(r"^fatal: \[([\w.-]+)\]: FAILED!.*$", result.stdout, re.MULTILINE)
+    assert sorted(failed) == sorted(BAD_NODES), result.stdout
+    for line in re.findall(r"^fatal: .*$", result.stdout, re.MULTILINE):
+        assert ADDR_MSG in line, line
+    # Only the good nodes reached the ssh task.
+    assert sorted(_argv_files(tmp_path)) == sorted(GOOD_NODES)
+    assert not (tmp_path / "touch_x").exists()
+
+
+def test_ssh_check_opt_out(tmp_path: Path) -> None:
+    nodes = {**GOOD_NODES, **BAD_NODES}
+    result = _verify_run(tmp_path, nodes, "-e", json.dumps({"ostack_skip_ssh_verify": True}))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _argv_files(tmp_path) == {}
+    assert ADDR_MSG not in result.stdout
+    assert result.stdout.count(REMINDER) == len(nodes)
+
+
+def test_ssh_check_skipped_in_check_mode(tmp_path: Path) -> None:
+    result = _verify_run(tmp_path, GOOD_NODES, "--check")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _changed(result.stdout) == 0
+    assert _argv_files(tmp_path) == {}
+    # Every step 7 task is skipped (the reminder too: no opt-out).
+    recap = re.findall(r"^\S+\s+: ok=0 .*\sskipped=4\s", result.stdout, re.MULTILINE)
+    assert len(recap) == len(GOOD_NODES), result.stdout
+
+
+@pytest.mark.parametrize(
+    ("rc", "stdout", "ok"),
+    (
+        (0, "ostack-node-wrapper 2", True),
+        (0, "ostack-node-wrapper 1", False),
+        (0, "ostack-node-wrapper 2\nSECRET-MARK", False),
+        (0, "", False),
+        (255, "SECRET-MARK", False),
+        (1, "ostack-node-wrapper 2", False),
+    ),
+)
+def test_ssh_version_result_check(tmp_path: Path, rc: int, stdout: str, ok: bool) -> None:
+    check = [
+        t
+        for t in _verify_tasks()
+        if _module(t) == "ansible.builtin.assert" and "ostack_wrapper_version" in str(_body(t))
+    ]
+    assert len(check) == 1
+    extra = {
+        "ostack_wrapper_version": {"rc": rc, "stdout": stdout, "stderr": "SECRET-ERR"},
+    }
+    result = _sshd_run(tmp_path, check, extra)()
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if not ok:
+        assert VERSION_MSG in result.stdout, result.stdout
+    # The message is static: never the ssh output.
+    assert "SECRET-MARK" not in result.stdout + result.stderr
+    assert "SECRET-ERR" not in result.stdout + result.stderr
+
+
+def _inputs_play(tmp_path: Path) -> Path:
+    play = dict(_check_play())
+    play["vars_files"] = [str(VARS_FILE)]
+    path = tmp_path / "inputs.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    return path
+
+
+INVENTORY_OK = "[lab]\nnode-0.example.com ansible_host=192.0.2.21\n"
+
+
+@pytest.mark.parametrize(
+    ("inventory", "extra", "message"),
+    (
+        ("[other]\nnode-0.example.com ansible_host=192.0.2.21\n", [], GROUP_MSG),
+        ("[lab]\n\n[other]\nnode-0.example.com ansible_host=192.0.2.21\n", [], GROUP_MSG),
+        (INVENTORY_OK, None, GROUP_MSG),
+        (INVENTORY_OK, ["-e", "ostack_target_group=all"], GROUP_MSG),
+        (INVENTORY_OK, ["-e", "ostack_skip_ssh_verify=true"], SKIP_MSG),
+        (INVENTORY_OK, ["-e", "ostack_skip_ssh_verify=false"], SKIP_MSG),
+        (INVENTORY_OK, ["-e", '{"ostack_skip_ssh_verify": "yes"}'], SKIP_MSG),
+        (INVENTORY_OK, ["-e", '{"ostack_skip_ssh_verify": 1}'], SKIP_MSG),
+    ),
+)
+def test_install_playbook_stops_on_bad_inputs(
+    tmp_path: Path, inventory: str, extra: Any, message: str
+) -> None:
+    # The real install.yml: play 1 fails, so no node task ever runs (the
+    # nodes are never contacted).
+    _require_posix_acl()
+    inv = tmp_path / "inventory"
+    inv.write_text(inventory, encoding="utf-8")
+    args = _ansible_args(tmp_path)
+    if extra is None:
+        args = args[2:]  # without ostack_target_group
+    else:
+        args = args + extra
+    argv = [str(shutil.which("ansible-playbook")), "-i", str(inv), str(PLAYBOOK), *args]
+    result = _run(argv, _ansible_env(tmp_path))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert message in result.stdout, result.stdout + result.stderr
+    assert "no hosts matched" not in result.stdout + result.stderr
+    assert "PLAY [Install ostack-node-wrapper" not in result.stdout
+    assert "node-0.example.com" not in result.stdout
+    assert "Install the wrapper" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "extra",
+    (
+        [],
+        ["-e", '{"ostack_skip_ssh_verify": true}'],
+        ["-e", '{"ostack_skip_ssh_verify": false}'],
+    ),
+)
+def test_input_play_accepts_good_inputs(tmp_path: Path, extra: List[str]) -> None:
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not found")
+    inv = tmp_path / "inventory"
+    inv.write_text(INVENTORY_OK, encoding="utf-8")
+    argv = [
+        str(shutil.which("ansible-playbook")),
+        "-i",
+        str(inv),
+        str(_inputs_play(tmp_path)),
+        "-e",
+        "ostack_target_group=lab",
+        *extra,
+    ]
+    result = _run(argv, _ansible_env(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.search(r"^localhost\s+: ok=2\s", result.stdout, re.MULTILINE), result.stdout
 
 
 # --- 6. ansible syntax check / lint when available --------------------------

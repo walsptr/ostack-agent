@@ -8,23 +8,34 @@
 #   -e ostack_agent_addr=<IPv4 address of the agent host>
 #   -e ostack_agent_pubkey_file=<absolute path of the agent ed25519 .pub file>
 #
-# Tasks: input validation first (part 1), then the wrapper, the read-only
-# user, its root-owned key file and, on controllers only, the sudoers file
-# (part 2a), the log ACLs (part 2b) and the sshd Match block with its checks
-# (part 3a). Every task uses an ansible.builtin module, except the ACL tasks
+# Optional input:
+#   -e '{"ostack_skip_ssh_verify": true}'  skip the ssh check of step 7 when
+#   the agent host is not this Ansible control node (a real boolean; then
+#   run "ssh ostack-ro@<node> version" as ostack-agent by hand).
+#
+# Play 1 runs on localhost only and checks ostack_target_group (an existing,
+# non-empty inventory group) and ostack_skip_ssh_verify, so a wrong group
+# fails instead of ending with "no hosts matched".
+#
+# Play 2 tasks: input validation first (part 1), then the wrapper, the
+# read-only user, its root-owned key file and, on controllers only, the
+# sudoers file (part 2a), the log ACLs (part 2b), the sshd Match block with
+# its checks (part 3a) and, last, the end-to-end check from the agent host
+# (part 3b). Every task uses an ansible.builtin module, except the ACL tasks
 # (ansible.posix.acl, shipped with tripleo-ansible on the director), and is
-# idempotent. The only ansible.builtin.command tasks run the read-only
-# "/usr/sbin/sshd -T" with a fixed argv (no shell), also in check mode.
+# idempotent. The ansible.builtin.command tasks have a fixed argv (no shell)
+# and only read: "/usr/sbin/sshd -T" on the node (also in check mode), and
+# "/usr/bin/ssh ... -l ostack-ro -- <node> version" on localhost as the
+# agent user with its default key (the read-only wrapper "version" request;
+# skipped in check mode, where a new node has no wrapper yet).
 #
 # run_once with serial: 1 runs once per batch of one host, so facts set by
 # run_once tasks (ostack_agent_pubkey) and their registered results exist for
 # every host.
-- name: Install ostack-node-wrapper (read-only ssh access for ostack-agent)
-  hosts: "{{ ostack_target_group }}"
-  serial: 1
-  become: true
+- name: Validate the installer inputs on localhost
+  hosts: localhost
   gather_facts: false
-  any_errors_fatal: true
+  become: false
   vars_files:
     - install-vars.yml
   tasks:
@@ -35,14 +46,30 @@
           - ostack_target_group is string
           - ostack_target_group is match(ostack_group_regex)
           - ostack_target_group in groups
+          - groups[ostack_target_group] | length > 0
         fail_msg: >-
-          ostack_target_group must be one existing inventory group name
+          ostack_target_group must be one existing, non-empty inventory group name
           (letters, digits, '_' or '-'; not 'all', 'ungrouped' or a pattern).
         quiet: true
-      run_once: true
-      delegate_to: localhost
-      become: false
 
+    - name: Validate ostack_skip_ssh_verify
+      ansible.builtin.assert:
+        that:
+          - ostack_skip_ssh_verify is boolean
+        fail_msg: >-
+          ostack_skip_ssh_verify must be a real boolean, e.g.
+          -e '{"ostack_skip_ssh_verify": true}' (not -e ostack_skip_ssh_verify=true).
+        quiet: true
+
+- name: Install ostack-node-wrapper (read-only ssh access for ostack-agent)
+  hosts: "{{ ostack_target_group }}"
+  serial: 1
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files:
+    - install-vars.yml
+  tasks:
     - name: Validate ostack_agent_addr
       ansible.builtin.assert:
         that:
@@ -368,16 +395,31 @@
         - ostack_sshd_block.backup_file is defined
         - not ostack_sshd_block_last | bool
 
-    - name: Verify that the Match block is the last block of sshd_config
+    - name: Verify that the Match block is the last block of sshd_config (changed)
       ansible.builtin.assert:
         that:
           - ostack_sshd_block_last | bool
         fail_msg: >-
           The Match block is not the last block of sshd_config (another line follows
-          it, or it is there twice). A changed sshd_config was restored from the
-          backup; sshd was not reloaded.
+          it, or it is there twice). sshd_config was restored from the backup; sshd
+          was not reloaded.
         quiet: true
-      when: not ansible_check_mode
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_block.backup_file is defined
+
+    - name: Verify that the Match block is the last block of sshd_config (unchanged)
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_block_last | bool
+        fail_msg: >-
+          The Match block is not the last block of sshd_config (another line follows
+          it, or it is there twice). This run did not change sshd_config and did not
+          reload sshd; move the block to the end of sshd_config by hand.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - ostack_sshd_block.backup_file is not defined
 
     - name: Reload sshd now
       ansible.builtin.meta: flush_handlers
@@ -465,6 +507,69 @@
              | zip(ostack_sshd_ro_lines | map('regex_replace', '^[^ ]* ', ''))
              | map('join', ' ') | list }}
       when: not ansible_check_mode or not ostack_sshd_block.changed
+
+    # Step 7: end-to-end check, after the reload. The agent user on the
+    # control node runs the read-only wrapper request "version" over ssh with
+    # the agent's ssh options and its own default key (no -i; the key is
+    # never read or copied). The node address is set without delegation
+    # (under delegate_to: localhost, ansible_host would be the one of
+    # localhost for a node without its own), then checked so it can never
+    # become an ssh option. Skipped in check mode and on opt-out.
+    - name: Set the node address for the ssh check
+      ansible.builtin.set_fact:
+        ostack_node_addr: "{{ ansible_host | default(inventory_hostname) }}"
+      when:
+        - not ansible_check_mode
+        - not ostack_skip_ssh_verify
+
+    - name: Validate the node address for the ssh check
+      ansible.builtin.assert:
+        that:
+          - ostack_node_addr is string
+          - ostack_node_addr is match(ostack_node_addr_regex)
+        fail_msg: >-
+          ansible_host (or the inventory name) of this node must be one host name or
+          IPv4 address (letters, digits, '-' and '.'; no leading '-', space, '@' or ':').
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - not ostack_skip_ssh_verify
+
+    - name: Run the wrapper version request over ssh as the agent user
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/ssh'] + ostack_ssh_options + ['-l', ostack_ro_user, '--', ostack_node_addr, 'version'] }}"
+      register: ostack_wrapper_version
+      delegate_to: localhost
+      become: true
+      become_user: "{{ ostack_agent_user }}"
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - not ostack_skip_ssh_verify
+
+    - name: Verify the wrapper version seen over ssh
+      ansible.builtin.assert:
+        that:
+          - ostack_wrapper_version.rc == 0
+          - ostack_wrapper_version.stdout == ostack_wrapper_version_output
+        fail_msg: >-
+          ssh from the agent user to the read-only user of this node did not print the
+          expected wrapper version. Check the agent key, known_hosts of the agent user,
+          the from= address and the Match block, then run "ssh ostack-ro@<node> version"
+          as ostack-agent by hand.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - not ostack_skip_ssh_verify
+
+    - name: Remind to run the ssh check by hand
+      ansible.builtin.debug:
+        msg: >-
+          ostack_skip_ssh_verify is true, so the ssh check was skipped. On the agent
+          host, run "ssh ostack-ro@<node> version" as the ostack-agent user and expect
+          "ostack-node-wrapper 2".
+      when: ostack_skip_ssh_verify
 
   handlers:
     - name: Reload sshd

@@ -96,6 +96,37 @@ ostack_sudoers_rules:
   - "ostack-ro ALL=(root) NOPASSWD: /usr/sbin/crm_mon --one-shot --inactive"
   - !unsafe "ostack-ro ALL=(root) NOPASSWD: /usr/bin/podman ps --all --format {{.Names}}|{{.Status}}"
 
+# Step 7 (part 3b): end-to-end check from the agent host. The ssh command
+# runs on the Ansible control node (delegate_to: localhost) as the agent's
+# local user, with that user's default key (no -i, the key is never read or
+# copied). /usr/bin/ssh is a literal in install.yml, never a variable.
+ostack_agent_user: ostack-agent
+# Exactly ostack_agent.platform.rhosp.SSH_OPTIONS (a test compares them).
+ostack_ssh_options:
+  - "-T"
+  - "-o"
+  - BatchMode=yes
+  - "-o"
+  - StrictHostKeyChecking=yes
+  - "-o"
+  - ConnectTimeout=10
+  - "-o"
+  - ForwardAgent=no
+  - "-o"
+  - ForwardX11=no
+  - "-o"
+  - ClearAllForwardings=yes
+  - "-o"
+  - PermitLocalCommand=no
+  - "-o"
+  - RequestTTY=no
+# The "version" line of the wrapper (protocol version 2).
+ostack_wrapper_version_output: ostack-node-wrapper 2
+# Opt-out when the agent host is not the Ansible control node: the ssh check
+# is skipped and a reminder asks for a manual check. Must be a real boolean,
+# e.g. -e '{"ostack_skip_ssh_verify": true}' (a "key=value" -e is a string).
+ostack_skip_ssh_verify: false
+
 # Input validation. Every regex is anchored with \A and \Z, so Ansible's
 # "match" test behaves like Python re.fullmatch (no trailing newline).
 # Public key: exactly "ssh-ed25519 <base64 of an ed25519 key> [comment]";
@@ -105,3 +136,8 @@ ostack_pubkey_regex: '\Assh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}(?
 ostack_agent_addr_regex: '\A(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\Z'
 # Target group: one plain group name, never "all" or "ungrouped" or a pattern.
 ostack_group_regex: '\A(?!(?:all|ungrouped)\Z)[A-Za-z0-9_-]+\Z'
+# Node address for the ssh check (ansible_host or the inventory name): one
+# host name or IPv4 dotted quad made of letters, digits, '-' and '.', with
+# no label starting or ending with '-' (so never an ssh option), no space,
+# '@' or ':', at most 253 characters.
+ostack_node_addr_regex: '\A(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z'
