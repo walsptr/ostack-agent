@@ -27,6 +27,11 @@ ssh_user: ostack-ro
 # like Asia/Jakarta. A node can override it with its own log_timezone.
 log_timezone: UTC
 
+# Deploy root for `ostack chat` / `ostack ask`: the directory holding
+# .claude/skills/ and runtime/claude-settings.json. Absolute path or ~/...
+# Default: ~/ostack-agent
+# deploy_root: ~/ostack-agent
+
 # Node inventory: name (used by `ostack node` / `--node`), address
 # (hostname, IPv4 or IPv6 only, no user@ or port) and optional roles.
 # List EVERY controller with role controller: nova-scheduler, nova-conductor

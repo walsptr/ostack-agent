@@ -685,3 +685,72 @@ def test_log_timezone_missing_database_is_config_error(monkeypatch):
     monkeypatch.setattr(normalize.zoneinfo, "ZoneInfo", missing)
     with pytest.raises(ConfigError, match="time zone database not available"):
         parse_config({"log_timezone": "Asia/Jakarta"})
+
+
+# --------------------------------------------------------------------------
+# deploy_root (launcher)
+# --------------------------------------------------------------------------
+
+
+def test_deploy_root_default_none():
+    assert parse_config(yaml.safe_load(GOOD)).deploy_root is None
+    assert parse_config({"deploy_root": None}).deploy_root is None
+    assert Config().deploy_root is None
+
+
+def test_deploy_root_absolute_kept():
+    cfg = parse_config({"deploy_root": "/opt/ostack-agent"})
+    assert cfg.deploy_root == "/opt/ostack-agent"
+
+
+def test_deploy_root_tilde_expanded(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = parse_config({"deploy_root": "~/ostack-agent"})
+    assert cfg.deploy_root == str(tmp_path / "ostack-agent")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "relative/dir-sekret",
+        "",
+        "/opt/a\x00sekret",
+        "/opt/a\nsekret",
+        "/opt/a\x1bsekret",
+        "/opt/a\x7fsekret",
+        "/opt/a\x85sekret",
+        123,
+        ["/opt/sekret"],
+        {"a": "sekret"},
+        True,
+    ],
+)
+def test_deploy_root_invalid_rejected_without_echo(value):
+    with pytest.raises(ConfigError) as info:
+        parse_config({"deploy_root": value})
+    message = str(info.value)
+    assert "deploy_root" in message
+    assert "sekret" not in message
+    assert "123" not in message
+
+
+def test_deploy_root_tilde_to_relative_rejected(monkeypatch):
+    monkeypatch.setenv("HOME", "relhome-sekret")
+    with pytest.raises(ConfigError) as info:
+        parse_config({"deploy_root": "~/x"})
+    assert "sekret" not in str(info.value)
+
+
+def test_deploy_root_from_file(isolated):
+    p = write(isolated / "c.yaml", "deploy_root: /srv/ostack-agent\n")
+    assert load_config(str(p)).deploy_root == "/srv/ostack-agent"
+
+
+def test_unknown_top_key_still_rejected_with_deploy_root():
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config({"deploy_root": "/srv/x", "deploy_dir": "/srv/y"})
+
+
+def test_example_mentions_deploy_root():
+    text = EXAMPLE.read_text(encoding="utf-8")
+    assert "# deploy_root: ~/ostack-agent" in text

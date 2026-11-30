@@ -1,7 +1,7 @@
 """Load and validate ``config.yaml``.
 
 The config holds only non-secret settings: platform, the clouds.yaml cloud
-name, region, SSH user and the node inventory. Credentials live in
+name, region, SSH user, the launcher deploy root and the node inventory. Credentials live in
 ``clouds.yaml`` (application credential, reader role) or environment
 variables, never here: any key that looks like a secret is rejected.
 
@@ -27,7 +27,9 @@ from ostack_agent.normalize import resolve_timezone
 ENV_VAR = "OSTACK_CONFIG"
 PLATFORMS = ("auto", "rhosp", "rhoso", "kolla")
 
-_TOP_KEYS = frozenset({"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes"})
+_TOP_KEYS = frozenset(
+    {"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes", "deploy_root"}
+)
 _NODE_KEYS = frozenset({"name", "address", "roles", "log_timezone"})
 DEFAULT_LOG_TIMEZONE = "UTC"
 
@@ -37,6 +39,8 @@ _HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _SECRET_KEY_RE = re.compile(r"passw|passphrase|secret|token|key|credential", re.IGNORECASE)
 _SAFE_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 _MAX_DEPTH = 20
+# NUL, C0/C1 control characters and DEL.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class ConfigError(Exception):
@@ -61,6 +65,9 @@ class Config:
     ssh_user: Optional[str] = None
     nodes: Tuple[Node, ...] = ()
     log_timezone: str = DEFAULT_LOG_TIMEZONE
+    # Directory holding .claude/skills and runtime/claude-settings.json for
+    # `ostack chat` / `ostack ask`; None means the launcher default.
+    deploy_root: Optional[str] = None
 
     def node_timezone(self, node: Node) -> str:
         """Effective ``log_timezone`` of ``node`` (node value wins)."""
@@ -144,6 +151,19 @@ def _log_timezone(value: Any, where: str) -> str:
     except ValueError as exc:
         raise ConfigError(f"{where}: {exc}") from None
     return value
+
+
+def _deploy_root(value: Any, where: str) -> str:
+    """``~``-expanded absolute path without control characters; never echoed."""
+    error = ConfigError(f"{where}: must be an absolute path (or ~/...) without control characters")
+    if not isinstance(value, str) or not value:
+        raise error
+    if _CONTROL_RE.search(value):
+        raise error
+    expanded = os.path.expanduser(value)
+    if not os.path.isabs(expanded) or _CONTROL_RE.search(expanded):
+        raise error
+    return expanded
 
 
 def _is_ip(value: str) -> bool:
@@ -238,6 +258,11 @@ def parse_config(data: Any, source: str = "config") -> Config:
             DEFAULT_LOG_TIMEZONE
             if data.get("log_timezone") is None
             else _log_timezone(data["log_timezone"], source + ": log_timezone")
+        ),
+        deploy_root=(
+            None
+            if data.get("deploy_root") is None
+            else _deploy_root(data["deploy_root"], source + ": deploy_root")
         ),
     )
 
