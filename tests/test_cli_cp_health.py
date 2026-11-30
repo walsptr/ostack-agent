@@ -798,6 +798,10 @@ def test_auto_detected_rhosp_17_runs_adapter(
             Detection(platform="rhosp", source="detected", version="16.2"),
             "ostack cp-health: detected RHOSP release is not supported",
         ),
+        (
+            Detection(platform="kolla", source="detected"),
+            "ostack cp-health: platform not supported yet",
+        ),
     ],
 )
 def test_auto_rejected_without_adapter(

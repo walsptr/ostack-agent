@@ -521,13 +521,18 @@ reading it).
 ## RHOSO 18 (preview)
 
 RHOSO support in the CLI is partial: `ostack cp-health` and `ostack logs`
-(control plane pods only) work with `platform: rhoso`. Set it in
-`config.yaml`: `platform: auto` can now detect RHOSO with one read-only
-`oc get openstackcontrolplane` (see [`ostack detect`](#ostack-detect); not
-verified in a lab yet), but `logs`, `cp-health` and `node` still only follow
-an auto-detected RHOSP and reject a detected RHOSO. `ostack node` and
-logs of EDPM data plane services (such as `nova-compute`) are not available
-for RHOSO yet.
+(control plane pods only) work with `platform: rhoso`, and also with
+`platform: auto` (or no config file) when [detection](#ostack-detect) finds
+an `OpenStackControlPlane` with its one read-only
+`oc get openstackcontrolplane` (any RHOSO version; the detector runs once per
+command). Setting `platform: rhoso` in `config.yaml` is still recommended:
+the probe is not verified in a lab yet, it uses the runtime user's active
+kubeconfig, and it can wait up to 60 seconds when the cluster is not
+reachable before the command goes on (or fails). `ostack node` and logs of
+EDPM data plane services (such as `nova-compute`) are not available for
+RHOSO yet: `ostack node` exits 1 with `ostack node: not supported for rhoso`
+(the node name and check are not echoed) for `platform: rhoso` and for a
+detected RHOSO.
 The cluster-side read-only boundary comes first: a cluster admin applies
 [`rhoso-rbac.example.yaml`](rhoso-rbac.example.yaml), one ServiceAccount
 bound to a namespaced Role with `get`/`list` only on pods, pod logs, events
@@ -538,7 +543,7 @@ kubeconfig rules and the verification. Not verified in a lab yet.
 
 ### `ostack cp-health` on RHOSO
 
-With `platform: rhoso`, `ostack cp-health` reads the status of the
+With `platform: rhoso` (or `auto` with a detected RHOSO), `ostack cp-health` reads the status of the
 `OpenStackControlPlane` and `OpenStackDataPlaneNodeSet` custom resources (CRs)
 with two fixed calls, `oc get <kind> --namespace=openstack -o json`, run by
 the agent itself (argument list, no shell, checked by the read-only `oc`
@@ -593,7 +598,7 @@ read-only guard refused an `oc` call (the argv is never echoed).
 
 ### `ostack logs` on RHOSO
 
-With `platform: rhoso`, `ostack logs <service> [--req-id ID] [--since 1h]`
+With `platform: rhoso` (or `auto` with a detected RHOSO), `ostack logs <service> [--req-id ID] [--since 1h]`
 reads the logs of the service's control plane pods with fixed, read-only
 calls run by the agent itself: one `oc get pods --namespace=openstack
 --selector=<label> -o json`, then one `oc logs <pod> --namespace=openstack
@@ -1028,11 +1033,13 @@ only), and prints them as normalized lines
 across nodes, secrets redacted). This section is about RHOSP; for
 `platform: rhoso` see [`ostack logs` on RHOSO](#ostack-logs-on-rhoso).
 `platform: rhosp` runs without any version check; `platform: auto` (or no
-config file) runs [detection](#ostack-detect) and continues only for a
-detected RHOSP 17.x. Nothing detected exits 1 with "platform could not be
-detected; set 'platform: rhosp' in config.yaml", another RHOSP release exits 1
-with "not supported" (set `platform: rhosp` to override), and
-`kolla` (or a detected RHOSO) exits 1 with "not supported yet".
+config file) runs [detection](#ostack-detect) once and continues here only for
+a detected RHOSP 17.x (a detected RHOSO takes the
+[RHOSO path](#ostack-logs-on-rhoso)). Nothing detected exits 1 with "platform
+could not be detected; set 'platform: rhosp' or 'platform: rhoso' in
+config.yaml", another RHOSP release exits 1 with "not supported" (set
+`platform: rhosp` to override), and `kolla` (explicit or detected) exits 1
+with "not supported yet".
 At least one node must be configured. ssh runs with `BatchMode=yes` and
 `StrictHostKeyChecking=yes`, so the node host keys must already be in
 `known_hosts`.
@@ -1106,8 +1113,9 @@ Runs one whitelisted read-only check on one node from `config.yaml` over ssh,
 through the [node wrapper](#node-wrapper) (protocol request `check <name>`
 only; there is no way to run any other command). Platform and node rules are
 the same as for `ostack logs` on RHOSP: only RHOSP for now (`platform: rhosp`, or
-`auto` with a detected RHOSP 17.x; `rhoso` exits 1 with "not supported yet"), and the node
-must be listed in `config.yaml`.
+`auto` with a detected RHOSP 17.x; `platform: rhoso` or a detected RHOSO exits 1
+with `ostack node: not supported for rhoso`), and the node must be listed in
+`config.yaml`.
 
 - `<node>`: one node name from `config.yaml`.
 - `<check>`: one of
@@ -1150,7 +1158,7 @@ Summarizes control plane health from the controllers over ssh, through the
 [node wrapper](#node-wrapper) (protocol requests `cp pacemaker` and
 `cp containers` only). Platform rules are the same as for `ostack logs`
 (`platform: rhosp`, or `auto` with a detected RHOSP 17.x; `platform: rhoso`
-takes the RHOSO path above). The controllers are the nodes with
+or a detected RHOSO takes the RHOSO path above). The controllers are the nodes with
 `roles: [controller]` in `config.yaml`; without any the command exits 1 with
 `no controller nodes configured`. `--node N` checks only that node (it must
 be in `config.yaml`; an unknown name exits 1 without being echoed). On every

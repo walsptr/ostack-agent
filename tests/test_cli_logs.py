@@ -581,11 +581,16 @@ def test_auto_detected_rhosp_17_runs_adapter(
 @pytest.mark.parametrize(
     "platform, version, message",
     [
-        ("unknown", None, "platform could not be detected; set 'platform: rhosp' in config.yaml"),
+        (
+            "unknown",
+            None,
+            "platform could not be detected; set 'platform: rhosp' or 'platform: rhoso' "
+            "in config.yaml",
+        ),
         ("rhosp", "16.2", "ostack logs: detected RHOSP release is not supported"),
         ("rhosp", "18.0", "not supported"),
         ("rhosp", None, "not supported"),
-        ("rhoso", None, "ostack logs: platform not supported yet"),
+        ("kolla", None, "ostack logs: platform not supported yet"),
     ],
 )
 def test_auto_rejected_without_adapter(

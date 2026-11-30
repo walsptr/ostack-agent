@@ -12,7 +12,8 @@ import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import cli
-from ostack_agent.cli import ERROR_EXIT, NODE_MAX_LINES, app
+from ostack_agent.cli import ERROR_EXIT, NODE_MAX_LINES, NODE_RHOSO_NOT_SUPPORTED, app
+from ostack_agent.detect import Detection
 from ostack_agent.output import MAX_VALUE_LEN
 from ostack_agent.platform.rhosp import NODE_CHECKS, RhospAdapter, RunResult
 
@@ -249,7 +250,7 @@ def _factory_must_not_run(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
         ),
         (
             "platform: rhoso\nnodes:\n  - name: compute-0\n    address: 192.0.2.1\n",
-            "ostack node: platform not supported yet",
+            "ostack node: not supported for rhoso",
         ),
         (
             "platform: kolla\nnodes:\n  - name: compute-0\n    address: 192.0.2.1\n",
@@ -267,6 +268,110 @@ def test_platform_errors(
     assert result.exit_code == ERROR_EXIT
     assert message in result.stderr
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# RHOSO (explicit or detected): fixed refusal, no ssh, nothing echoed
+# ---------------------------------------------------------------------------
+
+RHOSO_NODE = "ctl-EVIL-node-7"
+
+
+def _counting_detector(monkeypatch: pytest.MonkeyPatch, found: Detection) -> List[Any]:
+    calls: List[Any] = []
+
+    def detector(cfg: Any) -> Detection:
+        calls.append(cfg.platform)
+        return found
+
+    monkeypatch.setattr(cli, "platform_detector", detector)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "platform, version",
+    [("rhoso", None), ("rhoso", "18.0.3"), ("explicit", None)],
+)
+@pytest.mark.parametrize("check", ["uptime", "df"])
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_rhoso_refused_without_ssh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    version: Any,
+    check: str,
+    json_flag: List[str],
+) -> None:
+    text = f"nodes:\n  - name: {RHOSO_NODE}\n    address: 192.0.2.1\n"
+    if platform == "explicit":
+        _config(tmp_path, monkeypatch, "platform: rhoso\n" + text)
+        found = Detection(platform="rhosp", source="detected", version="17.1")
+    else:
+        _config(tmp_path, monkeypatch, "platform: auto\n" + text)
+        found = Detection(platform="rhoso", source="detected", version=version)
+    calls = _counting_detector(monkeypatch, found)
+    called = _factory_must_not_run(monkeypatch)
+    monkeypatch.setattr(cli, "rhoso_adapter_factory", lambda cfg: called.append(cfg))
+    result = _invoke([RHOSO_NODE, check, *json_flag])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert result.stderr == f"ostack: {NODE_RHOSO_NOT_SUPPORTED}\n"
+    assert RHOSO_NODE not in result.output
+    assert check not in result.output
+    assert called == []
+    assert calls == ([] if platform == "explicit" else ["auto"])
+
+
+def test_auto_detected_rhosp_17_detector_called_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", "platform: auto"))
+    calls = _counting_detector(
+        monkeypatch, Detection(platform="rhosp", source="detected", version="17.1")
+    )
+    fake = _fake(monkeypatch)
+    result = _invoke(["compute-0", "uptime"])
+    assert result.exit_code == 0
+    assert calls == ["auto"]
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "found, message",
+    [
+        (Detection(platform="kolla", source="detected"), "ostack node: platform not supported yet"),
+        (
+            Detection(platform="unknown", source="none"),
+            "set 'platform: rhosp' or 'platform: rhoso'",
+        ),
+        (
+            Detection(platform="rhosp", source="detected", version="16.2"),
+            "ostack node: detected RHOSP release is not supported",
+        ),
+    ],
+)
+def test_auto_other_detections_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: Detection, message: str
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", "platform: auto"))
+    calls = _counting_detector(monkeypatch, found)
+    called = _factory_must_not_run(monkeypatch)
+    result = _invoke(["compute-0", "uptime"])
+    assert result.exit_code == ERROR_EXIT
+    assert message in result.stderr
+    assert called == []
+    assert calls == ["auto"]
+
+
+@pytest.mark.parametrize("platform", ["rhosp", "rhoso", "kolla"])
+def test_explicit_platform_skips_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG.replace("platform: rhosp", f"platform: {platform}"))
+    calls = _counting_detector(monkeypatch, Detection(platform="unknown", source="none"))
+    _fake(monkeypatch)
+    _invoke(["compute-0", "uptime"])
+    assert calls == []
 
 
 def test_unknown_node_rejected_before_factory(

@@ -165,6 +165,11 @@ RHOSO_GUARD_REFUSED = "ostack cp-health: oc command refused by the read-only gua
 RHOSO_LOGS_GUARD_REFUSED = "ostack logs: oc command refused by the read-only guard"
 RHOSO_ALL_PODS_FAILED = "all pods failed"
 RHOSO_NODE_NOT_SUPPORTED = "--node is not supported for rhoso"
+NODE_RHOSO_NOT_SUPPORTED = "ostack node: not supported for rhoso"
+DETECT_GUARD_REFUSED = "platform detection: oc command refused by the read-only guard"
+UNDETECTED_PLATFORM = (
+    "platform could not be detected; set 'platform: rhosp' or 'platform: rhoso' in config.yaml"
+)
 
 
 def _check_log_limits(max_lines: int, max_node_lines: int) -> None:
@@ -569,9 +574,9 @@ def logs(
 ) -> None:
     """Search normalized service logs.
 
-    RHOSP: over ssh through the node wrapper. RHOSO (platform: rhoso): a
-    read-only "oc get pods" and "oc logs" per service pod in the openstack
-    namespace; the node column holds the pod name.
+    RHOSP: over ssh through the node wrapper. RHOSO (platform: rhoso, or auto
+    with RHOSO detected): a read-only "oc get pods" and "oc logs" per service
+    pod in the openstack namespace; the node column holds the pod name.
 
     Output lines: timestamp | node | service | level | message (UTC, oldest
     first, secrets redacted). Text output keeps the newest lines.
@@ -582,13 +587,13 @@ def logs(
         valid_req_id = None if req_id is None else validate_req_id(req_id)
         window = parse_since(DEFAULT_SINCE if since is None else since)
         cfg = load_config()
-        rhoso_mode = cfg.platform == "rhoso"
+        rhoso_mode = _resolve_platform(cfg, "logs") == "rhoso"
         if rhoso_mode:
             result = _fetch_logs_rhoso(cfg, service, window, valid_req_id, node)
         else:
             if service not in rhosp.SERVICES:
                 raise ValueError("unknown service; expected one of: " + ", ".join(rhosp.SERVICES))
-            adapter = _rhosp_adapter(cfg, node, "logs")
+            adapter = _rhosp_adapter(cfg, node)
             result = adapter.fetch_logs(service, since=window, req_id=valid_req_id, node=node)
     except PlatformError as exc:
         if rhoso_mode:
@@ -627,12 +632,11 @@ def _fetch_logs_rhoso(
     return rhoso_adapter_factory(cfg).fetch_logs(service, since=window, req_id=req_id, node=None)
 
 
-def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAdapter:
-    """RHOSP adapter after platform, nodes and ``node`` checks (names not echoed)."""
-    if cfg.platform == "auto":
-        _require_detected_rhosp(cfg, command)
-    elif cfg.platform != "rhosp":
-        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp)")
+def _rhosp_adapter(cfg: Config, node: Optional[str]) -> PlatformAdapter:
+    """RHOSP adapter after nodes and ``node`` checks (names not echoed).
+
+    The caller has already resolved the platform to RHOSP (_resolve_platform).
+    """
     if not cfg.nodes:
         raise ConfigError("no nodes configured; add nodes to config.yaml")
     if node is not None:
@@ -640,18 +644,34 @@ def _rhosp_adapter(cfg: Config, node: Optional[str], command: str) -> PlatformAd
     return rhosp_adapter_factory(cfg)
 
 
-def _require_detected_rhosp(cfg: Config, command: str) -> None:
-    """Raise ConfigError unless `platform: auto` resolves to RHOSP 17.x."""
-    found = platform_detector(cfg)
+def _resolve_platform(cfg: Config, command: str) -> str:
+    """Return "rhosp" or "rhoso" for ``cfg``; ConfigError for anything else.
+
+    An explicit platform is used as is (no detection). `platform: auto` calls
+    the detector exactly once: RHOSO (any version) is accepted, RHOSP only
+    with major version SUPPORTED_RHOSP_MAJOR.
+    """
+    if cfg.platform in ("rhosp", "rhoso"):
+        return cfg.platform
+    if cfg.platform != "auto":
+        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp, rhoso)")
+    try:
+        found = platform_detector(cfg)
+    except ReadOnlyViolation:
+        # Fixed message: the refused probe argv is never echoed.
+        raise ConfigError(f"ostack {command}: {DETECT_GUARD_REFUSED}") from None
     if found.platform == platform_detect.UNKNOWN:
-        raise ConfigError("platform could not be detected; set 'platform: rhosp' in config.yaml")
+        raise ConfigError(UNDETECTED_PLATFORM)
+    if found.platform == "rhoso":
+        return "rhoso"
     if found.platform != "rhosp":
-        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp)")
+        raise ConfigError(f"ostack {command}: platform not supported yet (only rhosp, rhoso)")
     if platform_detect.major_version(found.version) != SUPPORTED_RHOSP_MAJOR:
         raise ConfigError(
             f"ostack {command}: detected RHOSP release is not supported "
             f"(only {SUPPORTED_RHOSP_MAJOR}.x); set 'platform: rhosp' in config.yaml to override"
         )
+    return "rhosp"
 
 
 def _node_lines(
@@ -741,19 +761,21 @@ def cp_health(
     controller and per-node errors. Without a quorate controller, crm_mon is
     asked on every controller in turn (one ssh call each). Without --node,
     fewer pacemaker online nodes than configured controllers is DEGRADED.
-    RHOSO (platform: rhoso): Ready conditions of the OpenStackControlPlane and
+    RHOSO (platform: rhoso, or auto with RHOSO detected): Ready conditions of
+    the OpenStackControlPlane and
     OpenStackDataPlaneNodeSet CRs via a read-only "oc get"; --node is not
     supported.
     """
     try:
         cfg = load_config()
+        platform = _resolve_platform(cfg, "cp-health")
     except (ConfigError, ValueError) as exc:
         _fail(str(exc))
-    if cfg.platform == "rhoso":
+    if platform == "rhoso":
         _cp_health_rhoso(cfg, node, json_out)
         return
     try:
-        adapter = _rhosp_adapter(cfg, node, "cp-health")
+        adapter = _rhosp_adapter(cfg, node)
         result = adapter.cp_health(node)
     except PlatformError as exc:
         _fail_nodes(str(exc), exc.errors)
@@ -1183,6 +1205,8 @@ def node(
 ) -> None:
     """Run a whitelisted read-only check on a node (RHOSP: via the node wrapper).
 
+    Not supported for RHOSO (exit 1).
+
     Output: a "node: <name> | check: <check>" line, then the check output
     with control characters removed and secrets redacted.
     """
@@ -1190,7 +1214,11 @@ def node(
         # Validate the check before any config, ssh or adapter work.
         if check not in rhosp.NODE_CHECKS:
             raise ValueError("unknown check; expected one of: " + ", ".join(rhosp.NODE_CHECKS))
-        adapter = _rhosp_adapter(load_config(), node_name, "node")
+        cfg = load_config()
+        if _resolve_platform(cfg, "node") == "rhoso":
+            # Fixed message: the node name and check are never echoed.
+            raise ConfigError(NODE_RHOSO_NOT_SUPPORTED)
+        adapter = _rhosp_adapter(cfg, node_name)
         result = adapter.node_check(node_name, check)
     except (PlatformError, ConfigError, ValueError, ReadOnlyViolation) as exc:
         _fail(str(exc))

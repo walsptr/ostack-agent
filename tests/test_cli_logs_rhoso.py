@@ -469,20 +469,174 @@ def test_rhosp_service_validation_unchanged(
 # --------------------------------------------------------------------------
 
 
-def test_auto_detected_rhoso_still_rejected(
+# platform: auto + detector "rhoso" takes the same path as platform: rhoso.
+
+AUTO_NO_NODES = "platform: auto\n"
+AUTO_WITH_NODES = "platform: auto\nnodes:\n  - name: c0\n    address: 192.0.2.1\n"
+
+
+def _detect_rhoso(monkeypatch: pytest.MonkeyPatch, version: Any = None) -> List[Any]:
+    """Counting detector that reports RHOSO; returns the list of calls."""
+    calls: List[Any] = []
+
+    def detector(config: Any) -> Detection:
+        calls.append(config.platform)
+        return Detection(platform="rhoso", source="detected", version=version)
+
+    monkeypatch.setattr(cli, "platform_detector", detector)
+    return calls
+
+
+def _run_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str], setup: Any
+) -> Tuple[Any, Any, List[Any]]:
+    """Run ``args`` with platform: rhoso, then with auto + detected RHOSO."""
+    _config(tmp_path, monkeypatch, CONFIG_RHOSO)
+    explicit_calls = _detect_rhoso(monkeypatch)
+    setup()
+    explicit = _invoke(*args)
+    assert explicit_calls == []
+    _config(tmp_path, monkeypatch, AUTO_NO_NODES)
+    auto_calls = _detect_rhoso(monkeypatch)
+    setup()
+    auto = _invoke(*args)
+    return explicit, auto, auto_calls
+
+
+@pytest.mark.parametrize("version", [None, "18.0.3", "19.1"])
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_auto_detected_rhoso_same_as_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: Any, json_flag: List[str]
+) -> None:
+    _config(tmp_path, monkeypatch, CONFIG_RHOSO)
+    explicit_fake = StrictOc(ok(PODS_JSON), {"nova-api-0": ok(LOG0), "nova-api-1": ok(LOG1)})
+    _install(monkeypatch, explicit_fake)
+    explicit = _invoke(SVC, "--since", "1h", *json_flag)
+
+    _config(tmp_path, monkeypatch, AUTO_NO_NODES)
+    calls = _detect_rhoso(monkeypatch, version)
+    auto_fake = StrictOc(ok(PODS_JSON), {"nova-api-0": ok(LOG0), "nova-api-1": ok(LOG1)})
+    auto_built = _install(monkeypatch, auto_fake)  # RHOSP factory refuses
+    auto = _invoke(SVC, "--since", "1h", *json_flag)
+
+    assert explicit.exit_code == 0, explicit.output
+    assert auto.exit_code == 0, auto.output
+    assert auto.stdout == explicit.stdout
+    assert auto.stderr == explicit.stderr == ""
+    assert auto_fake.calls == explicit_fake.calls
+    assert calls == ["auto"]
+    assert len(auto_built) == 1 and auto_built[0].nodes == ()
+    _no_secrets(auto.output)
+
+
+def test_auto_detected_rhoso_with_nodes_ignores_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _config(tmp_path, monkeypatch, "platform: auto\nnodes:\n  - name: c0\n    address: x\n")
-    monkeypatch.setattr(
-        cli,
-        "platform_detector",
-        lambda config: Detection(platform="rhoso", source="detected", evidence=("/x",)),
-    )
-    called = _factory_must_not_run(monkeypatch)
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    calls = _detect_rhoso(monkeypatch)
+    _fixture_oc(monkeypatch)
     result = _invoke(SVC)
+    assert result.exit_code == 0, result.output
+    assert calls == ["auto"]
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (["nova-compute"], "ostack: unknown service for rhoso; expected one of: "),
+        ([EVIL], "ostack: unknown service for rhoso; expected one of: "),
+        ([SVC, "--node", EVIL], f"ostack: {cli.RHOSO_NODE_NOT_SUPPORTED}\n"),
+        ([SVC, "--node", "c0"], f"ostack: {cli.RHOSO_NODE_NOT_SUPPORTED}\n"),
+    ],
+)
+def test_auto_detected_rhoso_rejects_before_oc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str], expected: str
+) -> None:
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    calls = _detect_rhoso(monkeypatch)
+    called = _factory_must_not_run(monkeypatch)
+    result = _invoke(*args)
     assert result.exit_code == ERROR_EXIT
-    assert "ostack logs: platform not supported yet" in result.stderr
+    assert result.stdout == ""
+    assert result.stderr.startswith(expected)
+    assert EVIL not in result.stderr
     assert called == []
+    assert calls == ["auto"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [SVC, "--req-id", EVIL],
+        [SVC, "--since", EVIL],
+        [SVC, "--since", "31d"],
+    ],
+)
+def test_auto_invalid_args_rejected_before_config_and_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    def no_config() -> Any:
+        raise AssertionError("config must not be read")
+
+    monkeypatch.setattr(cli, "load_config", no_config)
+    calls = _detect_rhoso(monkeypatch)
+    called = _factory_must_not_run(monkeypatch)
+    result = _invoke(*args)
+    assert result.exit_code == ERROR_EXIT
+    assert EVIL not in result.stderr
+    assert calls == [] and called == []
+
+
+def test_auto_detected_rhoso_all_pods_failed_same_as_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def setup() -> None:
+        _fixture_oc(
+            monkeypatch,
+            nova_api_0=failed(b"transport_url=rabbit://u:FAKE-not-a-secret@192.0.2.10"),
+            nova_api_1=TimeoutError(),
+        )
+
+    explicit, auto, calls = _run_both(tmp_path, monkeypatch, [SVC], setup)
+    assert auto.exit_code == explicit.exit_code == ERROR_EXIT
+    assert auto.stderr == explicit.stderr
+    assert auto.stderr.splitlines()[0] == "ostack: all pods failed"
+    assert calls == ["auto"]
+    _no_secrets(auto.output)
+
+
+def test_auto_detected_rhoso_guard_violation_not_echoed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(argv: List[str], namespace: str) -> None:
+        raise ReadOnlyViolation("refused " + " ".join(argv) + " EVIL-ARGV")
+
+    fakes: List[StrictOc] = []
+    real_guard = rhoso.check_oc_argv
+
+    def setup() -> None:
+        # The argv builders are guarded too: build the fake with the real guard.
+        monkeypatch.setattr(rhoso, "check_oc_argv", real_guard)
+        fakes.append(_fixture_oc(monkeypatch))
+        monkeypatch.setattr(rhoso, "check_oc_argv", refuse)
+
+    explicit, auto, calls = _run_both(tmp_path, monkeypatch, [SVC], setup)
+    assert auto.exit_code == ERROR_EXIT
+    assert auto.stderr == explicit.stderr == f"ostack: {RHOSO_LOGS_GUARD_REFUSED}\n"
+    assert "EVIL-ARGV" not in auto.output
+    assert all(fake.calls == [] for fake in fakes)
+    assert calls == ["auto"]
+
+
+@pytest.mark.parametrize("platform", ["rhosp", "rhoso", "kolla"])
+def test_explicit_platform_skips_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    _config(tmp_path, monkeypatch, f"platform: {platform}\nnodes:\n  - name: c0\n    address: x\n")
+    calls = _detect_rhoso(monkeypatch)
+    _factory_must_not_run(monkeypatch)
+    _invoke(SVC, "--node", "c9")  # refused after the platform is known
+    assert calls == []
 
 
 def test_kolla_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

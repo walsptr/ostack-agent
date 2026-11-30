@@ -307,32 +307,80 @@ def test_cli_secret_in_version_is_not_shown(
 
 
 # ---------------------------------------------------------------------------
-# Routing unchanged: auto + detected RHOSO is still rejected
+# Routing: auto + RHOSO found by the real oc probe goes to the RHOSO path
 # ---------------------------------------------------------------------------
 
 AUTO_WITH_NODES = "platform: auto\nnodes:\n  - name: c0\n    address: 192.0.2.1\n"
-REJECTED = "platform not supported yet (only rhosp)"
+
+
+class _Routed(Exception):
+    """Raised by the fake RHOSO factory to prove the command was routed."""
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["logs", "nova-api", "--since", "1h"], ["cp-health"]],
+)
+def test_auto_detected_rhoso_routes_to_rhoso(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    fake = _use_oc(monkeypatch, RunResult(0, _cp_json("18.0.3"), b""))
+    built: List[Any] = []
+
+    def factory(cfg: Any) -> Any:
+        built.append(cfg)
+        raise _Routed()
+
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", _must_not_be_called)
+    monkeypatch.setattr(cli, "rhoso_adapter_factory", factory)
+    result = runner.invoke(app, args)
+    assert len(built) == 1
+    assert isinstance(result.exception, _Routed)
+    assert fake.calls == [oc_get_argv(CONTROLPLANE_KIND)]  # one probe, nothing more
+
+
+def test_auto_detected_rhoso_node_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    _use_oc(monkeypatch, RunResult(0, _cp_json("18.0.3"), b""))
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", _must_not_be_called)
+    monkeypatch.setattr(cli, "rhoso_adapter_factory", _must_not_be_called)
+    result = runner.invoke(app, ["node", "c0", "uptime"])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stderr == f"ostack: {cli.NODE_RHOSO_NOT_SUPPORTED}\n"
+    assert "Traceback" not in result.output
 
 
 @pytest.mark.parametrize(
     "args, command",
     [
         (["logs", "nova-api", "--since", "1h"], "logs"),
+        (["logs", "nova-api", "--json"], "logs"),
         (["cp-health"], "cp-health"),
+        (["cp-health", "--json"], "cp-health"),
         (["node", "c0", "uptime"], "node"),
     ],
 )
-def test_auto_detected_rhoso_still_rejected(
+def test_auto_detector_guard_violation_fixed_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str], command: str
 ) -> None:
+    def refuse(argv: List[str], namespace: str) -> None:
+        raise ReadOnlyViolation("refused " + " ".join(argv) + " EVIL-ARGV")
+
     _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
-    _use_oc(monkeypatch, RunResult(0, _cp_json("18.0.3"), b""))
+    fake = _use_oc(monkeypatch, RunResult(0, _cp_json("18.0.3"), b""))
+    monkeypatch.setattr(rhoso, "check_oc_argv", refuse)
     monkeypatch.setattr(cli, "rhosp_adapter_factory", _must_not_be_called)
     monkeypatch.setattr(cli, "rhoso_adapter_factory", _must_not_be_called)
     result = runner.invoke(app, args)
     assert result.exit_code == ERROR_EXIT
-    assert f"ostack {command}: {REJECTED}" in result.stderr
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert result.stdout == ""
+    assert result.stderr == f"ostack: ostack {command}: {cli.DETECT_GUARD_REFUSED}\n"
+    assert "EVIL-ARGV" not in result.output
+    assert "openstackcontrolplane" not in result.output
     assert "Traceback" not in result.output
+    assert fake.calls == []
 
 
 def test_probe_module_has_no_new_oc_argv() -> None:

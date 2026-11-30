@@ -149,18 +149,134 @@ def test_node_option_rejected_before_runner(cfg: None, monkeypatch: pytest.Monke
     assert fake.calls == []
 
 
-def test_auto_detected_rhoso_still_rejected(
+# platform: auto + detector "rhoso" takes the same path as platform: rhoso.
+
+AUTO_NO_NODES = "platform: auto\n"
+AUTO_WITH_NODES = "platform: auto\nnodes:\n  - name: c0\n    address: 192.0.2.1\n"
+
+
+def _detect_rhoso(monkeypatch: pytest.MonkeyPatch, version: Any = None) -> List[Any]:
+    """Counting detector that reports RHOSO; returns the list of calls."""
+    calls: List[Any] = []
+
+    def detector(config: Any) -> Detection:
+        calls.append(config.platform)
+        return Detection(platform="rhoso", source="detected", version=version)
+
+    monkeypatch.setattr(cli, "platform_detector", detector)
+    return calls
+
+
+def _explicit_then_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cp: Any, ns: Any, *args: str
+) -> Any:
+    """Run with platform: rhoso, then auto + detected RHOSO; return both results."""
+    _config(tmp_path, monkeypatch, CONFIG_RHOSO)
+    explicit_calls = _detect_rhoso(monkeypatch)
+    _no_rhosp(monkeypatch)
+    explicit_fake = _oc(monkeypatch, cp, ns)
+    explicit = _invoke(*args)
+    assert explicit_calls == []
+    _config(tmp_path, monkeypatch, AUTO_NO_NODES)
+    auto_calls = _detect_rhoso(monkeypatch)
+    auto_fake = _oc(monkeypatch, cp, ns)
+    auto = _invoke(*args)
+    assert auto_calls == ["auto"]
+    assert auto_fake.calls == explicit_fake.calls
+    return explicit, auto
+
+
+@pytest.mark.parametrize("version", [None, "18.0.3"])
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+@pytest.mark.parametrize(
+    "cp, ns",
+    [
+        (ok(CP_READY), ok(NS_READY)),
+        (ok(CP_NOT_READY), ok(NS_MIXED)),
+        (ok(CP_READY), failed(b"password=" + SECRET.encode())),
+    ],
+)
+def test_auto_detected_rhoso_same_as_explicit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: Any,
+    json_flag: List[str],
+    cp: Any,
+    ns: Any,
+) -> None:
+    explicit, auto = _explicit_then_auto(tmp_path, monkeypatch, cp, ns, *json_flag)
+    assert auto.exit_code == explicit.exit_code
+    assert auto.stdout == explicit.stdout
+    assert auto.stderr == explicit.stderr
+    assert auto.stdout != ""
+    assert SECRET not in auto.output
+
+
+def test_auto_detected_rhoso_with_nodes_ignores_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _config(tmp_path, monkeypatch, "platform: auto\nnodes:\n  - name: c0\n    address: 192.0.2.1\n")
-    monkeypatch.setattr(
-        cli, "platform_detector", lambda cfg: Detection(platform="rhoso", source="detected")
-    )
-    fake = _oc(monkeypatch, ok(CP_READY), ok(NS_READY))
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    calls = _detect_rhoso(monkeypatch)
+    _no_rhosp(monkeypatch)
+    _oc(monkeypatch, ok(CP_READY), ok(NS_READY))
     result = _invoke()
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "overall: OK"
+    assert calls == ["auto"]
+
+
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_auto_detected_rhoso_node_option_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_flag: List[str]
+) -> None:
+    _config(tmp_path, monkeypatch, AUTO_WITH_NODES)
+    calls = _detect_rhoso(monkeypatch)
+    built: List[Any] = []
+    monkeypatch.setattr(cli, "rhoso_adapter_factory", lambda config: built.append(config))
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", lambda config: built.append(config))
+    result = _invoke("--node", "ctl-EVIL-9", *json_flag)
     assert result.exit_code == ERROR_EXIT
-    assert "not supported" in result.output
-    assert fake.calls == []
+    assert result.stdout == ""
+    assert result.stderr == f"ostack: {cli.RHOSO_NODE_NOT_SUPPORTED}\n"
+    assert "ctl-EVIL-9" not in result.output
+    assert built == []
+    assert calls == ["auto"]
+
+
+def test_auto_detected_rhoso_both_kinds_failed_same_as_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    explicit, auto = _explicit_then_auto(
+        tmp_path, monkeypatch, failed(b"password=" + SECRET.encode()), TimeoutError()
+    )
+    assert auto.exit_code == explicit.exit_code == ERROR_EXIT
+    assert auto.stderr == explicit.stderr
+    assert auto.stderr.splitlines()[0] == "ostack: all nodes failed"
+    assert SECRET not in auto.output
+
+
+def test_auto_detected_rhoso_guard_violation_not_echoed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(argv: List[str], namespace: str) -> None:
+        raise ReadOnlyViolation("refused " + " ".join(argv) + " EVIL-ARGV")
+
+    monkeypatch.setattr(rhoso, "check_oc_argv", refuse)
+    explicit, auto = _explicit_then_auto(tmp_path, monkeypatch, ok(CP_READY), ok(NS_READY))
+    assert auto.exit_code == ERROR_EXIT
+    assert auto.stderr == explicit.stderr == f"ostack: {cli.RHOSO_GUARD_REFUSED}\n"
+    assert "EVIL-ARGV" not in auto.output
+
+
+@pytest.mark.parametrize("platform", ["rhosp", "rhoso", "kolla"])
+def test_explicit_platform_skips_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    _config(tmp_path, monkeypatch, f"platform: {platform}\n")
+    calls = _detect_rhoso(monkeypatch)
+    _oc(monkeypatch, ok(CP_READY), ok(NS_READY))
+    _invoke()
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------
