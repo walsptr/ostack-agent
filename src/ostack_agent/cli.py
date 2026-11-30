@@ -166,6 +166,7 @@ RHOSO_LOGS_GUARD_REFUSED = "ostack logs: oc command refused by the read-only gua
 RHOSO_ALL_PODS_FAILED = "all pods failed"
 RHOSO_NODE_NOT_SUPPORTED = "--node is not supported for rhoso"
 NODE_RHOSO_NOT_EDPM = "ostack node: " + rhoso.NOT_EDPM_NODE
+LOGS_RHOSO_NOT_EDPM = "ostack logs: " + rhoso.NOT_EDPM_NODE
 DETECT_GUARD_REFUSED = "platform detection: oc command refused by the read-only guard"
 UNDETECTED_PLATFORM = (
     "platform could not be detected; set 'platform: rhosp' or 'platform: rhoso' in config.yaml"
@@ -549,8 +550,10 @@ def logs(
         help=(
             "Service name; the list differs per platform. RHOSP: "
             + ", ".join(rhosp.SERVICES)
-            + ". RHOSO (platform: rhoso, control plane pods only): "
+            + ". RHOSO (platform: rhoso): control plane pods: "
             + ", ".join(LOG_SOURCES)
+            + "; EDPM nodes (config role edpm, over ssh): "
+            + ", ".join(rhoso.EDPM_LOG_SERVICES)
             + "."
         ),
     ),
@@ -568,7 +571,10 @@ def logs(
     node: Optional[str] = typer.Option(
         None,
         "--node",
-        help="Restrict to one node name from config (default: all nodes). Not for rhoso.",
+        help=(
+            "Restrict to one node name from config (default: all nodes)."
+            " RHOSO: only for EDPM services, on a node with role edpm."
+        ),
     ),
     json_out: bool = JsonOpt,
 ) -> None:
@@ -577,6 +583,8 @@ def logs(
     RHOSP: over ssh through the node wrapper. RHOSO (platform: rhoso, or auto
     with RHOSO detected): a read-only "oc get pods" and "oc logs" per service
     pod in the openstack namespace; the node column holds the pod name.
+    RHOSO EDPM services (nova-compute): over ssh through the node wrapper on
+    the config nodes with role "edpm" only.
 
     Output lines: timestamp | node | service | level | message (UTC, oldest
     first, secrets redacted). Text output keeps the newest lines.
@@ -587,8 +595,12 @@ def logs(
         valid_req_id = None if req_id is None else validate_req_id(req_id)
         window = parse_since(DEFAULT_SINCE if since is None else since)
         cfg = load_config()
-        rhoso_mode = _resolve_platform(cfg, "logs") == "rhoso"
-        if rhoso_mode:
+        platform = _resolve_platform(cfg, "logs")
+        if platform == "rhoso" and service in rhoso.EDPM_LOG_SERVICES:
+            # EDPM nodes over ssh: node-style errors and markers, like RHOSP.
+            result = _fetch_logs_edpm(cfg, service, window, valid_req_id, node)
+        elif platform == "rhoso":
+            rhoso_mode = True
             result = _fetch_logs_rhoso(cfg, service, window, valid_req_id, node)
         else:
             if service not in rhosp.SERVICES:
@@ -626,10 +638,33 @@ def _fetch_logs_rhoso(
     never echoed).
     """
     if service not in LOG_SOURCES:
-        raise ValueError("unknown service for rhoso; expected one of: " + ", ".join(LOG_SOURCES))
+        raise ValueError(
+            "unknown service for rhoso; expected one of: "
+            + ", ".join(list(LOG_SOURCES) + list(rhoso.EDPM_LOG_SERVICES))
+        )
     if node is not None:
         raise ValueError(RHOSO_NODE_NOT_SUPPORTED)
     return rhoso_adapter_factory(cfg).fetch_logs(service, since=window, req_id=req_id, node=None)
+
+
+def _fetch_logs_edpm(
+    cfg: Config,
+    service: str,
+    window: datetime.timedelta,
+    req_id: Optional[str],
+    node: Optional[str],
+) -> LogResult:
+    """``ostack logs`` for an RHOSO EDPM service: ssh to config nodes with role "edpm".
+
+    ``--node`` must name an EDPM node; without it at least one EDPM node must
+    be configured (both checked before the adapter is built, names not
+    echoed). The adapter then reads that node or every EDPM node.
+    """
+    if node is not None:
+        _require_edpm_node(cfg, node, LOGS_RHOSO_NOT_EDPM)
+    elif not any(rhoso.EDPM_ROLE in n.roles for n in cfg.nodes):
+        raise ConfigError(rhoso.NO_EDPM_NODES + "; add them to config.yaml")
+    return rhoso_adapter_factory(cfg).fetch_logs(service, since=window, req_id=req_id, node=node)
 
 
 def _rhosp_adapter(cfg: Config, node: Optional[str]) -> PlatformAdapter:
@@ -1226,12 +1261,15 @@ def node(
     _emit(render_json(_node_json(result)) if json_out else _node_text(result))
 
 
-def _require_edpm_node(cfg: Config, node_name: str) -> None:
-    """ConfigError unless ``node_name`` is a config node with role "edpm" (not echoed)."""
+def _require_edpm_node(cfg: Config, node_name: str, refused: str = NODE_RHOSO_NOT_EDPM) -> None:
+    """ConfigError unless ``node_name`` is a config node with role "edpm" (not echoed).
+
+    ``refused`` is the message for a known node without that role.
+    """
     if not cfg.nodes:
         raise ConfigError("no nodes configured; add nodes to config.yaml")
     if rhoso.EDPM_ROLE not in cfg.get_node(node_name).roles:
-        raise ConfigError(NODE_RHOSO_NOT_EDPM)
+        raise ConfigError(refused)
 
 
 def _node_text(result: CheckResult) -> str:

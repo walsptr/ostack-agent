@@ -528,8 +528,9 @@ an `OpenStackControlPlane` with its one read-only
 command). Setting `platform: rhoso` in `config.yaml` is still recommended:
 the probe is not verified in a lab yet, it uses the runtime user's active
 kubeconfig, and it can wait up to 60 seconds when the cluster is not
-reachable before the command goes on (or fails). Logs of EDPM data plane
-services (such as `nova-compute`) are not available for RHOSO yet;
+reachable before the command goes on (or fails). Of the EDPM data plane
+services only `nova-compute` logs can be read (over ssh, see
+[`nova-compute` on EDPM nodes](#nova-compute-on-edpm-nodes));
 `ostack node` works on EDPM data plane nodes only (see
 [`ostack node` on RHOSO (EDPM)](#ostack-node-on-rhoso-edpm)). The runtime skills read
 [`references/rhoso.md`](.claude/skills/openstack-rca/references/rhoso.md)
@@ -626,8 +627,9 @@ Install the node wrapper on each EDPM node with the same
 [`node-wrapper/INSTALL.md`](node-wrapper/INSTALL.md) steps as on RHOSP
 (EDPM-specific details follow later). The ssh options, output limits,
 redaction, text/`--json` format and exit codes are the same as for
-[`ostack node`](#ostack-node) on RHOSP. `ostack logs --node` and
-`ostack cp-health --node` are still not supported for rhoso.
+[`ostack node`](#ostack-node) on RHOSP. `ostack logs --node` works on rhoso
+only for `nova-compute` (EDPM nodes); `ostack cp-health --node` is still not
+supported for rhoso.
 
 ### `ostack logs` on RHOSO
 
@@ -646,11 +648,12 @@ column holds the **pod name**. `--req-id` is filtered by the agent, not by
 
 - `<service>` (RHOSO list, different from RHOSP): `nova-api`,
   `nova-scheduler`, `nova-conductor`, `placement-api`, `neutron-server`,
-  `cinder-api`, `cinder-scheduler`, `glance-api`, `keystone`. Any other name
-  (including `nova-compute`, which runs on EDPM nodes) exits 1 before `oc`
+  `cinder-api`, `cinder-scheduler`, `glance-api`, `keystone`, plus
+  `nova-compute` on EDPM nodes (below). Any other name exits 1 before `oc`
   is called. The pod label selectors and container names follow the
   upstream operators and are not verified in a lab yet.
-- `--node` is not supported (exit 1 with `--node is not supported for rhoso`).
+- `--node` is not supported for these pod services (exit 1 with
+  `--node is not supported for rhoso`).
 
 ```console
 $ ostack logs nova-api --req-id req-aaaaaaaa-1111-4222-8333-000000000001 --since 2h
@@ -670,6 +673,33 @@ read), and pods over the limit as `error: pods: N more pods not read
 recognized`, ...), every pod failed (stderr `ostack: all pods failed` plus
 `error: <pod>: ...` lines), invalid input, or the read-only guard refused an
 `oc` call (the argv is never echoed).
+
+#### `nova-compute` on EDPM nodes
+
+Not verified in a lab yet. `ostack logs nova-compute [--req-id ID] [--since 1h]
+[--node N]` on RHOSO does not use `oc`: it reads
+`/var/log/containers/nova/nova-compute.log` over ssh through the same
+[node wrapper](#node-wrapper) as on RHOSP, but only on the `config.yaml`
+nodes with the role `edpm` (see the example in
+[`ostack node` on RHOSO (EDPM)](#ostack-node-on-rhoso-edpm)); OpenShift and
+control plane nodes are never contacted. Without `--node` every EDPM node is
+read in config order. The wrapper requests, ssh options, limits, `log_timezone`,
+redaction, text/`--json` format and exit codes are the same as for
+[`ostack logs`](#ostack-logs) on RHOSP, and the node column holds the config
+**node name** (failures say `all nodes failed` / `more nodes failed`).
+
+```console
+$ ostack logs nova-compute --req-id req-33333333-cccc-4ddd-8eee-000000000003 --since 2h
+2026-01-15T10:00:07.320Z | edpm-compute-0 | nova-compute | WARNING | nova.virt.libvirt.driver [req-33333333-cccc-4ddd-8eee-000000000003 ...] [instance: 00000000-0000-4000-8000-0000000000bb] Timeout waiting for vif plugging callback
+2026-01-15T10:00:08.000Z | edpm-compute-1 | nova-compute | ERROR | nova.compute.manager [req-33333333-cccc-4ddd-8eee-000000000003 ...] Fictional second-node error for the same request
+- | edpm-compute-1 | nova-compute | - | continuation of the second-node error
+2026-01-15T10:00:09.500Z | edpm-compute-0 | nova-compute | ERROR | nova.compute.manager [req-33333333-cccc-4ddd-8eee-000000000003 ...] [instance: 00000000-0000-4000-8000-0000000000bb] Instance failed to spawn: nova.exception.VirtualInterfaceCreateException: Virtual Interface creation failed
+```
+
+Exit code 1 before any ssh: `--node` names a node without the role `edpm`
+(`ostack logs: node is not an EDPM node (role 'edpm') for rhoso`; the name
+is not echoed) or an unknown node, or no node has the role `edpm`
+(`no EDPM nodes configured (role 'edpm'); add them to config.yaml`).
 
 ## Commands
 
@@ -692,7 +722,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
-| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`) |
+| `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP) |
 

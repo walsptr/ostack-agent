@@ -264,7 +264,7 @@ def test_req_id_without_match_is_empty() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"service": "nova-compute"},
+        {"service": "ovn-controller"},
         {"service": "secrets"},
         {"service": None},
         {"req_id": "req-*"},

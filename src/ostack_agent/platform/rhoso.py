@@ -37,15 +37,23 @@ transport to the node wrapper unchanged (:func:`ostack_agent.platform.rhosp.ssh_
 :func:`ostack_agent.platform.rhosp.check_lines`), but only for config nodes
 with the role :data:`EDPM_ROLE`: OpenShift and control plane nodes are never
 reached over ssh, and ``oc`` is not used on this path.
+
+For EDPM logs (:data:`EDPM_LOG_SERVICES`, i.e. ``nova-compute``),
+:meth:`RhosoAdapter.fetch_logs` delegates unchanged to
+:meth:`ostack_agent.platform.rhosp.RhospAdapter.fetch_logs` on a copy of the
+config that holds only the nodes with the role :data:`EDPM_ROLE` (same
+wrapper requests, ssh argv, caps, parsing, redaction and errors); ``oc`` is
+not used on that path either.
 """
 
+import dataclasses
 import datetime
 import re
 import shutil
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
-from ostack_agent.config import Config, ConfigError
+from ostack_agent.config import Config, ConfigError, Node
 from ostack_agent.normalize import (
     MAX_SINCE,
     LogRecord,
@@ -101,6 +109,12 @@ NODE_NOT_SUPPORTED = "node selection is not supported for rhoso"
 # refuses every node without it (fail closed: never ssh to OpenShift nodes).
 EDPM_ROLE = "edpm"
 NOT_EDPM_NODE = f"node is not an EDPM node (role '{EDPM_ROLE}') for rhoso"
+NO_EDPM_NODES = f"no EDPM nodes configured (role '{EDPM_ROLE}')"
+
+# Services whose logs live on EDPM data plane nodes (read over ssh through
+# the node wrapper, like RHOSP); each must be in rhosp.SERVICES and none in
+# rhoso_pods.LOG_SOURCES (tests compare).
+EDPM_LOG_SERVICES: Tuple[str, ...] = ("nova-compute",)
 
 # Detection probe: evidence label and the accepted shape of a deployed
 # version (e.g. "18.0.3" or "18.0.3-20250101.1"); anything else is dropped.
@@ -362,6 +376,52 @@ class RhosoAdapter:
             raise PlatformError(error or "ssh failed")
         return CheckResult(node=target.name, check=check, lines=tuple(lines))
 
+    @staticmethod
+    def _edpm_nodes(config: Config, node: Optional[str]) -> Tuple[Node, ...]:
+        """Config nodes with role :data:`EDPM_ROLE` (config order), or just ``node``.
+
+        Raises :class:`PlatformError` (name not echoed) for an unknown or
+        non-EDPM ``node`` and when no EDPM node is configured.
+        """
+        if node is None:
+            nodes = tuple(n for n in config.nodes if EDPM_ROLE in n.roles)
+            if not nodes:
+                raise PlatformError(NO_EDPM_NODES)
+            return nodes
+        if not config.nodes:
+            raise PlatformError(NO_EDPM_NODES)
+        try:
+            target = config.get_node(node)
+        except ConfigError as exc:
+            raise PlatformError(str(exc)) from None
+        if EDPM_ROLE not in target.roles:
+            raise PlatformError(NOT_EDPM_NODE)
+        return (target,)
+
+    def _fetch_edpm_logs(
+        self,
+        service: str,
+        since: datetime.timedelta,
+        req_id: Optional[str],
+        node: Optional[str],
+    ) -> LogResult:
+        """EDPM service logs through :class:`ostack_agent.platform.rhosp.RhospAdapter`.
+
+        Input is validated before any node is resolved; the RHOSP adapter
+        only ever sees EDPM nodes and the ssh runner (never ``oc``).
+        """
+        if req_id is not None:
+            req_id = validate_req_id(req_id)
+        _since_seconds(since)
+        if node is not None and not isinstance(node, str):
+            raise ValueError("invalid node name")
+        if self._config is None:
+            raise PlatformError(NO_EDPM_NODES)
+        nodes = self._edpm_nodes(self._config, node)
+        edpm_config = dataclasses.replace(self._config, nodes=nodes)
+        adapter = rhosp.RhospAdapter(edpm_config, runner=self._ssh_runner, now=self._now)
+        return adapter.fetch_logs(service, since=since, req_id=req_id, node=None)
+
     def cr_status(self) -> RhosoStatusResult:
         """Read both status kinds; one failing kind does not hide the other.
 
@@ -433,14 +493,21 @@ class RhosoAdapter:
         req_id: Optional[str] = None,
         node: Optional[str] = None,
     ) -> LogResult:
-        """Normalized log records of ``service``'s pods newer than ``now - since``.
+        """Normalized log records of ``service`` newer than ``now - since``.
 
-        ``node`` must be ``None`` (no node selection on RHOSO). Raises
+        For :data:`EDPM_LOG_SERVICES`: logs of the config nodes with the role
+        :data:`EDPM_ROLE` (or only ``node``, which must have that role) over
+        ssh, exactly as :meth:`ostack_agent.platform.rhosp.RhospAdapter.fetch_logs`.
+
+        Otherwise the service's pods: ``node`` must be ``None`` (no node
+        selection for pods). Raises
         :class:`PlatformError` when the pod list cannot be read or when
         every pod failed (``errors`` per pod); one failing pod does not hide
         the others. ``NodeError.node`` is the pod name (``pods`` for the
         pods over :data:`ostack_agent.rhoso_pods.MAX_LOG_PODS`).
         """
+        if isinstance(service, str) and service in EDPM_LOG_SERVICES:
+            return self._fetch_edpm_logs(service, since, req_id, node)
         # Validate everything before running anything.
         log_source(service)
         if req_id is not None:

@@ -415,7 +415,7 @@ def _factory_must_not_run(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
 @pytest.mark.parametrize(
     "args, message",
     [
-        (["nova-compute"], "unknown service for rhoso"),
+        (["nova-compute"], "no EDPM nodes configured (role 'edpm')"),
         (["ovn-controller"], "unknown service for rhoso"),
         ([EVIL], "unknown service for rhoso"),
         ([SVC, "--req-id", EVIL], "invalid request id"),
@@ -447,9 +447,11 @@ def test_invalid_input_rejected_before_oc(
 
 def test_unknown_service_lists_rhoso_services(cfg: None, monkeypatch: pytest.MonkeyPatch) -> None:
     _factory_must_not_run(monkeypatch)
-    result = _invoke("nova-compute")
+    result = _invoke("ovn-controller")
     assert result.stderr == (
-        "ostack: unknown service for rhoso; expected one of: " + ", ".join(LOG_SOURCES) + "\n"
+        "ostack: unknown service for rhoso; expected one of: "
+        + ", ".join(list(LOG_SOURCES) + ["nova-compute"])
+        + "\n"
     )
 
 
@@ -543,7 +545,9 @@ def test_auto_detected_rhoso_with_nodes_ignores_them(
 @pytest.mark.parametrize(
     "args, expected",
     [
-        (["nova-compute"], "ostack: unknown service for rhoso; expected one of: "),
+        (["nova-compute"], "ostack: no EDPM nodes configured (role 'edpm')"),
+        (["nova-compute", "--node", "c0"], "ostack: ostack logs: node is not an EDPM node"),
+        (["nova-compute", "--node", EVIL], "ostack: unknown node (not listed in config nodes)"),
         ([EVIL], "ostack: unknown service for rhoso; expected one of: "),
         ([SVC, "--node", EVIL], f"ostack: {cli.RHOSO_NODE_NOT_SUPPORTED}\n"),
         ([SVC, "--node", "c0"], f"ostack: {cli.RHOSO_NODE_NOT_SUPPORTED}\n"),
@@ -656,14 +660,18 @@ def test_kolla_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 def test_help_lists_services_per_platform() -> None:
     result = runner.invoke(app, ["logs", "--help"], terminal_width=300)
     assert result.exit_code == 0
-    flat = " ".join(result.output.split())
+    # Help text wraps at hyphens ("nova- conductor"); undo that.
+    flat = re.sub(r"(\w)- (\w)", r"\1-\2", " ".join(result.output.split()))
     assert "differs per platform" in flat
-    rhosp_part, rhoso_part = flat.split("RHOSO (platform: rhoso, control plane pods only)", 1)
+    rhosp_part, rhoso_part = flat.split("RHOSO (platform: rhoso): control plane pods:", 1)
     for service in RHOSP_SERVICES:
         assert service in rhosp_part
+    pods_part, edpm_part = rhoso_part.split("; EDPM nodes (config role edpm, over ssh):", 1)
     for service in LOG_SOURCES:
-        assert service in rhoso_part.split(".", 1)[0]
-    assert "Not for rhoso" in flat
+        assert service in pods_part
+    assert "nova-compute" not in pods_part
+    assert edpm_part.split(".", 1)[0].strip() == "nova-compute"
+    assert "RHOSO: only for EDPM services, on a node with role edpm" in flat
 
 
 def _readme_rhoso_section() -> str:
