@@ -289,13 +289,10 @@ def test_admin_commands_are_not_agent_commands() -> None:
     admin = _admin_oc_lines()
     assert any(line.startswith("oc apply ") for line in admin)
     assert any(line.startswith("oc create token ") for line in admin)
-    rejected = 0
+    assert any(line.startswith("oc get serviceaccount,role,rolebinding ") for line in admin)
     for line in admin:
-        try:
+        with pytest.raises(ReadOnlyViolation):
             readonly.check_oc_argv(_argv(line))
-        except ReadOnlyViolation:
-            rejected += 1
-    assert rejected >= 1
     assert "oc create token" in _admin_text()
 
 
@@ -318,6 +315,49 @@ def test_negative_can_i_documented(check: str) -> None:
     for line in lines:
         assert "--as" in line
         assert line.rstrip().endswith("# no"), line
+
+
+# --------------------------------------------------------------------------
+# Guard <-> manifest sync: check_oc_argv reads exactly what the Role grants
+# --------------------------------------------------------------------------
+
+LOG_PAIR = ("", "pods/log")
+
+
+def test_guard_kinds_match_manifest_exactly() -> None:
+    assert set(readonly.OC_ALLOWED_KINDS.values()) == _pairs() - {LOG_PAIR}
+
+
+@pytest.mark.parametrize("kind", sorted(readonly.OC_ALLOWED_KINDS))
+def test_every_guard_kind_is_granted_by_manifest(kind: str) -> None:
+    assert readonly.OC_ALLOWED_KINDS[kind] in _pairs()
+
+
+@pytest.mark.parametrize("pair", sorted(ALLOWED_PAIRS - {LOG_PAIR}), ids=lambda p: p[1])
+def test_every_manifest_resource_readable_through_guard(pair: Tuple[str, str]) -> None:
+    group, resource = pair
+    readonly.check_oc_argv(["get", resource, "-n", NAMESPACE, "-o", "json"])
+    readonly.check_oc_argv(["describe", resource, "-n", NAMESPACE])
+    if group:
+        readonly.check_oc_argv(["get", f"{resource}.{group}", "-n", NAMESPACE])
+    else:
+        with pytest.raises(ReadOnlyViolation):
+            readonly.check_oc_argv(["get", f"{resource}.v1"])
+
+
+def test_pod_logs_only_through_logs() -> None:
+    assert LOG_PAIR in _pairs()
+    readonly.check_oc_argv(["logs", "nova-api-0", "-n", NAMESPACE, "-c", "nova-api"])
+    readonly.check_oc_argv(["logs", "pod/nova-api-0", "-n", NAMESPACE])
+    assert "log" not in readonly.OC_ALLOWED_KINDS
+
+
+# "get pods/exec" is the kind/name form (a pod named "exec"), not a
+# subresource read, so only top-level resources are checked here.
+@pytest.mark.parametrize("resource", [r for r in FORBIDDEN_RESOURCES if "/" not in r])
+def test_guard_rejects_resources_absent_from_manifest(resource: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        readonly.check_oc_argv(["get", resource, "-n", NAMESPACE])
 
 
 def test_guard_rejects_auth_can_i() -> None:

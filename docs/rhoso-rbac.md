@@ -37,6 +37,10 @@ reviewed change of the manifest.
   line. `ostack_agent.readonly.check_oc_argv` rejects all of them in code.
   OpenStack API reads on RHOSO run the openstack client locally with a
   reader application credential, never inside a pod.
+- The same guard mirrors this manifest: `get`/`describe` accept only the
+  kinds the Role grants (`pods`, `events` and the four OpenStack CRs, with
+  no API group other than the manifest's), `oc logs` accepts one pod only,
+  and `-A`/`--all-namespaces` is rejected.
 - `oc` reads the default kubeconfig of the `ostack-agent` user,
   `~ostack-agent/.kube/config`.
 - CR status and pod logs read by the adapter still go through the secret

@@ -160,7 +160,6 @@ def test_violation_message_does_not_leak_secret() -> None:
 OC_ALLOWED = [
     "get pods -n openstack",
     "get pods -n openstack -o wide",
-    "get pods -A -o jsonpath={.items[*].metadata.name}",
     "describe openstackcontrolplane",
     "describe openstackcontrolplane -n openstack",
     "logs pod/x -c y --since=1h",
@@ -171,11 +170,64 @@ OC_ALLOWED = [
     "get pods -oname",
     "get pods --output=wide",
     "get pods --output json",
-    "get pods -Ao yaml",
     "get pods -o custom-columns=NAME:.metadata.name",
     "get openstackcontrolplane -o jsonpath={.status.conditions}",
     "api-resources",
     "version",
+    # resource kinds from the RHOSO RBAC manifest, all accepted forms
+    "get pod",
+    "get po -n openstack",
+    "get events -n openstack -o json",
+    "get event",
+    "get ev",
+    "get openstackcontrolplanes",
+    "get openstackversion -n openstack -o json",
+    "get openstackversions",
+    "get openstackdataplanenodesets",
+    "get openstackdataplanedeployment -n openstack -o wide",
+    "get openstackdataplanedeployments",
+    "get openstackcontrolplane.core.openstack.org",
+    "get openstackcontrolplanes.core.openstack.org -n openstack",
+    "get openstackversion.core.openstack.org",
+    "get openstackdataplanenodeset.dataplane.openstack.org",
+    "get openstackdataplanedeployments.dataplane.openstack.org",
+    "get Pods",
+    "get pods,events -n openstack",
+    "get pods,openstackcontrolplane -n openstack",
+    "get pods nova-api-0 nova-api-1 -n openstack",
+    "get pod/nova-api-0 -n openstack",
+    "get pod/nova-api-0 pods/nova-api-1",
+    "get openstackcontrolplane/openstack -o yaml",
+    "get openstackcontrolplane.core.openstack.org/openstack",
+    "describe pod nova-api-0 -n openstack",
+    "describe pods/nova-api-0",
+    "describe openstackdataplanenodeset/edpm-compute -n openstack",
+    # option values are consumed, not taken as resource kinds
+    "get -n openstack pods",
+    "get pods -l app=nova -n openstack",
+    "get pods --namespace openstack",
+    "get pods --namespace=openstack",
+    "get --namespace openstack pods",
+    "get pods --selector app=nova",
+    "get pods -L app -n openstack",
+    "get pods --label-columns app",
+    "get pods --field-selector status.phase=Running",
+    "get pods --field-selector=status.phase!=Running",
+    "get pods --sort-by .metadata.creationTimestamp",
+    "get events --sort-by=.lastTimestamp -n openstack",
+    "get pods -nopenstack",
+    "get pods -n=openstack",
+    "get pods -lapp=nova",
+    # logs: one pod by name or pod/<name>
+    "logs nova-api-0 -n openstack -c nova-api --since=1h --tail=200",
+    "logs nova-api-0 --previous",
+    "logs nova-api-0 -p",
+    "logs pods/nova-api-0",
+    "logs pod/nova-api-0 -c nova-api --since 1h --tail 200",
+    "logs -n openstack -c nova-api nova-api-0",
+    "logs --container nova-api nova-api-0",
+    "logs nova-api-0 --timestamps",
+    "logs ovn-controller-abc12.x",
 ]
 
 
@@ -261,6 +313,86 @@ OC_DENIED = [
     "get oauthauthorizetokens.oauth.openshift.io",
     "get oauthaccesstoken/x",
     "get useroauthaccesstokens",
+    # kinds outside the RHOSO RBAC manifest
+    "get configmaps",
+    "get configmap/x",
+    "get cm",
+    "get deployments",
+    "get deploy",
+    "get nodes",
+    "get pods,configmaps",
+    "get pods,cm -n openstack",
+    "get pods.v1",
+    "get pods.core",
+    "get events.events.k8s.io",
+    "get events.v1.events.k8s.io",
+    "get openstackcontrolplane.example.com",
+    "get openstackcontrolplanes.v1beta1.core.openstack.org",
+    "get openstackcontrolplane.dataplane.openstack.org",
+    "get openstackdataplanenodeset.core.openstack.org",
+    "get openstackcontrolplane.",
+    "get serviceaccounts",
+    "get serviceaccount,role,rolebinding -n openstack ostack-agent-reader",
+    "get roles",
+    "get rolebindings",
+    "get all",
+    "get novas",
+    "get osctlplane",
+    "describe node/x",
+    "describe nodes",
+    "describe configmap x",
+    "get pod/x configmap/y",
+    "get pod/x cm",
+    "get pod/x,configmap/y",
+    "get pod/x y",
+    "get pods x/y",
+    "get pods,",
+    "get ,pods",
+    "get /x",
+    # get / describe without a kind
+    "get",
+    "describe",
+    "get -n openstack",
+    # invalid object names
+    "get pods Nova",
+    "get pods x_y",
+    "get pod/",
+    "get pods " + "a" * 254,
+    # option values: missing, or unknown options whose value is not consumed
+    "get pods -n",
+    "get pods --namespace",
+    "get pods -l",
+    "get pods -n --raw",
+    "get pods --namespace --raw",
+    "get --unknown configmaps pods",
+    "get --unknown cm",
+    "logs nova-api-0 --since-time 2026-11-29T00:00:00Z",
+    # cross-namespace reads
+    "get pods -A",
+    "get pods -A -o jsonpath={.items[*].metadata.name}",
+    "get pods -Ao yaml",
+    "get pods -oA",
+    "get events --all-namespaces",
+    "get events --all-namespaces=true",
+    "describe pods -A",
+    "logs nova-api-0 -A",
+    # logs: only one pod target
+    "logs",
+    "logs -n openstack",
+    "logs -l app=nova",
+    "logs deployment/x",
+    "logs deploy/x",
+    "logs job/x",
+    "logs svc/x",
+    "logs node/x",
+    "logs po/x",
+    "logs secret/x",
+    "logs pods.v1/x",
+    "logs nova-api-0 nova-api",
+    "logs pod/a pod/b",
+    "logs pod/",
+    "logs Nova",
+    "logs pod/a/b",
     # watch
     "get pods -w",
     "get pods -Aw",
@@ -276,6 +408,35 @@ OC_DENIED = [
 def test_oc_write_or_secret_rejected(cmd: str) -> None:
     with pytest.raises(ReadOnlyViolation):
         check_oc_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["get", "hunter2"],
+        ["get", "pods,hunter2"],
+        ["get", "hunter2/x"],
+        ["get", "pods", "Hunter2"],
+        ["get", "pods.hunter2"],
+        ["describe", "hunter2.core.openstack.org/x"],
+        ["get", "pods", "-n", "-hunter2"],
+        ["logs", "hunter2/x"],
+        ["logs", "pod/Hunter2"],
+        ["logs", "x", "hunter2"],
+    ],
+)
+def test_oc_violation_does_not_echo_argv(argv: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_oc_argv(argv)
+    assert "hunter2" not in str(exc.value).lower()
+
+
+def test_oc_allowed_kinds_map_to_known_groups() -> None:
+    groups = {group for group, _ in readonly.OC_ALLOWED_KINDS.values()}
+    assert groups == {"", "core.openstack.org", "dataplane.openstack.org"}
+    for kind in readonly.OC_ALLOWED_KINDS:
+        assert kind not in readonly.OC_FORBIDDEN_RESOURCES
+        assert kind == kind.lower()
 
 
 def test_oc_empty_rejected() -> None:
