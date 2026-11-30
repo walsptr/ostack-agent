@@ -112,9 +112,9 @@ def _default_rhoso_adapter(cfg: Config) -> rhoso.RhosoAdapter:
 # should.
 rhoso_adapter_factory: Callable[[Config], rhoso.RhosoAdapter] = _default_rhoso_adapter
 
-# Dependency injection point: Config -> Detection (default: local markers
-# such as /etc/rhosp-release). Tests replace it so they never read the host
-# /etc; nothing else should.
+# Dependency injection point: Config -> Detection (default: the local
+# /etc/rhosp-release marker, then one guarded `oc get` for RHOSO). Tests
+# replace it so they never read the host /etc or run oc; nothing else should.
 platform_detector: Callable[[Config], platform_detect.Detection] = platform_detect.detect
 
 # `platform: auto` is only accepted for RHOSP releases with this major version.
@@ -455,10 +455,11 @@ def main(
 
 @app.command()
 def detect(json_out: bool = JsonOpt) -> None:
-    """Show the platform: from config.yaml, else detected from local markers.
+    """Show the platform: from config.yaml, else detected.
 
-    Only RHOSP is detected for now (from /etc/rhosp-release). Exit code 1
-    when the platform is unknown.
+    RHOSP from the local marker /etc/rhosp-release; without it, RHOSO from
+    one read-only `oc get openstackcontrolplane` (only when oc is on PATH).
+    Exit code 1 when the platform is unknown.
     """
     try:
         found = platform_detector(load_config())

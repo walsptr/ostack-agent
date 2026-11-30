@@ -521,8 +521,11 @@ reading it).
 ## RHOSO 18 (preview)
 
 RHOSO support in the CLI is partial: `ostack cp-health` and `ostack logs`
-(control plane pods only) work with `platform: rhoso` (set it in
-`config.yaml`; `platform: auto` does not detect RHOSO yet). `ostack node` and
+(control plane pods only) work with `platform: rhoso`. Set it in
+`config.yaml`: `platform: auto` can now detect RHOSO with one read-only
+`oc get openstackcontrolplane` (see [`ostack detect`](#ostack-detect); not
+verified in a lab yet), but `logs`, `cp-health` and `node` still only follow
+an auto-detected RHOSP and reject a detected RHOSO. `ostack node` and
 logs of EDPM data plane services (such as `nova-compute`) are not available
 for RHOSO yet.
 The cluster-side read-only boundary comes first: a cluster admin applies
@@ -641,7 +644,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 
 | Command | Purpose |
 | --- | --- |
-| `ostack detect` | platform from `config.yaml`, else detected from local markers (RHOSP `/etc/rhosp-release`) |
+| `ostack detect` | platform from `config.yaml`, else detected (RHOSP `/etc/rhosp-release`, then RHOSO by one read-only `oc get openstackcontrolplane`) |
 | `ostack info server [id]` | server list, or details of one server by ID or name |
 | `ostack info hypervisor [id]` | hypervisor list, or details of one hypervisor by ID or hostname |
 | `ostack info service [id]` | compute service list, or one compute service by exact ID |
@@ -659,14 +662,28 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 
 Shows the platform. `config.yaml` always wins: with `platform: rhosp|rhoso|kolla`
 that value is printed with `source: config` and no file is read. With
-`platform: auto` (or no config file) only local markers are checked, without
-network, ssh or subprocess calls. For now the only marker is
-`/etc/rhosp-release` (a fixed path; it cannot be changed by env vars or
-options): at most its first 256 bytes are read, only the first line is used,
-and it counts only if it starts with
-`Red Hat OpenStack Platform release X.Y`. Only the version is shown, never
-the file content. A missing, unreadable, binary or unrecognized file is not
-evidence. RHOSO and kolla are not detected yet.
+`platform: auto` (or no config file) detection runs in this order:
+
+1. RHOSP: the local marker `/etc/rhosp-release` (a fixed path; it cannot be
+   changed by env vars or options), without network, ssh or subprocess
+   calls: at most its first 256 bytes are read, only the first line is
+   used, and it counts only if it starts with
+   `Red Hat OpenStack Platform release X.Y`. Only the version is shown,
+   never the file content. A missing, unreadable, binary or unrecognized
+   file is not evidence. When it matches, nothing else is tried.
+2. RHOSO: only without a RHOSP marker and only when `oc` is on `PATH`, one
+   read-only `oc get openstackcontrolplane --namespace=openstack -o json`
+   (the same guarded, namespace-locked call as `cp-health`, 60 second
+   timeout, credentials from the runtime user's kubeconfig). RHOSO is
+   reported only when it exits 0 and returns at least one
+   OpenStackControlPlane; the version is its `status.deployedVersion` when
+   that looks like a version (such as `18.0.3`). Nothing else from the `oc`
+   output or errors is shown; any failure (no `oc`, timeout, error, no CR)
+   gives `unknown`. This probe is not verified in a lab yet: on RHOSO,
+   setting `platform: rhoso` in `config.yaml` is still recommended (it
+   skips the probe).
+
+Kolla is not detected yet.
 
 ```
 $ ostack detect
@@ -674,6 +691,9 @@ platform: rhosp | source: detected | version: 17.1
 evidence: /etc/rhosp-release
 $ ostack detect --json
 {"platform": "rhosp", "source": "detected", "version": "17.1", "evidence": ["/etc/rhosp-release"]}
+$ ostack detect          # RHOSO, no /etc/rhosp-release
+platform: rhoso | source: detected | version: 18.0.3
+evidence: oc get openstackcontrolplane
 ```
 
 Exit code 0 when the platform is known (config or detected). When nothing is

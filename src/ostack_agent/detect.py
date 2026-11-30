@@ -1,8 +1,18 @@
 """Platform detection (config always wins).
 
-Only local, read-only markers are used: no network, no ssh, no subprocess.
-For now the only marker is RHOSP's ``/etc/rhosp-release``; RHOSO (M4) and
-kolla (M5) are never detected and resolve to ``unknown`` unless set in
+Order for ``platform: auto``:
+
+1. RHOSP: the local, read-only marker ``/etc/rhosp-release`` (no network,
+   no ssh, no subprocess). When it matches, nothing else is tried.
+2. RHOSO: only when there is no RHOSP marker, one read-only
+   ``oc get openstackcontrolplane --namespace=openstack -o json``
+   (:func:`ostack_agent.platform.rhoso.probe_controlplane`: guarded argv,
+   namespace locked, 60 second timeout), and only when ``oc`` is on PATH.
+   RHOSO is reported only when that call exits 0 and returns at least one
+   OpenStackControlPlane CR; nothing from its stdout/stderr is shown except
+   a validated version. Not verified in a lab yet.
+
+Kolla (M5) is never detected and resolves to ``unknown`` unless set in
 config.yaml.
 
 The marker path is a constant: it cannot be changed through environment
@@ -17,6 +27,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
 from ostack_agent.config import Config
+from ostack_agent.platform.rhoso import PROBE_EVIDENCE, RhosoProbe, probe_controlplane
 
 RHOSP_RELEASE_PATH = "/etc/rhosp-release"
 MAX_RELEASE_BYTES = 256
@@ -26,6 +37,13 @@ UNKNOWN = "unknown"
 SOURCE_CONFIG = "config"
 SOURCE_DETECTED = "detected"
 SOURCE_NONE = "none"
+
+RhosoProber = Callable[[], Optional[RhosoProbe]]
+
+# Dependency injection point: the RHOSO probe used when ``detect`` gets no
+# ``rhoso_probe`` (default: one real, guarded ``oc get``). tests/conftest.py
+# replaces it so no test runs a real ``oc``; nothing else should.
+default_rhoso_probe: RhosoProber = probe_controlplane
 
 
 @dataclass(frozen=True)
@@ -92,8 +110,13 @@ def detect(
     cfg: Config,
     read_file: Callable[[str], Optional[bytes]] = read_release,
     exists: Callable[[str], bool] = os.path.exists,
+    rhoso_probe: Optional[RhosoProber] = None,
 ) -> Detection:
-    """Resolve the platform: config.yaml first, then local markers."""
+    """Resolve the platform: config.yaml, then the RHOSP marker, then RHOSO.
+
+    ``rhoso_probe`` (default :data:`default_rhoso_probe`) is called at most
+    once, and only for ``platform: auto`` without a RHOSP marker.
+    """
     if cfg.platform != "auto":
         return Detection(platform=cfg.platform, source=SOURCE_CONFIG)
     version = _rhosp_version(read_file, exists)
@@ -103,6 +126,14 @@ def detect(
             source=SOURCE_DETECTED,
             version=version,
             evidence=(RHOSP_RELEASE_PATH,),
+        )
+    probe = (rhoso_probe or default_rhoso_probe)()
+    if isinstance(probe, RhosoProbe):
+        return Detection(
+            platform="rhoso",
+            source=SOURCE_DETECTED,
+            version=probe.version,
+            evidence=(PROBE_EVIDENCE,),
         )
     return Detection(platform=UNKNOWN, source=SOURCE_NONE)
 

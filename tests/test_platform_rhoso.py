@@ -7,6 +7,8 @@ bytes from tests/fixtures/rhoso/.
 import ast
 import datetime
 import inspect
+import json
+import shutil
 import subprocess  # nosec B404 - only to fake TimeoutExpired / patch run
 from pathlib import Path
 from typing import List
@@ -24,10 +26,12 @@ from ostack_agent.platform.rhoso import (
     NAMESPACE,
     OC_TIMEOUT,
     RhosoAdapter,
+    RhosoProbe,
     RhosoStatusResult,
     oc_get_argv,
     oc_logs_argv,
     oc_pods_argv,
+    probe_controlplane,
     run_oc,
 )
 from ostack_agent.readonly import ReadOnlyViolation, check_oc_argv
@@ -495,3 +499,143 @@ def test_subprocess_only_inside_run_oc() -> None:
         is_name = isinstance(node, ast.Name) and node.id == "subprocess"
         if is_import or is_name:
             assert id(node) in inside
+
+
+# --------------------------------------------------------------------------
+# probe_controlplane (platform detection)
+# --------------------------------------------------------------------------
+
+
+def _found(_: str) -> str:
+    return "/usr/bin/oc"
+
+
+def _cp_json(version) -> bytes:  # type: ignore[no-untyped-def]
+    status = {"conditions": [{"type": "Ready", "status": "True"}]}
+    if version is not None:
+        status["deployedVersion"] = version
+    doc = {
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "kind": "OpenStackControlPlane",
+                "metadata": {"name": "openstack", "generation": 1},
+                "status": status,
+            }
+        ],
+    }
+    return json.dumps(doc).encode()
+
+
+def _probe(answer):  # type: ignore[no-untyped-def]
+    fake = FakeOc({CONTROLPLANE_KIND: answer})
+    return probe_controlplane(runner=fake, which=_found), fake
+
+
+def test_probe_defaults_are_real_oc_and_which() -> None:
+    params = inspect.signature(probe_controlplane).parameters
+    assert params["runner"].default is run_oc
+    assert params["which"].default is shutil.which
+
+
+def test_probe_without_oc_runs_nothing() -> None:
+    fake = FakeOc({})
+    asked: List[str] = []
+
+    def which(name: str):  # type: ignore[no-untyped-def]
+        asked.append(name)
+        return None
+
+    assert probe_controlplane(runner=fake, which=which) is None
+    assert asked == ["oc"]
+    assert fake.calls == []
+
+
+def test_probe_uses_the_existing_guarded_argv_once() -> None:
+    found, fake = _probe(ok(CP_JSON))
+    assert found == RhosoProbe(version="18.0.0-fictional.1")
+    assert fake.calls == [EXPECTED_ARGV[CONTROLPLANE_KIND]]
+    assert fake.calls == [oc_get_argv(CONTROLPLANE_KIND)]
+    check_oc_argv(fake.calls[0][1:], namespace="openstack")
+    for token in fake.calls[0]:
+        assert not token.startswith(("--kubeconfig", "--token", "--context", "--server"))
+
+
+def test_probe_reports_version_from_first_cr() -> None:
+    found, _ = _probe(ok(_cp_json("18.0.3")))
+    assert found == RhosoProbe(version="18.0.3")
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        None,
+        "",
+        "18",
+        "v18.0.3",
+        "18.0.3 extra",
+        "18.0.3;id",
+        "١٨.٠.٣",  # Arabic-Indic digits
+        "18.0.3-" + "a" * 40,
+        "password=FAKEsecret123",
+        "18.0.3\nx",
+        123,
+    ],
+)
+def test_probe_invalid_version_is_dropped(version) -> None:  # type: ignore[no-untyped-def]
+    found, _ = _probe(ok(_cp_json(version)))
+    assert found == RhosoProbe(version=None)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        RunResult(1, b"", b"error: password=FAKEsecret123 host ctl.example.invalid"),
+        RunResult(127, CP_JSON, b""),
+        TimeoutError("oc timed out"),
+        FileNotFoundError(),
+        PermissionError(),
+        OSError(5, "EIO"),
+        ok(b""),
+        ok(b"{not json"),
+        ok(b'{"kind": "PodList", "items": [{"kind": "Pod", "metadata": {}}]}'),
+        ok(b'{"kind": "List", "items": []}'),
+        ok(b"[]"),
+        ok(b"\xff\xfe\x00"),
+    ],
+)
+def test_probe_failures_are_not_rhoso(answer) -> None:  # type: ignore[no-untyped-def]
+    found, fake = _probe(answer)
+    assert found is None
+    assert len(fake.calls) == 1
+
+
+def test_probe_oversized_output_is_not_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed: List[str] = []
+    monkeypatch.setattr(rhoso, "parse_cr_status", lambda *a: parsed.append("x"))
+    big = b" " * (rhoso_status.MAX_INPUT_CHARS + 1)
+    found, _ = _probe(ok(big))
+    assert found is None
+    assert parsed == []
+
+
+def test_probe_readonly_violation_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeOc({CONTROLPLANE_KIND: ok(CP_JSON)})
+    monkeypatch.setattr(
+        rhoso, "oc_get_argv", lambda kind: ["oc", "delete", kind, "--namespace=openstack"]
+    )
+    with pytest.raises(ReadOnlyViolation):
+        probe_controlplane(runner=fake, which=_found)
+    assert fake.calls == []
+
+
+def test_probe_runner_readonly_violation_propagates() -> None:
+    with pytest.raises(ReadOnlyViolation):
+        _probe(ReadOnlyViolation("refused"))
+
+
+def test_probe_result_is_frozen() -> None:
+    found, _ = _probe(ok(CP_JSON))
+    with pytest.raises(AttributeError):
+        found.version = "x"  # type: ignore[misc, union-attr]

@@ -25,9 +25,16 @@ namespace-locked guard. :meth:`RhosoAdapter.fetch_logs` runs them: one
 in bytes before decoding and passed through
 :func:`ostack_agent.normalize.parse_line` (cleaned and redacted) before it
 leaves this module; ``since``/``req_id`` are filtered on the client side.
+
+For platform detection, :func:`probe_controlplane` runs the same fixed
+``oc get openstackcontrolplane`` argv once (only when ``oc`` is on PATH) and
+returns only whether a control plane CR exists and its validated version;
+nothing from stdout/stderr is returned.
 """
 
 import datetime
+import re
+import shutil
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
@@ -79,6 +86,13 @@ MAX_LOG_TAIL = 2000  # lines per oc logs call
 MAX_LOG_BYTES = 2 * 1024 * 1024  # stdout bytes kept per oc logs call (newest)
 MAX_LOG_RECORDS = 5000  # records kept across every pod (newest)
 NODE_NOT_SUPPORTED = "node selection is not supported for rhoso"
+
+# Detection probe: evidence label and the accepted shape of a deployed
+# version (e.g. "18.0.3" or "18.0.3-20250101.1"); anything else is dropped.
+PROBE_EVIDENCE = "oc get openstackcontrolplane"
+PROBE_VERSION_RE = re.compile(
+    r"\d{1,3}(?:\.\d{1,4}){1,3}(?:-[0-9A-Za-z][0-9A-Za-z.]{0,31})?", re.ASCII
+)
 
 Clock = Callable[[], datetime.datetime]
 
@@ -233,6 +247,44 @@ def _read_kind(runner: Runner, kind: str) -> Tuple[Optional[CrReport], Optional[
     if len(stdout) > MAX_INPUT_CHARS:
         return None, "output too large"
     return parse_cr_status(stdout.decode("utf-8", errors="replace"), kind), None
+
+
+@dataclass(frozen=True)
+class RhosoProbe:
+    """Result of a successful detection probe (an OpenStackControlPlane exists)."""
+
+    version: Optional[str] = None
+
+
+def _probe_version(report: CrReport) -> Optional[str]:
+    version = report.items[0].deployed_version
+    if isinstance(version, str) and PROBE_VERSION_RE.fullmatch(version):
+        return version
+    return None
+
+
+def probe_controlplane(
+    runner: Runner = run_oc,
+    which: Callable[[str], Optional[str]] = shutil.which,
+) -> Optional[RhosoProbe]:
+    """One read-only ``oc get openstackcontrolplane``; ``None`` unless RHOSO.
+
+    ``oc`` is only run when ``which("oc")`` finds it. A probe result needs
+    exit 0, parsed output and at least one CR; every other outcome (missing
+    ``oc``, timeout, start failure, non-zero exit, output over
+    :data:`ostack_agent.rhoso_status.MAX_INPUT_CHARS` bytes, unrecognized
+    JSON, no CR) gives ``None`` without raising. :class:`ReadOnlyViolation`
+    still propagates (a programming error). Output is never returned.
+    """
+    if not which(OC_BINARY):
+        return None
+    stdout, _ = _run(runner, oc_get_argv(CONTROLPLANE_KIND), "oc failed")
+    if stdout is None or len(stdout) > MAX_INPUT_CHARS:
+        return None
+    report = parse_cr_status(stdout.decode("utf-8", errors="replace"), CONTROLPLANE_KIND)
+    if not report.parsed or not report.items:
+        return None
+    return RhosoProbe(version=_probe_version(report))
 
 
 def _newest(groups: List[List[LogRecord]], limit: int) -> List[List[LogRecord]]:
