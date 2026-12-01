@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M4.7
+STATUS: IN_PROGRESS
+TARGET: M5
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -427,3 +427,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-01 | M4.7: helper credential reader bagian 3b — `--revoke --dedicated-user PROJECT` (mode identity `revoke` idempoten sebagai admin, tanpa CLI `openstack` operator, writer `remove` selalu dicoba) | sukses tanpa putaran perbaikan (tester PASS dengan 3 catatan minor, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 6629 test (6 skip), ruff/bandit bersih, shellcheck tidak terpasang (test skip) | M4.7: reader credential helper part 3b — --revoke --dedicated-user
 2026-12-01 | planner: next task = M4.7 bagian 4 (README langkah 2–3 via script + catatan keamanan/batas dari follow-up; script tidak diubah) | bagian 3b dicocokkan dengan kode (mode identity `revoke`, cabang `--revoke --dedicated-user`, `--help` ada; `test_no_agent_path_references_script` ada); README belum menyebut script | -
 2026-12-01 | M4.7: helper credential reader bagian 4 — README langkah 2–3 via script (script jalur utama, perintah manual sebagai referensi) + test opsi/frasa | sukses tanpa putaran perbaikan (tester PASS dengan 4 catatan minor, reviewer APPROVE dengan 3 LOW + 2 Info; LOW checkout yang bisa dibaca `stack` dan daftar exit 2 diperbaiki langsung, sisanya follow-up), 6685 test (6 skip), ruff/bandit bersih; M4.7 selesai → STATUS: DONE | M4.7: reader credential helper part 4 — README steps 2–3 via the script
+2026-12-02 | manusia: tambah milestone M5 aplikasi agent (TUI sendiri, multi-LLM); kolla jadi M6, alert-RCA jadi M7; TARGET naik ke M5 | M4.7 tetap DONE; M5 menunggu planner | docs: M5 agent app, kolla → M6, alert RCA → M7, TARGET M5

@@ -332,9 +332,74 @@ and the runtime profile keeps `openstack`/`sudo` denied.
   existing-name stop, cleanup on writer failure, `--revoke`, bounded
   expiry, and that no `ostack`/skill/launcher path references the script.
 
-## M5 — Upstream kolla-ansible adapter
+## M5 — Agent app (own TUI, multi-LLM)
+Kolla moved to M6 and headless alert RCA to M7 (human decision 2026-12-02).
+This milestone reverses the M4.5 rule "no new LLM library, the launcher only
+runs the `claude` binary" for the `ostack-agent` entry point only (see
+docs/DECISIONS.md). The read tools (`api/`, `platform/`, `normalize`,
+`cphealth`, `readonly`, `redact`, ...) never import `agent/`, `tui/` or a
+provider module (AST/import test, as for `launcher`).
+1. Entry split: `ostack-agent` = agent app (no args → chat, `ask`), `ostack`
+   = read-only tool CLI.
+   - Remove `Bash(ostack-agent:*)` from `runtime/claude-settings.json`; update
+     `tests/test_runtime_settings.py` (allow list, `ALLOWED_BASH_PREFIXES`) and
+     `launcher.PROFILE_SHA256` (its test must stay green). The skills and the
+     runtime profile only ever call `ostack`.
+   - `ostack chat` / `ostack ask` keep working during the transition (or move
+     to `ostack-agent` with a short deprecation message; planner decides,
+     recorded in DECISIONS). Until the TUI exists, `ostack-agent` with no args
+     runs the current `chat` launcher.
+   - AGENTS.md section 2, README Commands and CLI help updated to the split.
+2. Agent core (`ostack_agent/agent/`, no UI):
+   - Provider interface: stream text, tool calls, usage (tokens).
+   - Loop with max steps and wall-clock timeout (both bounded in config).
+   - Tools:
+     - `ostack(argv: list[str])`, executed in-process through the CLI app
+       with a subcommand allowlist (`detect`, `info`, `events`, `logs`,
+       `cp-health`, `node`); no shell, no `chat`/`ask`/agent recursion,
+       argv items validated (strings, bounded count/length, no control
+       characters). The existing `readonly` guard and output limits still
+       apply; the output returned to the model is the same redacted text.
+     - `load_skill(name)` / `read_reference(path)`: only files under
+       `.claude/skills/` (resolved path must stay inside it, no symlinks
+       out, size-bounded).
+   - Transcript kept in memory only; export to markdown on request (redacted,
+     written with `umask 077`, never overwrites without asking).
+3. Providers (config section `agent:` in `config.yaml`, validated like the
+   rest; secret-looking keys or values rejected):
+   - `openai-compat`: `base_url`, `model`; the API key is read from an env
+     var whose NAME is in config (`api_key_env`), never the key itself.
+     https required except for loopback (local model); no new dependency
+     (stdlib HTTP client) unless a decision says otherwise.
+   - `claude-code`: drives `claude -p --output-format stream-json` with
+     `runtime/claude-settings.json` and the launcher preflight checks, session
+     resume; tool calls are rendered, but executed by the Claude CLI under
+     the runtime profile (the agent core does not execute them).
+4. TUI (`ostack_agent/tui/`, optional extra `ostack-agent[tui]`, Textual or
+   prompt_toolkit, must run on the director's Python 3.9): chat pane with
+   streaming, collapsible tool-call blocks (command + redacted output),
+   status bar (platform, cloud, provider/model), slash commands `/model`,
+   `/clear`, `/export`; Ctrl-C cancels the current turn. Without the extra
+   installed, `ostack-agent` prints how to install it (or falls back to a
+   plain line-based chat; planner decides).
+5. Eval harness: `ostack-agent eval` runs fixture scenarios (e.g.
+   no-valid-host) against a provider and scores the report (root cause
+   confirmed, evidence lines real, i.e. present in the fixture output). Uses
+   only scrubbed fixtures under `tests/fixtures/`; never a live cloud.
+6. README + skills: provider setup, data-egress warning (logs and command
+   output go to the LLM provider; use a local model for air-gapped sites),
+   security model per provider (`claude-code`: Claude CLI permission
+   profile; `openai-compat`: in-process tool allowlist + `readonly`).
+- Acceptance (per task, on top of the DoD): providers tested with a fake
+  provider / fake HTTP server and a fake `claude` binary (no network, no
+  real API key in tests); tests that a disallowed subcommand, `chat`/`ask`
+  recursion, a shell metacharacter argv and a path outside `.claude/skills`
+  are refused; the API key value never appears in config, transcript,
+  export, logs or error messages; read-tool modules do not import the agent.
+
+## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 
-## M6 — Headless alert RCA
+## M7 — Headless alert RCA
 - `runner/alert-rca.sh`: Alertmanager webhook payload → `claude -p` with openstack-rca skill
   → markdown report saved to reports/; runs in sandbox with reader creds only
