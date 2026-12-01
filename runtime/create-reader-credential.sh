@@ -7,6 +7,7 @@
 # admin credentials, e.g.:
 #     source ~/overcloudrc
 #     runtime/create-reader-credential.sh [--expires-in-days N]
+#     runtime/create-reader-credential.sh --revoke
 # The agent never runs this script: it refuses to run as root or as the
 # ostack-agent user, and the runtime profile denies openstack and sudo.
 #
@@ -23,12 +24,23 @@
 #     (mode 600, atomic replace, symlinks refused); other entries are kept.
 #     The secret is never stored in a shell variable, argv, env or file of
 #     the operator, and never printed.
-#   - when create or the writer fails, deletes the new credential again
+#   - when create succeeded but the writer failed, deletes the new credential
+#     again; when create itself failed or the script was interrupted (INT,
+#     TERM, HUP) nothing is deleted (its state is unknown) and a hint to check
+#     "openstack application credential list" and run --revoke is printed
 #   - prints only the credential name, the expiry (UTC) and the file path
 #
+# --revoke (same user, environment and prerequisite checks): deletes the
+# credential ostack-agent-reader when it is listed, then removes the
+# overcloud-reader entry from the agent's clouds.yaml (same writer rules, other
+# entries kept, nothing written when there is nothing to remove). Both steps
+# are tried even when one fails. Prints only the credential name and the file
+# path; running it again is a no-op.
+#
 # Exit codes: 0 ok, 1 failed (missing prerequisite, credential already
-# exists, create or write failed), 2 usage error, wrong user (root or
-# ostack-agent) or OS_AUTH_URL missing/invalid (forgot to source overcloudrc).
+# exists, create, write, delete or remove failed, interrupted), 2 usage error,
+# wrong user (root or ostack-agent) or OS_AUTH_URL missing/invalid (forgot to
+# source overcloudrc).
 set +x
 set -euo pipefail
 umask 077
@@ -43,13 +55,15 @@ readonly MAX_DAYS=30
 readonly DEFAULT_DAYS=2
 readonly CRED_DESCRIPTION="ostack-agent read-only"
 readonly STAT=/usr/bin/stat
+readonly READLINK=/usr/bin/readlink
 readonly AUTH_URL_RE='^https?://[^[:space:][:cntrl:]]+$'
 readonly NAME_RE='^[A-Za-z0-9._-]{1,64}$'
 readonly DAYS_RE='^[1-9][0-9]?$'
 
 # Fixed writer code (quoted heredoc: no expansion, never built from input).
-# It runs as ostack-agent with the agent venv interpreter and reads the
-# create output (JSON with id and secret) from stdin.
+# It runs as ostack-agent with the agent venv interpreter. Mode "write" reads
+# the create output (JSON with id and secret) from stdin and stores the cloud
+# entry; mode "remove" removes the cloud entry and reads no stdin.
 IFS= read -r -d '' WRITER <<'EOF' || true
 import json
 import os
@@ -143,12 +157,7 @@ def write_atomic(cfg_dir, target, doc):
         raise
 
 
-def main():
-    if len(sys.argv) != 6:
-        die("bad arguments")
-    home, cloud, auth_url, region, interface = sys.argv[1:]
-    cred_id, secret = read_credential()
-    euid = os.geteuid()
+def config_dir(home, euid):
     cfg_dir = os.path.join(home, ".config", "openstack")
     try:
         st = os.lstat(cfg_dir)
@@ -156,6 +165,13 @@ def main():
         die("config directory is missing")
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
         die("config directory is not a directory owned by the agent user")
+    return cfg_dir
+
+
+def write_entry(home, cloud, auth_url, region, interface):
+    cred_id, secret = read_credential()
+    euid = os.geteuid()
+    cfg_dir = config_dir(home, euid)
     target = os.path.join(cfg_dir, "clouds.yaml")
     doc = load_existing(target, euid)
     clouds = doc.get("clouds")
@@ -183,6 +199,35 @@ def main():
         die("cannot write clouds.yaml: " + type(exc).__name__)
 
 
+def remove_entry(home, cloud):
+    euid = os.geteuid()
+    cfg_dir = config_dir(home, euid)
+    target = os.path.join(cfg_dir, "clouds.yaml")
+    doc = load_existing(target, euid)
+    clouds = doc.get("clouds")
+    if clouds is None:
+        return
+    if not isinstance(clouds, dict):
+        die("clouds in clouds.yaml is not a mapping")
+    if cloud not in clouds:
+        return
+    del clouds[cloud]
+    try:
+        write_atomic(cfg_dir, target, doc)
+    except (OSError, yaml.YAMLError) as exc:
+        die("cannot write clouds.yaml: " + type(exc).__name__)
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 6 and args[0] == "write":
+        write_entry(*args[1:])
+    elif len(args) == 3 and args[0] == "remove":
+        remove_entry(*args[1:])
+    else:
+        die("bad arguments")
+
+
 main()
 EOF
 readonly WRITER
@@ -199,14 +244,17 @@ fail() {
 }
 
 usage() {
-    say "usage: create-reader-credential.sh [--expires-in-days N] [-h|--help]"
+    say "usage: create-reader-credential.sh [--expires-in-days N | --revoke] [-h|--help]"
     say "Run as the stack user after 'source ~/overcloudrc'. Creates the reader"
     say "application credential $CRED_NAME (expires in N days, $MIN_DAYS..$MAX_DAYS,"
     say "default $DEFAULT_DAYS) and writes cloud $CLOUD_NAME to the clouds.yaml of $AGENT_USER."
+    say "--revoke deletes $CRED_NAME and removes cloud $CLOUD_NAME from that clouds.yaml."
+    say "Exit codes: 0 ok, 1 failed, 2 usage error, wrong user or OS_AUTH_URL missing."
 }
 
 # --- arguments (values are never echoed back) -------------------------------
 DAYS=""
+MODE=create
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h | --help)
@@ -214,7 +262,7 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         --expires-in-days)
-            if [ -n "$DAYS" ] || [ "$#" -lt 2 ]; then
+            if [ -n "$DAYS" ] || [ "$MODE" != create ] || [ "$#" -lt 2 ]; then
                 fail 2 "invalid --expires-in-days (see --help)"
             fi
             if [[ ! "$2" =~ $DAYS_RE ]] || [ "$2" -lt "$MIN_DAYS" ] || [ "$2" -gt "$MAX_DAYS" ]; then
@@ -222,6 +270,13 @@ while [ "$#" -gt 0 ]; do
             fi
             DAYS=$2
             shift 2
+            ;;
+        --revoke)
+            if [ -n "$DAYS" ] || [ "$MODE" != create ]; then
+                fail 2 "--revoke takes no other option (see --help)"
+            fi
+            MODE=revoke
+            shift
             ;;
         *)
             fail 2 "unknown argument (see --help)"
@@ -231,7 +286,7 @@ done
 if [ -z "$DAYS" ]; then
     DAYS=$DEFAULT_DAYS
 fi
-readonly DAYS
+readonly DAYS MODE
 
 if [ "$EUID" -eq 0 ]; then
     fail 2 "must not be run as root; run it as the stack user"
@@ -277,13 +332,17 @@ not_group_other_writable() {
     ((!(8#$mode & 8#022)))
 }
 
-# Trusted commands: absolute regular executable, not writable by others,
-# in a directory not writable by group/other.
+# Trusted commands: absolute regular executable in a PATH directory not
+# writable by group/other; symlinks are resolved (fixed readlink path) and the
+# resolved file and its directory must not be writable by group/other either.
 check_trusted() {
-    local path=$1
+    local path=$1 real
+    real=$("$READLINK" -f -- "$path") || real=""
     if [[ "$path" != /* ]] || [ ! -f "$path" ] || [ ! -x "$path" ] ||
-        ! not_group_other_writable "$path" ||
-        ! not_group_other_writable "${path%/*}/"; then
+        ! not_group_other_writable "${path%/*}/" ||
+        [[ "$real" != /* ]] || [ ! -f "$real" ] || [ ! -x "$real" ] ||
+        ! not_group_other_writable "$real" ||
+        ! not_group_other_writable "${real%/*}/"; then
         fail 1 "untrusted $2 command (directory or file writable by group/other); fix PATH"
     fi
 }
@@ -354,12 +413,39 @@ if ! as_agent /usr/bin/test -x "$AGENT_PYTHON"; then
     fail 1 "$AGENT_PYTHON is missing; run runtime/setup-runtime-user.sh first"
 fi
 
+# True when the list of names in $1 has a line that is exactly CRED_NAME
+# (no pattern matching on the names).
+has_credential() {
+    [[ $'\n'"$1"$'\n' == *$'\n'"$CRED_NAME"$'\n'* ]]
+}
+
+# --- revoke: delete the credential, then remove the cloud entry --------------
+if [ "$MODE" = revoke ]; then
+    failed=0
+    if names=$("$OPENSTACK" application credential list -f value -c Name); then
+        if has_credential "$names" &&
+            ! "$OPENSTACK" application credential delete "$CRED_NAME" >/dev/null 2>/dev/null; then
+            printf 'create-reader-credential: could not delete credential %s\n' "$CRED_NAME" >&2
+            failed=1
+        fi
+    else
+        printf 'create-reader-credential: cannot list application credentials\n' >&2
+        failed=1
+    fi
+    if ! as_agent "$AGENT_PYTHON" -I -c "$WRITER" remove "$AGENT_HOME" "$CLOUD_NAME"; then
+        printf 'create-reader-credential: could not remove cloud %s from %s\n' "$CLOUD_NAME" "$CLOUDS_FILE" >&2
+        failed=1
+    fi
+    say "credential: $CRED_NAME"
+    say "clouds.yaml: $CLOUDS_FILE"
+    exit "$failed"
+fi
+
 # --- existing credential -----------------------------------------------------
 names=$("$OPENSTACK" application credential list -f value -c Name) ||
     fail 1 "cannot list application credentials"
-# Exact line match (no pattern matching on the names).
-if [[ $'\n'"$names"$'\n' == *$'\n'"$CRED_NAME"$'\n'* ]]; then
-    fail 1 "credential $CRED_NAME already exists; remove it with --revoke (coming soon) or 'openstack application credential delete $CRED_NAME'"
+if has_credential "$names"; then
+    fail 1 "credential $CRED_NAME already exists; remove it first with --revoke"
 fi
 
 EXPIRES=$("$DATE_CMD" -u -d "+$DAYS days" +%Y-%m-%dT%H:%M:%S) ||
@@ -369,22 +455,42 @@ if [[ ! "$EXPIRES" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]
 fi
 readonly EXPIRES
 
+# Static hint for when the state of the credential is unknown (create failed
+# or the script was interrupted): nothing is deleted by name then.
+unknown_state_hint() {
+    printf 'create-reader-credential: %s; credential %s may exist: check %s and run this script with --revoke\n' \
+        "$1" "$CRED_NAME" "'openstack application credential list'" >&2
+}
+
+on_signal() {
+    trap - INT TERM HUP
+    unknown_state_hint "interrupted"
+    exit 1
+}
+
 # --- create: the JSON output (with the secret) goes only into the writer -----
 set +e
+trap on_signal INT TERM HUP
 "$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" -f json -c id -c secret \
-    | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
+    | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
 STATUSES=("${PIPESTATUS[@]}")
 set -e
 
-if [ "${STATUSES[0]}" -ne 0 ] || [ "${STATUSES[1]}" -ne 0 ]; then
-    printf 'create-reader-credential: create or write failed; deleting %s\n' "$CRED_NAME" >&2
+if [ "${STATUSES[0]}" -ne 0 ]; then
+    unknown_state_hint "create failed"
+    exit 1
+fi
+if [ "${STATUSES[1]}" -ne 0 ]; then
+    # create succeeded (this run made the credential), so deleting it is safe.
+    printf 'create-reader-credential: write failed; deleting %s\n' "$CRED_NAME" >&2
     if "$OPENSTACK" application credential delete "$CRED_NAME" >/dev/null 2>/dev/null; then
         printf 'create-reader-credential: credential deleted\n' >&2
     else
-        printf 'create-reader-credential: could not delete credential %s; delete it by hand\n' "$CRED_NAME" >&2
+        printf 'create-reader-credential: could not delete credential %s; run this script with --revoke\n' "$CRED_NAME" >&2
     fi
     exit 1
 fi
+trap - INT TERM HUP
 
 say "credential: $CRED_NAME"
 say "expires: $EXPIRES UTC"

@@ -59,12 +59,21 @@ if args[:3] == ["application", "credential", "list"]:
         sys.exit(1)
     print(value("names", "other-credential"))
 elif args[:3] == ["application", "credential", "create"]:
+    if flag("create_signal"):
+        import signal
+        os.kill(os.getppid(), signal.SIGTERM)
     if flag("create_fail"):
         sys.stderr.write("create failed\\n")
+        if flag("create_fail_after_output"):
+            print(json.dumps({"id": value("cred_id", ""), "secret": value("secret", "")}))
         sys.exit(1)
     print(json.dumps({"id": value("cred_id", ""), "secret": value("secret", "")}, indent=2))
 elif args[:3] == ["application", "credential", "delete"]:
-    sys.exit(1 if flag("delete_fail") else 0)
+    if flag("delete_fail"):
+        sys.exit(1)
+    names = [n for n in value("names", "other-credential").splitlines() if n != args[3]]
+    with open(os.path.join(STATE, "names"), "w", encoding="utf-8") as fh:
+        fh.write("\\n".join(names) + "\\n")
 else:
     sys.exit(3)
 """,
@@ -298,7 +307,7 @@ def test_sudo_argv_and_env_are_fixed(env):
     tail = writer[0][len(fixed) :]
     assert tail[0] == home + "/venv/bin/python"
     assert tail[1:3] == ["-I", "-c"]
-    assert tail[4:] == [home, "overcloud-reader", AUTH_URL, "", "public"]
+    assert tail[4:] == ["write", home, "overcloud-reader", AUTH_URL, "", "public"]
     for argv in calls:
         assert "operator-password" not in json.dumps(argv)
 
@@ -524,20 +533,49 @@ def test_clouds_bad_yaml_unchanged(env, content):
     assert env.files() == before
 
 
-def test_create_failure_deletes(env):
+def _assert_unknown_state_hint(env, result):
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert env.openstack_actions() == ["list", "create"]
+    assert result.stdout == ""
+    assert "'openstack application credential list'" in result.stderr
+    assert "--revoke" in result.stderr
+    assert "ostack-agent-reader" in result.stderr
+    _assert_no_secret_leak(env, result)
+
+
+def test_create_failure_never_deletes(env):
     env.set("create_fail")
     result = env.run()
-    _assert_cleanup(env, result)
+    _assert_unknown_state_hint(env, result)
+    assert "create failed;" in result.stderr
     assert not env.clouds.exists()
 
 
-def test_create_failure_delete_failure_message(env):
+def test_create_failure_after_writer_success_never_deletes(env):
     env.set("create_fail")
+    env.set("create_fail_after_output")
+    result = env.run()
+    _assert_unknown_state_hint(env, result)
+    assert CRED_ID not in result.stdout + result.stderr
+
+
+def test_writer_failure_delete_failure_message(env, tmp_path):
+    env.clouds.symlink_to(tmp_path / "missing.yaml")
     env.set("delete_fail")
     result = env.run()
     assert result.returncode == 1
-    assert "could not delete credential ostack-agent-reader; delete it by hand" in result.stderr
-    assert not env.clouds.exists()
+    assert env.openstack_actions() == ["list", "create", "delete"]
+    assert "could not delete credential ostack-agent-reader; run this script with --revoke" in (
+        result.stderr
+    )
+    _assert_no_secret_leak(env, result)
+
+
+def test_signal_during_create_prints_hint_and_never_deletes(env):
+    env.set("create_signal")
+    result = env.run()
+    _assert_unknown_state_hint(env, result)
+    assert "interrupted;" in result.stderr
 
 
 @pytest.mark.parametrize("secret", ["", "has space", "x" * 513, 'quote"s'])
@@ -548,6 +586,297 @@ def test_invalid_secret_rejected(env, secret):
     assert env.openstack_actions() == ["list", "create", "delete"]
     assert not env.clouds.exists()
     assert sorted(os.listdir(env.cfg)) == []
+
+
+# --- symlinked commands ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("cmd", ["openstack", "sudo"])
+@pytest.mark.parametrize("mode", [0o777, 0o757, 0o775])
+def test_symlink_to_untrusted_dir_exit_1(env, cmd, mode):
+    target_dir = env.tmp / "loose"
+    target_dir.mkdir()
+    shutil.copy2(env.bin / cmd, target_dir / cmd)
+    target_dir.chmod(mode)
+    (env.bin / cmd).unlink()
+    (env.bin / cmd).symlink_to(target_dir / cmd)
+    before = env.files()
+    result = env.run()
+    _assert_refused(env, result, 1)
+    assert "untrusted" in result.stderr
+    assert env.log() == []
+    assert env.files() == before
+
+
+@pytest.mark.parametrize("cmd", ["openstack", "sudo"])
+def test_symlink_to_group_writable_file_exit_1(env, cmd):
+    target_dir = env.tmp / "tight"
+    target_dir.mkdir()
+    shutil.copy2(env.bin / cmd, target_dir / cmd)
+    (target_dir / cmd).chmod(0o775)
+    target_dir.chmod(0o755)
+    (env.bin / cmd).unlink()
+    (env.bin / cmd).symlink_to(target_dir / cmd)
+    result = env.run()
+    _assert_refused(env, result, 1)
+
+
+@pytest.mark.parametrize("cmd", ["openstack", "sudo"])
+def test_symlink_to_trusted_dir_ok(env, cmd):
+    target_dir = env.tmp / "tight"
+    target_dir.mkdir()
+    shutil.copy2(env.bin / cmd, target_dir / cmd)
+    target_dir.chmod(0o755)
+    (env.bin / cmd).unlink()
+    (env.bin / cmd).symlink_to(target_dir / cmd)
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    _assert_no_secret_leak(env, result)
+
+
+# --- writer modes (run directly, as the test user) --------------------------------
+
+
+def _writer_code():
+    return WRITER_PART + "\n"
+
+
+def _run_writer(env, *args, stdin=""):
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [sys.executable, "-I", "-c", _writer_code(), *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["write"],
+        ["write", "h", "c", "u", "r"],
+        ["write", "h", "c", "u", "r", "i", "extra"],
+        ["remove", "h"],
+        ["remove", "h", "c", "extra"],
+        ["delete", "h", "c"],
+        ["WRITE", "h", "c", "u", "r", "i"],
+        ["h", "c", "u", "r", "i"],
+    ],
+)
+def test_writer_rejects_bad_mode_or_argc(env, args):
+    env.clouds.write_text(yaml.safe_dump({"clouds": {"overcloud-reader": {}}}), encoding="utf-8")
+    before = env.clouds.read_text(encoding="utf-8")
+    result = _run_writer(env, *[str(env.home) if a == "h" else a for a in args])
+    assert result.returncode == 1
+    assert "bad arguments" in result.stderr
+    assert env.clouds.read_text(encoding="utf-8") == before
+
+
+# --- revoke --------------------------------------------------------------------
+
+
+def _clouds_doc(env, entries):
+    env.clouds.write_text(yaml.safe_dump({"clouds": entries}), encoding="utf-8")
+    env.clouds.chmod(0o600)
+
+
+OTHER_CLOUD = {"auth": {"auth_url": "https://other.example.org:5000", "token": "keep-me"}}
+
+
+def _assert_revoke_output(env, result):
+    assert result.stdout.splitlines() == [
+        "credential: ostack-agent-reader",
+        f"clouds.yaml: {env.clouds}",
+    ]
+    out = result.stdout + result.stderr
+    assert CRED_ID not in out
+    assert "keep-me" not in out
+    _assert_no_secret_leak(env, result)
+    for entry in env.log():
+        assert CRED_ID not in json.dumps(entry["argv"])
+
+
+def test_revoke_deletes_and_removes_entry(env):
+    env.set("names", "foo\nostack-agent-reader")
+    entry = {"auth": {"application_credential_id": CRED_ID}}
+    _clouds_doc(env, {"other": OTHER_CLOUD, "overcloud-reader": entry})
+    result = env.run("--revoke")
+    assert result.returncode == 0, result.stderr
+    assert env.openstack_actions() == ["list", "delete"]
+    assert env.calls("openstack")[1] == [
+        "application",
+        "credential",
+        "delete",
+        "ostack-agent-reader",
+    ]
+    doc = yaml.safe_load(env.clouds.read_text(encoding="utf-8"))
+    assert doc == {"clouds": {"other": OTHER_CLOUD}}
+    assert stat.S_IMODE(env.clouds.stat().st_mode) == 0o600
+    assert sorted(os.listdir(env.cfg)) == ["clouds.yaml"]
+    _assert_revoke_output(env, result)
+
+
+def test_revoke_sudo_argv_fixed_without_secret(env):
+    env.set("names", "ostack-agent-reader")
+    _clouds_doc(env, {"overcloud-reader": {"auth": {"application_credential_id": CRED_ID}}})
+    result = env.run("--revoke", env={"OS_PASSWORD": "operator-password"})
+    assert result.returncode == 0, result.stderr
+    home = str(env.home)
+    fixed = SUDO_PREFIX + [f"HOME={home}", "PATH=/usr/bin:/bin"]
+    writer = [a for a in env.calls("sudo") if "-c" in a]
+    assert len(writer) == 1
+    tail = writer[0][len(fixed) :]
+    assert writer[0][: len(fixed)] == fixed
+    assert tail[0] == home + "/venv/bin/python"
+    assert tail[1:3] == ["-I", "-c"]
+    assert tail[4:] == ["remove", home, "overcloud-reader"]
+    assert "operator-password" not in json.dumps(env.calls("sudo"))
+
+
+def test_revoke_twice_is_idempotent(env):
+    env.set("names", "ostack-agent-reader")
+    _clouds_doc(env, {"other": OTHER_CLOUD, "overcloud-reader": {"auth": {}}})
+    first = env.run("--revoke")
+    assert first.returncode == 0, first.stderr
+    st = env.clouds.stat()
+    content = env.clouds.read_bytes()
+    (env.state / "log").unlink()
+    second = env.run("--revoke")
+    assert second.returncode == 0, second.stderr
+    assert env.openstack_actions() == ["list"]
+    after = env.clouds.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    assert env.clouds.read_bytes() == content
+    _assert_revoke_output(env, second)
+
+
+def test_revoke_entry_only(env):
+    _clouds_doc(env, {"overcloud-reader": {"auth": {}}})
+    result = env.run("--revoke")
+    assert result.returncode == 0, result.stderr
+    assert env.openstack_actions() == ["list"]
+    assert yaml.safe_load(env.clouds.read_text(encoding="utf-8")) == {"clouds": {}}
+    _assert_revoke_output(env, result)
+
+
+@pytest.mark.parametrize("content", [None, "", "clouds:\n  other: {}\n", "other: 1\n"])
+def test_revoke_nothing_to_remove_writes_nothing(env, content):
+    if content is not None:
+        env.clouds.write_text(content, encoding="utf-8")
+    before = env.files()
+    st = env.clouds.stat() if content is not None else None
+    result = env.run("--revoke")
+    assert result.returncode == 0, result.stderr
+    assert env.files() == before
+    if st is not None:
+        after = env.clouds.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    _assert_revoke_output(env, result)
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_revoke_clouds_symlink_still_deletes(env, tmp_path, dangling):
+    env.set("names", "ostack-agent-reader")
+    outside = tmp_path / "outside.yaml"
+    content = yaml.safe_dump({"clouds": {"overcloud-reader": {"auth": {}}}})
+    if not dangling:
+        outside.write_text(content, encoding="utf-8")
+    env.clouds.symlink_to(outside)
+    before = env.files()
+    result = env.run("--revoke")
+    assert result.returncode == 1
+    assert env.openstack_actions() == ["list", "delete"]
+    assert "symlink" in result.stderr
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert outside.read_text(encoding="utf-8") == content
+    assert env.clouds.is_symlink()
+    assert env.files() == before
+    _assert_revoke_output(env, result)
+
+
+@pytest.mark.parametrize(
+    "content", ["clouds: [unclosed\n", "- a\n", "clouds:\n  - x\n"], ids=["bad", "list", "cl"]
+)
+def test_revoke_bad_yaml_unchanged(env, content):
+    env.clouds.write_text(content, encoding="utf-8")
+    env.clouds.chmod(0o600)
+    result = env.run("--revoke")
+    assert result.returncode == 1
+    assert env.clouds.read_text(encoding="utf-8") == content
+    _assert_revoke_output(env, result)
+
+
+def test_revoke_delete_failure_still_removes_entry(env):
+    env.set("names", "ostack-agent-reader")
+    env.set("delete_fail")
+    _clouds_doc(env, {"overcloud-reader": {"auth": {}}})
+    result = env.run("--revoke")
+    assert result.returncode == 1
+    assert env.openstack_actions() == ["list", "delete"]
+    assert "could not delete credential ostack-agent-reader" in result.stderr
+    assert yaml.safe_load(env.clouds.read_text(encoding="utf-8")) == {"clouds": {}}
+    _assert_revoke_output(env, result)
+
+
+def test_revoke_list_failure_still_removes_entry(env):
+    env.set("list_fail")
+    _clouds_doc(env, {"overcloud-reader": {"auth": {}}})
+    result = env.run("--revoke")
+    assert result.returncode == 1
+    assert env.openstack_actions() == ["list"]
+    assert yaml.safe_load(env.clouds.read_text(encoding="utf-8")) == {"clouds": {}}
+    _assert_revoke_output(env, result)
+
+
+@pytest.mark.parametrize("names", ["ostack-agent-reader-old", "x-ostack-agent-reader", ""])
+def test_revoke_similar_name_not_deleted(env, names):
+    env.set("names", names)
+    result = env.run("--revoke")
+    assert result.returncode == 0, result.stderr
+    assert env.openstack_actions() == ["list"]
+
+
+@pytest.mark.parametrize(
+    "setup,code",
+    [
+        (lambda e: e.set("uid", "0"), 2),
+        (lambda e: e.set("uname", "ostack-agent"), 2),
+        (lambda e: e.set("no_user"), 1),
+        (lambda e: e.set("sudo_deny"), 1),
+        (lambda e: shutil.rmtree(e.home / ".config"), 1),
+        (lambda e: (e.home / "venv" / "bin" / "python").unlink(), 1),
+    ],
+    ids=["root", "agent-user", "no-user", "sudo-deny", "no-config", "no-venv"],
+)
+def test_revoke_prerequisites(env, setup, code):
+    env.set("names", "ostack-agent-reader")
+    setup(env)
+    result = env.run("--revoke")
+    assert result.returncode == code, result.stderr
+    assert env.openstack_actions() == []
+    assert result.stdout == ""
+
+
+def test_revoke_requires_auth_url(env):
+    result = env.run("--revoke", drop=("OS_AUTH_URL",))
+    assert result.returncode == 2
+    assert env.openstack_actions() == []
+    assert env.calls("sudo") == []
+
+
+def test_revoke_untrusted_openstack(env):
+    bad = env.tmp / "badbin"
+    bad.mkdir()
+    shutil.copy2(env.bin / "openstack", bad / "openstack")
+    bad.chmod(0o777)
+    result = env.run("--revoke", env={"PATH": f"{bad}:{env.path}"})
+    assert result.returncode == 1
+    assert env.log() == []
 
 
 # --- usage -------------------------------------------------------------------
@@ -566,7 +895,11 @@ def test_invalid_secret_rejected(env, secret):
         ["--expires-in-days"],
         ["--expires-in-days", "2", "--expires-in-days", "3"],
         ["--expires-in-days=2"],
-        ["--revoke"],
+        ["--revoke", "--revoke"],
+        ["--revoke", "--expires-in-days", "2"],
+        ["--expires-in-days", "2", "--revoke"],
+        ["--revoke", "--expires-in-days"],
+        ["--revoke=yes"],
         ["--dedicated-user", "admin"],
         ["--access-rules", "rules.yaml"],
         ["--unknown-MARKERX"],
@@ -673,6 +1006,14 @@ def test_header_documents_usage_and_exit_codes():
     assert "agent never runs this script" in header
     assert re.search(r"Exit codes: 0 ok, 1 failed", header)
     assert "2 usage error" in header
+    assert "--revoke" in header
+    assert "interrupted" in header
+
+
+def test_usage_mentions_revoke_and_exit_codes(env):
+    out = env.run("--help").stdout
+    assert "--revoke" in out
+    assert "Exit codes: 0 ok, 1 failed, 2 usage error" in out
 
 
 def test_constants():
@@ -684,6 +1025,7 @@ def test_constants():
         "readonly MAX_DAYS=30",
         "readonly DEFAULT_DAYS=2",
         "readonly WRITER",
+        "readonly READLINK=/usr/bin/readlink",
     ):
         assert line in CODE, line
     assert "IFS= read -r -d '' WRITER <<'EOF' || true" in CODE
@@ -715,13 +1057,34 @@ def test_create_piped_directly_to_sudo():
         r'^"\$OPENSTACK" application credential create "\$CRED_NAME" --role reader '
         r'--expiration "\$EXPIRES" --description "\$CRED_DESCRIPTION" -f json -c id -c secret '
         r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
-        r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" "\$AGENT_HOME" "\$CLOUD_NAME" '
+        r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '
         r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
         line,
     ), line
     assert 'readonly CRED_DESCRIPTION="ostack-agent read-only"' in CODE
     idx = LOGICAL.index(line)
+    assert LOGICAL[idx - 1] == "trap on_signal INT TERM HUP"
     assert LOGICAL[idx + 1] == 'STATUSES=("${PIPESTATUS[@]}")'
+    assert LOGICAL.count("trap on_signal INT TERM HUP") == 1
+    # The trap is released after the create result block, before the output.
+    release = LOGICAL.index("trap - INT TERM HUP", idx)
+    assert LOGICAL[release + 1] == 'say "credential: $CRED_NAME"'
+
+
+def test_signal_handler_deletes_nothing():
+    body = SHELL_PART[SHELL_PART.index("on_signal() {") :]
+    body = body[: body.index("\n}\n")]
+    assert "delete" not in body
+    assert "exit 1" in body
+
+
+def test_delete_only_after_create_succeeded():
+    deletes = [line for line in LOGICAL if "application credential delete" in line]
+    assert len(deletes) == 2  # revoke and writer-failure cleanup
+    cleanup = TEXT[TEXT.index('if [ "${STATUSES[0]}" -ne 0 ]; then') :]
+    first_block = cleanup[: cleanup.index("fi\n")]
+    assert "delete" not in first_block
+    assert "exit 1" in first_block
 
 
 def test_forbidden_constructs_absent():
@@ -762,6 +1125,11 @@ def test_sudo_argv_fixed_form():
             count += 1
     assert count == 2  # as_agent helper and the create pipeline
     assert TEXT.count("as_agent /usr/bin/test ") == 3
+    assert len(re.findall(r"\bas_agent\s", TEXT)) == 4
+    assert (
+        'if ! as_agent "$AGENT_PYTHON" -I -c "$WRITER" remove "$AGENT_HOME" "$CLOUD_NAME"; then'
+        in LOGICAL
+    )
 
 
 def test_commands_called_by_absolute_resolved_path():
@@ -772,6 +1140,8 @@ def test_commands_called_by_absolute_resolved_path():
     assert 'check_trusted "$OPENSTACK" openstack' in CODE
     assert 'check_trusted "$SUDO" sudo' in CODE
     assert '"$STAT" -L -c %a -- "$1"' in TEXT
+    assert 'real=$("$READLINK" -f -- "$path") || real=""' in TEXT
+    assert not re.search(r"(?<![$\w])readlink\s", TEXT.replace("READLINK=/usr/bin/readlink", ""))
 
 
 def test_no_real_hosts_or_ips():
@@ -788,6 +1158,8 @@ def test_writer_shape():
     assert "64 * 1024" in WRITER_PART
     assert "print(" not in WRITER_PART
     assert "yaml.load(" not in WRITER_PART
+    assert 'len(args) == 6 and args[0] == "write"' in WRITER_PART
+    assert 'len(args) == 3 and args[0] == "remove"' in WRITER_PART
     compile(WRITER_PART, "writer", "exec")
 
 
