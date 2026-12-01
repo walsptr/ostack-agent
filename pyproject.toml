@@ -24,7 +24,7 @@ dev = [
 ]
 
 [project.scripts]
-ostack-agent = "ostack_agent.cli:app"
+ostack-agent = "ostack_agent.agent_cli:app"
 ostack = "ostack_agent.cli:app"
 
 [tool.setuptools.dynamic]

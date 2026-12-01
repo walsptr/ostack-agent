@@ -2,7 +2,6 @@
   "permissions": {
     "allow": [
       "Bash(ostack:*)",
-      "Bash(ostack-agent:*)",
       "Read(./**)",
       "Grep(./**)",
       "Glob(./**)"

@@ -18,9 +18,7 @@ PROJECT_SETTINGS = ROOT / ".claude" / "settings.json"
 README = ROOT / "README.md"
 RUN_HEADING = "### 7. Run the agent"
 
-EXPECTED_ALLOW = frozenset(
-    ("Bash(ostack:*)", "Bash(ostack-agent:*)", "Read(./**)", "Grep(./**)", "Glob(./**)")
-)
+EXPECTED_ALLOW = frozenset(("Bash(ostack:*)", "Read(./**)", "Grep(./**)", "Glob(./**)"))
 SECRET_PATHS = (
     "~/.config/openstack/**",
     # RHOSO: kubeconfig of the ostack-agent user (docs/rhoso-rbac.md).
@@ -74,7 +72,9 @@ GENERIC_SHELL_ALLOWS = (
     "Bash(sudo:*)",
 )
 BASH_RULE_RE = re.compile(r"^Bash(?:\((?P<prefix>[^:()]*):\*\))?$")
-ALLOWED_BASH_PREFIXES = frozenset(("ostack", "ostack-agent"))
+# M5: `ostack-agent` is the agent application, not a read tool; a session
+# must never be able to start a nested agent.
+ALLOWED_BASH_PREFIXES = frozenset(("ostack",))
 
 
 def _profile() -> Dict[str, Any]:
@@ -198,14 +198,17 @@ RUN_PHRASES = (
     'not an "`ostack` only" allowlist',
     "The deploy copy must hold no secrets",
     "Always start the session from the deploy copy",
-    # M4.5 part 3: `ostack chat` is the primary step; claude is background.
-    "Start the agent with `ostack chat` as the user `ostack-agent`",
-    "`ostack chat` runs the preflight checks first",
+    # M4.5 part 3 / M5: `ostack-agent` (= `ostack chat`) is the primary
+    # step; claude is background.
+    "Start the agent with `ostack-agent` as the user `ostack-agent`",
+    "`ostack-agent` without arguments is the same as `ostack-agent chat` and as `ostack chat`",
+    "`ostack chat` keeps working",
+    "`ostack-agent` runs the preflight checks first",
     "refuses root and the TripleO `stack` user",
     "byte-identical to this version (profile hash, no symlink)",
     "no `.claude/settings.local.json`",
     "with `runtime/claude-settings.json` from that deploy root",
-    "this is what `ostack chat` runs",
+    "this is what `ostack-agent` (and `ostack chat`) runs",
     "do not start `claude` by hand",
     "when `~/.claude/settings.json` of `ostack-agent` exists",
     "`OS_PASSWORD`",
@@ -237,17 +240,16 @@ def _code_blocks(text: str) -> list:
     return re.findall(r"```sh\n(.*?)```", text, flags=re.S)
 
 
-def test_readme_run_primary_step_is_ostack_chat() -> None:
+def test_readme_run_primary_step_is_ostack_agent() -> None:
     section = _run_section()
     blocks = _code_blocks(section)
     first = blocks[0].splitlines()
     assert first[0] == "sudo -iu ostack-agent"
-    assert "ostack chat" in first
-    assert first.index("sudo -iu ostack-agent") < first.index("ostack chat")
+    assert first[-1] == "ostack-agent"
     assert not any("claude" in line for line in first)
     claude_line = section.index("\nclaude --settings runtime/claude-settings.json\n")
     assert section.index("\nsudo -iu ostack-agent\n") < claude_line
-    assert section.index("\nostack chat\n") < claude_line
+    assert section.index("\nostack-agent\n") < claude_line
 
 
 def test_readme_run_has_one_ask_example() -> None:
@@ -260,7 +262,7 @@ def test_readme_run_has_one_ask_example() -> None:
 def test_readme_run_claude_only_as_background() -> None:
     section = _run_section()
     claude_line = section.index("\nclaude --settings runtime/claude-settings.json\n")
-    background = section.index("this is what `ostack chat` runs")
+    background = section.index("this is what `ostack-agent` (and `ostack chat`) runs")
     assert background < claude_line
 
 

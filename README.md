@@ -60,8 +60,8 @@ What the script does:
 - Deploy copy `~/ostack-agent`: only the code, skills, runtime profile and
   examples (no tests, docs, `.git` or development settings).
 - Virtualenv `~/venv` (Python 3.9, RHEL 9 `python3 -m venv`) with the deploy
-  copy installed by `pip install .`, which provides the `ostack-agent`
-  command and its alias `ostack`. pip needs access to a package index.
+  copy installed by `pip install .`, which provides the commands
+  `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index.
 - Dedicated ssh key `~/.ssh/id_ed25519_ostack_ro`; only its public key is
   printed, for the `ostack-ro` user on the nodes (step 5).
 - `~/.config/openstack/clouds.yaml`: the script never creates, reads or
@@ -506,16 +506,20 @@ SSSD/LDAP, while `sudo -l -U` does.
 
 ### 7. Run the agent
 
-Start the agent with `ostack chat` as the user `ostack-agent`, with the
+Start the agent with `ostack-agent` as the user `ostack-agent`, with the
 virtualenv `~/venv` active so `ostack` is on `PATH`:
 
 ```sh
 sudo -iu ostack-agent
 source ~/venv/bin/activate
-ostack chat
+ostack-agent
 ```
 
-`ostack chat` runs the preflight checks first and refuses to start (one line
+`ostack-agent` without arguments is the same as `ostack-agent chat` and as
+`ostack chat` (same preflight checks, same `claude` command); `ostack chat`
+keeps working.
+
+`ostack-agent` runs the preflight checks first and refuses to start (one line
 on stderr, exit code 1) when one fails: it refuses root and the TripleO
 `stack` user, checks that `runtime/claude-settings.json` in the deploy root
 is byte-identical to this version (profile hash, no symlink), and that there
@@ -527,7 +531,8 @@ the skills in `.claude/skills/` are loaded. Then ask in plain language, for
 example "is the control plane healthy?" or "why is server `<id>` in ERROR?".
 See [Skills](#skills) and
 [`ostack chat` and `ostack ask`](#ostack-chat-and-ostack-ask). For one
-question without an interactive session:
+question without an interactive session (the same as
+`ostack-agent ask "..."`):
 
 ```sh
 ostack ask "is the control plane healthy?"
@@ -549,8 +554,9 @@ node wrapper. The runtime permission profile below is the second layer on
 top of that boundary, not a replacement for it.
 
 The operator session always runs with the runtime permission profile
-`runtime/claude-settings.json`. It allows `ostack`/`ostack-agent`
-commands without a prompt and the `Read`, `Grep` and `Glob` tools inside the
+`runtime/claude-settings.json`. It allows `ostack` commands without a
+prompt (not `ostack-agent`; note that `ostack chat`/`ostack ask` are not
+blocked yet, a nested session runs under the same profile) and the `Read`, `Grep` and `Glob` tools inside the
 directory the session starts from (`Read(./**)` and so on, that is the
 deploy copy). It denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`,
 `podman` and `sudo`, the `Edit`, `Write` and `NotebookEdit` tools,
@@ -568,7 +574,8 @@ server side (step 2), so the client-side guard `ostack_agent.readonly`, this
 profile and the node wrapper are the real read-only layers (see the cloud
 owner section below).
 
-For background, this is what `ostack chat` runs from the deploy root (with
+For background, this is what `ostack-agent` (and `ostack chat`) runs from
+the deploy root (with
 the absolute path of the profile); do not start `claude` by hand:
 
 ```sh
@@ -610,8 +617,8 @@ the local project settings (`.claude/settings.local.json`) and the file given
 with `--settings`. Any of the other files can allow again what this profile
 does not allow, so on the agent host:
 
-- Refuse every permission prompt for a command that is not `ostack` or
-  `ostack-agent`, and every prompt to read a file outside the deploy copy.
+- Refuse every permission prompt for a command that is not `ostack` (also
+  for `ostack-agent`), and every prompt to read a file outside the deploy copy.
   A prompt means the agent asked for something the profile does not allow.
 - There must be no `.claude/settings.local.json` in the deploy copy:
   `ls .claude/settings.local.json` must fail. Do not accept "always allow"
@@ -910,8 +917,18 @@ is not echoed) or an unknown node, or no node has the role `edpm`
 
 ## Commands
 
-The CLI is installed as `ostack-agent` with the alias `ostack`. Every read
-command accepts `--json` (`ostack chat` does not). Output is plain text without colors, at most 40 lines by
+Two commands are installed:
+
+- `ostack-agent` is the agent application: without arguments (or with
+  `chat`) it starts an interactive session, `ostack-agent ask QUESTION`
+  asks one question. It is the same launcher as `ostack chat` /
+  `ostack ask` below. It has no read commands: `ostack-agent detect` (or
+  any other tool command) is a usage error (exit 2).
+- `ostack` is the strictly read-only tool that the skills call (the runtime
+  profile allows `ostack` without a prompt, never `ostack-agent`). It also
+  keeps `ostack chat` and `ostack ask`.
+
+Every read command accepts `--json` (`ostack chat` does not). Output is plain text without colors, at most 40 lines by
 default (overflow becomes one `... N more` line); `--json` prints valid JSON
 with the same selected fields and no line limit. All output is redacted.
 Runtime errors (config problems, cloud not set, resource not found,
@@ -932,6 +949,8 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
+| `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`) |
+| `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask` |
 | `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -1546,7 +1565,8 @@ range) keeps the verdict `DEGRADED`.
 
 ### `ostack chat` and `ostack ask`
 
-Operator launcher for the runtime agent. Both run the same preflight checks
+Operator launcher for the runtime agent. `ostack-agent` (no arguments),
+`ostack-agent chat` and `ostack-agent ask` run exactly these commands. Both run the same preflight checks
 first and refuse to start (one line on stderr, exit code 1) when any fails:
 running as root (euid 0) or as the TripleO `stack` user, deploy root
 (`deploy_root` in `config.yaml`, default `~/ostack-agent`) or its
@@ -1581,7 +1601,7 @@ $ ostack ask --json "which hypervisors are down?"
 $ ostack ask -- "-p is a flag; what does it do?"   # question starting with '-'
 ```
 
-`ostack --version` prints the installed version.
+`ostack --version` and `ostack-agent --version` print the installed version.
 
 ## Skills
 

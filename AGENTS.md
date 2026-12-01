@@ -20,8 +20,9 @@ Supported platforms (in this order of implementation):
   trace-request-id/        follow req-xxx across services
   check-control-plane/     control plane health
   openstack-rca/           RCA workflow + references/<platform>.md
-src/ostack_agent/          Python package, CLI entrypoints `ostack-agent` and alias `ostack`
-  cli.py                   typer app; subcommands below
+src/ostack_agent/          Python package, two entry points (below)
+  cli.py                   `ostack`: read-only tool CLI; subcommands below
+  agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -34,7 +35,15 @@ src/ostack_agent/          Python package, CLI entrypoints `ostack-agent` and al
 node-wrapper/              Bash ForceCommand wrapper installed on nodes (whitelist)
 tests/fixtures/<platform>/ captured sample outputs/logs, scrubbed
 ```
-CLI surface (skills only ever call these):
+Entry points: `ostack-agent` is the agent application (no arguments or
+`chat` = interactive session, `ask` = one question; it reuses the launcher of
+`ostack chat`/`ostack ask` and rejects every tool subcommand with exit 2).
+`ostack` is the read-only tool CLI that the skills call; the runtime profile
+allows only `Bash(ostack:*)`, never `ostack-agent` (`ostack chat`/`ask`
+are still reachable; a nesting guard is a follow-up). Read
+tool modules must never import `agent_cli` (or later `agent/`/`tui/`).
+
+`ostack` CLI surface (skills only ever call these):
 - `ostack detect`
 - `ostack info <resource> [id]` (server, hypervisor, service, agent, port, volume, quota ...)
 - `ostack events server <id>` (instance actions incl. request_id)

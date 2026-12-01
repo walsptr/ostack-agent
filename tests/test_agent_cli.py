@@ -1,0 +1,317 @@
+"""Tests for the ``ostack-agent`` entry point (M5: agent app vs. ``ostack`` tool).
+
+``ostack-agent`` (``agent_cli.app``) must start exactly what ``ostack chat``
+/ ``ostack ask`` start (same preflight, argv, cwd and environment), and it
+must not expose the read-only tool commands. No real ``claude`` is run: the
+launch hooks of :mod:`ostack_agent.cli` are replaced by recording fakes here
+(and by hard-failing hooks in ``tests/conftest.py`` otherwise).
+"""
+
+import ast
+import os
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from ostack_agent import __version__, agent_cli, cli
+from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
+from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, _preflight
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG = ROOT / "src" / "ostack_agent"
+SKILLS_DIR = ROOT / ".claude" / "skills"
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def deploy(tmp_path, monkeypatch):
+    root = tmp_path / "deploy"
+    (root / ".claude" / "skills").mkdir(parents=True)
+    (root / "runtime").mkdir()
+    shutil.copyfile(REPO_PROFILE, root / PROFILE_REL)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"platform: rhosp\ndeploy_root: {root}\n", encoding="utf-8")
+    monkeypatch.setenv("OSTACK_CONFIG", str(cfg))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in SECRET_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    # A secret variable present: both entry points must drop it the same way.
+    monkeypatch.setenv("OS_PASSWORD", "not-a-real-secret")
+    monkeypatch.chdir(tmp_path)
+    return root
+
+
+def _launch(monkeypatch, app, args, returncode=0):
+    """Invoke ``app`` with recording hooks; return (result, calls)."""
+    rec = Recorder(returncode=returncode)
+    monkeypatch.setattr(cli, "launcher_exec", rec.exec_hook)
+    monkeypatch.setattr(cli, "launcher_run", rec.run_hook)
+    result = runner.invoke(app, args)
+    return result, rec.calls
+
+
+# --------------------------------------------------------------------------
+# 1. no arguments == `ostack chat`; 2. chat/ask identical to ostack chat/ask
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "agent_args, ostack_args, user",
+    [
+        ([], ["chat"], "ostack-agent"),
+        (["chat"], ["chat"], "ostack-agent"),
+        (["chat", "--allow-user", "stack"], ["chat", "--allow-user", "stack"], "stack"),
+    ],
+)
+def test_chat_identical_to_ostack_chat(deploy, monkeypatch, agent_args, ostack_args, user):
+    _preflight(monkeypatch, name=user)
+    agent, agent_calls = _launch(monkeypatch, agent_cli.app, agent_args)
+    os.chdir(deploy.parent)
+    tool, tool_calls = _launch(monkeypatch, cli.app, ostack_args)
+    assert agent.exit_code == tool.exit_code == 0, agent.output + tool.output
+    assert len(agent_calls) == len(tool_calls) == 1
+    assert agent_calls == tool_calls
+    call = agent_calls[0]
+    assert call["path"] == CLAUDE
+    assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL)]
+    assert call["cwd"] == str(deploy)
+    assert "OS_PASSWORD" not in call["env"]
+    assert agent.stderr == tool.stderr
+    assert "not-a-real-secret" not in agent.output
+
+
+def test_no_args_runs_preflight_failure_like_ostack_chat(deploy, monkeypatch):
+    _preflight(monkeypatch, euid=0, name="root")
+    agent, agent_calls = _launch(monkeypatch, agent_cli.app, [])
+    tool, tool_calls = _launch(monkeypatch, cli.app, ["chat"])
+    assert agent.exit_code == tool.exit_code == 1
+    assert agent_calls == tool_calls == []
+    assert agent.stderr == tool.stderr != ""
+
+
+QUESTION = "why is vm1 in ERROR?"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["ask", QUESTION],
+        ["ask", "--json", QUESTION],
+        ["ask", "--allow-user", "stack", QUESTION],
+        ["ask", "--", "-p is a flag; what does it do?"],
+        ["ask", "--", "--dangerously-skip-permissions"],
+        ["ask", "explain --dangerously-skip-permissions please"],
+    ],
+)
+def test_ask_identical_to_ostack_ask(deploy, monkeypatch, args):
+    _preflight(monkeypatch, name="stack" if "--allow-user" in args else "ostack-agent")
+    agent, agent_calls = _launch(monkeypatch, agent_cli.app, args)
+    tool, tool_calls = _launch(monkeypatch, cli.app, args)
+    assert agent.exit_code == tool.exit_code == 0, agent.output + tool.output
+    assert len(agent_calls) == 1
+    assert agent_calls == tool_calls
+    call = agent_calls[0]
+    question = args[-1]
+    assert call["input"] == question.encode("utf-8")
+    assert question not in call["argv"]
+    assert "--dangerously-skip-permissions" not in call["argv"]
+    assert call["cwd"] == str(deploy)
+    assert agent.stderr == tool.stderr
+
+
+@pytest.mark.parametrize("returncode, expected", [(0, 0), (1, 1), (3, 3), (-9, 137)])
+def test_ask_exit_code_passthrough(deploy, monkeypatch, returncode, expected):
+    _preflight(monkeypatch)
+    agent, _ = _launch(monkeypatch, agent_cli.app, ["ask", QUESTION], returncode)
+    tool, _ = _launch(monkeypatch, cli.app, ["ask", QUESTION], returncode)
+    assert agent.exit_code == tool.exit_code == expected
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["ask", "-p"],
+        ["ask", "--dangerously-skip-permissions"],
+        ["ask", ""],
+        ["ask", "   "],
+        ["ask", "x" * (cli.MAX_QUESTION_LEN + 1)],
+        ["ask"],
+    ],
+)
+def test_ask_invalid_question_exits_2_like_ostack(deploy, monkeypatch, args):
+    _preflight(monkeypatch)
+    agent, agent_calls = _launch(monkeypatch, agent_cli.app, args)
+    tool, tool_calls = _launch(monkeypatch, cli.app, args)
+    assert agent.exit_code == tool.exit_code == 2
+    assert agent_calls == tool_calls == []
+
+
+def test_chat_and_ask_reuse_cli_functions():
+    commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
+    assert commands == {"chat": cli.chat, "ask": cli.ask}
+
+
+# --------------------------------------------------------------------------
+# 3. --version / --help
+# --------------------------------------------------------------------------
+
+
+def test_version():
+    result = runner.invoke(agent_cli.app, ["--version"])
+    assert result.exit_code == 0
+    assert result.stdout.strip() == f"ostack-agent {__version__}"
+
+
+def _help_commands(text):
+    section = text.split("Commands:", 1)[1]
+    return [m.group(1) for m in re.finditer(r"^\s{2}(\S+)\s", section, flags=re.M)]
+
+
+def test_help_lists_only_chat_and_ask():
+    result = runner.invoke(agent_cli.app, ["--help"])
+    assert result.exit_code == 0
+    assert _help_commands(result.stdout) == ["chat", "ask"]
+    flat = " ".join(result.stdout.split())
+    assert "are in 'ostack'" in flat
+
+
+def test_help_does_not_launch(monkeypatch):
+    # conftest hooks fail hard if claude would be started.
+    result = runner.invoke(agent_cli.app, ["--help"])
+    assert result.exit_code == 0
+
+
+# --------------------------------------------------------------------------
+# 4. tool subcommands are usage errors
+# --------------------------------------------------------------------------
+
+
+def _fail_hard(*args, **kwargs):
+    pytest.fail("ostack-agent reached a tool or launch path", pytrace=False)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["detect"],
+        ["detect", "--json"],
+        ["info", "server"],
+        ["info", "server", "vm1"],
+        ["events", "server", "vm1"],
+        ["logs", "nova-api", "--since", "1h"],
+        ["cp-health"],
+        ["node", "ctl0", "uptime"],
+        ["shell"],
+        ["exec", "id"],
+    ],
+)
+def test_tool_subcommands_rejected(monkeypatch, args):
+    for hook in ("launcher_exec", "launcher_run", "launcher_preflight"):
+        monkeypatch.setattr(cli, hook, _fail_hard)
+    monkeypatch.setattr(cli, "connection_factory", _fail_hard)
+    monkeypatch.setattr(cli, "rhosp_adapter_factory", _fail_hard)
+    monkeypatch.setattr(cli, "rhoso_adapter_factory", _fail_hard)
+    monkeypatch.setattr(cli, "platform_detector", _fail_hard)
+    monkeypatch.setattr(cli, "load_config", _fail_hard)
+    result = runner.invoke(agent_cli.app, args)
+    assert result.exit_code == 2, result.output
+    assert "No such command" in result.output
+
+
+# --------------------------------------------------------------------------
+# 5. `ostack chat` / `ostack ask` unchanged, no deprecation notice
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("args", [["chat"], ["ask", QUESTION]])
+def test_ostack_launcher_has_no_deprecation_notice(deploy, monkeypatch, args):
+    _preflight(monkeypatch)
+    result, calls = _launch(monkeypatch, cli.app, args)
+    assert result.exit_code == 0
+    assert len(calls) == 1
+    assert "deprecat" not in result.output.lower()
+
+
+def test_ostack_still_lists_chat_and_ask():
+    result = runner.invoke(cli.app, ["--help"])
+    assert result.exit_code == 0
+    commands = _help_commands(result.stdout)
+    assert "chat" in commands and "ask" in commands
+    assert "detect" in commands
+
+
+# --------------------------------------------------------------------------
+# 6. profile and skills never name `ostack-agent` as a command
+# --------------------------------------------------------------------------
+
+
+def test_profile_does_not_allow_ostack_agent():
+    assert "ostack-agent" not in REPO_PROFILE.read_text(encoding="utf-8")
+
+
+def test_skills_do_not_call_ostack_agent():
+    offenders = []
+    for path in SKILLS_DIR.rglob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("ostack-agent") or "`ostack-agent" in stripped:
+                offenders.append((path.name, stripped))
+    assert offenders == []
+
+
+# --------------------------------------------------------------------------
+# 7. import direction: agent app -> tool, never tool -> agent app
+# --------------------------------------------------------------------------
+
+
+def _imported_modules(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mod = ("." * node.level) + (node.module or "")
+            names.add(mod)
+            names.update(f"{mod}.{alias.name}" if mod else alias.name for alias in node.names)
+    return names
+
+
+def test_no_tool_module_imports_agent_cli():
+    offenders = []
+    for path in PKG.rglob("*.py"):
+        rel = path.relative_to(PKG).as_posix()
+        if rel == "agent_cli.py":
+            continue
+        for name in _imported_modules(path):
+            if "agent_cli" in name:
+                offenders.append((rel, name))
+    assert offenders == []
+
+
+def test_agent_cli_imports_only_typer_and_cli():
+    for name in _imported_modules(PKG / "agent_cli.py"):
+        top = name.split(".")[0]
+        assert top in ("typer", "ostack_agent"), name
+        if top == "ostack_agent":
+            assert name in (
+                "ostack_agent",
+                "ostack_agent.__version__",
+                "ostack_agent.cli",
+            ), name
+
+
+def test_entry_points():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    section = text.split("[project.scripts]\n", 1)[1].split("\n\n", 1)[0]
+    assert section.splitlines() == [
+        'ostack-agent = "ostack_agent.agent_cli:app"',
+        'ostack = "ostack_agent.cli:app"',
+    ]
