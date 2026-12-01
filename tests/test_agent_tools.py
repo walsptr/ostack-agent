@@ -520,6 +520,48 @@ def test_no_read_tool_module_imports_agent_package() -> None:
         assert required in checked
 
 
+def _imports_export(name: str) -> bool:
+    if name.startswith("."):
+        bare = name.lstrip(".")
+        return bare == "export" or bare.startswith("export.")
+    return name == "ostack_agent.export" or name.startswith("ostack_agent.export.")
+
+
+def test_export_import_matcher() -> None:
+    assert _imports_export("ostack_agent.export")
+    assert _imports_export("ostack_agent.export.write_export")
+    assert _imports_export(".export")
+    assert _imports_export("..export")
+    assert not _imports_export("ostack_agent.exporter")
+    assert not _imports_export("ostack_agent.api.export")
+    assert not _imports_export(".exports")
+
+
+def test_no_read_tool_module_imports_export() -> None:
+    # Only the agent application may write export files; no read tool module
+    # (and nothing in agent/, which stays free of file writes) imports it.
+    offenders = []
+    checked = set()
+    for path in PKG.rglob("*.py"):
+        rel = path.relative_to(PKG).as_posix()
+        if rel in ("export.py", "agent_cli.py"):
+            continue
+        checked.add(rel)
+        for name in _imported_modules(path):
+            if _imports_export(name):
+                offenders.append((rel, name))
+        if re.search(r"ostack_agent\.export\b", path.read_text(encoding="utf-8")):
+            offenders.append((rel, "string reference"))
+    assert offenders == []
+    for required in ("cli.py", "readonly.py", "redact.py", "agent/transcript.py", "api/client.py"):
+        assert required in checked
+
+
+def test_export_module_imports_no_package_module() -> None:
+    for name in _imported_modules(PKG / "export.py"):
+        assert not name.startswith(("ostack_agent", ".")), name
+
+
 def test_agent_imports_only_allowed_modules() -> None:
     for path in _agent_files():
         for name in _imported_modules(path):
@@ -529,6 +571,7 @@ def test_agent_imports_only_allowed_modules() -> None:
                 "contextlib",
                 "dataclasses",
                 "io",
+                "json",
                 "math",
                 "pathlib",
                 "re",

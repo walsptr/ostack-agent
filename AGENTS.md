@@ -25,6 +25,8 @@ src/ostack_agent/          Python package, two entry points (below)
   agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   agent/skills.py          bounded `load_skill`/`read_reference` tools (shipped skill .md only, no symlinks)
+  agent/transcript.py      in-memory transcript + redacted, size-capped markdown render (no file I/O)
+  export.py                only file writer of the agent app: new .md, O_EXCL|O_NOFOLLOW, mode 0600
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -43,7 +45,8 @@ Entry points: `ostack-agent` is the agent application (no arguments or
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)`, never `ostack-agent` (`ostack chat`/`ask`
 are still reachable; a nesting guard is a follow-up). Read
-tool modules must never import `agent_cli` (or later `agent/`/`tui/`).
+tool modules must never import `agent_cli` (or later `agent/`/`tui/`),
+nor `export`.
 
 `ostack` CLI surface (skills only ever call these):
 - `ostack detect`
