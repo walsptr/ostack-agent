@@ -14,7 +14,7 @@ shows the exception text, only a fixed message with the exception type.
 
 import abc
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Union
 
 ROLE_SYSTEM = "system"
 ROLE_USER = "user"
@@ -22,8 +22,11 @@ ROLE_ASSISTANT = "assistant"
 ROLE_TOOL = "tool"
 ROLES: Tuple[str, ...] = (ROLE_SYSTEM, ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL)
 
-# Name of the only tool the agent exposes to a model.
+# Names of the tools the agent exposes to a model. ``ostack`` is always
+# offered; the two skill tools only when the loop is given a skill library.
 OSTACK_TOOL_NAME = "ostack"
+LOAD_SKILL_TOOL_NAME = "load_skill"
+READ_REFERENCE_TOOL_NAME = "read_reference"
 
 
 class ProviderError(Exception):
@@ -113,6 +116,47 @@ def ostack_tool_spec() -> ToolSpec:
                 "argv": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["argv"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def load_skill_tool_spec(names: Sequence[str] = ()) -> ToolSpec:
+    """Return a fresh declaration of the ``load_skill`` tool (``{"name": str}``).
+
+    When ``names`` is not empty the schema lists them as an ``enum``.
+    """
+    name_schema: Dict[str, Any] = {"type": "string"}
+    if names:
+        name_schema["enum"] = list(names)
+    return ToolSpec(
+        name=LOAD_SKILL_TOOL_NAME,
+        description=(
+            "Load the instructions (SKILL.md) of one shipped skill by name, "
+            'e.g. {"name": "openstack-rca"}. Read-only.'
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"name": name_schema},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def read_reference_tool_spec() -> ToolSpec:
+    """Return a fresh declaration of the ``read_reference`` tool (``{"path": str}``)."""
+    return ToolSpec(
+        name=READ_REFERENCE_TOOL_NAME,
+        description=(
+            "Read one markdown file of a skill, given as a path relative to the "
+            'skills directory, e.g. {"path": "openstack-rca/references/rhosp.md"}. '
+            "Read-only."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
             "additionalProperties": False,
         },
     )

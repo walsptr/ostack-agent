@@ -28,8 +28,13 @@ stays a valid conversation; partial streamed text is kept as an
 
 Tool calls: only ``ostack`` with arguments exactly ``{"argv": ...}`` reach
 ``tool_runner`` (default :func:`ostack_agent.agent.tools.run_ostack`, which
-validates argv itself); anything else is answered with a fixed refusal that
-never echoes the model's name or arguments. At most
+validates argv itself). When ``skills`` (a
+:class:`~ostack_agent.agent.skills.SkillLibrary`) is given, the model is also
+offered ``load_skill`` (arguments exactly ``{"name": str}``) and
+``read_reference`` (exactly ``{"path": str}``), which the library validates
+and answers; with ``skills=None`` only ``ostack`` exists. Anything else is
+answered with a fixed refusal that never echoes the model's name or
+arguments. At most
 :data:`MAX_TOOL_CALLS_PER_STEP` calls run per step; the rest are refused.
 Streamed events must hold plain data: text, tool call id and name of exact
 type ``str`` and tool call arguments of exact type ``dict`` (a provider
@@ -50,7 +55,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 from ostack_agent.agent.provider import (
+    LOAD_SKILL_TOOL_NAME,
     OSTACK_TOOL_NAME,
+    READ_REFERENCE_TOOL_NAME,
     ROLE_ASSISTANT,
     ROLE_TOOL,
     Event,
@@ -58,9 +65,13 @@ from ostack_agent.agent.provider import (
     Provider,
     TextDelta,
     ToolCall,
+    ToolSpec,
     Usage,
+    load_skill_tool_spec,
     ostack_tool_spec,
+    read_reference_tool_spec,
 )
+from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.tools import ERROR_EXIT, USAGE_EXIT, ToolResult, run_ostack
 from ostack_agent.redact import redact_text
 
@@ -76,7 +87,14 @@ STOP_ERROR = "error"
 
 # Fixed tool answers: none of them includes anything sent by the model.
 REFUSED_TOOL = "ostack tool: refused: unknown tool; the only tool is ostack"
+REFUSED_TOOL_WITH_SKILLS = (
+    "ostack tool: refused: unknown tool; the tools are ostack, load_skill and read_reference"
+)
 REFUSED_ARGUMENTS = 'ostack tool: refused: arguments must be exactly {"argv": [...]}'
+REFUSED_SKILL_ARGUMENTS = 'load_skill tool: refused: arguments must be exactly {"name": "..."}'
+REFUSED_REFERENCE_ARGUMENTS = (
+    'read_reference tool: refused: arguments must be exactly {"path": "..."}'
+)
 REFUSED_TOO_MANY = (
     f"ostack tool: refused: at most {MAX_TOOL_CALLS_PER_STEP} tool calls per step are run"
 )
@@ -167,20 +185,58 @@ def _refusal(message: str) -> ToolResult:
     return ToolResult(exit_code=USAGE_EXIT, output=message)
 
 
-def _run_call(call: ToolCall, tool_runner: ToolRunner) -> ToolResult:
+def _single_argument(arguments: Any, key: str) -> Any:
+    """Return ``arguments[key]`` when ``arguments`` is exactly ``{key: ...}``.
+
+    Raises ``LookupError`` for any other shape; the caller turns every error
+    into a fixed refusal.
+    """
+    if not isinstance(arguments, Mapping):
+        raise LookupError()
+    keys = list(arguments.keys())
+    if len(keys) != 1 or type(keys[0]) is not str or keys[0] != key:
+        raise LookupError()
+    return arguments[key]
+
+
+def _checked_result(result: Any) -> ToolResult:
+    if not isinstance(result, ToolResult) or type(result.exit_code) is not int:
+        return ToolResult(exit_code=ERROR_EXIT, output=RUNNER_ERROR.format(name="bad result"))
+    output = result.output if isinstance(result.output, str) else ""
+    return ToolResult(exit_code=result.exit_code, output=redact_text(output))
+
+
+def _run_skill_call(call: ToolCall, skills: SkillLibrary) -> ToolResult:
+    """Run one ``load_skill``/``read_reference`` call; problems become refusals."""
+    if call.name == LOAD_SKILL_TOOL_NAME:
+        key, refusal, method = "name", REFUSED_SKILL_ARGUMENTS, skills.load_skill
+    else:
+        key, refusal, method = "path", REFUSED_REFERENCE_ARGUMENTS, skills.read_reference
+    try:
+        value = _single_argument(call.arguments, key)
+    except Exception:  # never echo or propagate model-controlled errors
+        return _refusal(refusal)
+    if type(value) is not str:
+        return _refusal(refusal)
+    try:
+        result = method(value)
+    except Exception as exc:  # a library bug must not end the turn
+        return ToolResult(exit_code=ERROR_EXIT, output=RUNNER_ERROR.format(name=type(exc).__name__))
+    return _checked_result(result)
+
+
+def _run_call(
+    call: ToolCall, tool_runner: ToolRunner, skills: Optional[SkillLibrary] = None
+) -> ToolResult:
     """Run one checked tool call; any problem becomes a fixed refusal."""
+    if skills is not None and call.name in (LOAD_SKILL_TOOL_NAME, READ_REFERENCE_TOOL_NAME):
+        return _run_skill_call(call, skills)
     if call.name != OSTACK_TOOL_NAME:
-        return _refusal(REFUSED_TOOL)
+        return _refusal(REFUSED_TOOL if skills is None else REFUSED_TOOL_WITH_SKILLS)
     try:
         # _check_event already requires a plain dict; the shape check stays
         # inside the try as defense in depth.
-        arguments = call.arguments
-        if not isinstance(arguments, Mapping):
-            return _refusal(REFUSED_ARGUMENTS)
-        keys = list(arguments.keys())
-        if len(keys) != 1 or type(keys[0]) is not str or keys[0] != "argv":
-            return _refusal(REFUSED_ARGUMENTS)
-        argv = arguments["argv"]
+        argv = _single_argument(call.arguments, "argv")
     except Exception:  # never echo or propagate model-controlled errors
         return _refusal(REFUSED_ARGUMENTS)
     try:
@@ -188,10 +244,7 @@ def _run_call(call: ToolCall, tool_runner: ToolRunner) -> ToolResult:
         result = tool_runner(argv)
     except Exception as exc:  # a runner bug must not end the turn
         return ToolResult(exit_code=ERROR_EXIT, output=RUNNER_ERROR.format(name=type(exc).__name__))
-    if not isinstance(result, ToolResult) or type(result.exit_code) is not int:
-        return ToolResult(exit_code=ERROR_EXIT, output=RUNNER_ERROR.format(name="bad result"))
-    output = result.output if isinstance(result.output, str) else ""
-    return ToolResult(exit_code=result.exit_code, output=redact_text(output))
+    return _checked_result(result)
 
 
 def _tool_message(call_id: str, result: ToolResult) -> Message:
@@ -209,6 +262,7 @@ def run_turn(
     cancel: Optional[threading.Event] = None,
     tool_runner: ToolRunner = run_ostack,
     on_event: Optional[Callable[[Any], None]] = None,
+    skills: Optional[SkillLibrary] = None,
 ) -> TurnResult:
     """Run one bounded agent turn (see module docstring)."""
     _check_limits(max_steps, timeout_s)
@@ -220,11 +274,20 @@ def run_turn(
         raise TypeError("clock and tool_runner must be callable")
     if on_event is not None and not callable(on_event):
         raise TypeError("on_event must be callable")
+    if skills is not None and not isinstance(skills, SkillLibrary):
+        raise TypeError("skills must be a SkillLibrary")
     history: List[Message] = list(messages)
     if any(not isinstance(message, Message) for message in history):
         raise TypeError("messages must be Message objects")
 
-    tools = (ostack_tool_spec(),)
+    if skills is None:
+        tools: Tuple[ToolSpec, ...] = (ostack_tool_spec(),)
+    else:
+        tools = (
+            ostack_tool_spec(),
+            load_skill_tool_spec(skills.names()),
+            read_reference_tool_spec(),
+        )
     deadline = clock() + timeout_s
     usage = Usage()
     steps = 0
@@ -316,7 +379,7 @@ def run_turn(
             if index >= MAX_TOOL_CALLS_PER_STEP:
                 result = _refusal(REFUSED_TOO_MANY)
             else:
-                result = _run_call(call, tool_runner)
+                result = _run_call(call, tool_runner, skills)
             history.append(_tool_message(call.id, result))
             try:
                 emit(ToolOutput(call.id, result.exit_code, result.output))

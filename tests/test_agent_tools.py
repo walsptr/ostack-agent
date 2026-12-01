@@ -530,6 +530,8 @@ def test_agent_imports_only_allowed_modules() -> None:
                 "dataclasses",
                 "io",
                 "math",
+                "pathlib",
+                "re",
                 "sys",
                 "threading",
                 "time",

@@ -23,14 +23,19 @@ from ostack_agent.agent.loop import (
     NOT_RUN,
     PROVIDER_BAD_EVENT,
     REFUSED_ARGUMENTS,
+    REFUSED_REFERENCE_ARGUMENTS,
+    REFUSED_SKILL_ARGUMENTS,
     REFUSED_TOO_MANY,
     REFUSED_TOOL,
+    REFUSED_TOOL_WITH_SKILLS,
     TIMEOUT_CAP_S,
     ToolOutput,
     TurnResult,
     run_turn,
 )
 from ostack_agent.agent.provider import (
+    LOAD_SKILL_TOOL_NAME,
+    READ_REFERENCE_TOOL_NAME,
     Message,
     Provider,
     ProviderError,
@@ -38,8 +43,11 @@ from ostack_agent.agent.provider import (
     ToolCall,
     ToolSpec,
     Usage,
+    load_skill_tool_spec,
     ostack_tool_spec,
+    read_reference_tool_spec,
 )
+from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.tools import ToolResult
 from tests.test_agent_cli import _imported_modules
 
@@ -616,3 +624,194 @@ def test_loop_and_provider_do_no_io(name: str) -> None:
             func = node.func
             called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
             assert called not in {"open", "exec", "eval", "__import__"}, (name, called)
+
+
+# --------------------------------------------------------------------------
+# 8. skill tools (load_skill / read_reference)
+# --------------------------------------------------------------------------
+
+_SKILL_TEXT = "# demo\nRun `ostack cp-health`.\n"
+
+
+@pytest.fixture()
+def library(tmp_path: Path) -> SkillLibrary:
+    root = tmp_path / "skills"
+    (root / "demo" / "references").mkdir(parents=True)
+    (root / "demo" / "SKILL.md").write_text(_SKILL_TEXT, encoding="utf-8")
+    (root / "demo" / "references" / "rhosp.md").write_text(
+        f"# ref\npassword={FAKE_SECRET}\n", encoding="utf-8"
+    )
+    return SkillLibrary(root)
+
+
+def test_without_skills_only_ostack_is_offered() -> None:
+    provider = FakeProvider([[TextDelta("ok")]])
+    turn(provider)
+    assert [spec.name for spec in provider.calls[0][1]] == ["ostack"]
+
+
+def test_skill_tools_not_dispatched_without_skills() -> None:
+    call = ToolCall(id="x", name="load_skill", arguments={"name": "demo"})
+    result = turn(FakeProvider([[call], [TextDelta("ok")]]))
+    assert result.messages[-2].content == f"exit_code: 2\n{REFUSED_TOOL}"
+
+
+def test_with_skills_three_tools_are_offered(library: SkillLibrary) -> None:
+    provider = FakeProvider([[TextDelta("ok")]])
+    turn(provider, skills=library)
+    specs = provider.calls[0][1]
+    assert [spec.name for spec in specs] == ["ostack", "load_skill", "read_reference"]
+    assert specs[1].parameters["properties"]["name"]["enum"] == ["demo"]
+
+
+def test_load_skill_and_read_reference_dispatch(library: SkillLibrary) -> None:
+    calls = [
+        ToolCall(id="a", name="load_skill", arguments={"name": "demo"}),
+        ToolCall(id="b", name="read_reference", arguments={"path": "demo/references/rhosp.md"}),
+        ostack_call("c", "detect"),
+    ]
+    events: List[Any] = []
+    runner = Runner()
+    result = turn(
+        FakeProvider([calls, [TextDelta("done")]]),
+        skills=library,
+        tool_runner=runner,
+        on_event=events.append,
+    )
+    assert result.stop_reason == "done"
+    tool_msgs = [m for m in result.messages if m.role == "tool"]
+    assert tool_msgs[0] == Message(
+        role="tool", content=f"exit_code: 0\n{_SKILL_TEXT}", tool_call_id="a"
+    )
+    assert tool_msgs[1].content.startswith("exit_code: 0\n# ref\n")
+    assert FAKE_SECRET not in repr(result)
+    assert runner.argvs == [["detect"]]
+    outputs = [e for e in events if isinstance(e, ToolOutput)]
+    assert [o.tool_call_id for o in outputs] == ["a", "b", "c"]
+    assert FAKE_SECRET not in repr(events)
+
+
+@pytest.mark.parametrize(
+    "call,expected",
+    [
+        (ToolCall(id="x", name="load_skill", arguments={}), REFUSED_SKILL_ARGUMENTS),
+        (ToolCall(id="x", name="load_skill", arguments={"path": "demo"}), REFUSED_SKILL_ARGUMENTS),
+        (
+            ToolCall(id="x", name="load_skill", arguments={"name": "demo", _MODEL_MARKER: 1}),
+            REFUSED_SKILL_ARGUMENTS,
+        ),
+        (
+            ToolCall(id="x", name="load_skill", arguments={"name": [_MODEL_MARKER]}),
+            REFUSED_SKILL_ARGUMENTS,
+        ),
+        (ToolCall(id="x", name="load_skill", arguments={"name": 1}), REFUSED_SKILL_ARGUMENTS),
+        (ToolCall(id="x", name="read_reference", arguments={}), REFUSED_REFERENCE_ARGUMENTS),
+        (
+            ToolCall(id="x", name="read_reference", arguments={"name": _MODEL_MARKER}),
+            REFUSED_REFERENCE_ARGUMENTS,
+        ),
+        (
+            ToolCall(id="x", name="read_reference", arguments={"path": {"a": _MODEL_MARKER}}),
+            REFUSED_REFERENCE_ARGUMENTS,
+        ),
+        (
+            ToolCall(id="x", name=_MODEL_MARKER, arguments={"name": "demo"}),
+            REFUSED_TOOL_WITH_SKILLS,
+        ),
+        (ToolCall(id="x", name="Load_Skill", arguments={"name": "demo"}), REFUSED_TOOL_WITH_SKILLS),
+        (ToolCall(id="x", name="ostack", arguments={"name": "demo"}), REFUSED_ARGUMENTS),
+    ],
+)
+def test_bad_skill_call_refused_statically(
+    call: ToolCall, expected: str, library: SkillLibrary
+) -> None:
+    result = turn(FakeProvider([[call], [TextDelta("ok")]]), skills=library)
+    tool_msg = result.messages[-2]
+    assert tool_msg == Message(role="tool", content=f"exit_code: 2\n{expected}", tool_call_id="x")
+    assert _MODEL_MARKER not in tool_msg.content
+    assert result.stop_reason == "done"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ToolCall(id="x", name="load_skill", arguments={"name": f"../{_MODEL_MARKER}"}),
+        ToolCall(id="x", name="read_reference", arguments={"path": f"/{_MODEL_MARKER}.md"}),
+        ToolCall(id="x", name="load_skill", arguments={"name": _MODEL_MARKER}),
+    ],
+)
+def test_skill_library_refusals_do_not_echo(call: ToolCall, library: SkillLibrary) -> None:
+    result = turn(FakeProvider([[call], [TextDelta("ok")]]), skills=library)
+    content = result.messages[-2].content
+    assert content.startswith(("exit_code: 1\n", "exit_code: 2\n"))
+    assert _MODEL_MARKER not in content
+
+
+def test_skill_library_error_is_static(
+    library: SkillLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(name: Any) -> ToolResult:
+        raise RuntimeError(_MODEL_MARKER)
+
+    monkeypatch.setattr(library, "load_skill", boom)
+    call = ToolCall(id="x", name="load_skill", arguments={"name": "demo"})
+    result = turn(FakeProvider([[call], [TextDelta("ok")]]), skills=library)
+    assert result.messages[-2].content == "exit_code: 1\nostack tool: internal error (RuntimeError)"
+
+
+def test_skill_calls_count_towards_per_step_cap(library: SkillLibrary) -> None:
+    calls = [
+        ToolCall(id=str(i), name="load_skill", arguments={"name": "demo"})
+        for i in range(MAX_TOOL_CALLS_PER_STEP + 1)
+    ]
+    result = turn(FakeProvider([calls, [TextDelta("ok")]]), skills=library)
+    tool_msgs = [m for m in result.messages if m.role == "tool"]
+    assert tool_msgs[-1].content == f"exit_code: 2\n{REFUSED_TOO_MANY}"
+    assert all(m.content.startswith("exit_code: 0") for m in tool_msgs[:-1])
+
+
+def test_skill_calls_stop_on_cancel(library: SkillLibrary) -> None:
+    cancel = threading.Event()
+    calls = [
+        ToolCall(id="a", name="load_skill", arguments={"name": "demo"}),
+        ToolCall(id="b", name="load_skill", arguments={"name": "demo"}),
+    ]
+    events: List[Any] = []
+
+    def on_event(event: Any) -> None:
+        events.append(event)
+        if isinstance(event, ToolOutput):
+            cancel.set()
+
+    result = turn(FakeProvider([calls]), skills=library, cancel=cancel, on_event=on_event)
+    assert result.stop_reason == "cancelled"
+    assert result.messages[-1].content == f"exit_code: 2\n{NOT_RUN}"
+
+
+def test_skills_must_be_a_library(tmp_path: Path) -> None:
+    for bad in (str(tmp_path), tmp_path, object()):
+        with pytest.raises(TypeError):
+            turn(FakeProvider([[TextDelta("x")]]), skills=bad)
+
+
+def test_skill_tool_specs_schema() -> None:
+    load = load_skill_tool_spec()
+    assert load.name == LOAD_SKILL_TOOL_NAME == "load_skill"
+    assert load.parameters == {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+    }
+    with_enum = load_skill_tool_spec(("a", "b"))
+    assert with_enum.parameters["properties"]["name"] == {"type": "string", "enum": ["a", "b"]}
+    assert load_skill_tool_spec() is not load
+    ref = read_reference_tool_spec()
+    assert ref.name == READ_REFERENCE_TOOL_NAME == "read_reference"
+    assert ref.parameters == {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    }
+    assert read_reference_tool_spec() is not ref
