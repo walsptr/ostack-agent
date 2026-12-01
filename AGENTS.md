@@ -23,6 +23,7 @@ Supported platforms (in this order of implementation):
 src/ostack_agent/          Python package, two entry points (below)
   cli.py                   `ostack`: read-only tool CLI; subcommands below
   agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`)
+  agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
