@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M4.6
+STATUS: IN_PROGRESS
+TARGET: M4.7
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -389,3 +389,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-11-30 | M4.6: installer Ansible bagian 4a — `node-wrapper/uninstall.yml` (hapus kunci `ostack-ro` lebih dulu, blok `Match` sshd dengan validasi + perbandingan root + restore, sudoers, wrapper) | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: blok `Match` dihapus sebelum file kunci sehingga kunci bisa membuka bash tanpa `ForceCommand` bila `AuthorizedKeysFile` global mencakup `/etc/ssh/authorized_keys/%u`; diperbaiki dengan menghapus kunci paling awal + test urutan), 6293 test (4 skip), ruff/bandit bersih, reviewer APPROVE (2 LOW + 1 Info jadi follow-up) | M4.6: Ansible installer part 4a — uninstall.yml removes key, sshd Match block, sudoers, wrapper
 2026-11-30 | M4.6: installer Ansible bagian 4b — `uninstall.yml` hapus ACL log (cermin langkah 5, `follow: false`), lalu home (hanya bila cocok persis + direktori sungguhan) dan user `ostack-ro` (`remove: false`, tanpa `force`) | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 6327 test (5 skip), ruff/bandit bersih | M4.6: Ansible installer part 4b — uninstall.yml removes log ACLs, then the ostack-ro user and its home
 2026-11-30 | M4.6: installer Ansible bagian 5 — bagian Ansible di INSTALL.md (perintah, input, urutan, batasan, catatan EDPM) + README | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 3 Info; LOW "langkah 1 sampai 7" diperbaiki langsung jadi langkah 1–6 + cek `version` langkah 8, sisanya follow-up), 6340 test (5 skip), ruff/bandit bersih; M4.6 selesai → STATUS: DONE | M4.6: Ansible installer part 5 — INSTALL.md Ansible section
+2026-12-01 | manusia: tambah milestone M4.7 helper credential reader (`runtime/create-reader-credential.sh`), TARGET naik ke M4.7 | M4.6 tetap DONE; M4.7 menunggu planner | docs: M4.7 reader credential helper, TARGET M4.7

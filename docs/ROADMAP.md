@@ -288,6 +288,50 @@ denied.
   the public key validation rejects a non-ed25519 key, a key with options and
   a multi-line file.
 
+## M4.7 — Reader credential helper (`runtime/create-reader-credential.sh`)
+One task (split by the planner if needed). The operator creates (and
+revokes) the reader application credential with one script instead of
+copying the ID and secret by hand (README steps 2 and 3). The agent never
+runs this script: no `ostack` command, skill or launcher path calls it,
+and the runtime profile keeps `openstack`/`sudo` denied.
+- Run by the operator as `stack` on the director after `source
+  ~/overcloudrc` (refuse root, refuse user `ostack-agent`; fail early with a
+  clear message when `OS_AUTH_URL` or the `ostack-agent` OS user / its
+  `~/.config/openstack` directory is missing).
+- Default mode: `openstack application credential create <fixed name>
+  --role reader --expiration <now + 2 days, UTC>` (optional
+  `--expires-in-days N`, bounded; optional `--access-rules FILE`, path (a)
+  of README step 2; never `--unrestricted`). An existing credential with the
+  same name → stop and point to `--revoke` (no silent replace).
+- Optional `--dedicated-user <project>`: create (or reuse) a Keystone user
+  `ostack-agent` that holds only the `reader` role in that one project, and
+  create the credential as that user, not as admin. Any password needed to
+  act as that user is random, in memory only, never in argv (process list),
+  output or a file, and is not kept after the run.
+- Secret handling: the credential output is piped straight into
+  `sudo -n -u ostack-agent` running a fixed writer (writer code fixed in the
+  script, never built from input; the secret only travels on stdin, never in
+  argv or env of another user's process). The writer, as `ostack-agent`,
+  writes `~/.config/openstack/clouds.yaml` with `umask 077`, `mktemp` in the
+  same directory then `mv`, refuses a symlink (file or directory), replaces
+  only the agent's cloud entry and keeps other entries. The secret is never
+  printed to the terminal, a log, or a temporary file owned by `stack`, and
+  `set -x`/xtrace is forced off. If the write fails, the just-created
+  credential is deleted.
+- `--revoke`: delete the credential (and, with `--dedicated-user`, as that
+  user) and remove the agent's entry from `clouds.yaml`; idempotent.
+- Output only: credential name, expiry date, `clouds.yaml` path (revoke:
+  name and path). Exit codes 0 ok, 1 failed, 2 usage error.
+- README steps 2 and 3: the script is the primary way; the manual commands
+  stay as reference.
+- Acceptance: `bash -n` and shellcheck (skipped when absent); tests run the
+  script with a fake `openstack` (and a fake `sudo`) on `PATH` that emits a
+  known secret, and assert the secret never appears on stdout/stderr, in
+  argv of any fake call, or in any file except the target `clouds.yaml`
+  (mode 600); tests for refusal as root/`ostack-agent`, symlink target,
+  existing-name stop, cleanup on writer failure, `--revoke`, bounded
+  expiry, and that no `ostack`/skill/launcher path references the script.
+
 ## M5 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 
