@@ -6,7 +6,7 @@
 # Run by a human operator as the stack user on the director, after loading
 # admin credentials, e.g.:
 #     source ~/overcloudrc
-#     runtime/create-reader-credential.sh [--expires-in-days N]
+#     runtime/create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]
 #     runtime/create-reader-credential.sh --revoke
 # The agent never runs this script: it refuses to run as root or as the
 # ostack-agent user, and the runtime profile denies openstack and sudo.
@@ -15,6 +15,17 @@
 #   - checks that the ostack-agent user exists (home from passwd), that its
 #     ~/.config/openstack is a real directory and ~/venv/bin/python exists
 #     (both created by runtime/setup-runtime-user.sh)
+#   - with --access-rules FILE (create only; FILE must be an absolute path to
+#     a regular file, not a symlink, at most 64 KiB): validates FILE with a
+#     fixed Python validator run as ostack-agent (content via stdin) before
+#     any openstack call: a JSON (or YAML) list of 1..100 rules, each exactly
+#     {service, method, path}, method "GET" only, service ^[a-z0-9-]{1,64}$,
+#     path starting with "/" (printable ASCII, no spaces, no "**", at most 255
+#     characters). The canonical JSON is passed as a string to "create
+#     --access-rules" (not the file path, so the checked content is the
+#     content used). Access rules only take effect when every API service sets
+#     [keystone_authtoken] service_type (README step 2, path (a)); see
+#     access-rules.example.yaml. The credential is never created unrestricted.
 #   - stops when a credential named ostack-agent-reader already exists
 #   - runs "openstack application credential create ostack-agent-reader
 #     --role reader --expiration <now + N days>" (N: 1..30, default 2) and
@@ -38,9 +49,10 @@
 # path; running it again is a no-op.
 #
 # Exit codes: 0 ok, 1 failed (missing prerequisite, credential already
-# exists, create, write, delete or remove failed, interrupted), 2 usage error,
-# wrong user (root or ostack-agent) or OS_AUTH_URL missing/invalid (forgot to
-# source overcloudrc).
+# exists, access rules could not be validated, create, write, delete or remove
+# failed, interrupted), 2 usage error (including an unusable or invalid
+# --access-rules file), wrong user (root or ostack-agent) or OS_AUTH_URL
+# missing/invalid (forgot to source overcloudrc).
 set +x
 set -euo pipefail
 umask 077
@@ -59,11 +71,14 @@ readonly READLINK=/usr/bin/readlink
 readonly AUTH_URL_RE='^https?://[^[:space:][:cntrl:]]+$'
 readonly NAME_RE='^[A-Za-z0-9._-]{1,64}$'
 readonly DAYS_RE='^[1-9][0-9]?$'
+readonly MAX_RULES_BYTES=65536
 
 # Fixed writer code (quoted heredoc: no expansion, never built from input).
 # It runs as ostack-agent with the agent venv interpreter. Mode "write" reads
 # the create output (JSON with id and secret) from stdin and stores the cloud
-# entry; mode "remove" removes the cloud entry and reads no stdin.
+# entry; mode "remove" removes the cloud entry and reads no stdin; mode
+# "rules" validates access rules from stdin and writes canonical JSON to
+# stdout (exit 2 when the rules are invalid).
 IFS= read -r -d '' WRITER <<'EOF' || true
 import json
 import os
@@ -76,12 +91,68 @@ import yaml
 
 MAX_INPUT = 64 * 1024
 MAX_FILE = 1024 * 1024
+MAX_RULES = 100
+MAX_PATH = 255
 TOKEN_RE = re.compile(r"[A-Za-z0-9_.~=+/-]{1,512}\Z")
+SERVICE_RE = re.compile(r"[a-z0-9-]{1,64}\Z")
+RULE_KEYS = ("service", "method", "path")
 
 
-def die(msg):
+def die(msg, code=1):
     sys.stderr.write("create-reader-credential: writer: " + msg + "\n")
-    sys.exit(1)
+    sys.exit(code)
+
+
+def bad_rules(msg):
+    die("access rules: " + msg, 2)
+
+
+def valid_path(path):
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    if len(path) > MAX_PATH or "**" in path:
+        return False
+    return all(0x21 <= ord(ch) <= 0x7E for ch in path)
+
+
+def validate_rules():
+    raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        bad_rules("file is larger than 64 KiB")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        bad_rules("file is not valid UTF-8")
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        try:
+            data = yaml.safe_load(text)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            bad_rules("file is not valid JSON or YAML")
+    if not isinstance(data, list):
+        bad_rules("file must contain a list of rules")
+    if not 1 <= len(data) <= MAX_RULES:
+        bad_rules("the list must have 1 to 100 rules")
+    rules = []
+    for num, item in enumerate(data, 1):
+        where = "rule " + str(num) + ": "
+        if not isinstance(item, dict):
+            bad_rules(where + "not an object")
+        if set(item) != set(RULE_KEYS):
+            bad_rules(where + "keys must be exactly service, method and path")
+        service, method, path = (item[key] for key in RULE_KEYS)
+        if method != "GET":
+            bad_rules(where + "method must be GET")
+        if not isinstance(service, str) or not SERVICE_RE.match(service):
+            bad_rules(where + "service must match [a-z0-9-]{1,64}")
+        if not valid_path(path):
+            bad_rules(
+                where + "path must start with /, be printable ASCII without spaces "
+                "or **, at most 255 characters"
+            )
+        rules.append({"service": service, "method": method, "path": path})
+    sys.stdout.write(json.dumps(rules, separators=(",", ":")) + "\n")
 
 
 def read_credential():
@@ -224,6 +295,8 @@ def main():
         write_entry(*args[1:])
     elif len(args) == 3 and args[0] == "remove":
         remove_entry(*args[1:])
+    elif len(args) == 1 and args[0] == "rules":
+        validate_rules()
     else:
         die("bad arguments")
 
@@ -244,16 +317,21 @@ fail() {
 }
 
 usage() {
-    say "usage: create-reader-credential.sh [--expires-in-days N | --revoke] [-h|--help]"
+    say "usage: create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]"
+    say "       create-reader-credential.sh --revoke | -h | --help"
     say "Run as the stack user after 'source ~/overcloudrc'. Creates the reader"
     say "application credential $CRED_NAME (expires in N days, $MIN_DAYS..$MAX_DAYS,"
     say "default $DEFAULT_DAYS) and writes cloud $CLOUD_NAME to the clouds.yaml of $AGENT_USER."
+    say "--access-rules FILE: absolute path to a JSON/YAML list of GET-only access rules"
+    say "(max 64 KiB, 100 rules, see access-rules.example.yaml); they only take effect"
+    say "when [keystone_authtoken] service_type is set (README step 2, path (a))."
     say "--revoke deletes $CRED_NAME and removes cloud $CLOUD_NAME from that clouds.yaml."
     say "Exit codes: 0 ok, 1 failed, 2 usage error, wrong user or OS_AUTH_URL missing."
 }
 
 # --- arguments (values are never echoed back) -------------------------------
 DAYS=""
+ACCESS_RULES=""
 MODE=create
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -271,8 +349,21 @@ while [ "$#" -gt 0 ]; do
             DAYS=$2
             shift 2
             ;;
+        --access-rules)
+            if [ -n "$ACCESS_RULES" ] || [ "$MODE" != create ] || [ "$#" -lt 2 ]; then
+                fail 2 "invalid --access-rules (see --help)"
+            fi
+            # The script runs from / (cd above), so only absolute paths work.
+            # The message is static on purpose (the value is never echoed).
+            if [[ "$2" != /* ]]; then
+                # shellcheck disable=SC2016
+                fail 2 '--access-rules needs an absolute path, e.g. "$PWD/<file>"'
+            fi
+            ACCESS_RULES=$2
+            shift 2
+            ;;
         --revoke)
-            if [ -n "$DAYS" ] || [ "$MODE" != create ]; then
+            if [ -n "$DAYS" ] || [ -n "$ACCESS_RULES" ] || [ "$MODE" != create ]; then
                 fail 2 "--revoke takes no other option (see --help)"
             fi
             MODE=revoke
@@ -286,7 +377,21 @@ done
 if [ -z "$DAYS" ]; then
     DAYS=$DEFAULT_DAYS
 fi
-readonly DAYS MODE
+readonly DAYS MODE ACCESS_RULES
+
+# --- access rules file: local checks before anything else (path not echoed) --
+if [ -n "$ACCESS_RULES" ]; then
+    if [ -L "$ACCESS_RULES" ]; then
+        fail 2 "--access-rules file must not be a symlink"
+    fi
+    if [ ! -f "$ACCESS_RULES" ] || [ ! -r "$ACCESS_RULES" ]; then
+        fail 2 "--access-rules file is missing, not a regular file or not readable"
+    fi
+    rules_size=$("$STAT" -c %s -- "$ACCESS_RULES" 2>/dev/null) || rules_size=""
+    if [[ ! "$rules_size" =~ ^[0-9]+$ ]] || [ "$rules_size" -gt "$MAX_RULES_BYTES" ]; then
+        fail 2 "--access-rules file is larger than 64 KiB or its size is unknown"
+    fi
+fi
 
 if [ "$EUID" -eq 0 ]; then
     fail 2 "must not be run as root; run it as the stack user"
@@ -441,6 +546,22 @@ if [ "$MODE" = revoke ]; then
     exit "$failed"
 fi
 
+# --- access rules: content validated as the agent user, before any openstack
+# call. Only the canonical JSON printed by the validator reaches openstack.
+RULES_ARGS=()
+if [ -n "$ACCESS_RULES" ]; then
+    rules_rc=0
+    RULES_JSON=$(as_agent "$AGENT_PYTHON" -I -c "$WRITER" rules <"$ACCESS_RULES") || rules_rc=$?
+    if [ "$rules_rc" -eq 2 ]; then
+        fail 2 "--access-rules file is invalid"
+    fi
+    if [ "$rules_rc" -ne 0 ] || [[ "$RULES_JSON" != \[*\] ]] || [[ "$RULES_JSON" == *$'\n'* ]]; then
+        fail 1 "cannot validate the --access-rules file"
+    fi
+    RULES_ARGS=(--access-rules "$RULES_JSON")
+fi
+readonly RULES_ARGS
+
 # --- existing credential -----------------------------------------------------
 names=$("$OPENSTACK" application credential list -f value -c Name) ||
     fail 1 "cannot list application credentials"
@@ -471,7 +592,7 @@ on_signal() {
 # --- create: the JSON output (with the secret) goes only into the writer -----
 set +e
 trap on_signal INT TERM HUP
-"$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" -f json -c id -c secret \
+"$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" "${RULES_ARGS[@]}" -f json -c id -c secret \
     | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
 STATUSES=("${PIPESTATUS[@]}")
 set -e

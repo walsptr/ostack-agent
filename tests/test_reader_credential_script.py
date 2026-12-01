@@ -879,6 +879,253 @@ def test_revoke_untrusted_openstack(env):
     assert env.log() == []
 
 
+# --- access rules ----------------------------------------------------------------
+
+EXAMPLE_RULES = ROOT / "access-rules.example.yaml"
+GOOD_RULE = {"service": "compute", "method": "GET", "path": "/v2.1/servers"}
+
+
+def _rules_file(env, content, name="rules.json"):
+    path = env.tmp / name
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _create_argv(env):
+    creates = [
+        a for a in env.calls("openstack") if a[:3] == ["application", "credential", "create"]
+    ]
+    assert len(creates) == 1
+    return creates[0]
+
+
+def _assert_rules_refused(env, result, before=None):
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert env.openstack_actions() == []
+    if before is None:
+        assert not env.clouds.exists()
+    else:
+        assert env.clouds.read_text(encoding="utf-8") == before
+    assert "MARKERX" not in result.stdout + result.stderr
+
+
+def test_access_rules_example_passes(env):
+    expected = json.loads(EXAMPLE_RULES.read_text(encoding="utf-8"))
+    result = env.run("--access-rules", str(EXAMPLE_RULES))
+    assert result.returncode == 0, result.stderr
+    argv = _create_argv(env)
+    idx = argv.index("--access-rules")
+    assert argv[idx - 2 : idx] == ["--description", "ostack-agent read-only"]
+    assert argv[idx + 2 :] == ["-f", "json", "-c", "id", "-c", "secret"]
+    value = argv[idx + 1]
+    assert json.loads(value) == expected
+    assert " " not in value
+    assert value == json.dumps(expected, separators=(",", ":"))
+    assert env.openstack_actions() == ["list", "create"]
+    assert len(result.stdout.splitlines()) == 3
+    for entry in env.log():
+        assert "--unrestricted" not in entry["argv"]
+    _assert_no_secret_leak(env, result)
+
+
+def test_access_rules_validated_as_agent_before_list(env):
+    result = env.run("--access-rules", str(EXAMPLE_RULES), "--expires-in-days", "3")
+    assert result.returncode == 0, result.stderr
+    cmds = [(e["cmd"], e["argv"]) for e in env.log()]
+    validators = [i for i, (c, a) in enumerate(cmds) if c == "sudo" and a[-1] == "rules"]
+    assert len(validators) == 1
+    argv = cmds[validators[0]][1]
+    home = str(env.home)
+    assert argv[: len(SUDO_PREFIX)] == SUDO_PREFIX
+    assert argv[len(SUDO_PREFIX) :] == [
+        f"HOME={home}",
+        "PATH=/usr/bin:/bin",
+        home + "/venv/bin/python",
+        "-I",
+        "-c",
+        argv[-2],
+        "rules",
+    ]
+    assert str(EXAMPLE_RULES) not in json.dumps(argv)
+    first_openstack = min(i for i, (c, _a) in enumerate(cmds) if c == "openstack")
+    assert validators[0] < first_openstack
+
+
+def test_access_rules_yaml_block_style(env):
+    content = (
+        "- service: compute\n  method: GET\n  path: /v2.1/servers/*\n"
+        "- {service: volumev3, method: GET, path: '/v3/*/volumes'}\n"
+    )
+    path = _rules_file(env, content, "rules.yaml")
+    result = env.run("--expires-in-days", "1", "--access-rules", str(path))
+    assert result.returncode == 0, result.stderr
+    argv = _create_argv(env)
+    value = argv[argv.index("--access-rules") + 1]
+    assert json.loads(value) == yaml.safe_load(content)
+    _assert_no_secret_leak(env, result)
+
+
+def test_access_rules_canonical_key_order(env):
+    path = _rules_file(env, json.dumps([{"path": "/v2.1", "method": "GET", "service": "compute"}]))
+    result = env.run("--access-rules", str(path))
+    assert result.returncode == 0, result.stderr
+    argv = _create_argv(env)
+    assert argv[argv.index("--access-rules") + 1] == (
+        '[{"service":"compute","method":"GET","path":"/v2.1"}]'
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [{"bash_args": ("-x",)}, {"env": {"SHELLOPTS": "xtrace"}}],
+    ids=["bash-x", "shellopts"],
+)
+def test_access_rules_xtrace_no_leak(env, mode):
+    result = env.run("--access-rules", str(EXAMPLE_RULES), **mode)
+    assert result.returncode == 0, result.stderr
+    assert "credential create" not in result.stderr
+    _assert_no_secret_leak(env, result)
+
+
+def test_access_rules_relative_path_message(env):
+    result = env.run("--access-rules", "rules-MARKERX.json")
+    assert result.returncode == 2
+    assert '"$PWD/<file>"' in result.stderr
+    assert "MARKERX" not in result.stdout + result.stderr
+    assert env.log() == []
+
+
+def _make_bad_file(env, tmp_path, kind):
+    good = _rules_file(env, json.dumps([GOOD_RULE]), "good.json")
+    target = tmp_path / "rules-MARKERX"
+    if kind == "symlink":
+        target.symlink_to(good)
+    elif kind == "dangling":
+        target.symlink_to(tmp_path / "missing.json")
+    elif kind == "directory":
+        target.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(target)
+    elif kind == "missing":
+        pass
+    elif kind == "unreadable":
+        target.write_text(json.dumps([GOOD_RULE]), encoding="utf-8")
+        target.chmod(0)
+    elif kind == "too-large":
+        target.write_text(json.dumps([GOOD_RULE]) + " " * (64 * 1024), encoding="utf-8")
+    return target
+
+
+@pytest.mark.parametrize(
+    "kind", ["symlink", "dangling", "directory", "fifo", "missing", "unreadable", "too-large"]
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_access_rules_file_refused_before_openstack(env, tmp_path, kind, existing):
+    before = None
+    if existing:
+        _clouds_doc(env, {"overcloud-reader": {"auth": {"old": "x"}}})
+        before = env.clouds.read_text(encoding="utf-8")
+    target = _make_bad_file(env, tmp_path, kind)
+    result = env.run("--access-rules", str(target))
+    _assert_rules_refused(env, result, before)
+    assert env.log() == []
+
+
+def test_access_rules_exactly_64k_accepted(env):
+    body = json.dumps([GOOD_RULE])
+    path = _rules_file(env, body + " " * (64 * 1024 - len(body)))
+    assert path.stat().st_size == 64 * 1024
+    result = env.run("--access-rules", str(path))
+    assert result.returncode == 0, result.stderr
+
+
+def _rule(**changes):
+    rule = dict(GOOD_RULE)
+    rule.update(changes)
+    return rule
+
+
+BAD_RULES = {
+    "not-json-or-yaml": "[MARKERX: {",
+    "not-utf8": b"\xff\xfe[MARKERX]",
+    "deep-nesting": "[" * 30000,
+    "deep-nesting-yaml": "- " * 3000 + "MARKERX\n",
+    "huge-int-yaml": "- " + "9" * 5000 + "\n",
+    "huge-int-json": "[" + "9" * 5000 + "]",
+    "empty-file": "",
+    "scalar": json.dumps("MARKERX"),
+    "object": json.dumps({"rules": [GOOD_RULE]}),
+    "empty-list": "[]",
+    "too-many": json.dumps([GOOD_RULE] * 101),
+    "item-not-object": json.dumps(["MARKERX"]),
+    "extra-key": json.dumps([_rule(id="MARKERX")]),
+    "missing-key": json.dumps([{"service": "compute", "method": "GET"}]),
+    "method-post": json.dumps([_rule(method="POST")]),
+    "method-lower": json.dumps([_rule(method="get")]),
+    "method-star": json.dumps([_rule(method="*")]),
+    "method-not-str": json.dumps([_rule(method=["GET"])]),
+    "service-upper": json.dumps([_rule(service="Compute-MARKERX")]),
+    "service-space": json.dumps([_rule(service="com pute")]),
+    "service-empty": json.dumps([_rule(service="")]),
+    "service-too-long": json.dumps([_rule(service="a" * 65)]),
+    "service-not-str": json.dumps([_rule(service=1)]),
+    "service-newline": json.dumps([_rule(service="compute\n")]),
+    "path-no-slash": json.dumps([_rule(path="v2.1/MARKERX")]),
+    "path-space": json.dumps([_rule(path="/v2.1/MARKERX servers")]),
+    "path-non-ascii": json.dumps([_rule(path="/v2.1/sérvers")]),
+    "path-control": json.dumps([_rule(path="/v2.1/\tservers")]),
+    "path-double-star": json.dumps([_rule(path="/v2.1/**")]),
+    "path-too-long": json.dumps([_rule(path="/" + "a" * 255)]),
+    "path-not-str": json.dumps([_rule(path=None)]),
+    "second-item-bad": json.dumps([GOOD_RULE, _rule(method="DELETE")]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_RULES))
+def test_access_rules_invalid_content_exit_2(env, name):
+    path = _rules_file(env, BAD_RULES[name])
+    result = env.run("--access-rules", str(path))
+    _assert_rules_refused(env, result)
+    assert "access rules" in result.stderr
+    assert env.calls("openstack") == []
+
+
+def test_access_rules_limits_accepted(env):
+    rules = [_rule(service="a" * 64, path="/" + "a" * 254)] * 100
+    path = _rules_file(env, json.dumps(rules))
+    result = env.run("--access-rules", str(path))
+    assert result.returncode == 0, result.stderr
+    argv = _create_argv(env)
+    assert json.loads(argv[argv.index("--access-rules") + 1]) == rules
+
+
+def test_validator_rejects_oversized_stdin(env):
+    body = json.dumps([GOOD_RULE])
+    result = _run_writer(env, "rules", stdin=body + " " * (64 * 1024 + 1 - len(body)))
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "larger than 64 KiB" in result.stderr
+
+
+def test_validator_error_names_item_number_only(env):
+    rules = [GOOD_RULE, GOOD_RULE, _rule(path="/MARKERX secret")]
+    result = _run_writer(env, "rules", stdin=json.dumps(rules))
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "rule 3:" in result.stderr
+    assert "MARKERX" not in result.stderr
+
+
+@pytest.mark.parametrize("args", [["rules", "x"], ["RULES"]])
+def test_validator_bad_arguments(env, args):
+    result = _run_writer(env, *args, stdin=json.dumps([GOOD_RULE]))
+    assert result.returncode == 1
+    assert "bad arguments" in result.stderr
+
+
 # --- usage -------------------------------------------------------------------
 
 
@@ -902,6 +1149,14 @@ def test_revoke_untrusted_openstack(env):
         ["--revoke=yes"],
         ["--dedicated-user", "admin"],
         ["--access-rules", "rules.yaml"],
+        ["--access-rules", "./rules.yaml"],
+        ["--access-rules", ""],
+        ["--access-rules"],
+        ["--access-rules=/tmp/rules.yaml"],
+        ["--access-rules", "/srv/a.yaml", "--access-rules", "/srv/b.yaml"],
+        ["--access-rules", "/srv/a.yaml", "--revoke"],
+        ["--revoke", "--access-rules", "/srv/a.yaml"],
+        ["--revoke", "--access-rules"],
         ["--unknown-MARKERX"],
         ["MARKERX"],
     ],
@@ -1008,6 +1263,17 @@ def test_header_documents_usage_and_exit_codes():
     assert "2 usage error" in header
     assert "--revoke" in header
     assert "interrupted" in header
+    assert "--access-rules FILE" in header
+    assert "absolute path" in header
+    assert "service_type" in header
+
+
+def test_usage_mentions_access_rules(env):
+    out = env.run("--help").stdout
+    assert "--access-rules FILE" in out
+    assert "absolute path" in out
+    assert "GET-only" in out
+    assert "service_type" in out
 
 
 def test_usage_mentions_revoke_and_exit_codes(env):
@@ -1026,6 +1292,8 @@ def test_constants():
         "readonly DEFAULT_DAYS=2",
         "readonly WRITER",
         "readonly READLINK=/usr/bin/readlink",
+        "readonly STAT=/usr/bin/stat",
+        "readonly MAX_RULES_BYTES=65536",
     ):
         assert line in CODE, line
     assert "IFS= read -r -d '' WRITER <<'EOF' || true" in CODE
@@ -1037,8 +1305,14 @@ BASH_BUILTIN_VARS = {"PIPESTATUS", "EUID", "BASH_REMATCH", "IFS"}
 ENV_ALLOWLIST = {"PATH", "OS_AUTH_URL", "OS_REGION_NAME", "OS_INTERFACE"}
 
 
+RELATIVE_RULES_MSG = "fail 2 '--access-rules needs an absolute path, e.g. \"$PWD/<file>\"'"
+
+
 def test_env_allowlist():
-    used = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", TEXT))
+    # The relative --access-rules message names $PWD in single quotes (literal
+    # text for the operator, never expanded).
+    assert RELATIVE_RULES_MSG in CODE
+    used = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", TEXT.replace(RELATIVE_RULES_MSG, "")))
     defined = set(re.findall(r"^(?:readonly |local )?([A-Z_][A-Z0-9_]*)\+?=", TEXT, re.M))
     defined |= set(re.findall(r"read -r -d '' ([A-Z_][A-Z0-9_]*)", TEXT))
     unknown = used - defined - BASH_BUILTIN_VARS - ENV_ALLOWLIST
@@ -1055,7 +1329,8 @@ def test_create_piped_directly_to_sudo():
     assert "$(" not in line and "`" not in line
     assert re.match(
         r'^"\$OPENSTACK" application credential create "\$CRED_NAME" --role reader '
-        r'--expiration "\$EXPIRES" --description "\$CRED_DESCRIPTION" -f json -c id -c secret '
+        r'--expiration "\$EXPIRES" --description "\$CRED_DESCRIPTION" "\$\{RULES_ARGS\[@\]\}" '
+        r"-f json -c id -c secret "
         r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
         r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '
         r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
@@ -1107,8 +1382,14 @@ def _bad_redirects(lines):
     return bad
 
 
+VALIDATE_LINE = (
+    'RULES_JSON=$(as_agent "$AGENT_PYTHON" -I -c "$WRITER" rules <"$ACCESS_RULES") || rules_rc=$?'
+)
+
+
 def test_redirects_only_dev_null_or_stderr():
-    assert _bad_redirects(CODE) == []
+    # The only input redirect: the access rules file into the validator.
+    assert _bad_redirects(CODE) == [VALIDATE_LINE]
     probes = ["echo x > out", "cmd 2>&1", "cmd >>log", "cmd < in", "cmd &>f", "x | tee f"]
     assert len(_bad_redirects(probes)) == 5
 
@@ -1125,7 +1406,9 @@ def test_sudo_argv_fixed_form():
             count += 1
     assert count == 2  # as_agent helper and the create pipeline
     assert TEXT.count("as_agent /usr/bin/test ") == 3
-    assert len(re.findall(r"\bas_agent\s", TEXT)) == 4
+    assert len(re.findall(r"\bas_agent\s", TEXT)) == 5
+    assert VALIDATE_LINE in LOGICAL
+    assert 'RULES_ARGS=(--access-rules "$RULES_JSON")' in LOGICAL
     assert (
         'if ! as_agent "$AGENT_PYTHON" -I -c "$WRITER" remove "$AGENT_HOME" "$CLOUD_NAME"; then'
         in LOGICAL
@@ -1160,6 +1443,8 @@ def test_writer_shape():
     assert "yaml.load(" not in WRITER_PART
     assert 'len(args) == 6 and args[0] == "write"' in WRITER_PART
     assert 'len(args) == 3 and args[0] == "remove"' in WRITER_PART
+    assert 'len(args) == 1 and args[0] == "rules"' in WRITER_PART
+    assert 'separators=(",", ":")' in WRITER_PART
     compile(WRITER_PART, "writer", "exec")
 
 
