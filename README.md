@@ -109,7 +109,13 @@ On a default RHOSP 17.1 cloud the read-only guarantee therefore comes from
 the agent side, not from the cloud; see
 [Server-side read-only on RHOSP 17.1 (cloud owner)](#server-side-read-only-on-rhosp-171-cloud-owner)
 for the layers and for the options the cloud owner has to add a server-side
-layer. Choose one of two paths:
+layer.
+
+The primary way to create the credential is the script
+`runtime/create-reader-credential.sh` (see
+[Create it with the script](#create-it-with-the-script-primary-way) below);
+it supports both paths. The `openstack` commands shown under each path are
+the manual reference. Choose one of two paths:
 
 **(a) With access rules**, only if the cloud owner has set
 `[keystone_authtoken] service_type` on nova, neutron and cinder (option (a)
@@ -126,6 +132,9 @@ Cinder this may instead be `volume` or `block-storage` on your cloud, so
 adjust `volumev3` if volume commands are refused. Keystone
 `[access_rules_config]` must also accept the rules.
 
+Manual reference command for path (a) (the script does the same with
+`--access-rules`):
+
 ```sh
 openstack application credential create ostack-agent-reader \
     --role reader \
@@ -140,12 +149,160 @@ default RHOSP 17.1 policies that does not stop writes in nova, neutron and
 cinder. Any write the credential is able to make is prevented only by the
 agent-side layers.
 
+Manual reference command for path (b) (the script's default mode):
+
 ```sh
 openstack application credential create ostack-agent-reader \
     --role reader \
     --expiration "$(date -u -d '+2 days' +%Y-%m-%dT%H:%M:%S)" \
     --description "ostack-agent read-only"
 ```
+
+#### Create it with the script (primary way)
+
+`runtime/create-reader-credential.sh` creates the credential and writes the
+`overcloud-reader` entry of the agent's `clouds.yaml` (step 3) in one go,
+without the secret ever reaching the operator's terminal. Run it on the
+director as the operator user `stack` (never as root or `ostack-agent`),
+from a checkout of this repository that `stack` can read (`ostack-agent-src`;
+the step 1 checkout may live where `stack` cannot read it, so clone it again
+as that user if needed), after loading the admin credentials:
+
+```sh
+cd ostack-agent-src
+source ~/overcloudrc
+# path (b), default expiry of 2 days
+runtime/create-reader-credential.sh
+# shorter or longer expiry: N days, 1 to 30
+runtime/create-reader-credential.sh --expires-in-days 1
+# path (a) only: GET-only access rules, absolute path to the file
+runtime/create-reader-credential.sh --access-rules "$PWD/access-rules.example.yaml"
+# the credential belongs to a dedicated Keystone user (see below)
+runtime/create-reader-credential.sh --dedicated-user <project>
+# revoke: delete the credential and remove the clouds.yaml entry
+runtime/create-reader-credential.sh --revoke
+runtime/create-reader-credential.sh --revoke --dedicated-user <project>
+```
+
+`--expires-in-days` and `--access-rules` can be combined with each other and
+with `--dedicated-user`; `--revoke` takes only `--dedicated-user`.
+`runtime/create-reader-credential.sh --help` prints the usage.
+
+Prerequisites (checked before anything is created):
+
+- It refuses to run as root or as `ostack-agent` (exit 2), so run it as
+  the `stack` user. `OS_AUTH_URL` must be set (`source ~/overcloudrc`, else exit 2);
+  `OS_REGION_NAME` (optional) and `OS_INTERFACE` (`public`, `internal` or
+  `admin`; default `public`) are copied into the cloud entry.
+- The OS user `ostack-agent`, its `~/.config/openstack` directory (a real
+  directory, not a symlink) and its virtualenv `~/venv` from step 1 must
+  exist (else exit 1).
+- `stack` must be able to run commands as `ostack-agent` with
+  `sudo -n -u ostack-agent` without a password prompt; the secret is written
+  through that rule.
+- `openstack`, `sudo`, `getent`, `id` and `date` are taken from `PATH`
+  (absolute entries only); `openstack` and `sudo` (and `python3` with
+  `--dedicated-user`) must not be in a file or directory that group or other
+  can write.
+
+What it does and prints:
+
+- The credential name is fixed: `ostack-agent-reader`, reserved for this
+  script, with the `reader` role and the description
+  `ostack-agent read-only`. If a credential with that name already exists,
+  it stops (exit 1) and tells you to remove it first with `--revoke`; it
+  never replaces a credential silently.
+- `--unrestricted` is never used. With `--access-rules FILE` the file must
+  be an absolute path to a regular file (no symlink, at most 64 KiB) holding
+  a JSON or YAML list of 1 to 100 rules, each exactly `service`, `method`
+  `GET` and `path`; anything else is refused (exit 2) before any `openstack`
+  call. The rules only take effect under the conditions of path (a).
+- The secret is never shown: the output of the create call goes straight
+  into a fixed writer that runs as `ostack-agent` (via `sudo -n -u
+  ostack-agent`) and stores it only in
+  `~ostack-agent/.config/openstack/clouds.yaml` with mode `600` (atomic
+  replace; a symlinked or foreign-owned file is refused). Only the
+  `overcloud-reader` entry is replaced; other entries in that file are kept,
+  but YAML comments and formatting in it are lost.
+- On success it prints exactly three lines: `credential:` (the name),
+  `expires:` (UTC) and `clouds.yaml:` (the file path).
+- If the credential was created but writing `clouds.yaml` failed, it deletes
+  that credential again. If the create call itself failed, nothing is
+  deleted (its state is unknown); it prints a hint to check
+  `openstack application credential list` and to run `--revoke`.
+- `--revoke` deletes `ostack-agent-reader` when it is listed and removes the
+  `overcloud-reader` entry from the agent's `clouds.yaml`; both steps are
+  tried even when one fails. It always prints the two lines `credential:`
+  and `clouds.yaml:`, also when a step failed: check the exit code. Running
+  it again is a no-op.
+- Exit codes: `0` ok, `1` failed (missing prerequisite, credential already
+  exists, create, write, delete or remove failed, interrupted), `2` usage
+  error (including an invalid `--access-rules` file), wrong user (root or
+  `ostack-agent`), `OS_AUTH_URL` missing, an invalid `OS_REGION_NAME` or
+  `OS_INTERFACE`, or an empty or relative `PATH` entry.
+
+The script does not make the credential read-only on the server side: the
+`reader` role and the access rules protect exactly as much as described
+above for paths (a) and (b).
+
+**`--dedicated-user PROJECT`.** The credential then belongs to a Keystone
+user `ostack-agent` instead of the operator. `PROJECT` is a project name or
+ID (`[A-Za-z0-9_.-]`, at most 64 characters); a missing or ambiguous project
+stops with exit 1. It needs `python3` with openstacksdk (the system package
+on the director) and runs as admin from the operator's own `OS_*`
+environment:
+
+- The user `ostack-agent` is created in the project's domain if missing,
+  with only the `reader` role on that one project. An existing user is
+  reused only if it is enabled, has no role assignment other than `reader`
+  on `PROJECT` (no other role, other project, domain, system or inherited
+  scope) and is not a member of any group; otherwise it stops with exit 1
+  and changes nothing on that user. If the user already has a credential
+  `ostack-agent-reader`, it stops (exit 1): remove it first with
+  `--revoke --dedicated-user PROJECT`.
+- The user's password is reset to a new random value on every run. It is
+  never printed or stored, so nobody knows it; only the application
+  credential is used afterwards.
+- The Keystone user and its role assignment are never deleted, not even by
+  `--revoke`. To remove them, as the operator (manual reference):
+
+  ```sh
+  openstack role remove --user ostack-agent --user-domain <domain> --project <project> reader
+  openstack user delete --domain <domain> ostack-agent
+  ```
+
+  If a later step of a run fails, a newly created user can stay behind in
+  the same way.
+- Plain `--revoke` and `--revoke --dedicated-user PROJECT` revoke different
+  credentials: plain `--revoke` deletes the operator's `ostack-agent-reader`,
+  the dedicated form deletes only the one of user `ostack-agent` (and does
+  not call the operator's `openstack` CLI). Run the revoke that matches the
+  create mode. Both remove the `overcloud-reader` entry from `clouds.yaml`.
+- Known limits: Keystone `[security_compliance]` settings such as
+  `change_password_upon_first_use`, account lockout or PCI password history
+  rules can make this mode fail, because it sets a new password and logs in
+  with it on every run. Its behaviour under the RHOSP 17.1 (Wallaby)
+  policies is not yet verified in a lab.
+
+Security notes:
+
+- If sudo I/O logging (`Defaults log_input`) applies to the `stack` to
+  `ostack-agent` rule, sudo records the writer's input, which contains the
+  secret, under `/var/log/sudo-io`. Make sure `log_input` is not active for
+  this rule.
+- A signal (Ctrl-C, `TERM`, `HUP`) during create can leave a credential or a
+  half-done state behind: nothing is deleted then. Check
+  `openstack application credential list` and run the script with
+  `--revoke` (or `--revoke --dedicated-user PROJECT`).
+- `OS_CACERT` is not written to the cloud entry. If the API needs a custom
+  CA, add `cacert:` with the CA file path to the `overcloud-reader` entry
+  yourself as `ostack-agent` (a later run of the script replaces the whole
+  entry, so add it again then).
+- The agent never runs this script: the script refuses the `ostack-agent`
+  user, and the runtime profile (`runtime/claude-settings.json`) denies
+  `openstack` and `sudo`.
+
+#### Manual steps (reference)
 
 Run either command as the operator, with the operator's own credentials, in
 the project the agent should see. Do not pass `--unrestricted`. The command
@@ -196,7 +353,16 @@ The choice and its reasons are recorded in `docs/DECISIONS.md`.
 
 ### 3. clouds.yaml
 
-Put the credential in `~/.config/openstack/clouds.yaml` in the home of
+With the script of step 2 this step is already done: it writes the
+`overcloud-reader` entry in the shape of the example below (`auth_url` from
+`OS_AUTH_URL`, `region_name` from `OS_REGION_NAME` when set, `interface`
+from `OS_INTERFACE`, default `public`), as `ostack-agent` with mode `600`;
+`OS_CACERT` is not written (see the security notes in step 2). Go on with
+step 4.
+
+Manual steps (reference), only when you created the credential with the
+manual commands of step 2: put the credential in
+`~/.config/openstack/clouds.yaml` in the home of
 `ostack-agent` (`/home/ostack-agent/.config/openstack/clouds.yaml`). The file
 must be owned by `ostack-agent` and readable by its owner only
 (`chmod 600`). Always write it as `ostack-agent`, for example with
@@ -456,6 +622,7 @@ does not allow, so on the agent host:
   profile disables that mode).
 - For a lab test, create the reader credential with a short `--expiration`
   (1–2 days) and revoke it afterwards with
+  `runtime/create-reader-credential.sh --revoke` (step 2) or manually with
   `openstack application credential delete <name>`, run by the operator with
   the operator's own credentials (a human step; the agent never creates or
   deletes credentials).
