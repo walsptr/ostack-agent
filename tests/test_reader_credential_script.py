@@ -1,0 +1,807 @@
+"""Tests for runtime/create-reader-credential.sh (reader application credential).
+
+Fakes for ``openstack``, ``sudo``, ``getent`` and ``id`` are put first in the
+PATH given to the script (the real ``date`` is used). The script itself has no
+test-only switch: the fakes read their configuration from the directory named
+by ``FAKE_STATE``, which only the fakes look at. The fake ``sudo`` runs the
+rest of its argv (``/usr/bin/env -i ...``) as the test user, so the writer
+gets a clean environment exactly as in production.
+"""
+
+import datetime
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess  # nosec B404 - test runs a local script with fixed argv
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "runtime" / "create-reader-credential.sh"
+BASH = shutil.which("bash") or "/bin/bash"
+AUTH_URL = "https://keystone.example.com:13000"
+CRED_ID = "0123456789abcdef0123456789abcdef"
+SUDO_PREFIX = ["-n", "-u", "ostack-agent", "--", "/usr/bin/env", "-i"]
+
+pytestmark = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="must run as non-root"
+)
+
+# --- fakes -------------------------------------------------------------------
+
+_FAKE_COMMON = """\
+import json, os, sys
+STATE = os.environ["FAKE_STATE"]
+def log(entry):
+    with open(os.path.join(STATE, "log"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+def flag(name):
+    return os.path.exists(os.path.join(STATE, name))
+def value(name, default):
+    path = os.path.join(STATE, name)
+    if not os.path.exists(path):
+        return default
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().strip()
+"""
+
+FAKES = {
+    "openstack": """
+log({"cmd": "openstack", "argv": sys.argv[1:]})
+args = sys.argv[1:]
+if args[:3] == ["application", "credential", "list"]:
+    if flag("list_fail"):
+        sys.exit(1)
+    print(value("names", "other-credential"))
+elif args[:3] == ["application", "credential", "create"]:
+    if flag("create_fail"):
+        sys.stderr.write("create failed\\n")
+        sys.exit(1)
+    print(json.dumps({"id": value("cred_id", ""), "secret": value("secret", "")}, indent=2))
+elif args[:3] == ["application", "credential", "delete"]:
+    sys.exit(1 if flag("delete_fail") else 0)
+else:
+    sys.exit(3)
+""",
+    "sudo": f"""
+log({{"cmd": "sudo", "argv": sys.argv[1:], "env": dict(os.environ)}})
+if sys.argv[1:7] != {SUDO_PREFIX!r} or flag("sudo_deny"):
+    sys.stderr.write("sudo: a password is required\\n")
+    sys.exit(1)
+os.execv("/usr/bin/env", sys.argv[5:])
+""",
+    "getent": """
+log({"cmd": "getent", "argv": sys.argv[1:]})
+if sys.argv[1:] != ["passwd", "ostack-agent"] or flag("no_user"):
+    sys.exit(2)
+print("ostack-agent:x:1500:1500:OStack Agent:" + value("home", "") + ":/bin/bash")
+""",
+    "id": """
+log({"cmd": "id", "argv": sys.argv[1:]})
+if sys.argv[1:] == ["-u"]:
+    print(value("uid", "1000"))
+elif sys.argv[1:] == ["-un"]:
+    print(value("uname", "stack"))
+else:
+    sys.exit(1)
+""",
+}
+
+
+def _write_exec(path, text, mode=0o755):
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+class Env:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.bin = tmp_path / "bin"
+        self.state = tmp_path / "fake"
+        self.home = tmp_path / "agent-home"
+        self.cfg = self.home / ".config" / "openstack"
+        self.clouds = self.cfg / "clouds.yaml"
+        self.bin.mkdir()
+        self.bin.chmod(0o755)
+        self.state.mkdir()
+        self.cfg.mkdir(parents=True)
+        self.cfg.chmod(0o700)
+        venv_bin = self.home / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        _write_exec(venv_bin / "python", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        for name, body in FAKES.items():
+            _write_exec(self.bin / name, f"#!{sys.executable}\n{_FAKE_COMMON}{body}")
+        self.secret = "s3cr3t-" + os.urandom(16).hex()
+        (self.state / "secret").write_text(self.secret + "\n", encoding="utf-8")
+        (self.state / "cred_id").write_text(CRED_ID + "\n", encoding="utf-8")
+        (self.state / "home").write_text(str(self.home) + "\n", encoding="utf-8")
+        self.path = f"{self.bin}:/usr/bin:/bin"
+        self.extra = {"OS_AUTH_URL": AUTH_URL}
+
+    def set(self, name, value="1"):
+        (self.state / name).write_text(value + "\n", encoding="utf-8")
+
+    def run(self, *args, bash_args=(), env=None, drop=()):
+        full = {
+            "PATH": self.path,
+            "FAKE_STATE": str(self.state),
+            "HOME": str(self.tmp),
+            "OS_PROJECT_NAME": "admin",
+        }
+        full.update(self.extra)
+        full.update(env or {})
+        for key in drop:
+            full.pop(key, None)
+        return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+            [BASH, *bash_args, str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=full,
+            cwd=str(self.tmp),
+        )
+
+    def log(self):
+        path = self.state / "log"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def calls(self, cmd):
+        return [entry["argv"] for entry in self.log() if entry["cmd"] == cmd]
+
+    def openstack_actions(self):
+        return [
+            argv[2] for argv in self.calls("openstack") if argv[:2] == ["application", "credential"]
+        ]
+
+    def files(self):
+        """All paths under tmp_path except the fake state directory."""
+        out = set()
+        for dirpath, dirnames, filenames in os.walk(self.tmp):
+            if Path(dirpath) == self.state:
+                dirnames[:] = []
+                continue
+            for name in dirnames + filenames:
+                out.add(os.path.join(dirpath, name))
+        return out
+
+
+@pytest.fixture
+def env(tmp_path):
+    return Env(tmp_path)
+
+
+def _assert_no_secret_leak(env, result):
+    secret = env.secret
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+    for entry in env.log():
+        assert secret not in json.dumps(entry), entry["cmd"]
+    allowed = {str(env.clouds), str(env.state / "secret")}
+    for dirpath, _dirs, filenames in os.walk(env.tmp):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if path in allowed or os.path.islink(path):
+                continue
+            with open(path, "rb") as fh:
+                assert secret.encode() not in fh.read(), path
+
+
+def _expiration(env):
+    creates = [
+        a for a in env.calls("openstack") if a[:3] == ["application", "credential", "create"]
+    ]
+    assert len(creates) == 1
+    argv = creates[0]
+    return argv, argv[argv.index("--expiration") + 1]
+
+
+# --- success -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("days", [None, 7])
+def test_success_writes_entry_and_keeps_others(env, days):
+    other = {"auth": {"auth_url": "https://other.example.org:5000", "token": "keep-me"}}
+    env.clouds.write_text(yaml.safe_dump({"clouds": {"other": other}}), encoding="utf-8")
+    env.clouds.chmod(0o640)
+    args = [] if days is None else ["--expires-in-days", str(days)]
+    before = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    result = env.run(*args)
+    after = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    assert result.returncode == 0, result.stderr
+    argv, expires = _expiration(env)
+    n = 2 if days is None else days
+    when = datetime.datetime.strptime(expires, "%Y-%m-%dT%H:%M:%S")
+    slack = datetime.timedelta(minutes=5)
+    assert before + datetime.timedelta(days=n) - slack <= when
+    assert when <= after + datetime.timedelta(days=n) + slack
+    assert argv == [
+        "application",
+        "credential",
+        "create",
+        "ostack-agent-reader",
+        "--role",
+        "reader",
+        "--expiration",
+        expires,
+        "--description",
+        "ostack-agent read-only",
+        "-f",
+        "json",
+        "-c",
+        "id",
+        "-c",
+        "secret",
+    ]
+    assert result.stdout.splitlines() == [
+        "credential: ostack-agent-reader",
+        f"expires: {expires} UTC",
+        f"clouds.yaml: {env.clouds}",
+    ]
+    assert stat.S_IMODE(env.clouds.stat().st_mode) == 0o600
+    doc = yaml.safe_load(env.clouds.read_text(encoding="utf-8"))
+    assert doc["clouds"]["other"] == other
+    assert doc["clouds"]["overcloud-reader"] == {
+        "auth_type": "v3applicationcredential",
+        "auth": {
+            "auth_url": AUTH_URL,
+            "application_credential_id": CRED_ID,
+            "application_credential_secret": env.secret,
+        },
+        "interface": "public",
+        "identity_api_version": 3,
+    }
+    assert sorted(os.listdir(env.cfg)) == ["clouds.yaml"]
+    assert env.openstack_actions() == ["list", "create"]
+    _assert_no_secret_leak(env, result)
+
+
+def test_success_new_file_with_region_and_interface(env):
+    result = env.run(env={"OS_REGION_NAME": "regionOne", "OS_INTERFACE": "internal"})
+    assert result.returncode == 0, result.stderr
+    entry = yaml.safe_load(env.clouds.read_text(encoding="utf-8"))["clouds"]["overcloud-reader"]
+    assert entry["region_name"] == "regionOne"
+    assert entry["interface"] == "internal"
+    assert stat.S_IMODE(env.clouds.stat().st_mode) == 0o600
+    _assert_no_secret_leak(env, result)
+
+
+def test_existing_entry_replaced(env):
+    env.clouds.write_text(
+        yaml.safe_dump({"clouds": {"overcloud-reader": {"auth": {"old": "x"}}}}), encoding="utf-8"
+    )
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    entry = yaml.safe_load(env.clouds.read_text(encoding="utf-8"))["clouds"]["overcloud-reader"]
+    assert "old" not in entry["auth"]
+    assert entry["auth"]["application_credential_id"] == CRED_ID
+
+
+def test_sudo_argv_and_env_are_fixed(env):
+    result = env.run(env={"OS_PASSWORD": "operator-password"})
+    assert result.returncode == 0, result.stderr
+    calls = env.calls("sudo")
+    assert calls
+    home = str(env.home)
+    fixed = SUDO_PREFIX + [f"HOME={home}", "PATH=/usr/bin:/bin"]
+    for argv in calls:
+        assert argv[: len(fixed)] == fixed
+    writer = [a for a in calls if "-c" in a]
+    assert len(writer) == 1
+    tail = writer[0][len(fixed) :]
+    assert tail[0] == home + "/venv/bin/python"
+    assert tail[1:3] == ["-I", "-c"]
+    assert tail[4:] == [home, "overcloud-reader", AUTH_URL, "", "public"]
+    for argv in calls:
+        assert "operator-password" not in json.dumps(argv)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [{"bash_args": ("-x",)}, {"env": {"SHELLOPTS": "xtrace"}}],
+    ids=["bash-x", "shellopts"],
+)
+def test_xtrace_forced_off(env, mode):
+    result = env.run(**mode)
+    assert result.returncode == 0, result.stderr
+    assert "credential create" not in result.stderr
+    _assert_no_secret_leak(env, result)
+
+
+# --- refusals before any openstack call ---------------------------------------
+
+
+def _assert_refused(env, result, code):
+    assert result.returncode == code, result.stdout + result.stderr
+    assert env.openstack_actions() == []
+    assert not env.clouds.exists()
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [("uid", "0"), ("uname", "ostack-agent")],
+)
+def test_wrong_user_exit_2(env, name, value):
+    env.set(name, value)
+    before = env.files()
+    result = env.run()
+    _assert_refused(env, result, 2)
+    assert env.calls("sudo") == []
+    assert env.files() == before
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        "keystone.example.com",
+        "ftp://keystone.example.com",
+        "https://a b",
+        "https://x\x01",
+    ],
+)
+def test_bad_auth_url_exit_2(env, value):
+    marker = "MARKER-" + os.urandom(4).hex()
+    before = env.files()
+    if value is None:
+        result = env.run(drop=("OS_AUTH_URL",))
+    else:
+        result = env.run(env={"OS_AUTH_URL": value + marker if value else value})
+    _assert_refused(env, result, 2)
+    assert "source ~/overcloudrc" in result.stderr
+    assert marker not in result.stdout + result.stderr
+    assert env.calls("sudo") == []
+    assert env.files() == before
+
+
+def test_too_long_auth_url_exit_2(env):
+    result = env.run(env={"OS_AUTH_URL": "https://" + "a" * 600})
+    _assert_refused(env, result, 2)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"OS_REGION_NAME": "bad region"}, {"OS_INTERFACE": "private"}, {"OS_REGION_NAME": "r" * 65}],
+)
+def test_bad_region_or_interface_exit_2(env, extra):
+    result = env.run(env=extra)
+    _assert_refused(env, result, 2)
+    assert env.calls("sudo") == []
+
+
+def test_agent_user_missing_exit_1(env):
+    env.set("no_user")
+    before = env.files()
+    result = env.run()
+    _assert_refused(env, result, 1)
+    assert "setup-runtime-user.sh" in result.stderr
+    assert env.files() == before
+
+
+def test_config_dir_missing_exit_1(env):
+    shutil.rmtree(env.home / ".config")
+    before = env.files()
+    result = env.run()
+    _assert_refused(env, result, 1)
+    assert "setup-runtime-user.sh" in result.stderr
+    assert env.files() == before
+
+
+def test_config_dir_symlink_exit_1(env, tmp_path):
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    shutil.rmtree(env.cfg)
+    env.cfg.symlink_to(real)
+    before = env.files()
+    result = env.run()
+    assert result.returncode == 1
+    assert env.openstack_actions() == []
+    assert list(real.iterdir()) == []
+    assert env.files() == before
+
+
+def test_venv_python_missing_exit_1(env):
+    (env.home / "venv" / "bin" / "python").unlink()
+    result = env.run()
+    _assert_refused(env, result, 1)
+
+
+def test_sudo_denied_exit_1(env):
+    env.set("sudo_deny")
+    result = env.run()
+    _assert_refused(env, result, 1)
+    assert "sudo -n" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "path", ["{bin}:.:/usr/bin:/bin", "{bin}::/usr/bin", "bin:/usr/bin", "{bin}:/usr/bin:"]
+)
+def test_relative_or_empty_path_entry_exit_2(env, path):
+    before = env.files()
+    result = env.run(env={"PATH": path.format(bin=env.bin)})
+    _assert_refused(env, result, 2)
+    assert env.log() == []
+    assert env.files() == before
+
+
+@pytest.mark.parametrize("cmd", ["openstack", "sudo"])
+def test_untrusted_command_dir_exit_1(env, cmd):
+    bad = env.tmp / "badbin"
+    bad.mkdir()
+    shutil.copy2(env.bin / cmd, bad / cmd)
+    bad.chmod(0o777)
+    before = env.files()
+    result = env.run(env={"PATH": f"{bad}:{env.path}"})
+    _assert_refused(env, result, 1)
+    assert env.log() == []
+    assert env.files() == before
+
+
+def test_list_failure_exit_1(env):
+    env.set("list_fail")
+    result = env.run()
+    assert result.returncode == 1
+    assert env.openstack_actions() == ["list"]
+    assert not env.clouds.exists()
+
+
+# --- existing credential -------------------------------------------------------
+
+
+def test_existing_name_exit_1(env):
+    env.set("names", "foo\nostack-agent-reader\nbar")
+    result = env.run()
+    assert result.returncode == 1
+    assert "--revoke" in result.stderr
+    assert env.openstack_actions() == ["list"]
+    assert not any("-c" in argv for argv in env.calls("sudo"))
+    assert not env.clouds.exists()
+
+
+@pytest.mark.parametrize(
+    "names", ["ostack-agent-reader-old", "x-ostack-agent-reader", "ostack.agent.reader"]
+)
+def test_similar_name_is_not_a_match(env, names):
+    env.set("names", names)
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+
+
+# --- writer failures -------------------------------------------------------------
+
+
+def _assert_cleanup(env, result):
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert env.openstack_actions() == ["list", "create", "delete"]
+    assert env.calls("openstack")[-1][3] == "ostack-agent-reader"
+    assert "credential deleted" in result.stderr
+    assert result.stdout == ""
+    _assert_no_secret_leak(env, result)
+
+
+def test_clouds_symlink_to_outside_file(env, tmp_path):
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("clouds: {}\n", encoding="utf-8")
+    env.clouds.symlink_to(outside)
+    before = env.files()
+    result = env.run()
+    _assert_cleanup(env, result)
+    assert outside.read_text(encoding="utf-8") == "clouds: {}\n"
+    assert env.clouds.is_symlink()
+    assert env.files() == before
+
+
+def test_clouds_dangling_symlink(env, tmp_path):
+    target = tmp_path / "missing.yaml"
+    env.clouds.symlink_to(target)
+    before = env.files()
+    result = env.run()
+    _assert_cleanup(env, result)
+    assert not target.exists()
+    assert env.files() == before
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["clouds: [unclosed\n", "- a\n- b\n", "clouds:\n  - x\n", "just a string\n"],
+    ids=["invalid", "list", "clouds-list", "scalar"],
+)
+def test_clouds_bad_yaml_unchanged(env, content):
+    env.clouds.write_text(content, encoding="utf-8")
+    env.clouds.chmod(0o600)
+    before = env.files()
+    result = env.run()
+    _assert_cleanup(env, result)
+    assert env.clouds.read_text(encoding="utf-8") == content
+    assert env.files() == before
+
+
+def test_create_failure_deletes(env):
+    env.set("create_fail")
+    result = env.run()
+    _assert_cleanup(env, result)
+    assert not env.clouds.exists()
+
+
+def test_create_failure_delete_failure_message(env):
+    env.set("create_fail")
+    env.set("delete_fail")
+    result = env.run()
+    assert result.returncode == 1
+    assert "could not delete credential ostack-agent-reader; delete it by hand" in result.stderr
+    assert not env.clouds.exists()
+
+
+@pytest.mark.parametrize("secret", ["", "has space", "x" * 513, 'quote"s'])
+def test_invalid_secret_rejected(env, secret):
+    (env.state / "secret").write_text(secret, encoding="utf-8")
+    result = env.run()
+    assert result.returncode == 1
+    assert env.openstack_actions() == ["list", "create", "delete"]
+    assert not env.clouds.exists()
+    assert sorted(os.listdir(env.cfg)) == []
+
+
+# --- usage -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--expires-in-days", "0"],
+        ["--expires-in-days", "31"],
+        ["--expires-in-days", "-1"],
+        ["--expires-in-days", "07"],
+        ["--expires-in-days", "2x"],
+        ["--expires-in-days", "1e3"],
+        ["--expires-in-days", ""],
+        ["--expires-in-days"],
+        ["--expires-in-days", "2", "--expires-in-days", "3"],
+        ["--expires-in-days=2"],
+        ["--revoke"],
+        ["--dedicated-user", "admin"],
+        ["--access-rules", "rules.yaml"],
+        ["--unknown-MARKERX"],
+        ["MARKERX"],
+    ],
+)
+def test_usage_errors_exit_2(env, args):
+    result = env.run(*args)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert env.log() == []
+    out = result.stdout + result.stderr
+    assert "MARKERX" not in out
+    for value in ("07", "2x", "1e3", "31", "admin", "rules.yaml"):
+        if value in args:
+            assert value not in out
+
+
+def test_help_exit_0(env):
+    result = env.run("--help")
+    assert result.returncode == 0
+    assert "usage:" in result.stdout
+    assert env.log() == []
+    assert env.run("-h").returncode == 0
+
+
+# --- static checks -----------------------------------------------------------
+
+RAW = SCRIPT.read_text(encoding="utf-8")
+
+
+def _split_writer(raw):
+    start = raw.index("<<'EOF'")
+    body_start = raw.index("\n", start) + 1
+    end = raw.index("\nEOF\n", body_start)
+    return raw[:body_start] + raw[end + 1 :], raw[body_start:end]
+
+
+SHELL_PART, WRITER_PART = _split_writer(RAW)
+
+
+def _code_lines(text):
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"\s+#\s.*$", "", line)
+        lines.append(line)
+    return lines
+
+
+def _logical_lines(text):
+    """Code lines with backslash continuations joined."""
+    out, buf = [], ""
+    for line in _code_lines(text):
+        if line.endswith("\\"):
+            buf += line[:-1].rstrip() + " "
+            continue
+        out.append(buf + line)
+        buf = ""
+    return out
+
+
+CODE = _code_lines(SHELL_PART)
+LOGICAL = _logical_lines(SHELL_PART)
+TEXT = "\n".join(CODE)
+
+
+def test_bash_syntax_ok():
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_shellcheck_clean():
+    shellcheck = shutil.which("shellcheck")
+    if shellcheck is None:
+        pytest.skip("shellcheck not installed")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [shellcheck, "-s", "bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_executable_and_shebang():
+    assert SCRIPT.stat().st_mode & stat.S_IXUSR
+    assert RAW.splitlines()[0] == "#!/bin/bash"
+
+
+def test_set_x_off_first_then_strict_options():
+    code = _code_lines("\n".join(RAW.splitlines()[1:]))
+    assert code[:5] == ["set +x", "set -euo pipefail", "umask 077", "export LC_ALL=C", "cd /"]
+
+
+def test_header_documents_usage_and_exit_codes():
+    header = RAW.split("\nset +x\n", 1)[0]
+    assert "source ~/overcloudrc" in header
+    assert "stack user" in header
+    assert "agent never runs this script" in header
+    assert re.search(r"Exit codes: 0 ok, 1 failed", header)
+    assert "2 usage error" in header
+
+
+def test_constants():
+    for line in (
+        "readonly AGENT_USER=ostack-agent",
+        "readonly CRED_NAME=ostack-agent-reader",
+        "readonly CLOUD_NAME=overcloud-reader",
+        "readonly MIN_DAYS=1",
+        "readonly MAX_DAYS=30",
+        "readonly DEFAULT_DAYS=2",
+        "readonly WRITER",
+    ):
+        assert line in CODE, line
+    assert "IFS= read -r -d '' WRITER <<'EOF' || true" in CODE
+    assert RAW.count("<<'EOF'") == 1
+    assert len(re.findall(r"\bWRITER=", SHELL_PART)) == 0
+
+
+BASH_BUILTIN_VARS = {"PIPESTATUS", "EUID", "BASH_REMATCH", "IFS"}
+ENV_ALLOWLIST = {"PATH", "OS_AUTH_URL", "OS_REGION_NAME", "OS_INTERFACE"}
+
+
+def test_env_allowlist():
+    used = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", TEXT))
+    defined = set(re.findall(r"^(?:readonly |local )?([A-Z_][A-Z0-9_]*)\+?=", TEXT, re.M))
+    defined |= set(re.findall(r"read -r -d '' ([A-Z_][A-Z0-9_]*)", TEXT))
+    unknown = used - defined - BASH_BUILTIN_VARS - ENV_ALLOWLIST
+    assert unknown == set()
+    # Allowlisted env vars are only read with a default, never assigned.
+    for name in ENV_ALLOWLIST:
+        assert not re.search(rf"^(readonly |local |export )?{name}=", TEXT, re.M), name
+
+
+def test_create_piped_directly_to_sudo():
+    creates = [line for line in LOGICAL if "credential create" in line]
+    assert len(creates) == 1
+    line = creates[0]
+    assert "$(" not in line and "`" not in line
+    assert re.match(
+        r'^"\$OPENSTACK" application credential create "\$CRED_NAME" --role reader '
+        r'--expiration "\$EXPIRES" --description "\$CRED_DESCRIPTION" -f json -c id -c secret '
+        r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
+        r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" "\$AGENT_HOME" "\$CLOUD_NAME" '
+        r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
+        line,
+    ), line
+    assert 'readonly CRED_DESCRIPTION="ostack-agent read-only"' in CODE
+    idx = LOGICAL.index(line)
+    assert LOGICAL[idx + 1] == 'STATUSES=("${PIPESTATUS[@]}")'
+
+
+def test_forbidden_constructs_absent():
+    assert "--unrestricted" not in RAW
+    for pattern in (r"\bmktemp\b", r"\btee\b", r"\beval\b", r"\bbash\s+-c\b", r"\bsh\s+-c\b", r"`"):
+        assert not re.search(pattern, TEXT), pattern
+
+
+def _bad_redirects(lines):
+    bad = []
+    for line in lines:
+        stripped = re.sub(r"\"[^\"]*\"|'[^']*'", "", line).replace("<<", "")
+        for match in re.finditer(r"(\d*)([<>]+&?)\s*([^\s;|&)]*)", stripped):
+            fd, op, target = match.groups()
+            if op == ">" and fd in ("", "2") and target == "/dev/null":
+                continue
+            if op == ">&" and fd == "" and target == "2":
+                continue
+            bad.append(line)
+    return bad
+
+
+def test_redirects_only_dev_null_or_stderr():
+    assert _bad_redirects(CODE) == []
+    probes = ["echo x > out", "cmd 2>&1", "cmd >>log", "cmd < in", "cmd &>f", "x | tee f"]
+    assert len(_bad_redirects(probes)) == 5
+
+
+def test_sudo_argv_fixed_form():
+    fixed = '"$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin '
+    count = 0
+    for line in LOGICAL:
+        for match in re.finditer(r'"\$SUDO"', line):
+            rest = line[match.start() :]
+            if line.startswith("check_trusted "):
+                continue
+            assert rest.startswith(fixed), line
+            count += 1
+    assert count == 2  # as_agent helper and the create pipeline
+    assert TEXT.count("as_agent /usr/bin/test ") == 3
+
+
+def test_commands_called_by_absolute_resolved_path():
+    for cmd in ("openstack", "sudo", "getent", "date"):
+        for line in CODE:
+            assert not re.match(rf"^{cmd}\s", line), line
+    assert "OPENSTACK=$(resolve openstack)" in CODE
+    assert 'check_trusted "$OPENSTACK" openstack' in CODE
+    assert 'check_trusted "$SUDO" sudo' in CODE
+    assert '"$STAT" -L -c %a -- "$1"' in TEXT
+
+
+def test_no_real_hosts_or_ips():
+    assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", RAW)
+    assert not re.search(r"https?://[A-Za-z0-9]", RAW)
+
+
+def test_writer_shape():
+    assert "yaml.safe_load" in WRITER_PART
+    assert "yaml.safe_dump" in WRITER_PART
+    assert "tempfile.mkstemp" in WRITER_PART
+    assert "os.replace" in WRITER_PART
+    assert "os.fsync" in WRITER_PART
+    assert "64 * 1024" in WRITER_PART
+    assert "print(" not in WRITER_PART
+    assert "yaml.load(" not in WRITER_PART
+    compile(WRITER_PART, "writer", "exec")
+
+
+def test_no_agent_path_references_script():
+    targets = [ROOT / "src", ROOT / ".claude" / "skills", ROOT / "runtime" / "claude-settings.json"]
+    for target in targets:
+        files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+        for path in files:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            assert "create-reader-credential" not in text, path
+    profile = json.loads((ROOT / "runtime" / "claude-settings.json").read_text(encoding="utf-8"))
+    deny = profile["permissions"]["deny"]
+    assert "Bash(openstack:*)" in deny
+    assert "Bash(sudo:*)" in deny
