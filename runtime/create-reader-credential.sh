@@ -7,6 +7,7 @@
 # admin credentials, e.g.:
 #     source ~/overcloudrc
 #     runtime/create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]
+#         [--dedicated-user PROJECT]
 #     runtime/create-reader-credential.sh --revoke
 # The agent never runs this script: it refuses to run as root or as the
 # ostack-agent user, and the runtime profile denies openstack and sudo.
@@ -41,6 +42,23 @@
 #     "openstack application credential list" and run --revoke is printed
 #   - prints only the credential name, the expiry (UTC) and the file path
 #
+# --dedicated-user PROJECT (create only; PROJECT is a project name or ID
+# matching [A-Za-z0-9_.-]{1,64}): the credential belongs to a Keystone user
+# ostack-agent instead of the operator. A fixed Python identity block runs as
+# the operator with python3 from PATH (same trust checks as openstack) and the
+# system openstacksdk, authenticated as admin from the operator's own OS_*
+# environment. In one process it finds the project (missing or ambiguous: exit
+# 1), finds user ostack-agent in the project's domain or creates it (enabled,
+# default project PROJECT), refuses to reuse a user that has any role
+# assignment other than reader on PROJECT (domain, system, inherited or other
+# projects) or is in a group, stops when that user already has a credential
+# ostack-agent-reader, grants reader on PROJECT when missing, sets a random
+# password (secrets module, never printed, never in argv, env or a file, not
+# kept after the process exits), authenticates as the user scoped to PROJECT
+# and creates the credential (role reader, same expiry, description and
+# access rules). Its JSON output goes straight into the same writer. When the
+# writer fails, the identity block deletes that credential again as admin.
+#
 # --revoke (same user, environment and prerequisite checks): deletes the
 # credential ostack-agent-reader when it is listed, then removes the
 # overcloud-reader entry from the agent's clouds.yaml (same writer rules, other
@@ -49,7 +67,8 @@
 # path; running it again is a no-op.
 #
 # Exit codes: 0 ok, 1 failed (missing prerequisite, credential already
-# exists, access rules could not be validated, create, write, delete or remove
+# exists, access rules could not be validated, project missing or ambiguous,
+# user ostack-agent has other roles or groups, create, write, delete or remove
 # failed, interrupted), 2 usage error (including an unusable or invalid
 # --access-rules file), wrong user (root or ostack-agent) or OS_AUTH_URL
 # missing/invalid (forgot to source overcloudrc).
@@ -72,6 +91,7 @@ readonly AUTH_URL_RE='^https?://[^[:space:][:cntrl:]]+$'
 readonly NAME_RE='^[A-Za-z0-9._-]{1,64}$'
 readonly DAYS_RE='^[1-9][0-9]?$'
 readonly MAX_RULES_BYTES=65536
+readonly PROJECT_RE='^[A-Za-z0-9_.-]{1,64}$'
 
 # Fixed writer code (quoted heredoc: no expansion, never built from input).
 # It runs as ostack-agent with the agent venv interpreter. Mode "write" reads
@@ -305,6 +325,295 @@ main()
 EOF
 readonly WRITER
 
+# Fixed identity code for --dedicated-user (quoted heredoc: no expansion,
+# never built from input). It runs as the operator with python3 from PATH and
+# the system openstacksdk; admin auth comes from the operator's OS_*
+# environment. Mode "create" prints the new credential as JSON (id, secret)
+# on stdout for the writer; mode "delete" deletes the named credential of the
+# user as admin. Diagnostics are static strings (no exception text).
+IFS= read -r -d '' IDENTITY <<'PYEOF' || true
+import json
+import re
+import secrets
+import sys
+
+ROLE = "reader"
+USER_DESCRIPTION = "ostack-agent read-only service user"
+PASSWORD_BYTES = 48
+HEX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+OK_PUT = (200, 201, 204)
+
+
+class Fail(Exception):
+    """Failure with a static message (never exception text from a library)."""
+
+
+def die(msg):
+    sys.stderr.write("create-reader-credential: identity: " + msg + "\n")
+    sys.exit(1)
+
+
+def call(api, method, url, ok, what, **kwargs):
+    resp = getattr(api, method)(url, raise_exc=False, **kwargs)
+    if resp.status_code not in ok:
+        raise Fail(what)
+    return resp
+
+
+def body(resp, key, what):
+    data = resp.json()
+    if not isinstance(data, dict) or key not in data:
+        raise Fail(what)
+    return data[key]
+
+
+def safe_id(obj, what):
+    value = obj.get("id") if isinstance(obj, dict) else None
+    if not isinstance(value, str) or not SAFE_ID_RE.match(value):
+        raise Fail(what)
+    return value
+
+
+def connect():
+    try:
+        import openstack
+    except ImportError:
+        raise Fail("openstacksdk is not available for python3") from None
+    return openstack.connect(load_yaml_config=False)
+
+
+def find_project(api, value):
+    found = {}
+    if HEX_ID_RE.match(value):
+        resp = call(api, "get", "/projects/" + value, (200, 404), "cannot look up the project")
+        if resp.status_code == 200:
+            project = body(resp, "project", "cannot look up the project")
+            found[safe_id(project, "unexpected project id")] = project
+    resp = call(api, "get", "/projects", (200,), "cannot list projects", params={"name": value})
+    for project in body(resp, "projects", "cannot list projects"):
+        if isinstance(project, dict) and project.get("name") == value:
+            found[safe_id(project, "unexpected project id")] = project
+    if not found:
+        raise Fail("project not found")
+    if len(found) > 1:
+        raise Fail("project name is ambiguous; use the project ID")
+    project = next(iter(found.values()))
+    domain = project.get("domain_id")
+    if not isinstance(domain, str) or not SAFE_ID_RE.match(domain):
+        raise Fail("unexpected project domain")
+    return safe_id(project, "unexpected project id"), domain
+
+
+def reader_role(api):
+    resp = call(api, "get", "/roles", (200,), "cannot list roles", params={"name": ROLE})
+    roles = [
+        role
+        for role in body(resp, "roles", "cannot list roles")
+        if isinstance(role, dict) and role.get("name") == ROLE and not role.get("domain_id")
+    ]
+    if len(roles) != 1:
+        raise Fail("role reader not found")
+    return safe_id(roles[0], "unexpected role id")
+
+
+def find_user(api, name, domain):
+    resp = call(
+        api,
+        "get",
+        "/users",
+        (200,),
+        "cannot list users",
+        params={"name": name, "domain_id": domain},
+    )
+    users = [
+        user
+        for user in body(resp, "users", "cannot list users")
+        if isinstance(user, dict) and user.get("name") == name and user.get("domain_id") == domain
+    ]
+    if len(users) > 1:
+        raise Fail("more than one user " + name + " in the project domain")
+    return users[0] if users else None
+
+
+def create_user(api, name, domain, project_id):
+    user = {
+        "name": name,
+        "domain_id": domain,
+        "default_project_id": project_id,
+        "enabled": True,
+        "description": USER_DESCRIPTION,
+    }
+    resp = call(api, "post", "/users", (201,), "cannot create user " + name, json={"user": user})
+    return safe_id(body(resp, "user", "cannot create user " + name), "unexpected user id")
+
+
+def check_reuse(api, user, name, project_id, role_id):
+    """Return True when the user already has reader on the project.
+
+    Any other assignment (other role, other project, domain, system,
+    inherited, via a group) or any group membership refuses the reuse.
+    """
+    user_id = safe_id(user, "unexpected user id")
+    refused = "user " + name + " has other roles or groups"
+    if user.get("enabled") is not True:
+        raise Fail("user " + name + " is disabled")
+    resp = call(
+        api,
+        "get",
+        "/role_assignments",
+        (200,),
+        "cannot list role assignments",
+        params={"user.id": user_id},
+    )
+    assignments = body(resp, "role_assignments", "cannot list role assignments")
+    for item in assignments:
+        if not isinstance(item, dict) or "group" in item:
+            raise Fail(refused)
+        role = item.get("role")
+        if not isinstance(role, dict) or role.get("id") != role_id:
+            raise Fail(refused)
+        if item.get("scope") != {"project": {"id": project_id}}:
+            raise Fail(refused)
+    resp = call(api, "get", "/users/" + user_id + "/groups", (200,), "cannot list groups")
+    if body(resp, "groups", "cannot list groups"):
+        raise Fail(refused)
+    return bool(assignments)
+
+
+def credentials_named(api, user_id, cred_name):
+    resp = call(
+        api,
+        "get",
+        "/users/" + user_id + "/application_credentials",
+        (200,),
+        "cannot list application credentials",
+        params={"name": cred_name},
+    )
+    creds = body(resp, "application_credentials", "cannot list application credentials")
+    return [c for c in creds if isinstance(c, dict) and c.get("name") == cred_name]
+
+
+def create(project_value, name, cred_name, description, expires, rules_json):
+    rules = json.loads(rules_json) if rules_json else None
+    if rules is not None and not isinstance(rules, list):
+        raise Fail("access rules are not a list")
+    conn = connect()
+    api = conn.identity
+    project_id, domain = find_project(api, project_value)
+    role_id = reader_role(api)
+    user = find_user(api, name, domain)
+    if user is None:
+        user_id = create_user(api, name, domain, project_id)
+        has_reader = False
+    else:
+        user_id = safe_id(user, "unexpected user id")
+        has_reader = check_reuse(api, user, name, project_id, role_id)
+    if credentials_named(api, user_id, cred_name):
+        raise Fail(
+            "credential "
+            + cred_name
+            + " of user "
+            + name
+            + " already exists; remove it first with --revoke --dedicated-user"
+        )
+    if not has_reader:
+        call(
+            api,
+            "put",
+            "/projects/" + project_id + "/users/" + user_id + "/roles/" + role_id,
+            OK_PUT,
+            "cannot grant role reader",
+        )
+    password = secrets.token_urlsafe(PASSWORD_BYTES)
+    call(
+        api,
+        "patch",
+        "/users/" + user_id,
+        (200,),
+        "cannot set the password of user " + name,
+        json={"user": {"password": password}},
+    )
+    try:
+        user_conn = conn.connect_as(
+            user_id=user_id,
+            user_domain_id=domain,
+            password=password,
+            project_id=project_id,
+            project_domain_id=domain,
+        )
+    except Exception:
+        raise Fail("cannot authenticate as user " + name) from None
+    password = None
+    cred = {
+        "name": cred_name,
+        "description": description,
+        "expires_at": expires,
+        "roles": [{"id": role_id}],
+        "unrestricted": False,
+    }
+    if rules is not None:
+        cred["access_rules"] = rules
+    resp = call(
+        user_conn.identity,
+        "post",
+        "/users/" + user_id + "/application_credentials",
+        (201,),
+        "cannot create the application credential",
+        json={"application_credential": cred},
+    )
+    made = body(resp, "application_credential", "cannot create the application credential")
+    out = {}
+    for key in ("id", "secret"):
+        value = made.get(key) if isinstance(made, dict) else None
+        if not isinstance(value, str):
+            raise Fail("unexpected application credential output")
+        out[key] = value
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def delete(project_value, name, cred_name):
+    conn = connect()
+    api = conn.identity
+    _project_id, domain = find_project(api, project_value)
+    user = find_user(api, name, domain)
+    if user is None:
+        raise Fail("user " + name + " not found")
+    user_id = safe_id(user, "unexpected user id")
+    creds = credentials_named(api, user_id, cred_name)
+    if not creds:
+        raise Fail("credential " + cred_name + " not found")
+    for cred in creds:
+        cred_id = safe_id(cred, "unexpected application credential id")
+        call(
+            api,
+            "delete",
+            "/users/" + user_id + "/application_credentials/" + cred_id,
+            (204,),
+            "cannot delete credential " + cred_name,
+        )
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if len(args) == 7 and args[0] == "create":
+            create(*args[1:])
+        elif len(args) == 4 and args[0] == "delete":
+            delete(*args[1:])
+        else:
+            die("bad arguments")
+    except Fail as exc:
+        die(str(exc))
+    except Exception as exc:
+        die("unexpected error (" + type(exc).__name__ + ")")
+
+
+main()
+PYEOF
+readonly IDENTITY
+
 say() {
     printf '%s\n' "$*"
 }
@@ -318,6 +627,7 @@ fail() {
 
 usage() {
     say "usage: create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]"
+    say "                                   [--dedicated-user PROJECT]"
     say "       create-reader-credential.sh --revoke | -h | --help"
     say "Run as the stack user after 'source ~/overcloudrc'. Creates the reader"
     say "application credential $CRED_NAME (expires in N days, $MIN_DAYS..$MAX_DAYS,"
@@ -325,6 +635,9 @@ usage() {
     say "--access-rules FILE: absolute path to a JSON/YAML list of GET-only access rules"
     say "(max 64 KiB, 100 rules, see access-rules.example.yaml); they only take effect"
     say "when [keystone_authtoken] service_type is set (README step 2, path (a))."
+    say "--dedicated-user PROJECT: create the credential as Keystone user $AGENT_USER"
+    say "(created or reused; only role reader on PROJECT, no other roles or groups)"
+    say "with a random password that is never shown or kept; needs python3 with openstacksdk."
     say "--revoke deletes $CRED_NAME and removes cloud $CLOUD_NAME from that clouds.yaml."
     say "Exit codes: 0 ok, 1 failed, 2 usage error, wrong user or OS_AUTH_URL missing."
 }
@@ -332,6 +645,7 @@ usage() {
 # --- arguments (values are never echoed back) -------------------------------
 DAYS=""
 ACCESS_RULES=""
+DEDICATED_PROJECT=""
 MODE=create
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -362,7 +676,23 @@ while [ "$#" -gt 0 ]; do
             ACCESS_RULES=$2
             shift 2
             ;;
+        --dedicated-user)
+            if [ "$MODE" = revoke ]; then
+                fail 2 "--revoke --dedicated-user is not supported yet (see --help)"
+            fi
+            if [ -n "$DEDICATED_PROJECT" ] || [ "$#" -lt 2 ]; then
+                fail 2 "invalid --dedicated-user (see --help)"
+            fi
+            if [[ ! "$2" =~ $PROJECT_RE ]]; then
+                fail 2 "--dedicated-user needs a project name or ID matching [A-Za-z0-9_.-]{1,64}"
+            fi
+            DEDICATED_PROJECT=$2
+            shift 2
+            ;;
         --revoke)
+            if [ -n "$DEDICATED_PROJECT" ]; then
+                fail 2 "--revoke --dedicated-user is not supported yet (see --help)"
+            fi
             if [ -n "$DAYS" ] || [ -n "$ACCESS_RULES" ] || [ "$MODE" != create ]; then
                 fail 2 "--revoke takes no other option (see --help)"
             fi
@@ -377,7 +707,7 @@ done
 if [ -z "$DAYS" ]; then
     DAYS=$DEFAULT_DAYS
 fi
-readonly DAYS MODE ACCESS_RULES
+readonly DAYS MODE ACCESS_RULES DEDICATED_PROJECT
 
 # --- access rules file: local checks before anything else (path not echoed) --
 if [ -n "$ACCESS_RULES" ]; then
@@ -460,6 +790,13 @@ DATE_CMD=$(resolve date)
 readonly OPENSTACK SUDO GETENT ID_CMD DATE_CMD
 check_trusted "$OPENSTACK" openstack
 check_trusted "$SUDO" sudo
+# python3 runs the identity block (--dedicated-user only).
+PYTHON3=""
+if [ -n "$DEDICATED_PROJECT" ]; then
+    PYTHON3=$(resolve python3)
+    check_trusted "$PYTHON3" python3
+fi
+readonly PYTHON3
 
 # --- (a) user checks ---------------------------------------------------------
 uid=$("$ID_CMD" -u) || fail 1 "cannot determine the current user"
@@ -549,6 +886,7 @@ fi
 # --- access rules: content validated as the agent user, before any openstack
 # call. Only the canonical JSON printed by the validator reaches openstack.
 RULES_ARGS=()
+RULES_JSON=""
 if [ -n "$ACCESS_RULES" ]; then
     rules_rc=0
     RULES_JSON=$(as_agent "$AGENT_PYTHON" -I -c "$WRITER" rules <"$ACCESS_RULES") || rules_rc=$?
@@ -560,13 +898,15 @@ if [ -n "$ACCESS_RULES" ]; then
     fi
     RULES_ARGS=(--access-rules "$RULES_JSON")
 fi
-readonly RULES_ARGS
+readonly RULES_ARGS RULES_JSON
 
-# --- existing credential -----------------------------------------------------
-names=$("$OPENSTACK" application credential list -f value -c Name) ||
-    fail 1 "cannot list application credentials"
-if has_credential "$names"; then
-    fail 1 "credential $CRED_NAME already exists; remove it first with --revoke"
+# --- existing credential (the identity block checks it for --dedicated-user) -
+if [ -z "$DEDICATED_PROJECT" ]; then
+    names=$("$OPENSTACK" application credential list -f value -c Name) ||
+        fail 1 "cannot list application credentials"
+    if has_credential "$names"; then
+        fail 1 "credential $CRED_NAME already exists; remove it first with --revoke"
+    fi
 fi
 
 EXPIRES=$("$DATE_CMD" -u -d "+$DAYS days" +%Y-%m-%dT%H:%M:%S) ||
@@ -579,8 +919,13 @@ readonly EXPIRES
 # Static hint for when the state of the credential is unknown (create failed
 # or the script was interrupted): nothing is deleted by name then.
 unknown_state_hint() {
-    printf 'create-reader-credential: %s; credential %s may exist: check %s and run this script with --revoke\n' \
-        "$1" "$CRED_NAME" "'openstack application credential list'" >&2
+    if [ -n "$DEDICATED_PROJECT" ]; then
+        printf 'create-reader-credential: %s; credential %s of user %s may exist: check %s and run this script with --revoke --dedicated-user PROJECT\n' \
+            "$1" "$CRED_NAME" "$AGENT_USER" "'openstack application credential list --user $AGENT_USER'" >&2
+    else
+        printf 'create-reader-credential: %s; credential %s may exist: check %s and run this script with --revoke\n' \
+            "$1" "$CRED_NAME" "'openstack application credential list'" >&2
+    fi
 }
 
 on_signal() {
@@ -592,9 +937,15 @@ on_signal() {
 # --- create: the JSON output (with the secret) goes only into the writer -----
 set +e
 trap on_signal INT TERM HUP
-"$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" "${RULES_ARGS[@]}" -f json -c id -c secret \
-    | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
-STATUSES=("${PIPESTATUS[@]}")
+if [ -n "$DEDICATED_PROJECT" ]; then
+    "$PYTHON3" -I -c "$IDENTITY" create "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME" "$CRED_DESCRIPTION" "$EXPIRES" "$RULES_JSON" \
+        | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
+    STATUSES=("${PIPESTATUS[@]}")
+else
+    "$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" "${RULES_ARGS[@]}" -f json -c id -c secret \
+        | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
+    STATUSES=("${PIPESTATUS[@]}")
+fi
 set -e
 
 if [ "${STATUSES[0]}" -ne 0 ]; then
@@ -604,10 +955,17 @@ fi
 if [ "${STATUSES[1]}" -ne 0 ]; then
     # create succeeded (this run made the credential), so deleting it is safe.
     printf 'create-reader-credential: write failed; deleting %s\n' "$CRED_NAME" >&2
-    if "$OPENSTACK" application credential delete "$CRED_NAME" >/dev/null 2>/dev/null; then
+    revoke_hint="--revoke"
+    if [ -n "$DEDICATED_PROJECT" ]; then
+        delete_cmd=("$PYTHON3" -I -c "$IDENTITY" delete "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME")
+        revoke_hint="--revoke --dedicated-user PROJECT"
+    else
+        delete_cmd=("$OPENSTACK" application credential delete "$CRED_NAME")
+    fi
+    if "${delete_cmd[@]}" >/dev/null 2>/dev/null; then
         printf 'create-reader-credential: credential deleted\n' >&2
     else
-        printf 'create-reader-credential: could not delete credential %s; run this script with --revoke\n' "$CRED_NAME" >&2
+        printf 'create-reader-credential: could not delete credential %s; run this script with %s\n' "$CRED_NAME" "$revoke_hint" >&2
     fi
     exit 1
 fi

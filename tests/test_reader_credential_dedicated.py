@@ -1,0 +1,859 @@
+"""Tests for ``create-reader-credential.sh --dedicated-user PROJECT``.
+
+The harness of ``test_reader_credential_script`` is reused (fake ``openstack``,
+``sudo``, ``getent`` and ``id`` first in PATH). On top of it a fake ``python3``
+runs the identity code of the script with the real interpreter, with a fake
+``openstack`` package (an in-memory Keystone kept in ``FAKE_STATE``) first on
+``sys.path``. The fake records every Keystone call; a password is only ever
+recorded as its SHA-256 digest and length.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess  # nosec B404 - test runs a local interpreter with fixed argv
+import sys
+
+import pytest
+import yaml
+
+from tests.test_reader_credential_script import (
+    _FAKE_COMMON,
+    AUTH_URL,
+    CRED_ID,
+    EXAMPLE_RULES,
+    RAW,
+    SUDO_PREFIX,
+    Env,
+    _assert_no_secret_leak,
+    _split_heredoc,
+    _write_exec,
+)
+
+pytestmark = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="must run as non-root"
+)
+
+_REST, _WRITER = _split_heredoc(RAW, "EOF")
+SHELL, IDENTITY_PART = _split_heredoc(_REST, "PYEOF")
+IDENTITY_CODE = IDENTITY_PART + "\n"
+
+PROJECT = "ostack-ro"
+PROJECT_ID = "1" * 32
+OTHER_PROJECT_ID = "2" * 32
+ADMIN_PROJECT_ID = "3" * 32
+DOMAIN = "default"
+READER_ID = "role-reader"
+MEMBER_ID = "role-member"
+USER = "ostack-agent"
+NEW_USER_ID = "9" * 32
+OLD_USER_ID = "8" * 32
+CRED_NAME = "ostack-agent-reader"
+PASSWORD_LEN = 64  # secrets.token_urlsafe(48)
+WRITES = ("POST", "PUT", "PATCH", "DELETE")
+
+# --- fakes --------------------------------------------------------------------
+
+FAKE_PYTHON3 = """
+args = sys.argv[1:]
+log({"cmd": "python3", "argv": args, "env": dict(os.environ)})
+if len(args) < 3 or args[:2] != ["-I", "-c"]:
+    sys.exit(9)
+sys.path.insert(0, os.path.join(STATE, "sdk"))
+sys.argv = ["-c"] + args[3:]
+exec(compile(args[2], "<identity>", "exec"), {"__name__": "__main__"})
+"""
+
+FAKE_SDK = r"""
+import copy
+import hashlib
+import json
+import os
+
+STATE = os.environ["FAKE_STATE"]
+KEYSTONE = os.path.join(STATE, "keystone.json")
+
+
+def _log(entry):
+    entry = dict(entry, cmd="sdk")
+    with open(os.path.join(STATE, "log"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _flag(name):
+    return os.path.exists(os.path.join(STATE, name))
+
+
+def _value(name):
+    with open(os.path.join(STATE, name), encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def _load():
+    with open(KEYSTONE, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _save(ks):
+    with open(KEYSTONE, "w", encoding="utf-8") as fh:
+        json.dump(ks, fh)
+
+
+def _digest(password):
+    return {"sha256": hashlib.sha256(password.encode()).hexdigest(), "len": len(password)}
+
+
+def _public(user):
+    return {k: v for k, v in user.items() if k != "password"}
+
+
+class Response:
+    def __init__(self, status, data=None):
+        self.status_code = status
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+class Adapter:
+    def __init__(self, who, user_id=None):
+        self.who = who
+        self.user_id = user_id
+
+    def get(self, url, **kw):
+        return self._request("GET", url, **kw)
+
+    def post(self, url, **kw):
+        return self._request("POST", url, **kw)
+
+    def patch(self, url, **kw):
+        return self._request("PATCH", url, **kw)
+
+    def put(self, url, **kw):
+        return self._request("PUT", url, **kw)
+
+    def delete(self, url, **kw):
+        return self._request("DELETE", url, **kw)
+
+    def _request(self, method, url, raise_exc=True, params=None, json=None):
+        body = copy.deepcopy(json)
+        if body and isinstance(body.get("user"), dict) and "password" in body["user"]:
+            body["user"]["password"] = _digest(body["user"]["password"])
+        _log({"argv": [self.who, method, url], "params": params, "json": body})
+        if raise_exc is not False:
+            return Response(599, {})
+        fails = os.path.join(STATE, "http_fail")
+        if os.path.exists(fails):
+            with open(fails, encoding="utf-8") as fh:
+                for line in fh.read().splitlines():
+                    if line and (method + " " + url).startswith(line):
+                        return Response(500, {})
+        ks = _load()
+        resp = self._route(ks, method, url.strip("/").split("/"), params or {}, json)
+        _save(ks)
+        return resp
+
+    def _route(self, ks, method, parts, params, data):
+        admin = self.who == "admin"
+        if method == "GET" and parts == ["projects"]:
+            found = [p for p in ks["projects"] if p["name"] == params.get("name")]
+            return Response(200, {"projects": found})
+        if method == "GET" and len(parts) == 2 and parts[0] == "projects":
+            for project in ks["projects"]:
+                if project["id"] == parts[1]:
+                    return Response(200, {"project": project})
+            return Response(404, {})
+        if method == "GET" and parts == ["roles"]:
+            found = [r for r in ks["roles"] if r["name"] == params.get("name")]
+            return Response(200, {"roles": found})
+        if method == "GET" and parts == ["users"] and admin:
+            found = [
+                _public(u)
+                for u in ks["users"]
+                if u["name"] == params.get("name") and u["domain_id"] == params.get("domain_id")
+            ]
+            return Response(200, {"users": found})
+        if method == "POST" and parts == ["users"] and admin:
+            user = dict(data["user"], id=_value("new_user_id"))
+            ks["users"].append(user)
+            return Response(201, {"user": _public(user)})
+        if method == "PATCH" and len(parts) == 2 and parts[0] == "users" and admin:
+            for user in ks["users"]:
+                if user["id"] == parts[1]:
+                    user["password"] = _digest(data["user"]["password"])
+                    return Response(200, {"user": _public(user)})
+            return Response(404, {})
+        if method == "GET" and parts == ["role_assignments"] and admin:
+            uid = params.get("user.id")
+            found = [a for a in ks["assignments"] if a.get("user", {}).get("id") == uid]
+            return Response(200, {"role_assignments": found})
+        if method == "GET" and len(parts) == 3 and parts[::2] == ["users", "groups"] and admin:
+            return Response(200, {"groups": ks["groups"].get(parts[1], [])})
+        if (
+            method == "PUT"
+            and len(parts) == 6
+            and parts[::2] == ["projects", "users", "roles"]
+            and admin
+        ):
+            ks["assignments"].append(
+                {
+                    "user": {"id": parts[3]},
+                    "role": {"id": parts[5]},
+                    "scope": {"project": {"id": parts[1]}},
+                }
+            )
+            return Response(204)
+        if len(parts) >= 3 and parts[0] == "users" and parts[2] == "application_credentials":
+            uid = parts[1]
+            if method == "GET" and len(parts) == 3 and admin:
+                found = [
+                    c
+                    for c in ks["creds"]
+                    if c["user_id"] == uid and c["name"] == params.get("name")
+                ]
+                return Response(200, {"application_credentials": found})
+            if method == "POST" and len(parts) == 3:
+                if self.who != "user" or self.user_id != uid:
+                    return Response(403, {})
+                cred = dict(data["application_credential"], id=_value("cred_id"), user_id=uid)
+                ks["creds"].append(cred)
+                made = dict(cred, secret=_value("secret"))
+                return Response(201, {"application_credential": made})
+            if method == "DELETE" and len(parts) == 4 and admin:
+                before = len(ks["creds"])
+                ks["creds"] = [
+                    c for c in ks["creds"] if not (c["user_id"] == uid and c["id"] == parts[3])
+                ]
+                return Response(204 if len(ks["creds"]) < before else 404)
+        return Response(404, {})
+
+
+class Connection:
+    def __init__(self, who, user_id=None):
+        self.identity = Adapter(who, user_id)
+
+    def connect_as(self, **kwargs):
+        logged = dict(kwargs)
+        password = logged.pop("password", None) or ""
+        logged["password"] = _digest(password)
+        _log({"argv": ["connect_as"], "kwargs": logged})
+        if _flag("auth_fail"):
+            raise RuntimeError("authentication failed with password " + password)
+        for user in _load()["users"]:
+            if user["id"] == kwargs.get("user_id") and user.get("password") == _digest(password):
+                return Connection("user", user["id"])
+        raise RuntimeError("authentication failed")
+
+
+def connect(**kwargs):
+    _log({"argv": ["connect"], "kwargs": kwargs})
+    if _flag("connect_fail"):
+        raise RuntimeError("cannot connect")
+    return Connection("admin")
+"""
+
+
+def _keystone():
+    return {
+        "projects": [
+            {"id": PROJECT_ID, "name": PROJECT, "domain_id": DOMAIN},
+            {"id": OTHER_PROJECT_ID, "name": "other", "domain_id": DOMAIN},
+            {"id": ADMIN_PROJECT_ID, "name": "admin", "domain_id": DOMAIN},
+        ],
+        "roles": [
+            {"id": READER_ID, "name": "reader", "domain_id": None},
+            {"id": MEMBER_ID, "name": "member", "domain_id": None},
+        ],
+        "users": [],
+        "assignments": [],
+        "groups": {},
+        "creds": [],
+    }
+
+
+def _assignment(role=READER_ID, project=PROJECT_ID, user=OLD_USER_ID, **extra):
+    item = {"user": {"id": user}, "role": {"id": role}, "scope": {"project": {"id": project}}}
+    item.update(extra)
+    return item
+
+
+class DedicatedEnv(Env):
+    def __init__(self, tmp_path):
+        super().__init__(tmp_path)
+        _write_exec(self.bin / "python3", f"#!{sys.executable}\n{_FAKE_COMMON}{FAKE_PYTHON3}")
+        pkg = self.state / "sdk" / "openstack"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text(FAKE_SDK, encoding="utf-8")
+        self.set("new_user_id", NEW_USER_ID)
+        self.save_keystone(_keystone())
+
+    def keystone(self):
+        return json.loads((self.state / "keystone.json").read_text(encoding="utf-8"))
+
+    def save_keystone(self, ks):
+        (self.state / "keystone.json").write_text(json.dumps(ks), encoding="utf-8")
+
+    def add_user(self, enabled=True, assignments=(), groups=()):
+        ks = self.keystone()
+        ks["users"].append(
+            {
+                "id": OLD_USER_ID,
+                "name": USER,
+                "domain_id": DOMAIN,
+                "enabled": enabled,
+                "default_project_id": PROJECT_ID,
+            }
+        )
+        ks["assignments"].extend(assignments)
+        if groups:
+            ks["groups"][OLD_USER_ID] = list(groups)
+        self.save_keystone(ks)
+
+    def sdk(self):
+        return [e for e in self.log() if e["cmd"] == "sdk"]
+
+    def rest(self):
+        """(who, method, url) of every Keystone REST call."""
+        return [tuple(e["argv"]) for e in self.sdk() if len(e["argv"]) == 3]
+
+    def writes(self):
+        return [call for call in self.rest() if call[1] in WRITES]
+
+    def modes(self):
+        return [argv[3] for argv in self.calls("python3") if len(argv) > 3]
+
+
+@pytest.fixture
+def denv(tmp_path):
+    return DedicatedEnv(tmp_path)
+
+
+def _password_digest(env):
+    users = [u for u in env.keystone()["users"] if "password" in u]
+    assert len(users) == 1
+    return users[0]["password"]
+
+
+def _assert_no_password_leak(env, result):
+    digest = _password_digest(env)
+    assert digest["len"] == PASSWORD_LEN
+    texts = [result.stdout, result.stderr]
+    for dirpath, _dirs, filenames in os.walk(env.tmp):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            with open(path, "rb") as fh:
+                texts.append(fh.read().decode("utf-8", "replace"))
+    size = digest["len"]
+    for text in texts:
+        for run in re.findall(rf"[A-Za-z0-9_-]{{{size},}}", text):
+            for start in range(len(run) - size + 1):
+                window = run[start : start + size].encode()
+                assert hashlib.sha256(window).hexdigest() != digest["sha256"]
+
+
+def _sdk_entry(env, method, url):
+    found = [e for e in env.sdk() if e["argv"][1:] == [method, url]]
+    assert len(found) == 1, (method, url, env.rest())
+    return found[0]
+
+
+def _expires(result):
+    line = result.stdout.splitlines()[1]
+    assert line.startswith("expires: ") and line.endswith(" UTC")
+    return line[len("expires: ") : -len(" UTC")]
+
+
+def _assert_success(env, result, user_id):
+    assert result.returncode == 0, result.stdout + result.stderr
+    expires = _expires(result)
+    assert result.stdout.splitlines() == [
+        f"credential: {CRED_NAME}",
+        f"expires: {expires} UTC",
+        f"clouds.yaml: {env.clouds}",
+    ]
+    assert stat.S_IMODE(env.clouds.stat().st_mode) == 0o600
+    entry = yaml.safe_load(env.clouds.read_text(encoding="utf-8"))["clouds"]["overcloud-reader"]
+    assert entry["auth"] == {
+        "auth_url": AUTH_URL,
+        "application_credential_id": CRED_ID,
+        "application_credential_secret": env.secret,
+    }
+    # The operator's openstack CLI is never called on this path.
+    assert env.calls("openstack") == []
+    assert env.modes() == ["create"]
+    post = _sdk_entry(env, "POST", f"/users/{user_id}/application_credentials")
+    assert post["argv"][0] == "user"
+    cred = post["json"]["application_credential"]
+    assert cred["name"] == CRED_NAME
+    assert cred["description"] == "ostack-agent read-only"
+    assert cred["expires_at"] == expires
+    assert cred["roles"] == [{"id": READER_ID}]
+    assert cred["unrestricted"] is False
+    patch = _sdk_entry(env, "PATCH", f"/users/{user_id}")
+    assert patch["argv"][0] == "admin"
+    assert patch["json"]["user"]["password"]["len"] == PASSWORD_LEN
+    auth = [e for e in env.sdk() if e["argv"] == ["connect_as"]]
+    assert len(auth) == 1
+    assert auth[0]["kwargs"]["user_id"] == user_id
+    assert auth[0]["kwargs"]["project_id"] == PROJECT_ID
+    assert auth[0]["kwargs"]["user_domain_id"] == DOMAIN
+    assert auth[0]["kwargs"]["project_domain_id"] == DOMAIN
+    _assert_no_secret_leak(env, result)
+    _assert_no_password_leak(env, result)
+    return cred
+
+
+# --- success --------------------------------------------------------------------
+
+
+def test_new_user_success(denv):
+    result = denv.run("--dedicated-user", PROJECT)
+    cred = _assert_success(denv, result, NEW_USER_ID)
+    assert "access_rules" not in cred
+    user = _sdk_entry(denv, "POST", "/users")["json"]["user"]
+    assert user == {
+        "name": USER,
+        "domain_id": DOMAIN,
+        "default_project_id": PROJECT_ID,
+        "enabled": True,
+        "description": "ostack-agent read-only service user",
+    }
+    assert denv.writes() == [
+        ("admin", "POST", "/users"),
+        ("admin", "PUT", f"/projects/{PROJECT_ID}/users/{NEW_USER_ID}/roles/{READER_ID}"),
+        ("admin", "PATCH", f"/users/{NEW_USER_ID}"),
+        ("user", "POST", f"/users/{NEW_USER_ID}/application_credentials"),
+    ]
+    connect = [e for e in denv.sdk() if e["argv"] == ["connect"]]
+    assert connect == [{"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}]
+    assert denv.keystone()["assignments"] == [_assignment(user=NEW_USER_ID)]
+
+
+def test_python3_argv_env_and_writer(denv):
+    result = denv.run(
+        "--dedicated-user", PROJECT, "--expires-in-days", "5", env={"OS_PASSWORD": "admin-pw"}
+    )
+    assert result.returncode == 0, result.stderr
+    calls = denv.calls("python3")
+    assert len(calls) == 1
+    expires = _expires(result)
+    assert calls[0] == [
+        "-I",
+        "-c",
+        IDENTITY_CODE,
+        "create",
+        PROJECT,
+        USER,
+        CRED_NAME,
+        "ostack-agent read-only",
+        expires,
+        "",
+    ]
+    # The identity block runs as the operator (never through sudo), with the
+    # operator's OS_* environment for admin auth.
+    py_env = [e["env"] for e in denv.log() if e["cmd"] == "python3"][0]
+    assert py_env["OS_AUTH_URL"] == AUTH_URL
+    home = str(denv.home)
+    writer = [a for a in denv.calls("sudo") if "-c" in a]
+    assert len(writer) == 1
+    assert writer[0][: len(SUDO_PREFIX)] == SUDO_PREFIX
+    assert writer[0][len(SUDO_PREFIX) :][:3] == [
+        f"HOME={home}",
+        "PATH=/usr/bin:/bin",
+        home + "/venv/bin/python",
+    ]
+    assert writer[0][-6:] == ["write", home, "overcloud-reader", AUTH_URL, "", "public"]
+    for argv in denv.calls("sudo"):
+        assert IDENTITY_CODE not in argv
+        assert "admin-pw" not in json.dumps(argv)
+    _assert_no_secret_leak(denv, result)
+    _assert_no_password_leak(denv, result)
+
+
+def test_project_by_id(denv):
+    result = denv.run("--dedicated-user", PROJECT_ID)
+    _assert_success(denv, result, NEW_USER_ID)
+    assert ("admin", "GET", f"/projects/{PROJECT_ID}") in denv.rest()
+
+
+def test_reuse_user_with_reader_on_project(denv):
+    denv.add_user(assignments=[_assignment()])
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_success(denv, result, OLD_USER_ID)
+    assert denv.writes() == [
+        ("admin", "PATCH", f"/users/{OLD_USER_ID}"),
+        ("user", "POST", f"/users/{OLD_USER_ID}/application_credentials"),
+    ]
+    assert ("admin", "GET", "/role_assignments") in denv.rest()
+    assert ("admin", "GET", f"/users/{OLD_USER_ID}/groups") in denv.rest()
+
+
+def test_reuse_user_without_roles_gets_reader(denv):
+    denv.add_user()
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_success(denv, result, OLD_USER_ID)
+    assert denv.writes() == [
+        ("admin", "PUT", f"/projects/{PROJECT_ID}/users/{OLD_USER_ID}/roles/{READER_ID}"),
+        ("admin", "PATCH", f"/users/{OLD_USER_ID}"),
+        ("user", "POST", f"/users/{OLD_USER_ID}/application_credentials"),
+    ]
+
+
+def test_access_rules_forwarded_unchanged(denv):
+    expected = json.loads(EXAMPLE_RULES.read_text(encoding="utf-8"))
+    result = denv.run("--dedicated-user", PROJECT, "--access-rules", str(EXAMPLE_RULES))
+    cred = _assert_success(denv, result, NEW_USER_ID)
+    assert cred["access_rules"] == expected
+    argv = denv.calls("python3")[0]
+    assert argv[-1] == json.dumps(expected, separators=(",", ":"))
+    # The rules are validated (as the agent user) before any Keystone call.
+    cmds = [e["cmd"] for e in denv.log()]
+    validator = [
+        i for i, e in enumerate(denv.log()) if e["cmd"] == "sudo" and e["argv"][-1] == "rules"
+    ]
+    assert len(validator) == 1
+    assert validator[0] < cmds.index("python3")
+
+
+# --- refusals (nothing written) ---------------------------------------------------
+
+
+def _assert_stopped(env, result, message):
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert message in result.stderr
+    assert env.writes() == []
+    assert not any(e["argv"] == ["connect_as"] for e in env.sdk())
+    assert not env.clouds.exists()
+    # The writer at the end of the pipeline got no credential and wrote nothing.
+    assert "writer: credential output is not valid JSON" in result.stderr
+    assert env.modes() == ["create"]
+    assert result.stdout == ""
+    assert env.secret not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "assignments,groups",
+    [
+        ([_assignment(role=MEMBER_ID)], ()),
+        ([_assignment(), _assignment(role=MEMBER_ID)], ()),
+        ([_assignment(project=OTHER_PROJECT_ID)], ()),
+        ([_assignment(), _assignment(project=ADMIN_PROJECT_ID)], ()),
+        (
+            [
+                {
+                    "user": {"id": OLD_USER_ID},
+                    "role": {"id": READER_ID},
+                    "scope": {"domain": {"id": DOMAIN}},
+                }
+            ],
+            (),
+        ),
+        (
+            [
+                {
+                    "user": {"id": OLD_USER_ID},
+                    "role": {"id": READER_ID},
+                    "scope": {"system": {"all": True}},
+                }
+            ],
+            (),
+        ),
+        (
+            [
+                _assignment(
+                    scope={
+                        "project": {"id": PROJECT_ID},
+                        "OS-INHERIT:inherited_to": "projects",
+                    }
+                )
+            ],
+            (),
+        ),
+        ([_assignment(group={"id": "g1"})], ()),
+        ([], ({"id": "g1", "name": "admins"},)),
+        ([_assignment()], ({"id": "g1", "name": "readers"},)),
+    ],
+    ids=[
+        "member-on-project",
+        "reader-and-member",
+        "reader-elsewhere",
+        "reader-and-admin-project",
+        "domain-scope",
+        "system-scope",
+        "inherited",
+        "group-assignment",
+        "group-member",
+        "reader-and-group",
+    ],
+)
+def test_reuse_refused(denv, assignments, groups):
+    denv.add_user(assignments=assignments, groups=groups)
+    before = denv.keystone()
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "user ostack-agent has other roles or groups")
+    assert denv.keystone() == before
+
+
+def test_disabled_user_refused(denv):
+    denv.add_user(enabled=False, assignments=[_assignment()])
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "user ostack-agent is disabled")
+
+
+def test_project_missing(denv):
+    result = denv.run("--dedicated-user", "no-such-project")
+    _assert_stopped(denv, result, "project not found")
+
+
+def test_project_ambiguous(denv):
+    ks = denv.keystone()
+    ks["projects"].append({"id": "4" * 32, "name": PROJECT, "domain_id": "other-domain"})
+    denv.save_keystone(ks)
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "project name is ambiguous; use the project ID")
+
+
+def test_existing_credential_stops(denv):
+    denv.add_user(assignments=[_assignment()])
+    ks = denv.keystone()
+    ks["creds"].append({"id": "old-cred", "name": CRED_NAME, "user_id": OLD_USER_ID})
+    denv.save_keystone(ks)
+    before = denv.keystone()
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "--revoke --dedicated-user")
+    assert "already exists" in result.stderr
+    assert denv.keystone() == before
+
+
+def test_similar_credential_name_is_not_a_match(denv):
+    denv.add_user(assignments=[_assignment()])
+    ks = denv.keystone()
+    ks["creds"].append({"id": "old-cred", "name": CRED_NAME + "-old", "user_id": OLD_USER_ID})
+    denv.save_keystone(ks)
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_success(denv, result, OLD_USER_ID)
+
+
+def test_reader_role_missing(denv):
+    ks = denv.keystone()
+    ks["roles"] = [r for r in ks["roles"] if r["name"] != "reader"]
+    denv.save_keystone(ks)
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "role reader not found")
+
+
+# --- failures and cleanup ----------------------------------------------------------
+
+
+def _assert_unknown_state(env, result):
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert "--revoke --dedicated-user PROJECT" in result.stderr
+    assert "'openstack application credential list --user ostack-agent'" in result.stderr
+    assert env.modes() == ["create"]
+    assert not [c for c in env.rest() if c[1] == "DELETE"]
+    _assert_no_secret_leak(env, result)
+
+
+def test_credential_create_failure_never_deletes(denv):
+    denv.set("http_fail", f"POST /users/{NEW_USER_ID}/application_credentials")
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_unknown_state(denv, result)
+    assert "cannot create the application credential" in result.stderr
+    assert not denv.clouds.exists()
+    _assert_no_password_leak(denv, result)
+
+
+def test_auth_failure_message_is_static(denv):
+    denv.set("auth_fail")
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_unknown_state(denv, result)
+    assert "cannot authenticate as user ostack-agent" in result.stderr
+    assert "authentication failed" not in result.stderr
+    _assert_no_password_leak(denv, result)
+
+
+def test_connect_failure(denv):
+    denv.set("connect_fail")
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_unknown_state(denv, result)
+    assert "unexpected error (RuntimeError)" in result.stderr
+    assert "cannot connect" not in result.stderr
+    assert denv.rest() == []
+
+
+def test_writer_failure_deletes_new_credential(denv, tmp_path):
+    denv.clouds.symlink_to(tmp_path / "missing.yaml")
+    result = denv.run("--dedicated-user", PROJECT)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert "credential deleted" in result.stderr
+    assert denv.modes() == ["create", "delete"]
+    assert denv.calls("python3")[1] == [
+        "-I",
+        "-c",
+        IDENTITY_CODE,
+        "delete",
+        PROJECT,
+        USER,
+        CRED_NAME,
+    ]
+    deletes = [c for c in denv.rest() if c[1] == "DELETE"]
+    assert deletes == [
+        ("admin", "DELETE", f"/users/{NEW_USER_ID}/application_credentials/{CRED_ID}")
+    ]
+    assert denv.keystone()["creds"] == []
+    assert denv.calls("openstack") == []
+    _assert_no_secret_leak(denv, result)
+    _assert_no_password_leak(denv, result)
+
+
+def test_writer_failure_delete_failure_message(denv, tmp_path):
+    denv.clouds.symlink_to(tmp_path / "missing.yaml")
+    denv.set("http_fail", "DELETE ")
+    result = denv.run("--dedicated-user", PROJECT)
+    assert result.returncode == 1
+    assert (
+        "could not delete credential ostack-agent-reader; "
+        "run this script with --revoke --dedicated-user PROJECT"
+    ) in result.stderr
+    assert len(denv.keystone()["creds"]) == 1
+    _assert_no_secret_leak(denv, result)
+
+
+# --- options and python3 resolution -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--dedicated-user"],
+        ["--dedicated-user", ""],
+        ["--dedicated-user=ostack-ro"],
+        ["--dedicated-user", "MARKERX bad"],
+        ["--dedicated-user", "MARKERX/x"],
+        ["--dedicated-user", "MARKERX;id"],
+        ["--dedicated-user", "MARKERX" + "x" * 58],
+        ["--dedicated-user", "a", "--dedicated-user", "b"],
+        ["--dedicated-user", "a", "--revoke"],
+        ["--revoke", "--dedicated-user", "a"],
+        ["--revoke", "--dedicated-user"],
+    ],
+)
+def test_bad_option_values_exit_2(denv, args):
+    result = denv.run(*args)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert denv.log() == []
+    assert "MARKERX" not in result.stdout + result.stderr
+
+
+def test_revoke_combination_message(denv):
+    for args in (["--dedicated-user", "a", "--revoke"], ["--revoke", "--dedicated-user", "a"]):
+        result = denv.run(*args)
+        assert "--revoke --dedicated-user is not supported yet" in result.stderr
+
+
+def test_python3_not_resolved_without_option(denv):
+    loose = denv.tmp / "loose"
+    loose.mkdir()
+    shutil.copy2(denv.bin / "python3", loose / "python3")
+    loose.chmod(0o777)
+    result = denv.run(env={"PATH": f"{loose}:{denv.path}"})
+    assert result.returncode == 0, result.stderr
+    assert denv.calls("python3") == []
+    assert denv.openstack_actions() == ["list", "create"]
+
+
+def test_untrusted_python3_exit_1(denv):
+    loose = denv.tmp / "loose"
+    loose.mkdir()
+    shutil.copy2(denv.bin / "python3", loose / "python3")
+    loose.chmod(0o777)
+    before = denv.files()
+    result = denv.run("--dedicated-user", PROJECT, env={"PATH": f"{loose}:{denv.path}"})
+    assert result.returncode == 1
+    assert "untrusted python3" in result.stderr
+    assert denv.log() == []
+    assert denv.files() == before
+
+
+def test_help_mentions_dedicated_user(denv):
+    out = denv.run("--help").stdout
+    assert "--dedicated-user PROJECT" in out
+    assert "openstacksdk" in out
+
+
+# --- identity block (static and direct) ----------------------------------------------
+
+
+def _run_identity(*args):
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [sys.executable, "-I", "-c", IDENTITY_CODE, *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["create"],
+        ["create", "p", "u", "c", "d", "e"],
+        ["create", "p", "u", "c", "d", "e", "r", "extra"],
+        ["delete", "p", "u"],
+        ["delete", "p", "u", "c", "extra"],
+        ["write", "p", "u", "c"],
+    ],
+)
+def test_identity_rejects_bad_arguments(args):
+    result = _run_identity(*args)
+    assert result.returncode == 1
+    assert "bad arguments" in result.stderr
+
+
+def test_identity_block_shape():
+    assert RAW.count("<<'PYEOF'") == 1
+    assert "IFS= read -r -d '' IDENTITY <<'PYEOF' || true" in SHELL
+    assert "\nreadonly IDENTITY\n" in SHELL
+    assert not re.search(r"\bIDENTITY=", SHELL)
+    assert "secrets.token_urlsafe(PASSWORD_BYTES)" in IDENTITY_PART
+    match = re.search(r"^PASSWORD_BYTES = (\d+)$", IDENTITY_PART, re.M)
+    assert match and int(match.group(1)) >= 32
+    assert "openstack.connect(load_yaml_config=False)" in IDENTITY_PART
+    assert '"unrestricted": False' in IDENTITY_PART
+    assert "print(" not in IDENTITY_PART
+    assert "--unrestricted" not in RAW
+    # Library exception text is never printed (it could contain secrets).
+    assert "str(exc)" in IDENTITY_PART  # only for the static Fail messages
+    assert re.search(r"except Fail as exc:\n\s+die\(str\(exc\)\)", IDENTITY_PART)
+    assert IDENTITY_PART.count("str(exc)") == 1
+    assert "type(exc).__name__" in IDENTITY_PART
+    compile(IDENTITY_PART, "identity", "exec")
+
+
+def test_python3_only_with_identity_code():
+    lines = [line.strip() for line in SHELL.splitlines()]
+    uses = [line for line in lines if '"$PYTHON3"' in line and not line.startswith("check_trusted")]
+    assert uses
+    for line in uses:
+        assert '"$PYTHON3" -I -c "$IDENTITY" ' in line, line
+    assert "PYTHON3=$(resolve python3)" in lines
+    assert 'check_trusted "$PYTHON3" python3' in lines
+    assert "--password" not in SHELL
+    assert "OS_PASSWORD" not in SHELL
+
+
+def test_header_documents_dedicated_user():
+    header = RAW.split("\nset +x\n", 1)[0]
+    assert "--dedicated-user PROJECT" in header
+    assert "other roles or groups" in header
+    assert "random" in header

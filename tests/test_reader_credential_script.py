@@ -1147,7 +1147,7 @@ def test_validator_bad_arguments(env, args):
         ["--expires-in-days", "2", "--revoke"],
         ["--revoke", "--expires-in-days"],
         ["--revoke=yes"],
-        ["--dedicated-user", "admin"],
+        ["--dedicated-user", "admin", "--revoke"],
         ["--access-rules", "rules.yaml"],
         ["--access-rules", "./rules.yaml"],
         ["--access-rules", ""],
@@ -1185,11 +1185,18 @@ def test_help_exit_0(env):
 RAW = SCRIPT.read_text(encoding="utf-8")
 
 
-def _split_writer(raw):
-    start = raw.index("<<'EOF'")
+def _split_heredoc(raw, delim):
+    start = raw.index(f"<<'{delim}'")
     body_start = raw.index("\n", start) + 1
-    end = raw.index("\nEOF\n", body_start)
+    end = raw.index(f"\n{delim}\n", body_start)
     return raw[:body_start] + raw[end + 1 :], raw[body_start:end]
+
+
+def _split_writer(raw):
+    """Shell code without the two fixed Python blocks, and the writer code."""
+    rest, writer = _split_heredoc(raw, "EOF")
+    shell, _identity = _split_heredoc(rest, "PYEOF")
+    return shell, writer
 
 
 SHELL_PART, WRITER_PART = _split_writer(RAW)
@@ -1326,6 +1333,23 @@ def test_create_piped_directly_to_sudo():
     creates = [line for line in LOGICAL if "credential create" in line]
     assert len(creates) == 1
     line = creates[0]
+    dedicated = [line for line in LOGICAL if '"$IDENTITY" create' in line]
+    assert len(dedicated) == 1
+    assert "$(" not in dedicated[0] and "`" not in dedicated[0]
+    assert re.match(
+        r'^"\$PYTHON3" -I -c "\$IDENTITY" create "\$DEDICATED_PROJECT" "\$AGENT_USER" '
+        r'"\$CRED_NAME" "\$CRED_DESCRIPTION" "\$EXPIRES" "\$RULES_JSON" '
+        r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
+        r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '
+        r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
+        dedicated[0],
+    ), dedicated[0]
+    start = LOGICAL.index(dedicated[0])
+    assert LOGICAL[start - 2 : start] == [
+        "trap on_signal INT TERM HUP",
+        'if [ -n "$DEDICATED_PROJECT" ]; then',
+    ]
+    assert LOGICAL[start + 1 : start + 3] == ['STATUSES=("${PIPESTATUS[@]}")', "else"]
     assert "$(" not in line and "`" not in line
     assert re.match(
         r'^"\$OPENSTACK" application credential create "\$CRED_NAME" --role reader '
@@ -1338,8 +1362,8 @@ def test_create_piped_directly_to_sudo():
     ), line
     assert 'readonly CRED_DESCRIPTION="ostack-agent read-only"' in CODE
     idx = LOGICAL.index(line)
-    assert LOGICAL[idx - 1] == "trap on_signal INT TERM HUP"
-    assert LOGICAL[idx + 1] == 'STATUSES=("${PIPESTATUS[@]}")'
+    assert LOGICAL[idx - 1] == "else"
+    assert LOGICAL[idx + 1 : idx + 3] == ['STATUSES=("${PIPESTATUS[@]}")', "fi"]
     assert LOGICAL.count("trap on_signal INT TERM HUP") == 1
     # The trap is released after the create result block, before the output.
     release = LOGICAL.index("trap - INT TERM HUP", idx)
@@ -1404,7 +1428,7 @@ def test_sudo_argv_fixed_form():
                 continue
             assert rest.startswith(fixed), line
             count += 1
-    assert count == 2  # as_agent helper and the create pipeline
+    assert count == 3  # as_agent helper and the two create pipelines
     assert TEXT.count("as_agent /usr/bin/test ") == 3
     assert len(re.findall(r"\bas_agent\s", TEXT)) == 5
     assert VALIDATE_LINE in LOGICAL
