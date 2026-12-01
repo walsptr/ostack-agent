@@ -525,11 +525,14 @@ def test_agent_imports_only_allowed_modules() -> None:
         for name in _imported_modules(path):
             top = name.split(".")[0]
             assert top in (
+                "abc",
                 "contextlib",
                 "dataclasses",
                 "io",
+                "math",
                 "sys",
                 "threading",
+                "time",
                 "typing",
                 "unicodedata",
                 "typer",

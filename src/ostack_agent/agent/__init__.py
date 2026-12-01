@@ -8,4 +8,12 @@ may import this package. ``tests/test_agent_tools.py`` enforces it.
 
 Nothing in this package starts a process: tools run in-process
 (:mod:`ostack_agent.agent.tools`).
+
+Modules:
+
+- :mod:`ostack_agent.agent.tools`: the in-process ``ostack(argv)`` tool.
+- :mod:`ostack_agent.agent.provider`: provider-neutral messages, stream
+  events and the abstract :class:`~ostack_agent.agent.provider.Provider`.
+- :mod:`ostack_agent.agent.loop`: :func:`~ostack_agent.agent.loop.run_turn`,
+  the bounded agent loop (steps, timeout, cancel, tool calls).
 """
