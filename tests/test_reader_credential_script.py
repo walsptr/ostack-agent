@@ -1147,7 +1147,7 @@ def test_validator_bad_arguments(env, args):
         ["--expires-in-days", "2", "--revoke"],
         ["--revoke", "--expires-in-days"],
         ["--revoke=yes"],
-        ["--dedicated-user", "admin", "--revoke"],
+        ["--dedicated-user", "admin", "--revoke", "--revoke"],
         ["--access-rules", "rules.yaml"],
         ["--access-rules", "./rules.yaml"],
         ["--access-rules", ""],

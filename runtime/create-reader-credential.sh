@@ -8,7 +8,7 @@
 #     source ~/overcloudrc
 #     runtime/create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]
 #         [--dedicated-user PROJECT]
-#     runtime/create-reader-credential.sh --revoke
+#     runtime/create-reader-credential.sh --revoke [--dedicated-user PROJECT]
 # The agent never runs this script: it refuses to run as root or as the
 # ostack-agent user, and the runtime profile denies openstack and sudo.
 #
@@ -42,7 +42,7 @@
 #     "openstack application credential list" and run --revoke is printed
 #   - prints only the credential name, the expiry (UTC) and the file path
 #
-# --dedicated-user PROJECT (create only; PROJECT is a project name or ID
+# --dedicated-user PROJECT (create or revoke; PROJECT is a project name or ID
 # matching [A-Za-z0-9_.-]{1,64}): the credential belongs to a Keystone user
 # ostack-agent instead of the operator. A fixed Python identity block runs as
 # the operator with python3 from PATH (same trust checks as openstack) and the
@@ -65,6 +65,17 @@
 # entries kept, nothing written when there is nothing to remove). Both steps
 # are tried even when one fails. Prints only the credential name and the file
 # path; running it again is a no-op.
+#
+# --revoke --dedicated-user PROJECT (options in any order): the same, but for
+# the credential of Keystone user ostack-agent. The identity block (mode
+# "revoke", admin auth from the operator's OS_* environment) finds the project
+# (missing or ambiguous: exit 1) and user ostack-agent in its domain, and as
+# admin deletes every credential of that user named exactly
+# ostack-agent-reader. A missing user or credential is not an error. The
+# operator's openstack CLI is not called, so a credential of the same name
+# owned by the operator is kept (revoke it with plain --revoke). The Keystone
+# user and its role assignments are never deleted. The clouds.yaml entry is
+# removed even when the identity step fails.
 #
 # Exit codes: 0 ok, 1 failed (missing prerequisite, credential already
 # exists, access rules could not be validated, project missing or ambiguous,
@@ -330,7 +341,10 @@ readonly WRITER
 # the system openstacksdk; admin auth comes from the operator's OS_*
 # environment. Mode "create" prints the new credential as JSON (id, secret)
 # on stdout for the writer; mode "delete" deletes the named credential of the
-# user as admin. Diagnostics are static strings (no exception text).
+# user as admin (cleanup after a failed write: missing user or credential is
+# an error); mode "revoke" does the same for --revoke but is idempotent (a
+# missing user or credential is not an error) and prints nothing.
+# Diagnostics are static strings (no exception text).
 IFS= read -r -d '' IDENTITY <<'PYEOF' || true
 import json
 import re
@@ -573,16 +587,24 @@ def create(project_value, name, cred_name, description, expires, rules_json):
     sys.stdout.flush()
 
 
-def delete(project_value, name, cred_name):
+def delete_credentials(project_value, name, cred_name, strict):
+    """Delete every credential named cred_name of user name, as admin.
+
+    strict: a missing user or credential is an error (cleanup after create);
+    otherwise it is not (revoke, idempotent). Users and role assignments are
+    never changed.
+    """
     conn = connect()
     api = conn.identity
     _project_id, domain = find_project(api, project_value)
     user = find_user(api, name, domain)
     if user is None:
-        raise Fail("user " + name + " not found")
+        if strict:
+            raise Fail("user " + name + " not found")
+        return
     user_id = safe_id(user, "unexpected user id")
     creds = credentials_named(api, user_id, cred_name)
-    if not creds:
+    if not creds and strict:
         raise Fail("credential " + cred_name + " not found")
     for cred in creds:
         cred_id = safe_id(cred, "unexpected application credential id")
@@ -601,7 +623,9 @@ def main():
         if len(args) == 7 and args[0] == "create":
             create(*args[1:])
         elif len(args) == 4 and args[0] == "delete":
-            delete(*args[1:])
+            delete_credentials(*args[1:], strict=True)
+        elif len(args) == 4 and args[0] == "revoke":
+            delete_credentials(*args[1:], strict=False)
         else:
             die("bad arguments")
     except Fail as exc:
@@ -628,7 +652,7 @@ fail() {
 usage() {
     say "usage: create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]"
     say "                                   [--dedicated-user PROJECT]"
-    say "       create-reader-credential.sh --revoke | -h | --help"
+    say "       create-reader-credential.sh --revoke [--dedicated-user PROJECT] | -h | --help"
     say "Run as the stack user after 'source ~/overcloudrc'. Creates the reader"
     say "application credential $CRED_NAME (expires in N days, $MIN_DAYS..$MAX_DAYS,"
     say "default $DEFAULT_DAYS) and writes cloud $CLOUD_NAME to the clouds.yaml of $AGENT_USER."
@@ -639,6 +663,8 @@ usage() {
     say "(created or reused; only role reader on PROJECT, no other roles or groups)"
     say "with a random password that is never shown or kept; needs python3 with openstacksdk."
     say "--revoke deletes $CRED_NAME and removes cloud $CLOUD_NAME from that clouds.yaml."
+    say "--revoke --dedicated-user PROJECT deletes $CRED_NAME of Keystone user $AGENT_USER"
+    say "instead (not the operator's); the user and its role assignments are not deleted."
     say "Exit codes: 0 ok, 1 failed, 2 usage error, wrong user or OS_AUTH_URL missing."
 }
 
@@ -677,9 +703,6 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --dedicated-user)
-            if [ "$MODE" = revoke ]; then
-                fail 2 "--revoke --dedicated-user is not supported yet (see --help)"
-            fi
             if [ -n "$DEDICATED_PROJECT" ] || [ "$#" -lt 2 ]; then
                 fail 2 "invalid --dedicated-user (see --help)"
             fi
@@ -690,9 +713,6 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --revoke)
-            if [ -n "$DEDICATED_PROJECT" ]; then
-                fail 2 "--revoke --dedicated-user is not supported yet (see --help)"
-            fi
             if [ -n "$DAYS" ] || [ -n "$ACCESS_RULES" ] || [ "$MODE" != create ]; then
                 fail 2 "--revoke takes no other option (see --help)"
             fi
@@ -862,9 +882,16 @@ has_credential() {
 }
 
 # --- revoke: delete the credential, then remove the cloud entry --------------
+# With --dedicated-user only the identity block deletes (credentials of user
+# AGENT_USER); the operator's openstack CLI is not called.
 if [ "$MODE" = revoke ]; then
     failed=0
-    if names=$("$OPENSTACK" application credential list -f value -c Name); then
+    if [ -n "$DEDICATED_PROJECT" ]; then
+        if ! "$PYTHON3" -I -c "$IDENTITY" revoke "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME" >/dev/null; then
+            printf 'create-reader-credential: could not revoke credential %s of user %s\n' "$CRED_NAME" "$AGENT_USER" >&2
+            failed=1
+        fi
+    elif names=$("$OPENSTACK" application credential list -f value -c Name); then
         if has_credential "$names" &&
             ! "$OPENSTACK" application credential delete "$CRED_NAME" >/dev/null 2>/dev/null; then
             printf 'create-reader-credential: could not delete credential %s\n' "$CRED_NAME" >&2

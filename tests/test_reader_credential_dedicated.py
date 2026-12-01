@@ -25,10 +25,13 @@ from tests.test_reader_credential_script import (
     AUTH_URL,
     CRED_ID,
     EXAMPLE_RULES,
+    OTHER_CLOUD,
     RAW,
     SUDO_PREFIX,
     Env,
     _assert_no_secret_leak,
+    _assert_revoke_output,
+    _clouds_doc,
     _split_heredoc,
     _write_exec,
 )
@@ -727,6 +730,307 @@ def test_writer_failure_delete_failure_message(denv, tmp_path):
     _assert_no_secret_leak(denv, result)
 
 
+# --- --revoke --dedicated-user ------------------------------------------------------
+
+KEYSTONE_CRED_ID = "c" * 32
+OPERATOR_CRED = {"id": "d" * 32, "name": CRED_NAME, "user_id": "operator-id"}
+AGENT_ENTRY = {"auth": {"application_credential_id": CRED_ID}}
+
+
+def _seed_revoke(env, creds=((KEYSTONE_CRED_ID, CRED_NAME),), user=True):
+    """User ostack-agent with reader, its credentials and an operator credential."""
+    if user:
+        env.add_user(assignments=[_assignment()])
+    ks = env.keystone()
+    for cred_id, name in creds:
+        ks["creds"].append({"id": cred_id, "name": name, "user_id": OLD_USER_ID})
+    ks["creds"].append(dict(OPERATOR_CRED))
+    env.save_keystone(ks)
+    # The operator's own credential of the same name (seen by the fake CLI).
+    env.set("names", CRED_NAME)
+    _clouds_doc(env, {"other": OTHER_CLOUD, "overcloud-reader": AGENT_ENTRY})
+
+
+def _assert_revoke_calls(env):
+    """Only GET and admin DELETE of credentials; nothing else is changed."""
+    assert env.modes() == ["revoke"]
+    for who, method, url in env.rest():
+        assert who == "admin"
+        assert method in ("GET", "DELETE"), (method, url)
+        if method == "DELETE":
+            assert re.match(rf"^/users/{OLD_USER_ID}/application_credentials/[0-9a-z]+$", url)
+    assert not any(e["argv"] == ["connect_as"] for e in env.sdk())
+    # The operator's openstack CLI is never called on this path.
+    assert env.calls("openstack") == []
+
+
+def _deletes(env):
+    return [c for c in env.rest() if c[1] == "DELETE"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--revoke", "--dedicated-user", PROJECT], ["--dedicated-user", PROJECT, "--revoke"]],
+    ids=["revoke-first", "dedicated-first"],
+)
+def test_revoke_dedicated_deletes_and_removes_entry(denv, args):
+    _seed_revoke(denv)
+    before = denv.keystone()
+    result = denv.run(*args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+    _assert_revoke_output(denv, result)
+    _assert_revoke_calls(denv)
+    assert _deletes(denv) == [
+        ("admin", "DELETE", f"/users/{OLD_USER_ID}/application_credentials/{KEYSTONE_CRED_ID}")
+    ]
+    ks = denv.keystone()
+    # Only the agent user's credential is gone: user, assignments, groups and
+    # the operator's credential of the same name are kept.
+    assert ks["creds"] == [OPERATOR_CRED]
+    assert ks["users"] == before["users"]
+    assert ks["assignments"] == before["assignments"]
+    assert ks["groups"] == before["groups"]
+    doc = yaml.safe_load(denv.clouds.read_text(encoding="utf-8"))
+    assert doc == {"clouds": {"other": OTHER_CLOUD}}
+    assert stat.S_IMODE(denv.clouds.stat().st_mode) == 0o600
+    assert sorted(os.listdir(denv.cfg)) == ["clouds.yaml"]
+
+
+def test_revoke_dedicated_argv_and_writer(denv):
+    _seed_revoke(denv)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT, env={"OS_PASSWORD": "admin-pw"})
+    assert result.returncode == 0, result.stderr
+    assert denv.calls("python3") == [
+        ["-I", "-c", IDENTITY_CODE, "revoke", PROJECT, USER, CRED_NAME]
+    ]
+    py_env = [e["env"] for e in denv.log() if e["cmd"] == "python3"][0]
+    assert py_env["OS_AUTH_URL"] == AUTH_URL
+    connect = [e for e in denv.sdk() if e["argv"] == ["connect"]]
+    assert connect == [{"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}]
+    home = str(denv.home)
+    writer = [a for a in denv.calls("sudo") if "-c" in a]
+    assert len(writer) == 1
+    assert writer[0][: len(SUDO_PREFIX)] == SUDO_PREFIX
+    assert writer[0][-3:] == ["remove", home, "overcloud-reader"]
+    for argv in denv.calls("sudo"):
+        assert IDENTITY_CODE not in argv
+        assert PROJECT not in argv
+        assert "admin-pw" not in json.dumps(argv)
+    _assert_no_secret_leak(denv, result)
+
+
+def test_revoke_dedicated_project_by_id(denv):
+    _seed_revoke(denv)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT_ID)
+    assert result.returncode == 0, result.stderr
+    assert len(_deletes(denv)) == 1
+    _assert_revoke_output(denv, result)
+
+
+def test_revoke_dedicated_deletes_every_exact_match(denv):
+    second = "e" * 32
+    _seed_revoke(
+        denv,
+        creds=(
+            (KEYSTONE_CRED_ID, CRED_NAME),
+            (second, CRED_NAME),
+            ("f" * 32, CRED_NAME + "-old"),
+        ),
+    )
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 0, result.stderr
+    assert sorted(c[2] for c in _deletes(denv)) == sorted(
+        f"/users/{OLD_USER_ID}/application_credentials/{cid}" for cid in (KEYSTONE_CRED_ID, second)
+    )
+    names = sorted(c["id"] for c in denv.keystone()["creds"])
+    assert names == sorted(["f" * 32, OPERATOR_CRED["id"]])
+    _assert_revoke_calls(denv)
+
+
+def test_revoke_dedicated_twice_is_idempotent(denv):
+    _seed_revoke(denv)
+    first = denv.run("--dedicated-user", PROJECT, "--revoke")
+    assert first.returncode == 0, first.stderr
+    st = denv.clouds.stat()
+    content = denv.clouds.read_bytes()
+    (denv.state / "log").unlink()
+    second = denv.run("--dedicated-user", PROJECT, "--revoke")
+    assert second.returncode == 0, second.stderr
+    assert _deletes(denv) == []
+    _assert_revoke_calls(denv)
+    after = denv.clouds.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+    assert denv.clouds.read_bytes() == content
+    _assert_revoke_output(denv, second)
+
+
+def test_revoke_dedicated_user_missing_is_ok(denv):
+    _seed_revoke(denv, creds=(), user=False)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 0, result.stderr
+    assert _deletes(denv) == []
+    assert ("admin", "GET", "/users") in denv.rest()
+    _assert_revoke_calls(denv)
+    assert yaml.safe_load(denv.clouds.read_text(encoding="utf-8")) == {
+        "clouds": {"other": OTHER_CLOUD}
+    }
+    _assert_revoke_output(denv, result)
+
+
+def test_revoke_dedicated_credential_missing_is_ok(denv):
+    _seed_revoke(denv, creds=(("f" * 32, CRED_NAME + "-old"),))
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 0, result.stderr
+    assert _deletes(denv) == []
+    _assert_revoke_calls(denv)
+    _assert_revoke_output(denv, result)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["missing", "ambiguous"])
+def test_revoke_dedicated_project_problem_still_removes_entry(denv, ambiguous):
+    _seed_revoke(denv)
+    project = PROJECT
+    if ambiguous:
+        ks = denv.keystone()
+        ks["projects"].append({"id": "4" * 32, "name": PROJECT, "domain_id": "other-domain"})
+        denv.save_keystone(ks)
+        message = "project name is ambiguous; use the project ID"
+    else:
+        project = "no-such-project"
+        message = "project not found"
+    before = denv.keystone()
+    result = denv.run("--revoke", "--dedicated-user", project)
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "could not revoke credential ostack-agent-reader of user ostack-agent" in result.stderr
+    assert project not in result.stderr
+    assert denv.keystone() == before
+    assert _deletes(denv) == []
+    _assert_revoke_calls(denv)
+    assert yaml.safe_load(denv.clouds.read_text(encoding="utf-8")) == {
+        "clouds": {"other": OTHER_CLOUD}
+    }
+    _assert_revoke_output(denv, result)
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [f"DELETE /users/{OLD_USER_ID}/application_credentials", "GET /users", "GET /projects"],
+    ids=["delete", "list-users", "list-projects"],
+)
+def test_revoke_dedicated_keystone_failure_still_removes_entry(denv, fail):
+    _seed_revoke(denv)
+    denv.set("http_fail", fail)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 1
+    assert "could not revoke credential ostack-agent-reader of user ostack-agent" in result.stderr
+    assert "create-reader-credential: identity: cannot " in result.stderr
+    assert len([c for c in denv.keystone()["creds"] if c["user_id"] == OLD_USER_ID]) == 1
+    _assert_revoke_calls(denv)
+    assert yaml.safe_load(denv.clouds.read_text(encoding="utf-8")) == {
+        "clouds": {"other": OTHER_CLOUD}
+    }
+    _assert_revoke_output(denv, result)
+
+
+def test_revoke_dedicated_connect_failure_static(denv):
+    _seed_revoke(denv)
+    denv.set("connect_fail")
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 1
+    assert "unexpected error (RuntimeError)" in result.stderr
+    assert "cannot connect" not in result.stderr
+    assert denv.rest() == []
+    assert yaml.safe_load(denv.clouds.read_text(encoding="utf-8")) == {
+        "clouds": {"other": OTHER_CLOUD}
+    }
+    _assert_revoke_output(denv, result)
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_revoke_dedicated_writer_failure_still_deletes(denv, tmp_path, dangling):
+    _seed_revoke(denv)
+    denv.clouds.unlink()
+    outside = tmp_path / "outside.yaml"
+    content = yaml.safe_dump({"clouds": {"overcloud-reader": {"auth": {}}}})
+    if not dangling:
+        outside.write_text(content, encoding="utf-8")
+    denv.clouds.symlink_to(outside)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 1
+    assert "symlink" in result.stderr
+    assert "could not remove cloud overcloud-reader" in result.stderr
+    assert len(_deletes(denv)) == 1
+    assert denv.clouds.is_symlink()
+    if not dangling:
+        assert outside.read_text(encoding="utf-8") == content
+    _assert_revoke_calls(denv)
+    _assert_revoke_output(denv, result)
+
+
+def test_revoke_dedicated_both_fail(denv, tmp_path):
+    _seed_revoke(denv)
+    denv.clouds.unlink()
+    denv.clouds.symlink_to(tmp_path / "missing.yaml")
+    result = denv.run("--revoke", "--dedicated-user", "no-such-project")
+    assert result.returncode == 1
+    assert "could not revoke credential" in result.stderr
+    assert "could not remove cloud" in result.stderr
+    _assert_revoke_output(denv, result)
+
+
+def test_revoke_dedicated_untrusted_python3(denv):
+    loose = denv.tmp / "loose"
+    loose.mkdir()
+    shutil.copy2(denv.bin / "python3", loose / "python3")
+    loose.chmod(0o777)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT, env={"PATH": f"{loose}:{denv.path}"})
+    assert result.returncode == 1
+    assert "untrusted python3" in result.stderr
+    assert denv.log() == []
+
+
+def test_revoke_dedicated_requires_auth_url(denv):
+    result = denv.run("--revoke", "--dedicated-user", PROJECT, drop=("OS_AUTH_URL",))
+    assert result.returncode == 2
+    assert denv.calls("python3") == []
+    assert denv.calls("sudo") == []
+
+
+def test_plain_revoke_unchanged_with_python3_present(denv):
+    _seed_revoke(denv)
+    result = denv.run("--revoke")
+    assert result.returncode == 0, result.stderr
+    assert denv.calls("python3") == []
+    assert denv.openstack_actions() == ["list", "delete"]
+    assert len([c for c in denv.keystone()["creds"] if c["user_id"] == OLD_USER_ID]) == 1
+
+
+def test_hint_commands_are_accepted_by_the_parser(denv):
+    # The hints name "--revoke --dedicated-user PROJECT": that command line is
+    # parsed (it reaches the identity block) instead of a usage error.
+    assert "run this script with --revoke --dedicated-user PROJECT" in RAW
+    assert "run this script with %s" in RAW
+    assert 'revoke_hint="--revoke --dedicated-user PROJECT"' in RAW
+    result = denv.run("--revoke", "--dedicated-user", "PROJECT")
+    assert result.returncode == 1, result.stderr
+    assert denv.modes() == ["revoke"]
+    assert "project not found" in result.stderr
+
+
+def test_help_mentions_revoke_dedicated_user(denv):
+    out = denv.run("--help").stdout
+    assert "--revoke [--dedicated-user PROJECT]" in out
+    assert "the user and its role assignments are not deleted" in out
+
+
+def test_header_documents_revoke_dedicated_user():
+    header = RAW.split("\nset +x\n", 1)[0]
+    assert "--revoke [--dedicated-user PROJECT]" in header
+    assert "role assignments are never deleted" in header
+
+
 # --- options and python3 resolution -----------------------------------------------
 
 
@@ -741,9 +1045,22 @@ def test_writer_failure_delete_failure_message(denv, tmp_path):
         ["--dedicated-user", "MARKERX;id"],
         ["--dedicated-user", "MARKERX" + "x" * 58],
         ["--dedicated-user", "a", "--dedicated-user", "b"],
-        ["--dedicated-user", "a", "--revoke"],
-        ["--revoke", "--dedicated-user", "a"],
         ["--revoke", "--dedicated-user"],
+        ["--revoke", "--dedicated-user", ""],
+        ["--revoke", "--dedicated-user", "MARKERX bad"],
+        ["--dedicated-user", "MARKERX;id", "--revoke"],
+        ["--revoke", "--dedicated-user=MARKERX"],
+        ["--revoke=yes", "--dedicated-user", "MARKERX"],
+        ["--revoke", "--dedicated-user", "MARKERX", "--dedicated-user", "MARKERX"],
+        ["--dedicated-user", "MARKERX", "--revoke", "--dedicated-user", "MARKERX"],
+        ["--dedicated-user", "MARKERX", "--revoke", "--revoke"],
+        ["--revoke", "--dedicated-user", "MARKERX", "--revoke"],
+        ["--revoke", "--dedicated-user", "MARKERX", "--expires-in-days", "2"],
+        ["--dedicated-user", "MARKERX", "--expires-in-days", "2", "--revoke"],
+        ["--expires-in-days", "2", "--revoke", "--dedicated-user", "MARKERX"],
+        ["--revoke", "--dedicated-user", "MARKERX", "--access-rules", "/srv/a.yaml"],
+        ["--dedicated-user", "MARKERX", "--access-rules", "/srv/a.yaml", "--revoke"],
+        ["--access-rules", "/srv/a.yaml", "--revoke", "--dedicated-user", "MARKERX"],
     ],
 )
 def test_bad_option_values_exit_2(denv, args):
@@ -753,10 +1070,8 @@ def test_bad_option_values_exit_2(denv, args):
     assert "MARKERX" not in result.stdout + result.stderr
 
 
-def test_revoke_combination_message(denv):
-    for args in (["--dedicated-user", "a", "--revoke"], ["--revoke", "--dedicated-user", "a"]):
-        result = denv.run(*args)
-        assert "--revoke --dedicated-user is not supported yet" in result.stderr
+def test_revoke_with_dedicated_user_is_supported():
+    assert "not supported yet" not in RAW
 
 
 def test_python3_not_resolved_without_option(denv):
@@ -811,6 +1126,8 @@ def _run_identity(*args):
         ["create", "p", "u", "c", "d", "e", "r", "extra"],
         ["delete", "p", "u"],
         ["delete", "p", "u", "c", "extra"],
+        ["revoke", "p", "u"],
+        ["revoke", "p", "u", "c", "extra"],
         ["write", "p", "u", "c"],
     ],
 )
