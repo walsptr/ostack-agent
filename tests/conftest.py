@@ -14,7 +14,7 @@ launch install recording fakes.
 
 import pytest
 
-from ostack_agent import cli
+from ostack_agent import agent_app, cli
 from ostack_agent import detect as platform_detect
 from ostack_agent.detect import Detection
 
@@ -39,3 +39,4 @@ def _no_real_claude(*args, **kwargs):  # type: ignore[no-untyped-def]
 def _no_claude_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "launcher_exec", _no_real_claude)
     monkeypatch.setattr(cli, "launcher_run", _no_real_claude)
+    monkeypatch.setattr(agent_app, "claude_popen", _no_real_claude)

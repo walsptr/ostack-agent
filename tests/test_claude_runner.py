@@ -72,7 +72,10 @@ if mode == "exit-early":
 question = sys.stdin.buffer.read()
 if record:
     with open(record, "w", encoding="utf-8") as handle:
-        json.dump({"argv": sys.argv, "stdin": question.decode("utf-8")}, handle)
+        json.dump(
+            {"argv": sys.argv, "stdin": question.decode("utf-8"), "env": sorted(os.environ)},
+            handle,
+        )
 out = sys.stdout.buffer
 sid = "0b1c2d3e-4f50-4617-8899-aabbccddeeff"
 
@@ -943,8 +946,8 @@ def test_no_tool_agent_or_provider_module_imports_runner() -> None:
     checked = set()
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
-        # Only the agent application (agent_cli.py, part 3c) may import it.
-        if rel in ("claude_runner.py", "agent_cli.py"):
+        # Only the agent application (agent_app.py, wiring part 3a) imports it.
+        if rel in ("claude_runner.py", "agent_app.py"):
             continue
         checked.add(rel)
         for name in _imported_modules(path):

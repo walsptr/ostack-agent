@@ -5,10 +5,13 @@ When ``config.yaml`` has ``agent: provider: openai-compat``,
 ``claude``: they run bounded turns of
 :func:`ostack_agent.agent.loop.run_turn` with the
 :class:`~ostack_agent.providers.openai_compat.OpenAICompatProvider`, the
-in-process ``ostack`` tool and the shipped skills. Without an ``agent:``
-section, with ``provider: claude-code`` or with an invalid ``config.yaml``
-the launcher path of ``ostack ask`` / ``ostack chat`` runs unchanged
-(``agent_cli``).
+in-process ``ostack`` tool and the shipped skills. With ``agent: provider:
+claude-code``, ``ostack-agent ask`` runs one ``claude -p --output-format
+stream-json --verbose`` process through :mod:`ostack_agent.claude_runner`
+(:func:`run_ask_claude_code`, below) and renders its stream the same way;
+``ostack-agent chat`` with ``claude-code`` is still ``ostack chat``. Without
+an ``agent:`` section or with an invalid ``config.yaml`` the launcher path
+of ``ostack ask`` / ``ostack chat`` runs unchanged (``agent_cli``).
 
 Output (line based, no TUI), the same for ``ask`` and every ``chat`` turn:
 
@@ -46,6 +49,20 @@ only provider, model, export time and platform. Without a path the file is
 is never echoed and only a leading ``~/`` is expanded. An export error
 prints a fixed message and the session goes on.
 
+``ask`` with ``claude-code``: the full launcher preflight (``claude`` on
+``PATH``, profile hash, no ``settings.local.json``, never root or
+``stack``) runs before any process; the environment is
+:func:`ostack_agent.launcher.launch_env` (no OpenStack secret variables).
+The tools are run by the Claude CLI under ``runtime/claude-settings.json``,
+not by the in-process allowlist; this module only displays them. stderr:
+one header ``provider: claude-code, model: <model>`` (never the session id
+or the cwd), per tool use one line ``> <command>`` (``Bash``) or ``> <tool>
+<input summary>`` and per result one line ``  exit ok|error, N lines``.
+stdout: the answer text once, after the run, cleaned and redacted as a
+whole. ``--json``: ``text``, ``stop_reason`` (``done``/``error``/
+``timeout``), ``steps`` (``num_turns`` of the result) and ``usage``. The
+stderr of ``claude`` is discarded by the runner.
+
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
 preflight, config and provider setup errors; 2 for an invalid question
@@ -55,8 +72,11 @@ waiting for input (Ctrl-C during a turn drops that turn only).
 
 Import direction: only ``agent_cli`` imports this module; no read tool
 module, nothing in ``agent/`` and nothing in ``providers/`` may import it.
+This module is the only importer of :mod:`ostack_agent.claude_runner`; it
+starts no process itself.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -67,8 +87,15 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 import typer
 
-from ostack_agent import cli, launcher
-from ostack_agent.agent.loop import STOP_DONE, ToolOutput, TurnResult, run_turn
+from ostack_agent import claude_runner, cli, launcher
+from ostack_agent.agent.loop import (
+    STOP_DONE,
+    STOP_ERROR,
+    STOP_TIMEOUT,
+    ToolOutput,
+    TurnResult,
+    run_turn,
+)
 from ostack_agent.agent.prompt import build_messages
 from ostack_agent.agent.provider import (
     LOAD_SKILL_TOOL_NAME,
@@ -79,12 +106,23 @@ from ostack_agent.agent.provider import (
     Message,
     Provider,
     ProviderError,
+    TextDelta,
     ToolCall,
+    Usage,
 )
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.transcript import DEFAULT_TITLE, clean_text, render_markdown
 from ostack_agent.config import AgentConfig, Config, ConfigError, load_config
 from ostack_agent.export import ExportError, write_export
+from ostack_agent.providers.claude_code import (
+    BASH_TOOL_NAME,
+    STREAM_ENDED_EARLY,
+    ResultInfo,
+    SessionInfo,
+    ToolResultView,
+    ToolUseView,
+)
+from ostack_agent.providers.claude_code import PROVIDER_NAME as CLAUDE_CODE_PROVIDER
 from ostack_agent.providers.openai_compat import PROVIDER_NAME, OpenAICompatProvider
 from ostack_agent.redact import redact_text
 
@@ -124,6 +162,12 @@ CHAT_HELP = (
 )
 
 NOT_OPENAI_COMPAT = f"{PROG}: agent.provider is not {PROVIDER_NAME}"
+NOT_CLAUDE_CODE = f"{PROG}: agent.provider is not {CLAUDE_CODE_PROVIDER}"
+CLAUDE_RUN_ERROR = "claude-code: the run ended with an error ({subtype})"
+DROPPED_ENV_NOTICE = (
+    "WARNING: not passing {names} to claude; "
+    "ostack reads the credential from clouds.yaml (OS_CLOUD)"
+)
 SKILLS_UNUSABLE = f"{PROG}: the skills directory cannot be used"
 TURN_NOT_STARTED = f"{PROG}: cannot start the turn ({{name}})"
 TURN_STOPPED = f"{PROG}: turn stopped ({{reason}})"
@@ -145,6 +189,13 @@ LineReader = Callable[[str], str]
 Clock = Callable[[], datetime]
 ProviderFactory = Callable[[AgentConfig, Mapping[str, str]], Provider]
 AgentPreflightFn = Callable[[Optional[str], Optional[str]], launcher.AgentPreflight]
+ClaudePreflightFn = Callable[[Optional[str], Optional[str]], launcher.Preflight]
+
+# Dependency injection points of the claude-code path, looked up at call
+# time. tests/conftest.py replaces claude_popen with one that fails hard, so
+# no test ever starts a real claude; nothing else should replace them.
+claude_preflight: ClaudePreflightFn = launcher.preflight
+claude_popen: Optional[Callable[..., Any]] = None
 
 
 def agent_loop_config() -> Optional[Config]:
@@ -327,9 +378,14 @@ def _error_line(console: _Console, exc: BaseException) -> str:
     return f"{PROG}: " + console.line(str(exc), limit=MAX_LINE_CHARS * 2)
 
 
-def _answer(result: TurnResult) -> str:
-    text = redact_text(clean_text(result.text)).strip("\n")
+def _answer_text(raw: str) -> str:
+    """The answer as printed: cleaned, then redacted as a whole; blank -> ""."""
+    text = redact_text(clean_text(raw)).strip("\n")
     return text if text.strip() else ""
+
+
+def _answer(result: TurnResult) -> str:
+    return _answer_text(result.text)
 
 
 def _setup(
@@ -511,6 +567,187 @@ def _ask(
         console.out(text)
     _report_stop(console, result)
     return OK_EXIT if result.stop_reason == STOP_DONE else ERROR_EXIT
+
+
+def claude_code_config() -> Optional[Config]:
+    """The config when ``ostack-agent ask`` uses the claude-code session, else None.
+
+    None also for an invalid ``config.yaml`` (the launcher path of ``ostack
+    ask`` then reports the error).
+    """
+    try:
+        cfg = load_config()
+    except ConfigError:
+        return None
+    if cfg.agent is None or cfg.agent.provider != CLAUDE_CODE_PROVIDER:
+        return None
+    return cfg
+
+
+def tool_use_line(view: ToolUseView, secrets: Sequence[str] = ()) -> str:
+    """The stderr line of one tool use run by ``claude`` (display only).
+
+    ``Bash`` shows its command (``> ostack info server ...``); any other
+    tool shows its name and its JSON input summary.
+    """
+    shown = view.summary if view.name == BASH_TOOL_NAME else f"{view.name} {view.summary}"
+    return display_line(f"> {shown}", secrets=secrets)
+
+
+def tool_result_line(view: ToolResultView) -> str:
+    """The stderr line of one tool result: ok/error and line count only."""
+    count = len(view.output.splitlines()) if isinstance(view.output, str) else 0
+    return f"  exit {'error' if view.is_error else 'ok'}, {count} lines"
+
+
+def run_ask_claude_code(
+    cfg: Config,
+    question: str,
+    *,
+    json_out: bool = False,
+    allow_user: Optional[str] = None,
+    out: Optional[Writer] = None,
+    err: Optional[Writer] = None,
+    preflight: Optional[ClaudePreflightFn] = None,
+    popen: Optional[Callable[..., Any]] = None,
+) -> int:
+    """Answer one question through one ``claude`` stream-json run; return the exit code.
+
+    ``preflight`` defaults to :data:`claude_preflight` (the full
+    :func:`ostack_agent.launcher.preflight`), ``popen`` to
+    :data:`claude_popen` (the runner's default process starter when None)
+    and ``out``/``err`` to stdout/stderr, all looked up at call time.
+    """
+    if preflight is None:
+        preflight = claude_preflight
+    if popen is None:
+        popen = claude_popen
+    console = _Console(_stdout if out is None else out, _stderr if err is None else err, ())
+    try:
+        problem = cli.question_problem(question)
+        if problem is not None:
+            console.err(f"{PROG} ask: {problem}")
+            return USAGE_EXIT
+        agent_cfg = cfg.agent
+        if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
+            console.err(NOT_CLAUDE_CODE)
+            return ERROR_EXIT
+        code = _ask_claude_code(
+            cfg, agent_cfg, question, json_out, allow_user, console, preflight, popen
+        )
+    except KeyboardInterrupt:
+        # The stream is closed by contextlib.closing: claude is reaped.
+        console.err_quietly(INTERRUPTED)
+        return INTERRUPTED_EXIT
+    except _OutputFailed:
+        return ERROR_EXIT
+    return ERROR_EXIT if console.failed else code
+
+
+class _ClaudeTurn:
+    """What one ``claude`` run reported (the answer is printed only at the end)."""
+
+    def __init__(self) -> None:
+        self.texts: List[str] = []
+        self.usage = Usage()
+        self.result: Optional[ResultInfo] = None
+        self.error: Optional[str] = None
+
+    def stop(self) -> Tuple[str, Optional[str]]:
+        """Stop reason and its fixed message (None when done)."""
+        if self.error is not None:
+            reason = STOP_TIMEOUT if self.error == claude_runner.TIMED_OUT else STOP_ERROR
+            return reason, self.error
+        if self.result is None:
+            return STOP_ERROR, STREAM_ENDED_EARLY
+        if self.result.is_error:
+            return STOP_ERROR, CLAUDE_RUN_ERROR.format(subtype=self.result.subtype)
+        return STOP_DONE, None
+
+
+def _render_claude(console: _Console, stream: Any, turn: _ClaudeTurn) -> None:
+    """Print the stream items on stderr and collect the rest into ``turn``."""
+    for item in stream:
+        if isinstance(item, SessionInfo):
+            # Never the session id or the cwd.
+            console.err(f"provider: {CLAUDE_CODE_PROVIDER}, model: " + console.line(item.model))
+        elif isinstance(item, ToolUseView):
+            console.err(tool_use_line(item, console.secrets))
+        elif isinstance(item, ToolResultView):
+            console.err(tool_result_line(item))
+        elif isinstance(item, TextDelta):
+            turn.texts.append(item.text)
+        elif isinstance(item, Usage):
+            turn.usage = turn.usage + item
+        elif isinstance(item, ResultInfo):
+            turn.result = item
+
+
+def _ask_claude_code(
+    cfg: Config,
+    agent_cfg: AgentConfig,
+    question: str,
+    json_out: bool,
+    allow_user: Optional[str],
+    console: _Console,
+    preflight: ClaudePreflightFn,
+    popen: Optional[Callable[..., Any]],
+) -> int:
+    try:
+        pre = preflight(cfg.deploy_root, allow_user)
+    except launcher.LaunchError as exc:
+        console.err(_error_line(console, exc))
+        return ERROR_EXIT
+    for warning in pre.warnings:
+        console.err(console.line(warning, limit=MAX_LINE_CHARS * 2))
+    dropped = launcher.secret_env_names(os.environ)
+    if dropped:
+        # Names only, never values (same notice as `ostack ask`).
+        console.err(DROPPED_ENV_NOTICE.format(names=", ".join(dropped)))
+    env = launcher.launch_env(os.environ)
+    extra = {} if popen is None else {"popen": popen}
+    try:
+        stream = claude_runner.run_stream(
+            pre,
+            question.encode("utf-8"),
+            env,
+            resume=None,
+            timeout_s=agent_cfg.timeout_s,
+            **extra,
+        )
+    except (TypeError, ValueError) as exc:
+        console.err(TURN_NOT_STARTED.format(name=type(exc).__name__))
+        return ERROR_EXIT
+
+    turn = _ClaudeTurn()
+    with contextlib.closing(stream):
+        try:
+            _render_claude(console, stream, turn)
+        except ProviderError as exc:
+            # Fixed messages of the runner and the parser (no output, no path).
+            turn.error = str(exc)
+
+    stop_reason, message = turn.stop()
+    text = _answer_text("\n\n".join(turn.texts))
+    if json_out:
+        console.out(
+            json.dumps(
+                {
+                    "text": text,
+                    "stop_reason": stop_reason,
+                    "steps": turn.result.num_turns if turn.result is not None else 0,
+                    "usage": {
+                        "input_tokens": turn.usage.input_tokens,
+                        "output_tokens": turn.usage.output_tokens,
+                    },
+                }
+            )
+        )
+    elif text:
+        console.out(text)
+    if message is not None:
+        console.err(TURN_STOPPED.format(reason=stop_reason) + ": " + console.line(message))
+    return OK_EXIT if stop_reason == STOP_DONE else ERROR_EXIT
 
 
 def _utc_now() -> datetime:

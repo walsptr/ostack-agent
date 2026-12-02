@@ -534,9 +534,9 @@ example "is the control plane healthy?" or "why is server `<id>` in ERROR?".
 See [Skills](#skills) and
 [`ostack chat` and `ostack ask`](#ostack-chat-and-ostack-ask). For one
 question without an interactive session (the same as
-`ostack-agent ask "..."` unless `config.yaml` selects the `openai-compat`
-provider, see
-[`ostack-agent ask` with `openai-compat`](#ostack-agent-ask-with-openai-compat)):
+`ostack-agent ask "..."` unless `config.yaml` has an `agent:` section, see
+[`ostack-agent ask` with `openai-compat`](#ostack-agent-ask-with-openai-compat)
+and [`ostack-agent ask` with `claude-code`](#ostack-agent-ask-with-claude-code)):
 
 ```sh
 ostack ask "is the control plane healthy?"
@@ -928,7 +928,8 @@ Two commands are installed:
   asks one question. It is the same launcher as `ostack chat` /
   `ostack ask` below, except that `ostack-agent [chat]` and
   `ostack-agent ask` run the in-process agent when `config.yaml` has
-  `agent: provider: openai-compat`. It has no
+  `agent: provider: openai-compat`, and `ostack-agent ask` renders one
+  `claude` stream-json run with `agent: provider: claude-code`. It has no
   read commands: `ostack-agent detect` (or
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
@@ -957,7 +958,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead |
-| `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead |
+| `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -1574,7 +1575,8 @@ range) keeps the verdict `DEGRADED`.
 
 Operator launcher for the runtime agent. `ostack-agent` (no arguments),
 `ostack-agent chat` and `ostack-agent ask` run exactly these commands
-(only without `agent: provider: openai-compat`, see below). Both run the same preflight checks
+(only without `agent: provider: openai-compat`, and `ostack-agent ask` only
+without `agent: provider: claude-code`, see below). Both run the same preflight checks
 first and refuse to start (one line on stderr, exit code 1) when any fails:
 running as root (euid 0) or as the TripleO `stack` user, deploy root
 (`deploy_root` in `config.yaml`, default `~/ostack-agent`) or its
@@ -1667,9 +1669,68 @@ redacted) and the content of every skill file the model loads are sent to
 the `base_url` endpoint. Use an endpoint you are allowed to send cloud
 inventory and log lines to (for example a model served inside your network).
 
-Without an `agent:` section or with `provider: claude-code`, and when
-`config.yaml` is invalid, `ostack-agent ask` is exactly `ostack ask`.
-`ostack ask` and `ostack chat` always use `claude`.
+Without an `agent:` section, and when `config.yaml` is invalid,
+`ostack-agent ask` is exactly `ostack ask`; with `provider: claude-code` see
+[`ostack-agent ask` with `claude-code`](#ostack-agent-ask-with-claude-code).
+`ostack ask` and `ostack chat` always use `claude` unchanged.
+
+### `ostack-agent ask` with `claude-code`
+
+With `agent: provider: claude-code` in `config.yaml`, `ostack-agent ask
+QUESTION` runs one `claude -p --settings <deploy-root>/runtime/claude-settings.json
+--output-format stream-json --verbose` process in the deploy root and
+renders its stream like the `openai-compat` path. The tools are run by the
+Claude CLI itself under `runtime/claude-settings.json` (the runtime profile:
+only `Bash(ostack:*)` and reads of the deploy copy), **not** by the
+in-process tool allowlist of the `openai-compat` path; `ostack-agent` only
+displays what `claude` reports.
+
+```
+$ ostack-agent ask "why is server <id> in ERROR?"
+provider: claude-code, model: <model reported by claude>
+> ostack info server <id>
+  exit ok, 12 lines
+> ostack events server <id>
+  exit ok, 6 lines
+The server is in ERROR because ...
+```
+
+- Preflight: exactly the checks of `ostack ask` (never root, not `stack`
+  unless `--allow-user stack`, `claude` on `PATH`, profile byte-identical,
+  no `.claude/settings.local.json`) before any process starts; a failure
+  prints one line on stderr and exits 1. The environment of `claude` is the
+  one of `ostack ask` (venv `bin` first on `PATH`, `OS_PASSWORD` and the
+  other OpenStack secret variables removed, with a warning naming them).
+- The question goes on stdin only, never as an argument (use `--` before a
+  question starting with `-`); an empty question or one over 8000
+  characters exits 2 without being echoed.
+- stderr: one header `provider: claude-code, model: <model>` (never the
+  session id or the working directory), one line per tool use (`> <command>`
+  for `Bash`, `> <tool> <input>` for other tools) and one line per result
+  (`  exit ok|error, N lines`). Tool output itself is not printed. Every
+  line is cleaned of escape and control characters, redacted and capped at
+  200 characters. The stderr of `claude` itself is discarded (never shown).
+- stdout: the answer text, printed once after the run (cleaned and redacted
+  as a whole; no live streaming). `--json` prints one object with exactly
+  `text`, `stop_reason` (`done`, `error` or `timeout`), `steps` (the number
+  of turns `claude` reports, 0 if none) and `usage` (`input_tokens`,
+  `output_tokens`); no session id, working directory or model.
+- The run is stopped after `agent.timeout_s` seconds. `agent.model` and
+  `agent.max_steps` are not passed to `claude` on this path.
+- Exit codes: 0 when `claude` reports success; 1 when the run timed out,
+  `claude` exited non-zero, its output ended early or was invalid, or it
+  reported an error (any partial answer is printed first, then
+  `ostack-agent: turn stopped (error|timeout): <reason>` on stderr), for
+  preflight errors and when the output cannot be written; 130 on Ctrl-C
+  (the `claude` process is ended and reaped).
+- The session is not kept: every `ask` starts a new Claude session.
+
+**Data leaves the host** as with `ostack ask`: Claude Code sends the
+question, the tool output and the loaded skill files to its configured
+model endpoint.
+
+`ostack-agent chat` with `claude-code` is still exactly `ostack chat` (a
+rendered chat comes in a later task).
 
 ### `ostack-agent chat` with `openai-compat`
 
@@ -1839,12 +1900,13 @@ Optional section for the agent application; the `ostack` tool CLI ignores it.
 [`ostack-agent ask` with `openai-compat`](#ostack-agent-ask-with-openai-compat);
 `POST {base_url}/chat/completions`) and by `ostack-agent [chat]` (see
 [`ostack-agent chat` with `openai-compat`](#ostack-agent-chat-with-openai-compat)).
-`claude-code` exists only as a
-library (`ostack_agent.claude_runner`: `run_stream` runs one
-`claude -p --output-format stream-json` turn with the question on stdin, a
-total deadline and cancel; `ClaudeCodeSession` resumes the same Claude
-session on later turns with `--resume <id>`, kept in memory only); wiring
-it into `ostack-agent` comes in a later task:
+`claude-code` is used by `ostack-agent ask` (see
+[`ostack-agent ask` with `claude-code`](#ostack-agent-ask-with-claude-code):
+one `claude -p --output-format stream-json` run with the question on stdin
+and a total deadline of `timeout_s`); `ostack-agent [chat]` with
+`claude-code` is still `ostack chat` (the library class `ClaudeCodeSession`,
+which resumes the same Claude session with `--resume <id>` kept in memory
+only, is wired into chat in a later task):
 
 ```yaml
 agent:

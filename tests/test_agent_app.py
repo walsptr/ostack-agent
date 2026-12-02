@@ -723,10 +723,9 @@ def claude_deploy(env):
     return env
 
 
-@pytest.mark.parametrize(
-    "agent",
-    [None, "agent:\n  provider: claude-code\n", "agent:\n  provider: claude-code\n  model: m\n"],
-)
+# claude-code has its own path since wiring part 3a
+# (tests/test_agent_app_claude_code.py).
+@pytest.mark.parametrize("agent", [None])
 @pytest.mark.parametrize("args", [["ask", QUESTION], ["ask", "--json", QUESTION]])
 def test_launcher_path_without_openai_compat(claude_deploy, monkeypatch, agent, args):
     _write_config(claude_deploy, agent)
@@ -735,6 +734,7 @@ def test_launcher_path_without_openai_compat(claude_deploy, monkeypatch, agent, 
         raise AssertionError("agent loop must not run")
 
     monkeypatch.setattr(agent_app, "run_ask", no_agent_loop)
+    monkeypatch.setattr(agent_app, "run_ask_claude_code", no_agent_loop)
     _claude_preflight(monkeypatch)
     rec = Recorder()
     monkeypatch.setattr(cli, "launcher_run", rec.run_hook)
@@ -755,6 +755,9 @@ def test_invalid_config_falls_back_to_ostack_ask_error(claude_deploy, monkeypatc
     path = _write_config(claude_deploy, "agent:\n  provider: nope\n")
     assert path.exists()
     monkeypatch.setattr(agent_app, "run_ask", lambda *a, **kw: pytest.fail("no agent loop"))
+    monkeypatch.setattr(
+        agent_app, "run_ask_claude_code", lambda *a, **kw: pytest.fail("no claude-code path")
+    )
     agent_res = runner.invoke(agent_cli.app, ["ask", QUESTION])
     tool_res = runner.invoke(cli.app, ["ask", QUESTION])
     assert agent_res.exit_code == tool_res.exit_code == 1
@@ -884,6 +887,7 @@ def test_agent_app_imports():
     names = _imported_modules(PKG / "agent_app.py")
     tops = {n.split(".")[0] for n in names}
     assert tops <= {
+        "contextlib",
         "datetime",
         "json",
         "os",
@@ -896,6 +900,7 @@ def test_agent_app_imports():
     }
     package = {n for n in names if n.startswith("ostack_agent")}
     allowed_prefixes = (
+        "ostack_agent.claude_runner",
         "ostack_agent.cli",
         "ostack_agent.launcher",
         "ostack_agent.agent.loop",
@@ -905,13 +910,27 @@ def test_agent_app_imports():
         "ostack_agent.agent.transcript",
         "ostack_agent.config",
         "ostack_agent.export",
+        "ostack_agent.providers.claude_code",
         "ostack_agent.providers.openai_compat",
         "ostack_agent.redact",
     )
     for name in package - {"ostack_agent"}:
         assert name.startswith(allowed_prefixes), name
-    # export: the only file writer, used by `/export` in chat.
-    assert not any("claude" in n for n in names)
+    # export: the only file writer, used by `/export` in chat. claude_runner:
+    # the claude-code process of `ask` (wiring part 3a); the session class is
+    # not used yet (chat with claude-code is part 3b).
+    claude = {n for n in names if "claude" in n}
+    assert claude == {
+        "ostack_agent.claude_runner",
+        "ostack_agent.providers.claude_code",
+        "ostack_agent.providers.claude_code.BASH_TOOL_NAME",
+        "ostack_agent.providers.claude_code.STREAM_ENDED_EARLY",
+        "ostack_agent.providers.claude_code.PROVIDER_NAME",
+        "ostack_agent.providers.claude_code.ResultInfo",
+        "ostack_agent.providers.claude_code.SessionInfo",
+        "ostack_agent.providers.claude_code.ToolResultView",
+        "ostack_agent.providers.claude_code.ToolUseView",
+    }
 
 
 def test_agent_app_uses_only_agent_preflight_from_launcher():
@@ -923,13 +942,33 @@ def test_agent_app_uses_only_agent_preflight_from_launcher():
         and isinstance(node.value, ast.Name)
         and node.value.id == "launcher"
     }
-    assert used == {"agent_preflight", "AgentPreflight", "LaunchError"}
+    # openai-compat: the light agent preflight. claude-code (`ask`): the
+    # full preflight, the clean environment and the secret variable names.
+    assert used == {
+        "agent_preflight",
+        "AgentPreflight",
+        "LaunchError",
+        "preflight",
+        "Preflight",
+        "launch_env",
+        "secret_env_names",
+    }
 
 
 def test_agent_app_starts_no_process():
+    # claude_runner starts the claude-code process; agent_app itself never does.
     text = (PKG / "agent_app.py").read_text(encoding="utf-8")
-    for word in ("subprocess", "os.system", "execv", "Popen", "shell=True", "claude_runner"):
+    for word in ("subprocess", "os.system", "execv", "Popen", "shell=True"):
         assert word not in text
+    tree = ast.parse(text)
+    runner_calls = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "claude_runner"
+    }
+    assert runner_calls == {"run_stream", "TIMED_OUT"}
 
 
 # --------------------------------------------------------------------------
