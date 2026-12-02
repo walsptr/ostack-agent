@@ -1739,7 +1739,11 @@ The server is in ERROR because ...
   reported an error (any partial answer is printed first, then
   `ostack-agent: turn stopped (error|timeout): <reason>` on stderr), for
   preflight errors and when the output cannot be written; 130 on Ctrl-C
-  (the `claude` process is ended and reaped).
+  (the `claude` process is ended and reaped); 129 when the terminal or SSH
+  connection closes (`HUP`) and 143 on `TERM`: as with Ctrl-C, `claude`
+  and the `ostack`/`ssh` commands it started are ended and reaped and
+  `ostack-agent: interrupted` is written to stderr if it still can be. A
+  `HUP` that is ignored when the run starts (`nohup`) stays ignored.
 - The session is not kept: every `ask` starts a new Claude session.
 - A non-`Bash` tool line (`Read`, `Glob`, `Grep`, ...) shows an absolute
   path under the deploy root as `./...` and under `$HOME` as `~/...`.
@@ -1796,6 +1800,9 @@ that path, the tools are run by the Claude CLI itself under
 - `claude` runs in its own process group: Ctrl-C, a timeout or a cancel
   ends the whole group, including the `ostack`/`ssh` commands it started
   (the same for `ostack-agent ask`).
+- Closing the terminal or SSH connection (`HUP`) or a `TERM` ends the
+  running turn the same way and then the whole chat (no further input is
+  read), with exit code 129 (`HUP`) or 143 (`TERM`).
 
 **Data leaves the host** as with `ostack chat`: Claude Code sends every
 question, the earlier turns of the session, the tool output and the loaded

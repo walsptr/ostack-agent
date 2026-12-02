@@ -27,7 +27,9 @@ Security and robustness properties:
   a reused pid; a normal exit sends no group signal. If ``killpg`` fails, the
   leader alone is signalled as before. A terminal Ctrl-C no longer reaches
   ``claude`` directly: the caller gets ``KeyboardInterrupt`` and the cleanup
-  ends the group;
+  ends the group. Nor does the terminal's SIGHUP: ``ostack-agent`` turns
+  SIGHUP/SIGTERM into a ``KeyboardInterrupt`` while a run is active
+  (:mod:`ostack_agent.exit_signals`), so the same cleanup runs;
 - every error is a :class:`~ostack_agent.agent.provider.ProviderError` with
   a fixed message (no question, no output, no path, no environment value),
   raised outside ``except`` blocks so no exception is chained.

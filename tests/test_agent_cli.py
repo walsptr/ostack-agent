@@ -378,6 +378,9 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 "ostack_agent.agent_app",
                 "ostack_agent.config",
                 "ostack_agent.config.Config",
+                # SIGHUP/SIGTERM guard of the claude-code paths (4c-2b-1).
+                "ostack_agent.exit_signals",
+                "ostack_agent.exit_signals.ExitSignals",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",

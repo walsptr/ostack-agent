@@ -93,6 +93,14 @@ preflight, config and provider setup errors; 2 for an invalid question
 ``/exit`` or ``/quit``; 1 for setup or output errors; 130 on Ctrl-C while
 waiting for input (Ctrl-C during a turn drops that turn only).
 
+With ``claude-code``, ``agent_cli`` runs ``ask`` and ``chat`` inside
+:class:`ostack_agent.exit_signals.ExitSignals`: a SIGHUP (terminal or SSH
+connection closed) or SIGTERM arrives as
+:class:`~ostack_agent.exit_signals.SignalInterrupt`, takes the Ctrl-C path
+(``claude`` and its process group are ended and reaped, ``interrupted`` on
+stderr, written quietly) and ends ``ask`` and the whole ``chat`` with
+``128 + signum`` (129, 143).
+
 Import direction: only ``agent_cli`` imports this module; no read tool
 module, nothing in ``agent/`` and nothing in ``providers/`` may import it.
 This module is the only importer of :mod:`ostack_agent.claude_runner`; it
@@ -139,6 +147,7 @@ from ostack_agent.agent.provider import (
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.transcript import DEFAULT_TITLE, clean_text, render_markdown
 from ostack_agent.config import AgentConfig, Config, ConfigError, load_config
+from ostack_agent.exit_signals import SignalInterrupt
 from ostack_agent.export import ExportError, write_export
 from ostack_agent.providers.claude_code import (
     BASH_TOOL_NAME,
@@ -720,6 +729,11 @@ def tool_result_line(view: ToolResultView) -> str:
     return f"  exit {'error' if view.is_error else 'ok'}, {count} lines"
 
 
+def interrupted_exit(exc: KeyboardInterrupt) -> int:
+    """130 for Ctrl-C; ``128 + signum`` for a SIGHUP/SIGTERM turned into an interrupt."""
+    return exc.exit_code if isinstance(exc, SignalInterrupt) else INTERRUPTED_EXIT
+
+
 def run_ask_claude_code(
     cfg: Config,
     question: str,
@@ -755,10 +769,10 @@ def run_ask_claude_code(
         code = _ask_claude_code(
             cfg, agent_cfg, question, json_out, allow_user, console, preflight, popen
         )
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         # The stream is closed by contextlib.closing: claude is reaped.
         console.err_quietly(INTERRUPTED)
-        return INTERRUPTED_EXIT
+        return interrupted_exit(exc)
     except OutputFailed:
         return ERROR_EXIT
     return ERROR_EXIT if console.failed else code
@@ -1040,9 +1054,9 @@ def run_chat_claude_code(
             provider=CLAUDE_CODE_PROVIDER,
         )
         return _claude_chat_loop(console, session, _renderer(console, pre), read_line, exporter)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         console.err_quietly(INTERRUPTED)
-        return INTERRUPTED_EXIT
+        return interrupted_exit(exc)
     except OutputFailed:
         return ERROR_EXIT
 
@@ -1138,6 +1152,8 @@ def _claude_chat_loop(
             continue
         try:
             messages = _claude_chat_turn(session, renderer, text)
+        except SignalInterrupt:
+            raise  # hangup/terminate: claude is reaped, the chat ends
         except KeyboardInterrupt:
             # claude is reaped (closing); the session id is unchanged and the
             # turn is not recorded for /export.

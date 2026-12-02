@@ -15,7 +15,10 @@ line-based chat exactly as before, without importing :mod:`ostack_agent.tui`.
 With ``agent: provider: claude-code``, ``ask`` runs one rendered
 ``claude`` stream-json turn (:func:`ostack_agent.agent_app.run_ask_claude_code`)
 and ``chat`` is a line-based chat of resumed ``claude`` turns
-(:func:`ostack_agent.agent_app.run_chat_claude_code`). Otherwise (no ``agent:`` section, invalid
+(:func:`ostack_agent.agent_app.run_chat_claude_code`), both inside
+:func:`run_guarded`: a SIGHUP or SIGTERM ends the run like Ctrl-C (the
+``claude`` process group is ended and reaped) with exit code ``128 +
+signum``. Otherwise (no ``agent:`` section, invalid
 config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
 preflight, argv, cwd, environment and exit codes). Any other subcommand is a usage error (exit
 2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
@@ -24,9 +27,10 @@ entry point exits 1 before reading the config
 (:func:`ostack_agent.cli.refuse_nested_session`), so an agent session cannot
 start a nested agent.
 
-Import direction: this module imports :mod:`ostack_agent.cli` and
-:mod:`ostack_agent.agent_app` (and :mod:`ostack_agent.tui.run` inside
-:func:`_chat_openai_compat` only); no read tool module may import this one.
+Import direction: this module imports :mod:`ostack_agent.cli`,
+:mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals` (and
+:mod:`ostack_agent.tui.run` inside :func:`_chat_openai_compat` only); no
+read tool module may import this one.
 """
 
 import sys
@@ -36,6 +40,7 @@ import typer
 
 from ostack_agent import __version__, agent_app, cli
 from ostack_agent.config import Config
+from ostack_agent.exit_signals import ExitSignals
 
 PROG = "ostack-agent"
 TUI_HINT = f"{PROG}: full-screen chat needs the optional extra: pip install 'ostack-agent[tui]'"
@@ -110,6 +115,28 @@ def _chat_openai_compat(cfg: Config, allow_user: Optional[str]) -> int:
     return tui_run.run_tui(cfg, allow_user=allow_user)
 
 
+def run_guarded(run: Callable[[], int]) -> int:
+    """Run a ``claude-code`` command inside :class:`ExitSignals`; return its exit code.
+
+    A SIGHUP or SIGTERM during ``run`` ends it like Ctrl-C (``claude`` and its
+    process group are ended and reaped) and the exit code is ``128 + signum``.
+    The previous handlers are restored before this returns.
+    """
+    guard = ExitSignals()
+    code = agent_app.INTERRUPTED_EXIT
+    try:
+        with guard:
+            code = run()
+    except KeyboardInterrupt:
+        if guard.signum is None:
+            raise  # Ctrl-C outside the command's own handling: unchanged
+        try:
+            agent_app.write_stderr(agent_app.INTERRUPTED)
+        except (OSError, ValueError):
+            pass  # the terminal is gone: never a traceback
+    return guard.exit_code(code)
+
+
 def _chat(allow_user: Optional[str]) -> None:
     cli.refuse_nested_session(PROG)
     cfg = agent_app.agent_loop_config()
@@ -117,7 +144,8 @@ def _chat(allow_user: Optional[str]) -> None:
         raise typer.Exit(code=_chat_openai_compat(cfg, allow_user))
     cfg = agent_app.claude_code_config()
     if cfg is not None:
-        raise typer.Exit(code=agent_app.run_chat_claude_code(cfg, allow_user=allow_user))
+        code = run_guarded(lambda: agent_app.run_chat_claude_code(cfg, allow_user=allow_user))
+        raise typer.Exit(code=code)
     # Exactly `ostack chat` (no duplicated preflight).
     cli.chat(allow_user=allow_user)
 
@@ -161,8 +189,10 @@ def ask(
         raise typer.Exit(code=code)
     cfg = agent_app.claude_code_config()
     if cfg is not None:
-        code = agent_app.run_ask_claude_code(
-            cfg, question, json_out=json_out, allow_user=allow_user
+        code = run_guarded(
+            lambda: agent_app.run_ask_claude_code(
+                cfg, question, json_out=json_out, allow_user=allow_user
+            )
         )
         raise typer.Exit(code=code)
     cli.ask(question=question, json_out=json_out, allow_user=allow_user)

@@ -911,6 +911,7 @@ def test_agent_app_imports():
         "ostack_agent.agent.skills",
         "ostack_agent.agent.transcript",
         "ostack_agent.config",
+        "ostack_agent.exit_signals",
         "ostack_agent.export",
         "ostack_agent.providers.claude_code",
         "ostack_agent.providers.openai_compat",
