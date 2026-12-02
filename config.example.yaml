@@ -6,7 +6,9 @@
 # SECRETS ARE NOT ALLOWED IN THIS FILE. Any key that looks like a password,
 # secret, token, key or credential is rejected. Authentication is done via
 # clouds.yaml: set `cloud` to the cloud name there, backed by an application
-# credential with the reader role only.
+# credential with the reader role only. The only exception is
+# agent.api_key_env below, which holds the NAME of an environment variable,
+# never the key itself.
 
 # One of: auto, rhosp, rhoso, kolla. "auto" lets `ostack detect` decide;
 # an explicit value always wins over detection.
@@ -31,6 +33,21 @@ log_timezone: UTC
 # .claude/skills/ and runtime/claude-settings.json. Absolute path or ~/...
 # Default: ~/ostack-agent
 # deploy_root: ~/ostack-agent
+
+# LLM provider of the ostack-agent application (optional; fictitious values).
+# provider: openai-compat (needs base_url and model) or claude-code (model
+# optional, no base_url / api_key_env). base_url must be https://, http:// is
+# accepted only for localhost, 127.0.0.0/8 or ::1; no user@, ?query or #fragment.
+# api_key_env is the NAME of the env var that holds the key (omit it for a
+# local model without a key); OS_*, PATH, HOME, LD_*, PYTHON*, SSH_* are refused.
+# max_steps: 1-50 (default 20); timeout_s: seconds, above 0 up to 1800 (default 600).
+# agent:
+#   provider: openai-compat
+#   base_url: https://llm.example.com/v1
+#   model: example-model
+#   api_key_env: OSTACK_LLM_API_KEY
+#   max_steps: 20
+#   timeout_s: 600
 
 # Node inventory: name (used by `ostack node` / `--node`), address
 # (hostname, IPv4 or IPv6 only, no user@ or port) and optional roles.

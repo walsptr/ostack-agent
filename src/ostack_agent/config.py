@@ -1,9 +1,12 @@
 """Load and validate ``config.yaml``.
 
 The config holds only non-secret settings: platform, the clouds.yaml cloud
-name, region, SSH user, the launcher deploy root and the node inventory. Credentials live in
-``clouds.yaml`` (application credential, reader role) or environment
-variables, never here: any key that looks like a secret is rejected.
+name, region, SSH user, the launcher deploy root, the node inventory and the
+optional ``agent:`` provider settings. Credentials live in ``clouds.yaml``
+(application credential, reader role) or environment variables, never here:
+any key that looks like a secret is rejected. The single exception is the
+exact path ``agent.api_key_env``, whose value is the NAME of an environment
+variable (validated as such), never the key itself.
 
 Error messages name the offending field but never echo its value, so a
 secret pasted into the wrong place does not leak into output.
@@ -15,8 +18,10 @@ that does not exist is an error; if no file is found at all the defaults
 """
 
 import ipaddress
+import math
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -28,7 +33,7 @@ ENV_VAR = "OSTACK_CONFIG"
 PLATFORMS = ("auto", "rhosp", "rhoso", "kolla")
 
 _TOP_KEYS = frozenset(
-    {"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes", "deploy_root"}
+    {"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes", "deploy_root", "agent"}
 )
 _NODE_KEYS = frozenset({"name", "address", "roles", "log_timezone"})
 DEFAULT_LOG_TIMEZONE = "UTC"
@@ -41,6 +46,28 @@ _SAFE_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 _MAX_DEPTH = 20
 # NUL, C0/C1 control characters and DEL.
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+# --- agent: section --------------------------------------------------------
+# Kept in sync with the caps of the agent loop (agent/loop.py) by a test;
+# config.py must not import the agent package (read tool modules never do).
+AGENT_PROVIDERS = ("openai-compat", "claude-code")
+AGENT_MAX_STEPS_CAP = 50
+AGENT_TIMEOUT_CAP_S = 1800
+AGENT_DEFAULT_MAX_STEPS = 20
+AGENT_DEFAULT_TIMEOUT_S = 600
+_AGENT_KEYS = frozenset({"provider", "base_url", "model", "api_key_env", "max_steps", "timeout_s"})
+# The only path where a key containing "key" is allowed (see _reject_secrets).
+_SECRET_EXEMPT_PATHS = frozenset({("agent", "api_key_env")})
+_BASE_URL_MAX = 2048
+# Printable ASCII without space and backslash.
+_URL_CHARS_RE = re.compile(r"[\x21-\x5b\x5d-\x7e]+")
+_MODEL_RE = re.compile(r"[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}")
+_ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+_ENV_NAME_MAX = 64
+# Env vars whose value must never be sent to an LLM provider as a bearer
+# token: OpenStack credentials and common non-key variables.
+_ENV_DENY_NAMES = frozenset({"PATH", "HOME", "USER", "SHELL", "OSTACK_CONFIG"})
+_ENV_DENY_PREFIXES = ("OS_", "LD_", "PYTHON", "SSH_")
 
 
 class ConfigError(Exception):
@@ -58,6 +85,19 @@ class Node:
 
 
 @dataclass(frozen=True)
+class AgentConfig:
+    """Validated ``agent:`` section. Holds no secret: ``api_key_env`` is the
+    NAME of the environment variable carrying the provider key."""
+
+    provider: str
+    model: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key_env: Optional[str] = None
+    max_steps: int = AGENT_DEFAULT_MAX_STEPS
+    timeout_s: float = AGENT_DEFAULT_TIMEOUT_S
+
+
+@dataclass(frozen=True)
 class Config:
     platform: str = "auto"
     cloud: Optional[str] = None
@@ -68,6 +108,8 @@ class Config:
     # Directory holding .claude/skills and runtime/claude-settings.json for
     # `ostack chat` / `ostack ask`; None means the launcher default.
     deploy_root: Optional[str] = None
+    # Optional `agent:` section (LLM provider for ostack-agent); None if absent.
+    agent: Optional["AgentConfig"] = None
 
     def node_timezone(self, node: Node) -> str:
         """Effective ``log_timezone`` of ``node`` (node value wins)."""
@@ -96,11 +138,20 @@ def _secret_error(where: str) -> ConfigError:
     )
 
 
-def _reject_secrets(obj: Any, where: str, seen: Set[int], depth: int = 0) -> None:
+def _reject_secrets(
+    obj: Any,
+    where: str,
+    seen: Set[int],
+    depth: int = 0,
+    path: Optional[Tuple[Any, ...]] = (),
+) -> None:
     """Raise if any mapping key at any depth looks like a secret.
 
     Shared/self-referencing YAML anchors are visited once and nesting is
     capped, so hostile input cannot recurse forever or blow up in time.
+    ``path`` is the structural path of ``obj`` from the top-level mapping
+    (``None`` once inside a list); a key is exempt only when its full path is
+    in :data:`_SECRET_EXEMPT_PATHS`.
     """
     if not isinstance(obj, (dict, list)):
         return
@@ -111,12 +162,13 @@ def _reject_secrets(obj: Any, where: str, seen: Set[int], depth: int = 0) -> Non
     seen.add(id(obj))
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if _SECRET_KEY_RE.search(str(key)):
+            key_path = None if path is None else path + (key,)
+            if _SECRET_KEY_RE.search(str(key)) and key_path not in _SECRET_EXEMPT_PATHS:
                 raise _secret_error(where)
-            _reject_secrets(value, f"{where}.{_safe_key(key)}", seen, depth + 1)
+            _reject_secrets(value, f"{where}.{_safe_key(key)}", seen, depth + 1, key_path)
     else:
         for index, item in enumerate(obj):
-            _reject_secrets(item, f"{where}[{index}]", seen, depth + 1)
+            _reject_secrets(item, f"{where}[{index}]", seen, depth + 1, None)
 
 
 def _check_keys(data: Dict[Any, Any], allowed: FrozenSet[str], where: str) -> None:
@@ -174,25 +226,156 @@ def _is_ip(value: str) -> bool:
     return True
 
 
-def _address(value: Any, where: str) -> str:
-    error = ConfigError(
-        f"{where}: must be a hostname, IPv4 or IPv6 address (no user@, port or spaces)"
-    )
+def _valid_host(value: Any) -> bool:
+    """True for a hostname, IPv4 or IPv6 address (no brackets, zone, port)."""
     if not isinstance(value, str) or not value or len(value) > 253:
-        raise error
+        return False
     if "%" in value:  # IPv6 zone ids are not needed and widen the charset
-        raise error
+        return False
     if ":" in value:
-        if _is_ip(value):
-            return value
-        raise error
+        return _is_ip(value)
     labels = value.split(".")
     if not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
-        raise error
+        return False
     # An all-digit last label means the user meant an IPv4 address.
-    if labels[-1].isdigit() and not _is_ip(value):
+    return not (labels[-1].isdigit() and not _is_ip(value))
+
+
+def _address(value: Any, where: str) -> str:
+    if not _valid_host(value):
+        raise ConfigError(
+            f"{where}: must be a hostname, IPv4 or IPv6 address (no user@, port or spaces)"
+        )
+    return value
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # IPv4-mapped (::ffff:127.0.0.1) counts as loopback only on Python >= 3.13;
+    # reject it explicitly so the result does not depend on the interpreter.
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        return False
+    return ip.is_loopback
+
+
+def _base_url(value: Any, where: str) -> str:
+    """``https://host[:port][/path]`` (``http`` only for a loopback host).
+
+    No userinfo, query or fragment: they could carry a key. Never echoed.
+    """
+    error = ConfigError(
+        f"{where}: must be an https:// URL (http:// only for localhost, 127.0.0.0/8 or ::1) "
+        f"of at most {_BASE_URL_MAX} chars, with a host, without user@, query, fragment, "
+        "spaces or control characters"
+    )
+    if not isinstance(value, str) or len(value) > _BASE_URL_MAX:
+        raise error
+    if not _URL_CHARS_RE.fullmatch(value) or "?" in value or "#" in value:
+        raise error
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise error from None
+    netloc = parts.netloc
+    if parts.scheme not in ("http", "https") or not netloc or "@" in netloc:
+        raise error
+    if not host or netloc.endswith(":") or port == 0:
+        raise error
+    # A bracketed netloc must hold an IPv6 address, a bare one must not.
+    if (":" in host) != netloc.startswith("["):
+        raise error
+    if not _valid_host(host):
+        raise error
+    if parts.scheme == "http" and not _is_loopback(host):
         raise error
     return value
+
+
+def _model(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not _MODEL_RE.fullmatch(value):
+        raise ConfigError(f"{where}: must be 1-128 chars [A-Za-z0-9._:/@-], not starting with '-'")
+    return value
+
+
+def _api_key_env(value: Any, where: str) -> str:
+    """Name (not value) of the env var holding the provider key. Never echoed."""
+    error = ConfigError(
+        f"{where}: must be the NAME of an environment variable (not the key itself): "
+        f"upper-case A-Z, 0-9 and '_' like OSTACK_LLM_API_KEY, at most {_ENV_NAME_MAX} chars"
+    )
+    if not isinstance(value, str) or len(value) > _ENV_NAME_MAX:
+        raise error
+    if not _ENV_NAME_RE.fullmatch(value):
+        raise error
+    if value in _ENV_DENY_NAMES or value.startswith(_ENV_DENY_PREFIXES):
+        raise ConfigError(
+            f"{where}: this environment variable must not be sent to an LLM provider "
+            "(OS_* OpenStack credentials, PATH, HOME, LD_*, PYTHON*, SSH_* ... are refused)"
+        )
+    return value
+
+
+def _max_steps(value: Any, where: str) -> int:
+    if type(value) is not int or not 1 <= value <= AGENT_MAX_STEPS_CAP:
+        raise ConfigError(f"{where}: must be an integer from 1 to {AGENT_MAX_STEPS_CAP}")
+    return value
+
+
+def _timeout_s(value: Any, where: str) -> float:
+    if (
+        type(value) not in (int, float)
+        or (type(value) is float and not math.isfinite(value))
+        or not 0 < value <= AGENT_TIMEOUT_CAP_S
+    ):
+        raise ConfigError(
+            f"{where}: must be a number above 0 and at most {AGENT_TIMEOUT_CAP_S} (seconds)"
+        )
+    return value
+
+
+def _agent(raw: Any, where: str) -> Optional[AgentConfig]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: must be a mapping with at least provider")
+    _check_keys(raw, _AGENT_KEYS, where)
+    provider = raw.get("provider")
+    if provider is None:
+        raise ConfigError(f"{where}: missing required key 'provider'")
+    if not isinstance(provider, str) or provider not in AGENT_PROVIDERS:
+        raise ConfigError(
+            "{}.provider: must be one of: {}".format(where, ", ".join(AGENT_PROVIDERS))
+        )
+    if provider == "openai-compat":
+        for required in ("base_url", "model"):
+            if raw.get(required) is None:
+                raise ConfigError(f"{where}: provider openai-compat requires {required!r}")
+    else:
+        for refused in ("base_url", "api_key_env"):
+            if raw.get(refused) is not None:
+                raise ConfigError(f"{where}: provider {provider} does not accept {refused!r}")
+
+    def opt(key: str, check: Any) -> Any:
+        value = raw.get(key)
+        return None if value is None else check(value, f"{where}.{key}")
+
+    max_steps = opt("max_steps", _max_steps)
+    timeout_s = opt("timeout_s", _timeout_s)
+    return AgentConfig(
+        provider=provider,
+        model=opt("model", _model),
+        base_url=opt("base_url", _base_url),
+        api_key_env=opt("api_key_env", _api_key_env),
+        max_steps=AGENT_DEFAULT_MAX_STEPS if max_steps is None else max_steps,
+        timeout_s=AGENT_DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s,
+    )
 
 
 def _node(raw: Any, where: str) -> Node:
@@ -264,6 +447,7 @@ def parse_config(data: Any, source: str = "config") -> Config:
             if data.get("deploy_root") is None
             else _deploy_root(data["deploy_root"], source + ": deploy_root")
         ),
+        agent=_agent(data.get("agent"), source + ": agent"),
     )
 
 

@@ -1695,6 +1695,34 @@ spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
 Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` and `logs` only `platform`).
 
+### `agent:` (LLM provider of `ostack-agent`)
+
+Optional section for the agent application; the `ostack` tool CLI ignores it.
+Only validated for now (the providers that use it come in later tasks):
+
+```yaml
+agent:
+  provider: openai-compat              # openai-compat | claude-code
+  base_url: https://llm.example.com/v1 # openai-compat only, required
+  model: example-model                 # required for openai-compat, optional for claude-code
+  api_key_env: OSTACK_LLM_API_KEY      # NAME of the env var holding the key, optional
+  max_steps: 20                        # 1-50, default 20
+  timeout_s: 600                       # seconds, >0 and <=1800, default 600
+```
+
+- `api_key_env` is the **name** of an environment variable, never the key:
+  upper-case `A-Z0-9` with at least one `_`, at most 64 chars. It is the only
+  key containing `key` that `config.yaml` accepts, and only at exactly
+  `agent.api_key_env`. Names starting with `OS_` (OpenStack credentials),
+  `LD_`, `PYTHON`, `SSH_` and `PATH`, `HOME`, `USER`, `SHELL`,
+  `OSTACK_CONFIG` are refused, so no other variable is ever sent to the
+  provider. Omit it for a local model without a key.
+- `base_url` must use `https://`; `http://` is accepted only for a loopback
+  host (`localhost`, `127.0.0.0/8`, `::1`). User info (`user:pass@`), a query
+  and a fragment are refused because they could carry a key.
+- `claude-code` refuses `base_url` and `api_key_env`.
+- `model`: 1-128 chars `[A-Za-z0-9._:/@-]`, not starting with `-`.
+
 ## Read-only guard
 
 `ostack_agent.readonly` is the single enforcement point for the read-only
