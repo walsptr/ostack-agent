@@ -891,6 +891,7 @@ def test_agent_app_imports():
         "datetime",
         "json",
         "os",
+        "re",
         "sys",
         "time",
         "typing",
@@ -917,8 +918,8 @@ def test_agent_app_imports():
     for name in package - {"ostack_agent"}:
         assert name.startswith(allowed_prefixes), name
     # export: the only file writer, used by `/export` in chat. claude_runner:
-    # the claude-code process of `ask` (wiring part 3a); the session class is
-    # not used yet (chat with claude-code is part 3b).
+    # the claude-code process of `ask` (wiring part 3a) and the session of
+    # `chat` (wiring part 3b).
     claude = {n for n in names if "claude" in n}
     assert claude == {
         "ostack_agent.claude_runner",
@@ -942,7 +943,7 @@ def test_agent_app_uses_only_agent_preflight_from_launcher():
         and isinstance(node.value, ast.Name)
         and node.value.id == "launcher"
     }
-    # openai-compat: the light agent preflight. claude-code (`ask`): the
+    # openai-compat: the light agent preflight. claude-code (`ask`, `chat`): the
     # full preflight, the clean environment and the secret variable names.
     assert used == {
         "agent_preflight",
@@ -968,7 +969,7 @@ def test_agent_app_starts_no_process():
         and isinstance(node.value, ast.Name)
         and node.value.id == "claude_runner"
     }
-    assert runner_calls == {"run_stream", "TIMED_OUT"}
+    assert runner_calls == {"run_stream", "ClaudeCodeSession", "TIMED_OUT"}
 
 
 # --------------------------------------------------------------------------

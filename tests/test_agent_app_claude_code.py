@@ -177,11 +177,13 @@ def test_no_agent_or_invalid_config_uses_ostack_ask(env, monkeypatch, agent):
     assert calls == [{"question": QUESTION, "json_out": False, "allow_user": None}]
 
 
-def test_chat_with_claude_code_is_still_ostack_chat(env, monkeypatch):
+def test_chat_with_claude_code_is_the_claude_code_chat(env, monkeypatch):
+    # Since wiring part 3b (tests/test_agent_app_claude_chat.py).
     calls: List[Dict[str, Any]] = []
     monkeypatch.setattr(agent_app, "run_ask_claude_code", lambda *a, **kw: pytest.fail("no"))
     monkeypatch.setattr(agent_app, "run_chat", lambda *a, **kw: pytest.fail("no agent chat"))
-    monkeypatch.setattr(cli, "chat", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(cli, "chat", lambda **kw: pytest.fail("no ostack chat"))
+    monkeypatch.setattr(agent_app, "run_chat_claude_code", lambda cfg, **kw: calls.append(kw) or 0)
     assert runner.invoke(agent_cli.app, ["chat"]).exit_code == 0
     assert runner.invoke(agent_cli.app, []).exit_code == 0
     assert calls == [{"allow_user": None}, {"allow_user": None}]

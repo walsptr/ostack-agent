@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from ostack_agent import __version__, agent_cli, cli
+from ostack_agent import __version__, agent_app, agent_cli, cli
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, _preflight
 
@@ -157,6 +157,72 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
     # chat and ask choose between the agent loop (openai-compat) and
     # cli.chat / cli.ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
     assert commands == {"chat": agent_cli.chat, "ask": agent_cli.ask}
+
+
+def _write_agent(deploy, agent):
+    path = deploy.parent / "config.yaml"
+    path.write_text(f"platform: rhosp\ndeploy_root: {deploy}\n{agent}", encoding="utf-8")
+
+
+CHAT_ROUTES = [([], None), (["chat"], None), (["chat", "--allow-user", "stack"], "stack")]
+
+
+@pytest.mark.parametrize("args, allow_user", CHAT_ROUTES)
+def test_chat_routes_claude_code_to_claude_chat(deploy, monkeypatch, args, allow_user):
+    _write_agent(deploy, "agent:\n  provider: claude-code\n")
+    calls = []
+
+    def fake(cfg, **kw):
+        calls.append((cfg.agent.provider, kw))
+        return 3
+
+    monkeypatch.setattr(agent_app, "run_chat_claude_code", fake)
+    monkeypatch.setattr(agent_app, "run_chat", _fail_hard)
+    monkeypatch.setattr(cli, "chat", _fail_hard)
+    result = runner.invoke(agent_cli.app, args)
+    assert result.exit_code == 3, result.output
+    assert calls == [("claude-code", {"allow_user": allow_user})]
+
+
+@pytest.mark.parametrize("args, allow_user", CHAT_ROUTES)
+def test_chat_routes_openai_compat_to_agent_chat(deploy, monkeypatch, args, allow_user):
+    _write_agent(
+        deploy, "agent:\n  provider: openai-compat\n  base_url: http://127.0.0.1:9/v1\n  model: m\n"
+    )
+    calls = []
+    monkeypatch.setattr(
+        agent_app, "run_chat", lambda cfg, **kw: calls.append(cfg.agent.provider) or 0
+    )
+    monkeypatch.setattr(agent_app, "run_chat_claude_code", _fail_hard)
+    monkeypatch.setattr(cli, "chat", _fail_hard)
+    result = runner.invoke(agent_cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert calls == ["openai-compat"]
+
+
+@pytest.mark.parametrize("agent", ["", "agent:\n  provider: nope\n", "agent: [1]\n"])
+@pytest.mark.parametrize("args, allow_user", CHAT_ROUTES)
+def test_chat_without_valid_agent_is_ostack_chat(deploy, monkeypatch, agent, args, allow_user):
+    _write_agent(deploy, agent)
+    calls = []
+    monkeypatch.setattr(agent_app, "run_chat", _fail_hard)
+    monkeypatch.setattr(agent_app, "run_chat_claude_code", _fail_hard)
+    monkeypatch.setattr(cli, "chat", lambda **kw: calls.append(kw))
+    result = runner.invoke(agent_cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert calls == [{"allow_user": allow_user}]
+
+
+@pytest.mark.parametrize("args", [["chat"], ["ask", "why is vm1 in ERROR?"]])
+def test_ostack_chat_ask_ignore_claude_code_agent(deploy, monkeypatch, args):
+    _write_agent(deploy, "agent:\n  provider: claude-code\n")
+    for name in ("run_chat", "run_chat_claude_code", "run_ask", "run_ask_claude_code"):
+        monkeypatch.setattr(agent_app, name, _fail_hard)
+    _preflight(monkeypatch)
+    result, calls = _launch(monkeypatch, cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1 and calls[0]["argv"][0] == CLAUDE
+    assert "--settings" in calls[0]["argv"] and "stream-json" not in calls[0]["argv"]
 
 
 # --------------------------------------------------------------------------

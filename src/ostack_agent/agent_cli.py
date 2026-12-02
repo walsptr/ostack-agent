@@ -8,7 +8,8 @@ in-process agent loop (:mod:`ostack_agent.agent_app`: a line-based session
 or one turn) when ``config.yaml`` has ``agent: provider: openai-compat``.
 With ``agent: provider: claude-code``, ``ask`` runs one rendered
 ``claude`` stream-json turn (:func:`ostack_agent.agent_app.run_ask_claude_code`)
-and ``chat`` is ``ostack chat``. Otherwise (no ``agent:`` section, invalid
+and ``chat`` is a line-based chat of resumed ``claude`` turns
+(:func:`ostack_agent.agent_app.run_chat_claude_code`). Otherwise (no ``agent:`` section, invalid
 config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
 preflight, argv, cwd, environment and exit codes). Any other subcommand is a usage error (exit
 2), so the runtime profile only needs ``Bash(ostack:*)`` and an agent
@@ -64,11 +65,13 @@ def main(
 
 def _chat(allow_user: Optional[str]) -> None:
     cfg = agent_app.agent_loop_config()
-    if cfg is None:
-        # Exactly `ostack chat` (no duplicated preflight).
-        cli.chat(allow_user=allow_user)
-        return
-    raise typer.Exit(code=agent_app.run_chat(cfg, allow_user=allow_user))
+    if cfg is not None:
+        raise typer.Exit(code=agent_app.run_chat(cfg, allow_user=allow_user))
+    cfg = agent_app.claude_code_config()
+    if cfg is not None:
+        raise typer.Exit(code=agent_app.run_chat_claude_code(cfg, allow_user=allow_user))
+    # Exactly `ostack chat` (no duplicated preflight).
+    cli.chat(allow_user=allow_user)
 
 
 @app.command("chat")
@@ -76,8 +79,10 @@ def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     """Start an interactive agent session.
 
     With 'agent: provider: openai-compat' in config.yaml: a line-based chat
-    with the in-process agent (/help lists the commands). Otherwise exactly
-    'ostack chat' (claude with the read-only profile).
+    with the in-process agent (/help lists the commands). With 'agent:
+    provider: claude-code': a line-based chat whose turns are claude -p
+    stream-json runs of one resumed session, rendered like 'ask'. Otherwise
+    exactly 'ostack chat' (claude with the read-only profile).
     """
     _chat(allow_user)
 

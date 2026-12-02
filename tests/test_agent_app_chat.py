@@ -154,10 +154,9 @@ def claude_deploy(env):
     return env
 
 
-@pytest.mark.parametrize(
-    "agent",
-    [None, "agent:\n  provider: claude-code\n"],
-)
+# claude-code has its own chat since wiring part 3b
+# (tests/test_agent_app_claude_chat.py).
+@pytest.mark.parametrize("agent", [None])
 @pytest.mark.parametrize(
     "agent_args, ostack_args",
     [
