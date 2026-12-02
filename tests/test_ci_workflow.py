@@ -66,7 +66,18 @@ def test_runs_make_check_once_without_duplicating_tools():
 def test_install_steps():
     joined = "\n".join(step.get("run", "") for step in _steps())
     assert "python -m pip install --upgrade pip" in joined
-    assert "pip install -e '.[dev]'" in joined
+    assert "pip install -e '.[dev,tui]'" in joined
+
+
+def test_install_includes_tui_extra_so_app_tests_run():
+    # The prompt_toolkit end-to-end tests skip without the extra; CI must run them.
+    installs = [
+        line.strip()
+        for step in _steps()
+        for line in step.get("run", "").splitlines()
+        if line.strip().startswith("pip install -e")
+    ]
+    assert installs == ["pip install -e '.[dev,tui]'"]
 
 
 def test_permissions_read_only():

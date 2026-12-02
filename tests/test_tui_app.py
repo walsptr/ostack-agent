@@ -1,0 +1,660 @@
+"""Tests for the full-screen chat application ``ostack_agent.tui.app``.
+
+The key actions, the fragments and the controller follow-ups are tested
+without ``prompt_toolkit``; the end-to-end tests drive the real application
+through a pipe input and a dummy output and are skipped when the optional
+``[tui]`` extra is not installed. Fake ``run_turn`` functions only: no
+network, no process, no real terminal. Every secret below is a fake value.
+"""
+
+import ast
+import builtins
+import importlib
+import io
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, List, Optional
+
+import pytest
+
+from ostack_agent import agent_app
+from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, ToolOutput, TurnResult
+from ostack_agent.agent.provider import ROLE_ASSISTANT, Message, TextDelta, ToolCall, Usage
+from ostack_agent.config import AgentConfig, Config
+from ostack_agent.tui import app as app_mod
+from ostack_agent.tui.app import (
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_WAIT_S,
+    Action,
+    chat_fragments,
+    enter_action,
+    eof_action,
+    finish,
+    interrupt_action,
+    toggle_action,
+    tui_available,
+)
+from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
+from ostack_agent.tui.view import (
+    STYLE_ANSWER,
+    STYLE_NOTE,
+    STYLE_TOOL,
+    STYLE_TOOL_BODY,
+    STYLE_USER,
+)
+from tests.test_agent_app import Scripted
+from tests.test_agent_cli import _imported_modules
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG = ROOT / "src" / "ostack_agent"
+APP = PKG / "tui" / "app.py"
+
+FAKE_URL = "https://llm.example.invalid/v1"
+WAIT = 5.0
+STATUS = "platform: rhosp | cloud: - | provider: openai-compat | model: fake-model"
+TOOL_OUTPUT = "<b>x</b>\n\x1b[31mred\npassword=hunter2\n"
+
+
+@pytest.fixture(autouse=True)
+def _no_turn_thread_left() -> Iterator[None]:
+    yield
+    for thread in threading.enumerate():
+        if thread.name == THREAD_NAME:
+            thread.join(WAIT)
+    alive = [t for t in threading.enumerate() if t.name == THREAD_NAME and t.is_alive()]
+    assert alive == []
+
+
+def _make(run_turn: Optional[Callable[..., TurnResult]] = None, **kw: Any) -> ChatController:
+    agent_cfg = AgentConfig(
+        provider="openai-compat", model="fake-model", base_url=FAKE_URL, api_key_env="OSTACK_K"
+    )
+    cfg = Config(platform="rhosp", agent=agent_cfg)
+    return ChatController(Scripted([]), None, agent_cfg, cfg, (), run_turn=run_turn, **kw)
+
+
+def _texts(c: ChatController) -> List[str]:
+    return [text for _, text in c.lines()]
+
+
+def _result(messages: Any, stop: str = STOP_DONE) -> TurnResult:
+    return TurnResult(messages=tuple(messages), text="", stop_reason=stop, steps=1, usage=Usage())
+
+
+def _until(predicate: Callable[[], bool], timeout: float = WAIT) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+class FakeTurns:
+    """``run_turn`` fake: answers, waits for cancel or shows a tool call.
+
+    ``mode`` per call: ``"answer"`` (one line, done), ``"block"`` (one line,
+    then waits for ``cancel``: cancelled), ``"tool"`` (a tool call with
+    :data:`TOOL_OUTPUT`, then done). Records the message count of each call.
+    """
+
+    def __init__(self, *modes: str) -> None:
+        self.modes = list(modes)
+        self.calls: List[int] = []
+        self.started = threading.Event()
+
+    def __call__(self, provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        self.calls.append(len(messages))
+        mode = self.modes.pop(0) if self.modes else "answer"
+        on_event, cancel = kw["on_event"], kw["cancel"]
+        if mode == "block":
+            on_event(TextDelta("thinking\n"))
+            self.started.set()
+            cancel.wait(WAIT)
+            return _result(messages, STOP_CANCELLED)
+        if mode == "tool":
+            on_event(ToolCall(id="t1", name="ostack", arguments={"argv": ["detect"]}))
+            on_event(ToolOutput(tool_call_id="t1", exit_code=0, output=TOOL_OUTPUT))
+        on_event(TextDelta("the answer\n"))
+        done = list(messages) + [Message(role=ROLE_ASSISTANT, content="the answer")]
+        return _result(done)
+
+
+# --------------------------------------------------------------------------
+# import without prompt_toolkit
+# --------------------------------------------------------------------------
+
+
+def test_import_and_tui_available_without_prompt_toolkit(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "prompt_toolkit", None)
+    monkeypatch.delitem(sys.modules, "ostack_agent.tui.app")
+    fresh = importlib.import_module("ostack_agent.tui.app")
+    assert fresh is not app_mod
+    assert fresh.tui_available() is False
+
+
+def test_tui_available_never_raises(monkeypatch) -> None:
+    real_import = builtins.__import__
+
+    def broken(name: str, *args: Any, **kw: Any) -> Any:
+        if name.split(".")[0] == "prompt_toolkit":
+            raise RuntimeError("broken installation")
+        return real_import(name, *args, **kw)
+
+    monkeypatch.delitem(sys.modules, "prompt_toolkit", raising=False)
+    monkeypatch.setattr(builtins, "__import__", broken)
+    assert tui_available() is False
+
+
+def test_tui_available_with_prompt_toolkit() -> None:
+    pytest.importorskip("prompt_toolkit")
+    assert tui_available() is True
+
+
+def test_module_constants() -> None:
+    assert (EXIT_OK, EXIT_INTERRUPTED) == (0, 130)
+    assert EXIT_INTERRUPTED == agent_app.INTERRUPTED_EXIT
+    assert 0 < EXIT_WAIT_S <= 10
+
+
+# --------------------------------------------------------------------------
+# pure key actions
+# --------------------------------------------------------------------------
+
+
+def test_enter_starts_turn_and_clears_input() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+    assert enter_action(c, "what is up?") == Action(exit_code=None, clear_input=True)
+    assert c.wait(WAIT)
+    assert _texts(c) == ["what is up?", "the answer"]
+
+
+@pytest.mark.parametrize("text", ["", "   ", "/help", "/nope", "/clear"])
+def test_enter_other_input_clears_and_stays(text: str) -> None:
+    c = _make(FakeTurns())
+    assert enter_action(c, text) == Action(exit_code=None, clear_input=True)
+    assert not c.busy
+
+
+@pytest.mark.parametrize("line", ["/exit", "/quit"])
+def test_enter_exit_idle(line: str) -> None:
+    c = _make(FakeTurns())
+    assert enter_action(c, line) == Action(exit_code=EXIT_OK, clear_input=True)
+
+
+def test_enter_exit_cancels_and_waits_for_active_turn() -> None:
+    turns = FakeTurns("block", "answer")
+    c = _make(turns)
+    assert enter_action(c, "q1").exit_code is None
+    assert turns.started.wait(WAIT)
+    assert enter_action(c, "/exit") == Action(exit_code=EXIT_OK, clear_input=True)
+    # The bounded wait already happened: the turn thread is gone.
+    assert not c.busy
+    assert not any(t.name == THREAD_NAME and t.is_alive() for t in threading.enumerate())
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+
+
+def test_interrupt_cancels_running_turn_and_stays_open() -> None:
+    turns = FakeTurns("block", "answer")
+    c = _make(turns)
+    enter_action(c, "q1")
+    assert turns.started.wait(WAIT)
+    assert interrupt_action(c) == Action()
+    assert c.wait(WAIT)
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    # History unchanged by the cancelled turn: the next turn starts afresh.
+    enter_action(c, "q2")
+    assert c.wait(WAIT)
+    assert turns.calls == [2, 2]
+
+
+def test_interrupt_idle_exits_130() -> None:
+    c = _make(FakeTurns())
+    assert interrupt_action(c) == Action(exit_code=EXIT_INTERRUPTED)
+
+
+def test_eof_empty_idle_exits_0() -> None:
+    c = _make(FakeTurns())
+    assert eof_action(c, "") == Action(exit_code=EXIT_OK)
+
+
+def test_eof_empty_cancels_active_turn_first() -> None:
+    turns = FakeTurns("block")
+    c = _make(turns)
+    enter_action(c, "q1")
+    assert turns.started.wait(WAIT)
+    assert eof_action(c, "") == Action(exit_code=EXIT_OK)
+    assert not c.busy
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+
+
+def test_eof_with_text_does_nothing() -> None:
+    turns = FakeTurns("block")
+    c = _make(turns)
+    enter_action(c, "q1")
+    assert turns.started.wait(WAIT)
+    assert eof_action(c, "partial") is None
+    assert c.busy
+    assert interrupt_action(c) == Action()
+    assert c.wait(WAIT)
+
+
+def test_toggle_action_toggles_last_tool() -> None:
+    c = _make(FakeTurns("tool"))
+    enter_action(c, "q")
+    assert c.wait(WAIT)
+    assert "<b>x</b>" not in _texts(c)
+    assert toggle_action(c) == Action()
+    assert "<b>x</b>" in _texts(c)
+    toggle_action(c)
+    assert "<b>x</b>" not in _texts(c)
+
+
+def test_toggle_action_without_tool_is_noop() -> None:
+    c = _make(FakeTurns())
+    assert toggle_action(c) == Action()
+    assert _texts(c) == []
+
+
+def test_finish_is_bounded() -> None:
+    release = threading.Event()
+
+    def stubborn(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        kw["on_event"](TextDelta("busy\n"))
+        release.wait(WAIT)  # ignores cancel
+        return _result(messages, STOP_CANCELLED)
+
+    c = _make(stubborn)
+    enter_action(c, "q")
+    start = time.monotonic()
+    assert finish(c, timeout=0.05) is False
+    assert time.monotonic() - start < 2.0
+    release.set()
+    assert finish(c, timeout=WAIT) is True
+
+
+# --------------------------------------------------------------------------
+# chat fragments
+# --------------------------------------------------------------------------
+
+
+def test_chat_fragments_plain_text_and_known_styles() -> None:
+    lines = [
+        (STYLE_USER, "q"),
+        (STYLE_ANSWER, "<b>x</b>"),
+        ("bg:ansired", "odd"),
+        (STYLE_NOTE, "a\nb\rc"),
+    ]
+    assert chat_fragments(lines) == [
+        (STYLE_USER, "q"),
+        ("", "\n"),
+        (STYLE_ANSWER, "<b>x</b>"),
+        ("", "\n"),
+        ("", "odd"),
+        ("", "\n"),
+        (STYLE_NOTE, "a b c"),
+    ]
+    assert chat_fragments([]) == []
+
+
+def test_every_view_style_has_a_rule() -> None:
+    for style in (STYLE_USER, STYLE_ANSWER, STYLE_TOOL, STYLE_TOOL_BODY, STYLE_NOTE):
+        assert style.split(":", 1)[1] in app_mod.STYLE_RULES
+    assert "status" in app_mod.STYLE_RULES
+
+
+# --------------------------------------------------------------------------
+# controller follow-ups (4b-2a)
+# --------------------------------------------------------------------------
+
+
+def test_set_on_change_installs_and_removes() -> None:
+    calls: List[int] = []
+    c = _make(FakeTurns())
+    c.set_on_change(lambda: calls.append(1))
+    c.submit("/help")
+    assert calls
+    c.set_on_change(None)
+    count = len(calls)
+    c.submit("/help")
+    assert len(calls) == count
+    with pytest.raises(TypeError):
+        c.set_on_change("not callable")  # type: ignore[arg-type]
+
+
+def test_set_on_change_errors_swallowed() -> None:
+    def broken() -> None:
+        raise RuntimeError("redraw broke")
+
+    c = _make(FakeTurns("answer"))
+    c.set_on_change(broken)
+    c.submit("q")
+    assert c.wait(WAIT)
+    assert _texts(c) == ["q", "the answer"]
+
+
+def test_wait_includes_final_on_change() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished: List[bool] = []
+
+    def on_change() -> None:
+        if threading.current_thread().name == THREAD_NAME and not c.busy:
+            entered.set()
+            release.wait(WAIT)
+            finished.append(True)
+
+    c = _make(FakeTurns("answer"), on_change=on_change)
+    c.submit("q")
+    assert entered.wait(WAIT)
+    assert not c.busy
+    assert c.wait(0.05) is False  # the final on_change still runs
+    release.set()
+    assert c.wait(WAIT) is True
+    assert finished == [True]
+    assert c.wait(0) is True
+
+
+@pytest.mark.parametrize("exc", [TypeError, ValueError])
+def test_type_error_after_event_is_turn_failed(exc: type) -> None:
+    def fake(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        kw["on_event"](TextDelta("some text\n"))
+        raise exc("bad password=hunter2")
+
+    c = _make(fake)
+    c.submit("q")
+    assert c.wait(WAIT)
+    assert _texts(c) == ["q", "some text", TURN_FAILED.format(name=exc.__name__)]
+
+
+@pytest.mark.parametrize("exc", [TypeError, ValueError])
+def test_type_error_before_event_is_not_started(exc: type) -> None:
+    calls: List[int] = []
+
+    def fake(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        calls.append(1)
+        if len(calls) == 1:
+            kw["on_event"](TextDelta("first\n"))
+            return _result(messages)
+        raise exc("bad")
+
+    c = _make(fake)
+    c.submit("q1")
+    assert c.wait(WAIT)
+    c.submit("q2")
+    assert c.wait(WAIT)
+    assert _texts(c)[-1] == agent_app.TURN_NOT_STARTED.format(name=exc.__name__)
+
+
+# --------------------------------------------------------------------------
+# isolation
+# --------------------------------------------------------------------------
+
+
+def test_only_app_imports_prompt_toolkit() -> None:
+    offenders = []
+    for path in PKG.rglob("*.py"):
+        rel = path.relative_to(PKG).as_posix()
+        if rel == "tui/app.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "prompt_toolkit" in text or "prompt-toolkit" in text:
+            offenders.append(rel)
+        for name in _imported_modules(path):
+            if name.split(".")[0] == "prompt_toolkit":
+                offenders.append((rel, name))
+    assert offenders == []
+
+
+def test_app_imports_prompt_toolkit_only_inside_functions() -> None:
+    tree = ast.parse(APP.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+            assert not any(n.split(".")[0] == "prompt_toolkit" for n in names), names
+
+
+def test_app_has_no_process_network_or_file_writer() -> None:
+    names = _imported_modules(APP)
+    assert names
+    for name in names:
+        for word in ("subprocess", "socket", "claude_runner", "export", "agent_cli"):
+            assert word not in name.split("."), name
+        assert name.split(".")[0] not in ("os", "pty", "http", "urllib", "ssl"), name
+    tree = ast.parse(APP.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "os":
+                assert node.attr != "system" and not node.attr.startswith("exec"), node.attr
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in ("open", "eval", "exec", "__import__"), node.func.id
+
+
+# --------------------------------------------------------------------------
+# prompt_toolkit application (optional extra)
+# --------------------------------------------------------------------------
+
+
+@contextmanager
+def _pipe_input() -> Iterator[Any]:
+    inputs = pytest.importorskip("prompt_toolkit.input")
+    pipe = inputs.create_pipe_input()
+    if hasattr(pipe, "__enter__"):
+        with pipe as inp:
+            yield inp
+    else:  # pragma: no cover  # very old prompt_toolkit 3.0.x
+        try:
+            yield pipe
+        finally:
+            pipe.close()
+
+
+def _drive(
+    c: ChatController,
+    script: Callable[[Any], None],
+    output: Any = None,
+) -> int:
+    """Run the application while ``script(send)`` types keys in a thread."""
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    errors: List[BaseException] = []
+    with _pipe_input() as inp:
+
+        def feeder() -> None:
+            try:
+                script(inp.send_text)
+            except BaseException as exc:  # reported after the app exits
+                errors.append(exc)
+                inp.send_text("\x03\x03\x04")  # never leave the app running
+
+        thread = threading.Thread(target=feeder, name="test-feeder", daemon=True)
+        thread.start()
+        code = app_mod.run_app(c, STATUS, input=inp, output=output or DummyOutput())
+        thread.join(WAIT)
+    assert not errors, errors
+    return code
+
+
+def test_e2e_question_then_answer_then_exit() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("what is up?\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("/exit\r")
+
+    assert _drive(c, script) == EXIT_OK
+    assert _texts(c) == ["what is up?", "the answer"]
+    assert turns.calls == [2]
+
+
+def test_e2e_ctrl_c_cancels_turn_and_keeps_history() -> None:
+    turns = FakeTurns("answer", "block", "answer")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q1\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("q2\r")
+        assert turns.started.wait(WAIT)
+        send("\x03")
+        assert _until(lambda: not c.busy)
+        send("q3\r")
+        assert _until(lambda: len(turns.calls) == 3 and not c.busy)
+        send("/exit\r")
+
+    assert _drive(c, script) == EXIT_OK
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    # q2 was cancelled: q3 continues from the history of q1 only.
+    assert turns.calls == [2, 4, 4]
+
+
+def test_e2e_ctrl_c_idle_exits_130() -> None:
+    c = _make(FakeTurns())
+    assert _drive(c, lambda send: send("\x03")) == EXIT_INTERRUPTED
+
+
+def test_e2e_ctrl_d_empty_exits_0() -> None:
+    c = _make(FakeTurns())
+    assert _drive(c, lambda send: send("\x04")) == EXIT_OK
+
+
+def test_e2e_exit_command_and_input_cleared() -> None:
+    c = _make(FakeTurns())
+
+    def script(send: Callable[[str], None]) -> None:
+        send("/help\r")
+        assert _until(lambda: len(_texts(c)) > 0)
+        send("/quit\r")
+
+    assert _drive(c, script) == EXIT_OK
+    assert _texts(c)  # the help lines; "/quit" was not appended to "/help"
+
+
+def test_e2e_exit_with_active_turn_cancels_and_waits() -> None:
+    turns = FakeTurns("block")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q1\r")
+        assert turns.started.wait(WAIT)
+        send("\x04")
+
+    assert _drive(c, script) == EXIT_OK
+    assert not c.busy
+    assert c.wait(0) is True
+
+
+def test_e2e_ctrl_t_opens_last_tool_block_redacted() -> None:
+    c = _make(FakeTurns("tool"))
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("\x14")
+        assert _until(lambda: "<b>x</b>" in _texts(c))
+        send("/exit\r")
+
+    assert _drive(c, script) == EXIT_OK
+    texts = _texts(c)
+    assert "<b>x</b>" in texts
+    assert "password=***" in texts
+    joined = "\n".join(texts)
+    assert "hunter2" not in joined and "\x1b" not in joined
+
+
+def test_e2e_screen_shows_literal_markup_without_escape_or_secret() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    screen = io.StringIO()
+    output = Vt100_Output(screen, lambda: Size(rows=30, columns=100), enable_cpr=False)
+    c = _make(FakeTurns("tool"))
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("\x14")
+        assert _until(lambda: "<b>x</b>" in _texts(c))
+        time.sleep(0.2)  # let the redraw reach the screen
+        send("/exit\r")
+
+    assert _drive(c, script, output=output) == EXIT_OK
+    shown = screen.getvalue()
+    assert "<b>x</b>" in shown
+    assert "password=***" in shown
+    assert "hunter2" not in shown
+    assert "\x1b[31m" not in shown
+    assert STATUS in shown
+
+
+def test_build_application_layout_and_fragments() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns("tool"))
+    c.submit("q")
+    assert c.wait(WAIT)
+    c.toggle_last_tool()
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    assert application.full_screen is True
+    windows = list(application.layout.find_all_windows())
+    assert len(windows) == 3
+    chat, status_bar, input_line = (w.content for w in windows)
+    assert isinstance(chat, FormattedTextControl)
+    assert isinstance(input_line, BufferControl)
+    assert application.layout.current_control is input_line
+    fragments = to_formatted_text(chat.text)
+    texts = [text for _, text in fragments]
+    assert "<b>x</b>" in texts and "password=***" in texts
+    assert all("\x1b" not in t and "hunter2" not in t for t in texts)
+    assert {style for style, _ in fragments} <= set(app_mod._KNOWN_STYLES) | {""}
+    assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [("class:status", STATUS)]
+    # The chat pane follows the last line.
+    assert chat.get_cursor_position().y == len(c.lines()) - 1
+
+
+def test_view_changes_from_turn_thread_invalidate(monkeypatch) -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.output import DummyOutput
+
+    threads: List[str] = []
+    monkeypatch.setattr(
+        Application, "invalidate", lambda self: threads.append(threading.current_thread().name)
+    )
+    c = _make(FakeTurns("answer"))
+    with _pipe_input() as inp:
+        app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    c.submit("q")
+    assert c.wait(WAIT)
+    assert THREAD_NAME in threads
+
+
+def test_run_app_removes_on_change_and_maps_keyboard_interrupt(monkeypatch) -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.output import DummyOutput
+
+    def interrupted(self: Any, *args: Any, **kw: Any) -> Any:
+        raise KeyboardInterrupt
+
+    redraws: List[int] = []
+    monkeypatch.setattr(Application, "run", interrupted)
+    monkeypatch.setattr(Application, "invalidate", lambda self: redraws.append(1))
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        assert app_mod.run_app(c, STATUS, input=inp, output=DummyOutput()) == EXIT_INTERRUPTED
+    c.submit("/help")  # the application is gone: no redraw requested
+    assert redraws == []

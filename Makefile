@@ -26,4 +26,4 @@ fmt:
 	$(BIN)ruff format .
 
 install:
-	$(BIN)pip install -e '.[dev]'
+	$(BIN)pip install -e '.[dev,tui]'

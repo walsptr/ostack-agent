@@ -22,6 +22,10 @@ dev = [
     "ruff>=0.4",
     "bandit>=1.7",
 ]
+# Full-screen ostack-agent chat (optional; the line-based chat needs nothing extra).
+tui = [
+    "prompt_toolkit>=3.0,<4",
+]
 
 [project.scripts]
 ostack-agent = "ostack_agent.agent_cli:app"

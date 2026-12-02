@@ -4,7 +4,8 @@
 the conversation history and at most one running turn. A UI calls
 :meth:`~ChatController.submit` with each input line, :meth:`cancel` for
 Ctrl-C, :meth:`lines` to draw and :meth:`toggle_last_tool` to expand the
-last tool block; ``on_change()`` (optional) is called after every change of
+last tool block; ``on_change()`` (optional, set at construction or later
+with :meth:`~ChatController.set_on_change`) is called after every change of
 the view, outside the lock, from the UI thread or the turn thread (its
 exceptions are swallowed: a broken redraw never ends a turn).
 
@@ -31,9 +32,11 @@ with a fresh ``threading.Event`` as ``cancel``. Every event is applied to
 the view under the lock. History as in the line-based chat: the messages
 of the result after ``done``, ``max_steps``, ``timeout`` and ``error``; a
 ``cancelled`` turn leaves the history unchanged (like Ctrl-C). A
-``TypeError``/``ValueError`` from ``run_turn`` (turn not started) or any
-other exception in the thread closes the turn with a static note naming
-only the exception type.
+``TypeError``/``ValueError`` from ``run_turn`` before any event (turn not
+started) or any other exception in the thread closes the turn with a
+static note naming only the exception type (``TURN_FAILED`` once an event
+was delivered). :meth:`~ChatController.wait` returns True only after the
+last turn thread, including its final ``on_change``, has finished.
 
 No terminal, no UI library, no child process, no network access.
 """
@@ -92,6 +95,11 @@ RunTurn = Callable[..., TurnResult]
 Clock = Callable[[], datetime]
 
 
+def _check_on_change(on_change: Any) -> None:
+    if on_change is not None and not callable(on_change):
+        raise TypeError("on_change must be callable")
+
+
 def _closing_result() -> TurnResult:
     """A result that closes the view's turn without a stop line."""
     return TurnResult(messages=(), text="", stop_reason=STOP_DONE, steps=0, usage=Usage())
@@ -113,8 +121,7 @@ class ChatController:
         run_turn: Optional[RunTurn] = None,
         on_change: Optional[Callable[[], None]] = None,
     ) -> None:
-        if on_change is not None and not callable(on_change):
-            raise TypeError("on_change must be callable")
+        _check_on_change(on_change)
         self._secrets: Tuple[str, ...] = _checked_secrets(secrets)
         self._view = ChatView(self._secrets)
         self._provider = provider
@@ -127,6 +134,10 @@ class ChatController:
         # None: no conversation yet (the next turn starts with build_messages).
         self._history: Optional[List[Message]] = None
         self._thread: Optional[threading.Thread] = None
+        # The last turn thread started, kept until joined by wait().
+        self._last_thread: Optional[threading.Thread] = None
+        # True once the active turn delivered an event to the view.
+        self._events_seen = False
         self._cancel: Optional[threading.Event] = None
         # Export messages are collected here (UI thread only), then shown.
         self._export_notes: List[str] = []
@@ -145,6 +156,11 @@ class ChatController:
         """A copy of the rendered view: ``(style class, text)`` per line."""
         with self._lock:
             return list(self._view.render())
+
+    def set_on_change(self, on_change: Optional[Callable[[], None]]) -> None:
+        """Install (or remove with None) the redraw callback."""
+        _check_on_change(on_change)
+        self._on_change = on_change
 
     def toggle_last_tool(self) -> Optional[bool]:
         """Expand or collapse the last tool block (None when there is none)."""
@@ -187,13 +203,21 @@ class ChatController:
             return True
 
     def wait(self, timeout: Optional[float] = None) -> bool:
-        """Wait for the active turn thread; True when no turn thread is alive."""
+        """Wait for the last turn thread; True when it has fully finished.
+
+        The thread is joined, so its final ``on_change`` has returned too.
+        """
         with self._lock:
-            thread = self._thread
+            thread = self._last_thread
         if thread is None:
             return True
         thread.join(timeout)
-        return not thread.is_alive()
+        if thread.is_alive():
+            return False
+        with self._lock:
+            if self._last_thread is thread:
+                self._last_thread = None
+        return True
 
     # -- commands -----------------------------------------------------------
 
@@ -246,6 +270,7 @@ class ChatController:
             self._view.add_note(CONVERSATION_TOO_LONG)
             return RESULT_HANDLED
         cancel = threading.Event()
+        self._events_seen = False
         self._view.begin_turn(text)
         thread = threading.Thread(
             target=self._run, args=(messages, cancel), name=THREAD_NAME, daemon=True
@@ -258,6 +283,7 @@ class ChatController:
             return RESULT_HANDLED
         self._cancel = cancel
         self._thread = thread
+        self._last_thread = thread
         return RESULT_STARTED
 
     # -- turn thread --------------------------------------------------------
@@ -280,7 +306,10 @@ class ChatController:
             if not isinstance(result, TurnResult):
                 result, note = None, TURN_FAILED.format(name=type(result).__name__)
         except (TypeError, ValueError) as exc:
-            note = TURN_NOT_STARTED.format(name=type(exc).__name__)
+            with self._lock:
+                started = self._events_seen
+            template = TURN_FAILED if started else TURN_NOT_STARTED
+            note = template.format(name=type(exc).__name__)
         except Exception as exc:  # never a traceback or exception text on screen
             note = TURN_FAILED.format(name=type(exc).__name__)
         finally:
@@ -296,6 +325,7 @@ class ChatController:
 
     def _on_event(self, event: Any) -> None:
         with self._lock:
+            self._events_seen = True
             self._view.on_event(event)
         self._changed()
 

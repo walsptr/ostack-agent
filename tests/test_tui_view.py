@@ -746,9 +746,14 @@ def test_no_other_module_imports_tui() -> None:
         assert required in checked
 
 
-def test_pyproject_has_no_tui_extra() -> None:
+def test_pyproject_prompt_toolkit_only_in_tui_extra() -> None:
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert "prompt_toolkit" not in text and "prompt-toolkit" not in text
+    assert "prompt-toolkit" not in text
+    assert text.count("prompt_toolkit") == 1
+    assert 'tui = [\n    "prompt_toolkit>=3.0,<4",\n]' in text
+    core = text[text.index("dependencies = [") :]
+    core = core[: core.index("]")]
+    assert "prompt_toolkit" not in core
 
 
 # --------------------------------------------------------------------------
