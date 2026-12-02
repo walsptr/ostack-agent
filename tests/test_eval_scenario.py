@@ -396,7 +396,9 @@ def test_replay_refusal_identical_to_run_ostack(argv: Any, monkeypatch: pytest.M
     runner = _runner()
     assert runner(argv) == expected
     assert runner.outputs_seen == ()
-    assert runner.calls == ((tuple(argv),) if isinstance(argv, (list, tuple)) else ((),))
+    all_str = isinstance(argv, (list, tuple)) and all(isinstance(a, str) for a in argv)
+    assert runner.calls == ((tuple(argv),) if all_str else ((),))
+    hash(runner.calls)
 
 
 def test_replay_redacts_and_caps_output(no_cli: None) -> None:

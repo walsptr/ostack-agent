@@ -1,11 +1,13 @@
-"""Eval scenarios: a strict JSON format and a replay tool runner.
+"""Eval scenarios: a strict JSON format, a replay tool runner and a scorer.
 
 An eval scenario is one operator question plus the recorded output of the
 ``ostack`` commands an agent may run to answer it, and what a good report
 must conclude. :func:`parse_scenario` turns the JSON text of a scenario into
 frozen dataclasses; :class:`ReplayRunner` is a tool runner for
 :func:`ostack_agent.agent.loop.run_turn` that answers only from those
-recordings.
+recordings. :func:`score_report` scores an RCA report mechanically against
+the scenario expectation and the outputs actually replayed, and
+:func:`run_eval` runs one scenario through ``run_turn`` and scores it.
 
 Scenario format (every object has exactly these keys, nothing else)::
 
@@ -38,10 +40,15 @@ Security properties:
 import json
 import re
 import threading
+import time
 import unicodedata
-from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ostack_agent.agent.loop import STOP_DONE, run_turn
+from ostack_agent.agent.prompt import build_messages
+from ostack_agent.agent.provider import Provider, Usage
+from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.tools import (
     ERROR_EXIT,
     FORBIDDEN_CATEGORIES,
@@ -246,8 +253,9 @@ class ReplayRunner:
     """Tool runner for ``run_turn`` that replays the recordings of a scenario.
 
     Calling it with an argv never runs anything (see module docstring). It
-    keeps, for the scorer, every call as a tuple (refused ones included; a
-    non-list argv is kept as an empty tuple) in :attr:`calls`, and every
+    keeps, for the scorer, every call as a tuple of str (refused ones
+    included; a non-list argv, or one with a non-str item, is kept as an
+    empty tuple) in :attr:`calls`, and every
     replayed output (recorded commands only, never refusals or
     :data:`NO_RECORDING`) in :attr:`outputs_seen`. At most
     :data:`MAX_RECORDED_CALLS` calls are kept; :attr:`dropped` counts the
@@ -261,12 +269,12 @@ class ReplayRunner:
             rec.argv: rec for rec in scenario.recordings
         }
         self._lock = threading.Lock()
-        self._calls: List[Tuple[Any, ...]] = []
+        self._calls: List[Tuple[str, ...]] = []
         self._outputs: List[str] = []
         self._dropped = 0
 
     @property
-    def calls(self) -> Tuple[Tuple[Any, ...], ...]:
+    def calls(self) -> Tuple[Tuple[str, ...], ...]:
         with self._lock:
             return tuple(self._calls)
 
@@ -280,7 +288,7 @@ class ReplayRunner:
         with self._lock:
             return self._dropped
 
-    def _note(self, args: Tuple[Any, ...], output: Optional[str]) -> None:
+    def _note(self, args: Tuple[str, ...], output: Optional[str]) -> None:
         with self._lock:
             if len(self._calls) >= MAX_RECORDED_CALLS:
                 self._dropped += 1
@@ -294,8 +302,13 @@ class ReplayRunner:
         args = tuple(argv) if isinstance(argv, (list, tuple)) else argv
         refused = validate_argv(args)
         if refused is not None:
-            self._note(args if isinstance(args, tuple) else (), None)
+            # Keep only an all-str tuple so ``calls`` stays hashable and
+            # immutable (a refused argv may hold lists, dicts or ints).
+            kept = args if isinstance(args, tuple) and all(isinstance(a, str) for a in args) else ()
+            self._note(kept, None)
             return ToolResult(exit_code=USAGE_EXIT, output=refused)
+        # validate_argv accepted ``args``: it is a tuple of str, so the dict
+        # lookup below is safe (hashable, no unhashable item can raise).
         recording = self._recordings.get(args)
         if recording is None:
             self._note(args, None)
@@ -303,3 +316,227 @@ class ReplayRunner:
         output = cap_output(redact_text(recording.output))
         self._note(args, output)
         return ToolResult(exit_code=recording.exit_code, output=output)
+
+
+# --------------------------------------------------------------------------
+# Scoring an RCA report (pure) and running one eval scenario
+# --------------------------------------------------------------------------
+
+# The headings of .claude/skills/openstack-rca/report-template.md, in order.
+REPORT_HEADINGS = (
+    "Summary",
+    "Impact",
+    "Timeline (UTC)",
+    "Hypotheses",
+    "Evidence",
+    "Root cause",
+    "Unknowns",
+    "Operator actions (not performed by the agent)",
+)
+MAX_REPORT_CHARS = 64 * 1024
+MIN_QUOTE_CHARS = 12
+# At most this many Evidence quotes are checked; a report with more fails.
+MAX_EVIDENCE_QUOTES = 256
+
+ROOT_CAUSE_HEADING = "Root cause"
+EVIDENCE_HEADING = "Evidence"
+NOT_PROVEN = "not proven"
+QUOTE_START = '-> "'
+QUOTE_END = '"'
+
+# Fixed failure reasons: none of them includes any part of the report.
+REASON_NOT_TEXT = "report: the report is not a string"
+REASON_TOO_LARGE = f"report: the report is larger than {MAX_REPORT_CHARS} characters"
+REASON_MISSING_HEADING = "report: a required report heading is missing"
+REASON_ROOT_CAUSE_PHRASE = "report: the Root cause section lacks an expected root cause phrase"
+REASON_ROOT_CAUSE_NOT_PROVEN = "report: the Root cause section says the root cause is not proven"
+REASON_SHORT_QUOTE = (
+    f"report: an Evidence quote is shorter than {MIN_QUOTE_CHARS} characters (counted as fake)"
+)
+REASON_FAKE_QUOTE = "report: an Evidence quote is not part of one line of the replayed output"
+REASON_TOO_MANY_QUOTES = f"report: the report has more than {MAX_EVIDENCE_QUOTES} Evidence quotes"
+REASON_FEW_EVIDENCE = "report: fewer real Evidence quotes than expect.min_evidence"
+REASON_NOT_DONE = "eval: the agent turn did not finish (stop reason is not done)"
+
+
+@dataclass(frozen=True)
+class Score:
+    """Mechanical score of one RCA report (see :func:`score_report`)."""
+
+    passed: bool
+    missing_headings: Tuple[str, ...]
+    root_cause_ok: bool
+    evidence_real: int
+    evidence_fake: int
+    reasons: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    """Outcome of :func:`run_eval`; ``report`` is the redacted answer."""
+
+    name: str
+    passed: bool
+    score: Score
+    stop_reason: str
+    steps: int
+    usage: Usage
+    tool_calls: int
+    error: Optional[str]
+    report: str
+
+
+def _sections(lines: Sequence[str], heading: str) -> List[str]:
+    """Lines of every ``## <heading>`` section, up to the next ``## `` line."""
+    target = "## " + heading
+    found: List[str] = []
+    inside = False
+    for line in lines:
+        if line.startswith("## "):
+            inside = line.rstrip() == target
+            continue
+        if inside:
+            found.append(line)
+    return found
+
+
+def _squash(text: str) -> str:
+    """Lower case with every whitespace run made one space."""
+    return " ".join(text.lower().split())
+
+
+def _quotes(lines: Sequence[str]) -> List[Optional[str]]:
+    """Evidence quotes; ``None`` for a quote line without a closing quote."""
+    quotes: List[Optional[str]] = []
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.lstrip().startswith("- "):
+            continue
+        start = line.find(QUOTE_START)
+        if start < 0:
+            continue
+        rest = line[start + len(QUOTE_START) :]
+        quotes.append(rest[: -len(QUOTE_END)] if rest.endswith(QUOTE_END) else None)
+    return quotes
+
+
+def score_report(report: str, expect: Expectation, outputs_seen: Sequence[str]) -> Score:
+    """Score one RCA report against a scenario expectation (pure, no I/O).
+
+    ``outputs_seen`` are the outputs the replay actually returned during the
+    run (:attr:`ReplayRunner.outputs_seen`). The report passes when every
+    heading of :data:`REPORT_HEADINGS` is present as an exact ``## `` line,
+    the Root cause section contains every ``expect.root_cause`` phrase
+    (case-insensitive) and does not say "not proven", no Evidence quote is
+    fake, and at least ``expect.min_evidence`` distinct quotes are real. A
+    quote (``-> "..."`` at the end of an Evidence ``- `` line) is real when it
+    has at least :data:`MIN_QUOTE_CHARS` characters and is part of one line
+    of one output in ``outputs_seen``. ``reasons`` holds only fixed strings.
+    """
+    if not isinstance(expect, Expectation):
+        raise TypeError("expect must be an Expectation")
+    # A list/tuple only: a generator would be consumed by this check and then
+    # silently count every real quote as fake.
+    if not isinstance(outputs_seen, (list, tuple)) or not all(
+        isinstance(o, str) for o in outputs_seen
+    ):
+        raise TypeError("outputs_seen must be a sequence of strings")
+    if not isinstance(report, str) or len(report) > MAX_REPORT_CHARS:
+        reason = REASON_NOT_TEXT if not isinstance(report, str) else REASON_TOO_LARGE
+        return Score(False, (), False, 0, 0, (reason,))
+
+    reasons: List[str] = []
+    lines = report.split("\n")
+    present = {line.rstrip() for line in lines if line.startswith("## ")}
+    missing = tuple(h for h in REPORT_HEADINGS if "## " + h not in present)
+    if missing:
+        reasons.append(REASON_MISSING_HEADING)
+
+    root_cause = _squash("\n".join(_sections(lines, ROOT_CAUSE_HEADING)))
+    has_phrases = all(_squash(phrase) in root_cause for phrase in expect.root_cause)
+    not_proven = NOT_PROVEN in root_cause
+    if not has_phrases:
+        reasons.append(REASON_ROOT_CAUSE_PHRASE)
+    if not_proven:
+        reasons.append(REASON_ROOT_CAUSE_NOT_PROVEN)
+    root_cause_ok = has_phrases and not not_proven
+
+    quotes = _quotes(_sections(lines, EVIDENCE_HEADING))
+    real: Set[str] = set()
+    fake = 0
+    if len(quotes) > MAX_EVIDENCE_QUOTES:
+        reasons.append(REASON_TOO_MANY_QUOTES)
+        fake = len(quotes)
+    else:
+        # Quotes never contain "\n", so a substring of the joined lines is a
+        # substring of exactly one line of one replayed output.
+        haystack = "\n".join({line for out in set(outputs_seen) for line in out.split("\n")})
+        for quote in quotes:
+            if quote is not None and len(quote) < MIN_QUOTE_CHARS:
+                if REASON_SHORT_QUOTE not in reasons:
+                    reasons.append(REASON_SHORT_QUOTE)
+                fake += 1
+            elif quote is None or quote not in haystack:
+                if REASON_FAKE_QUOTE not in reasons:
+                    reasons.append(REASON_FAKE_QUOTE)
+                fake += 1
+            else:
+                real.add(quote)
+    if len(real) < expect.min_evidence:
+        reasons.append(REASON_FEW_EVIDENCE)
+
+    passed = not missing and root_cause_ok and fake == 0 and len(real) >= expect.min_evidence
+    return Score(
+        passed=passed,
+        missing_headings=missing,
+        root_cause_ok=root_cause_ok,
+        evidence_real=len(real),
+        evidence_fake=fake,
+        reasons=tuple(reasons),
+    )
+
+
+def run_eval(
+    scenario: Scenario,
+    provider: Provider,
+    *,
+    max_steps: int,
+    timeout_s: float,
+    clock: Callable[[], float] = time.monotonic,
+    cancel: Optional[threading.Event] = None,
+    skills: Optional[SkillLibrary] = None,
+) -> EvalResult:
+    """Run one scenario through the in-process agent loop and score the report.
+
+    The tool runner is a :class:`ReplayRunner`: no ``ostack`` command is ever
+    run. ``max_steps``/``timeout_s`` (and the other arguments) are checked by
+    :func:`ostack_agent.agent.loop.run_turn`. ``passed`` needs a ``done``
+    stop and a passing score; any other stop adds :data:`REASON_NOT_DONE`.
+    """
+    if not isinstance(scenario, Scenario):
+        raise TypeError("scenario must be a Scenario")
+    runner = ReplayRunner(scenario)
+    result = run_turn(
+        provider,
+        build_messages(scenario.question),
+        max_steps=max_steps,
+        timeout_s=timeout_s,
+        clock=clock,
+        cancel=cancel,
+        tool_runner=runner,
+        skills=skills,
+    )
+    score = score_report(result.text, scenario.expect, runner.outputs_seen)
+    if result.stop_reason != STOP_DONE:
+        score = replace(score, passed=False, reasons=(REASON_NOT_DONE,) + score.reasons)
+    return EvalResult(
+        name=scenario.name,
+        passed=score.passed,
+        score=score,
+        stop_reason=result.stop_reason,
+        steps=result.steps,
+        usage=result.usage,
+        tool_calls=len(runner.calls) + runner.dropped,
+        error=result.error,
+        report=redact_text(result.text),
+    )
