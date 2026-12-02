@@ -85,6 +85,10 @@ session id, the cwd, the ``init`` tool list or the stderr of ``claude``. A
 turn interrupted with Ctrl-C is not recorded; above the chat limits the
 oldest whole turns are left out (counted as omitted). The header model is
 the one ``claude`` reported (``-`` before the first turn).
+:func:`setup_claude_session` (preflight, environment, one
+:class:`ClosableClaudeSession`) is shared with the full-screen claude-code
+chat (``run_tui_claude_code`` in ``tui/run.py``), which closes the
+session on every exit path.
 
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
@@ -112,6 +116,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -231,6 +236,7 @@ EXPORT_BAD_PATH = f"{PROG}: export: invalid file name"
 EXPORT_FAILED = f"{PROG}: export: cannot write file"
 EXPORTED = f"{PROG}: transcript exported ({{count}} messages)"
 SESSION_NOT_STARTED = f"{PROG}: cannot start the session ({{name}})"
+SESSION_CLOSED = "claude-code: the session is closed"
 UNKNOWN_TOOL_LINE = "> (unknown tool)"
 INVALID_ARGUMENTS = "(invalid arguments)"
 # claude-code /export: the argument key of a recorded tool call, the first
@@ -1033,18 +1039,10 @@ def run_chat_claude_code(
         if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
             console.err(NOT_CLAUDE_CODE)
             return ERROR_EXIT
-        ready = _claude_prepare(cfg, allow_user, console, preflight)
+        ready = setup_claude_session(cfg, agent_cfg, allow_user, console, preflight, popen)
         if ready is None:
             return ERROR_EXIT
-        pre, env = ready
-        extra = {} if popen is None else {"popen": popen}
-        try:
-            session = claude_runner.ClaudeCodeSession(
-                pre, env, timeout_s=agent_cfg.timeout_s, **extra
-            )
-        except (TypeError, ValueError) as exc:
-            console.err(SESSION_NOT_STARTED.format(name=type(exc).__name__))
-            return ERROR_EXIT
+        session, aliases = ready
         console.err(CHAT_READY)
         exporter = Exporter(
             console,
@@ -1053,7 +1051,8 @@ def run_chat_claude_code(
             now if now is not None else utc_now,
             provider=CLAUDE_CODE_PROVIDER,
         )
-        return _claude_chat_loop(console, session, _renderer(console, pre), read_line, exporter)
+        renderer = _ClaudeRenderer(console, aliases)
+        return _claude_chat_loop(console, session, renderer, read_line, exporter)
     except KeyboardInterrupt as exc:
         console.err_quietly(INTERRUPTED)
         return interrupted_exit(exc)
@@ -1061,8 +1060,86 @@ def run_chat_claude_code(
         return ERROR_EXIT
 
 
+class ClosableClaudeSession:
+    """A :class:`~ostack_agent.claude_runner.ClaudeCodeSession` that can be closed.
+
+    :meth:`turn` and :meth:`reset` are those of the session; every turn gets
+    a cancel event (the caller's or a new one). :meth:`close` sets the event
+    of the last turn (the runner's watchdog then ends the ``claude`` process
+    group; the turn's iterator reaps it when it is read or closed) and makes
+    every later :meth:`turn` raise ``RuntimeError`` with
+    :data:`SESSION_CLOSED`. :meth:`close` is idempotent and never raises.
+    """
+
+    def __init__(self, session: "claude_runner.ClaudeCodeSession") -> None:
+        self._session = session
+        self._lock = threading.Lock()
+        self._closed = False
+        self._cancel: Optional[threading.Event] = None
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def turn(self, question: str, *, cancel: Optional[threading.Event] = None) -> Any:
+        """One session turn (see ``ClaudeCodeSession.turn``); refused once closed."""
+        event = threading.Event() if cancel is None else cancel
+        # Under the lock: close() never misses a turn that is starting.
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(SESSION_CLOSED)
+            stream = self._session.turn(question, cancel=event)
+            self._cancel = event
+        return stream
+
+    def reset(self) -> None:
+        """Forget the session id (``RuntimeError`` while a turn is running)."""
+        self._session.reset()
+
+    def close(self) -> None:
+        """Stop the running turn (if any) and refuse every later turn."""
+        with self._lock:
+            self._closed = True
+            event, self._cancel = self._cancel, None
+        if event is not None:
+            event.set()
+
+
+def setup_claude_session(
+    cfg: Config,
+    agent_cfg: AgentConfig,
+    allow_user: Optional[str],
+    console: Console,
+    preflight: ClaudePreflightFn,
+    popen: Optional[Callable[..., Any]],
+) -> Optional[Tuple[ClosableClaudeSession, PathAliases]]:
+    """Preflight, environment and the session of a claude-code chat; None on failure.
+
+    The full launcher preflight runs once (its warnings and the notice of
+    the dropped environment names go to ``console.err``), then one
+    :class:`~ostack_agent.claude_runner.ClaudeCodeSession` is made with
+    :func:`ostack_agent.launcher.launch_env`. Failures print the fixed
+    message of the line-based chat. Returns the session (as
+    :class:`ClosableClaudeSession`) and the path aliases of the deploy root
+    and ``$HOME``. Starts no process.
+    """
+    ready = _claude_prepare(cfg, allow_user, console, preflight)
+    if ready is None:
+        return None
+    pre, env = ready
+    extra = {} if popen is None else {"popen": popen}
+    try:
+        session = claude_runner.ClaudeCodeSession(pre, env, timeout_s=agent_cfg.timeout_s, **extra)
+    except (TypeError, ValueError) as exc:
+        console.err(SESSION_NOT_STARTED.format(name=type(exc).__name__))
+        return None
+    aliases = path_aliases(pre.deploy_root, os.path.expanduser("~"))
+    return ClosableClaudeSession(session), aliases
+
+
 def _claude_chat_turn(
-    session: "claude_runner.ClaudeCodeSession", renderer: _ClaudeRenderer, question: str
+    session: ClosableClaudeSession, renderer: _ClaudeRenderer, question: str
 ) -> List[Message]:
     """One session turn, rendered; return its messages for ``/export``.
 
@@ -1113,7 +1190,7 @@ class ShownHistory:
 
 def _claude_chat_loop(
     console: Console,
-    session: "claude_runner.ClaudeCodeSession",
+    session: ClosableClaudeSession,
     renderer: _ClaudeRenderer,
     read_line: LineReader,
     exporter: "Exporter",

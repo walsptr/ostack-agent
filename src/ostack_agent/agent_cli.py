@@ -14,8 +14,10 @@ the line-based chat; without a terminal (pipe, redirect) it runs the
 line-based chat exactly as before, without importing :mod:`ostack_agent.tui`.
 With ``agent: provider: claude-code``, ``ask`` runs one rendered
 ``claude`` stream-json turn (:func:`ostack_agent.agent_app.run_ask_claude_code`)
-and ``chat`` is a line-based chat of resumed ``claude`` turns
-(:func:`ostack_agent.agent_app.run_chat_claude_code`), both inside
+and ``chat`` is a chat of resumed ``claude`` turns, full-screen
+(:func:`ostack_agent.tui.run.run_tui_claude_code`) or line-based
+(:func:`ostack_agent.agent_app.run_chat_claude_code`) by the same terminal
+and extra rules as ``openai-compat``, both inside
 :func:`run_guarded`: a SIGHUP or SIGTERM ends the run like Ctrl-C (the
 ``claude`` process group is ended and reaped) with exit code ``128 +
 signum``. Otherwise (no ``agent:`` section, invalid
@@ -29,12 +31,12 @@ start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli`,
 :mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals` (and
-:mod:`ostack_agent.tui.run` inside :func:`_chat_openai_compat` only); no
+:mod:`ostack_agent.tui.run` inside :func:`_full_screen_or_line` only); no
 read tool module may import this one.
 """
 
 import sys
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import typer
 
@@ -102,17 +104,38 @@ def _hint() -> None:
         pass  # the line-based chat reports output errors itself
 
 
-def _chat_openai_compat(cfg: Config, allow_user: Optional[str]) -> int:
-    """The full-screen chat on a terminal with the extra, else the line-based one."""
+def _full_screen_or_line(full_screen: Callable[[Any], int], line: Callable[[], int]) -> int:
+    """``full_screen(tui.run module)`` on a terminal with the extra, else ``line()``.
+
+    Without a terminal ``line()`` runs and :mod:`ostack_agent.tui` is never
+    imported; on a terminal without the extra :data:`TUI_HINT` is printed
+    on stderr first.
+    """
     if not stdio_isatty():
-        return agent_app.run_chat(cfg, allow_user=allow_user)
+        return line()
     # Imported here only: `ask` and the line-based paths never load the UI.
     from ostack_agent.tui import run as tui_run
 
     if not tui_run.tui_available():
         _hint()
-        return agent_app.run_chat(cfg, allow_user=allow_user)
-    return tui_run.run_tui(cfg, allow_user=allow_user)
+        return line()
+    return full_screen(tui_run)
+
+
+def _chat_openai_compat(cfg: Config, allow_user: Optional[str]) -> int:
+    """The full-screen chat on a terminal with the extra, else the line-based one."""
+    return _full_screen_or_line(
+        lambda tui_run: tui_run.run_tui(cfg, allow_user=allow_user),
+        lambda: agent_app.run_chat(cfg, allow_user=allow_user),
+    )
+
+
+def _chat_claude_code(cfg: Config, allow_user: Optional[str]) -> int:
+    """As :func:`_chat_openai_compat`, for ``agent: provider: claude-code``."""
+    return _full_screen_or_line(
+        lambda tui_run: tui_run.run_tui_claude_code(cfg, allow_user=allow_user),
+        lambda: agent_app.run_chat_claude_code(cfg, allow_user=allow_user),
+    )
 
 
 def run_guarded(run: Callable[[], int]) -> int:
@@ -144,8 +167,7 @@ def _chat(allow_user: Optional[str]) -> None:
         raise typer.Exit(code=_chat_openai_compat(cfg, allow_user))
     cfg = agent_app.claude_code_config()
     if cfg is not None:
-        code = run_guarded(lambda: agent_app.run_chat_claude_code(cfg, allow_user=allow_user))
-        raise typer.Exit(code=code)
+        raise typer.Exit(code=run_guarded(lambda: _chat_claude_code(cfg, allow_user)))
     # Exactly `ostack chat` (no duplicated preflight).
     cli.chat(allow_user=allow_user)
 
@@ -154,14 +176,14 @@ def _chat(allow_user: Optional[str]) -> None:
 def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     """Start an interactive agent session.
 
-    With 'agent: provider: openai-compat' in config.yaml: a chat with the
-    in-process agent, full-screen on a terminal when the optional extra is
-    installed (pip install 'ostack-agent[tui]'; Enter sends, Ctrl-C cancels
-    the turn or leaves, Ctrl-D leaves, Ctrl-T opens the last tool block),
-    line-based otherwise (/help lists the commands). With 'agent:
-    provider: claude-code': a line-based chat whose turns are claude -p
-    stream-json runs of one resumed session, rendered like 'ask'. Otherwise
-    exactly 'ostack chat' (claude with the read-only profile).
+    With 'agent: provider: openai-compat' (the in-process agent) or 'agent:
+    provider: claude-code' (claude -p stream-json turns of one resumed
+    session) in config.yaml: full-screen on a terminal when the optional
+    extra is installed (pip install 'ostack-agent[tui]'; Enter sends,
+    Ctrl-C cancels the turn or leaves, Ctrl-D leaves, Ctrl-T opens the last
+    tool block, /clear, /export), line-based otherwise (/help lists the
+    commands). Otherwise exactly 'ostack chat' (claude with the read-only
+    profile).
     """
     _chat(allow_user)
 

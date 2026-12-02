@@ -399,7 +399,7 @@ def test_agent_cli_imports_tui_only_inside_a_function():
             for node in ast.walk(func):
                 if isinstance(node, ast.ImportFrom) and node.module == "ostack_agent.tui":
                     lazy.append(func.name)
-    assert lazy == ["_chat_openai_compat"]
+    assert lazy == ["_full_screen_or_line"]  # shared by both chat providers (4c-2b-2)
 
 
 def test_entry_points():

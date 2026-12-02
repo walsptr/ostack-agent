@@ -835,7 +835,8 @@ def test_wait_includes_final_on_change() -> None:
     assert c.wait(0) is True
 
 
-def test_line_based_chat_still_not_routed_to_tui() -> None:
+def test_only_tui_run_builds_the_claude_controller() -> None:
+    # 4c-2b-2: the full-screen chat is started by tui/run.py only.
     text = (PKG / "agent_cli.py").read_text(encoding="utf-8")
     assert "claude_controller" not in text
-    assert "claude_controller" not in (PKG / "tui" / "run.py").read_text(encoding="utf-8")
+    assert "ClaudeChatController" in (PKG / "tui" / "run.py").read_text(encoding="utf-8")

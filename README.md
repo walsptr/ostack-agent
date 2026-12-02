@@ -938,8 +938,9 @@ Two commands are installed:
   `ostack ask` below, except that `ostack-agent [chat]` and
   `ostack-agent ask` run the in-process agent when `config.yaml` has
   `agent: provider: openai-compat`, and `ostack-agent ask` renders one
-  `claude` stream-json run (`ostack-agent [chat]` a line-based chat of
-  resumed runs) with `agent: provider: claude-code`. It has no
+  `claude` stream-json run (`ostack-agent [chat]` a chat of resumed runs,
+  full-screen on a terminal with the `[tui]` extra) with
+  `agent: provider: claude-code`. It has no
   read commands: `ostack-agent detect` (or
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
@@ -972,7 +973,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
-| `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a line-based chat of resumed `claude` stream-json runs |
+| `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
@@ -1755,8 +1756,10 @@ model endpoint.
 ### `ostack-agent chat` with `claude-code`
 
 With `agent: provider: claude-code`, `ostack-agent` (no arguments) and
-`ostack-agent chat [--allow-user NAME]` start a line-based chat (prompt
-`> ` on stderr) whose questions are turns of one Claude session. Each turn
+`ostack-agent chat [--allow-user NAME]` start a chat whose questions are
+turns of one Claude session: full-screen on a terminal when the `[tui]`
+extra is installed (see **Full-screen claude-code chat** below), otherwise
+line-based (prompt `> ` on stderr). Each turn
 is one `claude -p ... --output-format stream-json --verbose` run, rendered
 exactly like [`ostack-agent ask`](#ostack-agent-ask-with-claude-code); the
 header `provider: claude-code, model: ...` is printed once per chat. As on
@@ -1803,6 +1806,35 @@ that path, the tools are run by the Claude CLI itself under
 - Closing the terminal or SSH connection (`HUP`) or a `TERM` ends the
   running turn the same way and then the whole chat (no further input is
   read), with exit code 129 (`HUP`) or 143 (`TERM`).
+
+**Full-screen claude-code chat.** When stdin and stdout are both a
+terminal and the optional extra is installed
+(`pip install 'ostack-agent[tui]'`), the claude-code chat opens the same
+full-screen screen as the
+[`openai-compat` chat](#ostack-agent-chat-with-openai-compat): the
+conversation (tool uses and results as collapsed blocks), a status bar
+(`platform: ... | cloud: ... | provider: claude-code | model: ...`, the
+configured model or `-`; the deploy root and `$HOME` shown as `.` and `~`)
+and one input line. The same preflight and environment as the line-based
+chat run before the screen opens; a setup error prints the same fixed
+message and exits 1 without opening the screen, and preflight warnings
+(and the notice of OpenStack secret variables not passed to `claude`) go
+to stderr first.
+
+- Enter sends the line; Ctrl-C cancels the running turn (`claude` and its
+  process group are ended and reaped, the session id is unchanged) or,
+  with no turn running, leaves with exit code 130; Ctrl-D on an empty
+  input leaves with exit code 0; Ctrl-T opens or closes the last tool
+  block.
+- `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
+  the line-based chat above; their messages are shown as notes.
+- On every way out (`/exit`, Ctrl-C, Ctrl-D, an error, `HUP`/`TERM` with
+  exit code 129/143) the session is closed: no new turn can start and a
+  running `claude` is ended and reaped with its whole process group.
+
+Without a terminal the chat is line-based exactly as before; on a terminal
+without the extra it is line-based after the one-line hint shown in the
+[`openai-compat` chat](#ostack-agent-chat-with-openai-compat).
 
 **Data leaves the host** as with `ostack chat`: Claude Code sends every
 question, the earlier turns of the session, the tool output and the loaded

@@ -1,4 +1,4 @@
-"""Start the full-screen ``ostack-agent`` chat (openai-compat).
+"""Start the full-screen ``ostack-agent`` chat (openai-compat or claude-code).
 
 :func:`run_tui` does the setup of the line-based chat
 (:func:`ostack_agent.agent_app.run_chat`) before the screen opens: the
@@ -17,7 +17,16 @@ model; cleaned, redacted, scrubbed of the key and ``base_url``, one line)
 to ``app_runner`` (default :func:`ostack_agent.tui.app.run_app`, looked up
 at call time). Its exit code (0 or 130) is returned. Ctrl-C outside the
 application exits 130 with the fixed ``interrupted`` line; an exception of
-the application exits 1 with a fixed line naming only its type.
+the application exits 1 with a fixed line naming only its type; so does
+an exception while the controller or the status bar is made.
+
+:func:`run_tui_claude_code` does the same for ``agent: provider:
+claude-code`` with the setup of the line-based claude-code chat
+(:func:`~ostack_agent.agent_app.setup_claude_session`) and a
+:class:`~ostack_agent.tui.claude_controller.ClaudeChatController`; the
+session is always closed and the last turn waited for when it returns.
+This module starts no process itself (the session is made by
+:mod:`ostack_agent.agent_app`).
 
 Importing this module never needs the optional UI library
 (:mod:`ostack_agent.tui.app` imports it inside its functions only).
@@ -25,36 +34,43 @@ Importing this module never needs the optional UI library
 
 import time
 from datetime import datetime
-from typing import Callable, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional, Tuple, Union
 
 from ostack_agent import agent_app
 from ostack_agent.agent_app import (
+    CLAUDE_CODE_PROVIDER,
     ERROR_EXIT,
     INTERRUPTED,
     INTERRUPTED_EXIT,
+    NOT_CLAUDE_CODE,
     NOT_OPENAI_COMPAT,
     PROG,
     PROVIDER_NAME,
     AgentPreflightFn,
+    ClaudePreflightFn,
     Console,
     OutputFailed,
     ProviderFactory,
     Writer,
     agent_secrets,
+    alias_paths,
+    interrupted_exit,
     resolve_defaults,
     setup_agent,
 )
 from ostack_agent.config import Config
 from ostack_agent.tui import app as tui_app
 from ostack_agent.tui.app import tui_available
+from ostack_agent.tui.claude_controller import ClaudeChatController
 from ostack_agent.tui.controller import ChatController
 from ostack_agent.tui.view import status_line
 
-__all__ = ["APP_FAILED", "AppRunner", "run_tui", "tui_available"]
+__all__ = ["APP_FAILED", "AppRunner", "run_tui", "run_tui_claude_code", "tui_available"]
 
 APP_FAILED = f"{PROG}: the full-screen chat failed ({{name}})"
 
-AppRunner = Callable[[ChatController, str], int]
+AppController = Union[ChatController, ClaudeChatController]
+AppRunner = Callable[[AppController, str], int]
 
 
 def run_tui(
@@ -99,20 +115,110 @@ def run_tui(
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
-        controller = ChatController(provider, skills, agent_cfg, cfg, secrets, clock=clock, now=now)
-        status = status_line(cfg.platform, cfg.cloud, PROVIDER_NAME, agent_cfg.model, secrets)
-        runner = app_runner if app_runner is not None else tui_app.run_app
-        try:
-            code = runner(controller, status)
-        except (KeyboardInterrupt, OutputFailed):
-            raise
-        except Exception as exc:  # never a traceback or exception text
-            console.err(APP_FAILED.format(name=type(exc).__name__))
-            return ERROR_EXIT
+
+        def make() -> Tuple[AppController, str]:
+            controller = ChatController(
+                provider, skills, agent_cfg, cfg, secrets, clock=clock, now=now
+            )
+            status = status_line(cfg.platform, cfg.cloud, PROVIDER_NAME, agent_cfg.model, secrets)
+            return controller, status
+
+        return _run_app(console, make, app_runner, [])
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
     except OutputFailed:
+        return ERROR_EXIT
+
+
+def run_tui_claude_code(
+    cfg: Config,
+    *,
+    allow_user: Optional[str] = None,
+    err: Optional[Writer] = None,
+    preflight: Optional[ClaudePreflightFn] = None,
+    popen: Optional[Callable[..., Any]] = None,
+    app_runner: Optional[AppRunner] = None,
+    now: Optional[Callable[[], datetime]] = None,
+) -> int:
+    """Full-screen chat through one ``claude`` session; return the exit code.
+
+    The setup is that of :func:`ostack_agent.agent_app.run_chat_claude_code`
+    (:func:`~ostack_agent.agent_app.setup_claude_session`: full launcher
+    preflight once, clean environment, one session; the same fixed messages
+    and exit 1 on failure, the application is then never built). On success
+    one :class:`~ostack_agent.tui.claude_controller.ClaudeChatController` and
+    the status bar (platform, cloud, ``claude-code``, the configured model;
+    the deploy root and ``$HOME`` aliased) go to ``app_runner``. Whatever
+    happens after the session was made (normal end, ``/exit``, Ctrl-C, a
+    SIGHUP/SIGTERM turned into an interrupt, an exception), the session is
+    closed and the last turn cancelled and waited for (bounded), so no
+    ``claude`` process group is left behind. ``preflight`` and ``popen``
+    default to :data:`ostack_agent.agent_app.claude_preflight` and
+    :data:`~ostack_agent.agent_app.claude_popen` (looked up at call time).
+    """
+    if preflight is None:
+        preflight = agent_app.claude_preflight
+    if popen is None:
+        popen = agent_app.claude_popen
+    writer = agent_app.write_stderr if err is None else err
+    # Nothing is written to stdout before or after the application.
+    console = Console(writer, writer, ())
+    try:
+        agent_cfg = cfg.agent
+        if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
+            console.err(NOT_CLAUDE_CODE)
+            return ERROR_EXIT
+        # Looked up at call time (tests replace it).
+        ready = agent_app.setup_claude_session(
+            cfg, agent_cfg, allow_user, console, preflight, popen
+        )
+        if ready is None:
+            return ERROR_EXIT
+        session, aliases = ready
+        made: List[AppController] = []
+
+        def make() -> Tuple[AppController, str]:
+            controller = ClaudeChatController(session, cfg, agent_cfg, (), aliases, now=now)
+            status = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, agent_cfg.model)
+            return controller, alias_paths(status, aliases)
+
+        try:
+            return _run_app(console, make, app_runner, made)
+        finally:
+            # Every exit path: no new turn, the running one cancelled and
+            # waited for (its claude process group is ended and reaped).
+            session.close()
+            for controller in made:
+                tui_app.finish(controller)
+    except KeyboardInterrupt as exc:
+        console.err_quietly(INTERRUPTED)
+        return interrupted_exit(exc)
+    except OutputFailed:
+        return ERROR_EXIT
+
+
+def _run_app(
+    console: Console,
+    make: Callable[[], Tuple[AppController, str]],
+    app_runner: Optional[AppRunner],
+    made: List[AppController],
+) -> int:
+    """Build the controller and status bar, run the application; the exit code.
+
+    Any exception of ``make`` or the application (except Ctrl-C and an
+    output error) prints :data:`APP_FAILED` with the type name only and
+    returns 1. ``made`` receives the controller once it exists.
+    """
+    try:
+        controller, status = make()
+        made.append(controller)
+        runner = app_runner if app_runner is not None else tui_app.run_app
+        code = runner(controller, status)
+    except (KeyboardInterrupt, OutputFailed):
+        raise
+    except Exception as exc:  # never a traceback or exception text
+        console.err(APP_FAILED.format(name=type(exc).__name__))
         return ERROR_EXIT
     if isinstance(code, int) and not isinstance(code, bool):
         return code

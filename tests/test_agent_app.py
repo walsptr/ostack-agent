@@ -893,6 +893,7 @@ def test_agent_app_imports():
         "json",
         "os",
         "re",
+        "threading",  # ClosableClaudeSession (cancel event, lock)
         "sys",
         "time",
         "typing",

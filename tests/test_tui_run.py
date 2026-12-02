@@ -533,19 +533,6 @@ def test_hint_write_error_still_runs_line_chat(routed, monkeypatch) -> None:
     assert result.exit_code == 5 and len(routed["chat"]) == 1
 
 
-def test_claude_code_chat_unchanged_on_terminal(env: Dict[str, Any], monkeypatch) -> None:
-    _write_config(env, "agent:\n  provider: claude-code\n")
-    calls: List[Any] = []
-    monkeypatch.setattr(agent_cli, "stdio_isatty", lambda: True)
-    monkeypatch.setattr(tui_run, "tui_available", lambda: True)
-    monkeypatch.setattr(tui_run, "run_tui", _never)
-    monkeypatch.setattr(agent_app, "run_chat", _never)
-    monkeypatch.setattr(agent_app, "run_chat_claude_code", lambda cfg, **kw: calls.append(kw) or 3)
-    result = runner.invoke(agent_cli.app, ["chat"])
-    assert result.exit_code == 3 and calls == [{"allow_user": None}]
-    assert result.stderr == ""
-
-
 def test_no_agent_section_is_ostack_chat_on_terminal(env: Dict[str, Any], monkeypatch) -> None:
     _write_config(env, None)
     calls: List[Any] = []
