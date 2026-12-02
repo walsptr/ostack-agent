@@ -8,6 +8,7 @@ launch hooks of :mod:`ostack_agent.cli` are replaced by recording fakes here
 """
 
 import ast
+import json
 import os
 import re
 import shutil
@@ -320,7 +321,8 @@ def test_ostack_still_lists_chat_and_ask():
 
 
 def test_profile_does_not_allow_ostack_agent():
-    assert "ostack-agent" not in REPO_PROFILE.read_text(encoding="utf-8")
+    allow = json.loads(REPO_PROFILE.read_text(encoding="utf-8"))["permissions"]["allow"]
+    assert not any("ostack-agent" in rule for rule in allow)
 
 
 def test_skills_do_not_call_ostack_agent():

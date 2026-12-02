@@ -251,6 +251,9 @@ def test_os_password_not_passed_to_claude(env, monkeypatch, tmp_path):
     assert "OS_PASSWORD" not in data["env"]
     assert "OS_PASSWORD" not in rec.calls[0]["env"]
     assert rec.calls[0]["env"]["PATH"].split(":")[0] == launcher.default_venv_bin()
+    # Nesting guard: every launched session carries the marker.
+    assert rec.calls[0]["env"][launcher.SESSION_ENV_MARKER] == "1"
+    assert launcher.SESSION_ENV_MARKER in data["env"]
     assert err[0].startswith("WARNING: not passing OS_PASSWORD to claude")
     assert all(FAKE_OS_PASSWORD not in line for line in out + err)
 

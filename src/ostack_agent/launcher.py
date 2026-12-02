@@ -22,6 +22,10 @@ Security properties:
   merged by Claude Code and could allow again what the profile does not);
 - OpenStack secrets in the environment (:data:`SECRET_ENV_VARS`) are never
   passed to ``claude``; ``ostack`` reads the credential from clouds.yaml;
+- every launched session carries :data:`SESSION_ENV_MARKER` in its
+  environment, and :func:`nested_session_problem` refuses to start an agent
+  session when that marker (or ``CLAUDECODE``, set by Claude Code in its
+  tool shell) is present, so an agent session cannot start a nested one;
 - never as root (euid 0) and not as the TripleO ``stack`` user, which holds
   admin credentials; ``allow_user`` lifts the ``stack`` refusal for one
   exact user name (lab tests only) and never allows root.
@@ -51,7 +55,7 @@ PROJECT_SETTINGS_REL = ".claude/settings.json"
 USER_SETTINGS_REL = ".claude/settings.json"  # relative to the user's home
 # sha256 of runtime/claude-settings.json in this repository version.
 # tests/test_launcher.py asserts it matches; update both together.
-PROFILE_SHA256 = "c2480bf4252d2aae92113198a63731a2798ba902a57e2db3b70863ec67e9baf4"
+PROFILE_SHA256 = "1e16d7fb804f32df9ff27d32faddcccca22e26a6d65d6330b2480d61ed455190"
 DEFAULT_DEPLOY_ROOT = "~/ostack-agent"
 CLAUDE_BIN = "claude"
 # Users that may never start the agent. root is refused by euid as well.
@@ -67,6 +71,12 @@ SECRET_ENV_VARS = (
     "OS_APPLICATION_CREDENTIAL_SECRET",
     "OS_CLIENT_SECRET",
 )
+# Set to "1" in the environment of every launched agent session (launch_env).
+SESSION_ENV_MARKER = "OSTACK_AGENT_SESSION"
+# Any of these in the environment (any value, even empty) means "inside an
+# agent session": ours, or a Claude Code tool shell (CLAUDECODE).
+NESTED_ENV_VARS = (SESSION_ENV_MARKER, "CLAUDECODE")
+NESTED_SESSION_MESSAGE = "refusing to start an agent session inside an agent session"
 
 
 class LaunchError(Exception):
@@ -108,17 +118,30 @@ def secret_env_names(environ: Mapping[str, str]) -> List[str]:
     return [name for name in SECRET_ENV_VARS if name in environ]
 
 
+def nested_session_problem(environ: Mapping[str, str]) -> Optional[str]:
+    """Fixed refusal message when ``environ`` is inside an agent session, else None.
+
+    Only the presence of a :data:`NESTED_ENV_VARS` name counts; the value is
+    never read into the message.
+    """
+    if any(name in environ for name in NESTED_ENV_VARS):
+        return NESTED_SESSION_MESSAGE
+    return None
+
+
 def launch_env(environ: Mapping[str, str], venv_bin: Optional[str] = None) -> Dict[str, str]:
     """Copy of ``environ`` for ``claude``.
 
-    ``venv_bin`` is prepended to ``PATH`` and every :data:`SECRET_ENV_VARS`
-    entry is removed. ``environ`` itself is not changed.
+    ``venv_bin`` is prepended to ``PATH``, every :data:`SECRET_ENV_VARS`
+    entry is removed and :data:`SESSION_ENV_MARKER` is set to ``"1"``.
+    ``environ`` itself is not changed.
     """
     if venv_bin is None:
         venv_bin = default_venv_bin()
     env = {k: v for k, v in environ.items() if k not in SECRET_ENV_VARS}
     old_path = env.get("PATH", "")
     env["PATH"] = venv_bin + os.pathsep + old_path if old_path else venv_bin
+    env[SESSION_ENV_MARKER] = "1"
     return env
 
 

@@ -12,8 +12,11 @@ and ``chat`` is a line-based chat of resumed ``claude`` turns
 (:func:`ostack_agent.agent_app.run_chat_claude_code`). Otherwise (no ``agent:`` section, invalid
 config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
 preflight, argv, cwd, environment and exit codes). Any other subcommand is a usage error (exit
-2), so the runtime profile only needs ``Bash(ostack:*)`` and an agent
-session cannot start a nested agent.
+2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
+session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
+entry point exits 1 before reading the config
+(:func:`ostack_agent.cli.refuse_nested_session`), so an agent session cannot
+start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli` and
 :mod:`ostack_agent.agent_app`; no read tool module may import this one.
@@ -24,6 +27,8 @@ from typing import Optional
 import typer
 
 from ostack_agent import __version__, agent_app, cli
+
+PROG = "ostack-agent"
 
 app = typer.Typer(
     name="ostack-agent",
@@ -64,6 +69,7 @@ def main(
 
 
 def _chat(allow_user: Optional[str]) -> None:
+    cli.refuse_nested_session(PROG)
     cfg = agent_app.agent_loop_config()
     if cfg is not None:
         raise typer.Exit(code=agent_app.run_chat(cfg, allow_user=allow_user))
@@ -103,6 +109,7 @@ def ask(
     read-only profile, rendered the same way. Otherwise exactly 'ostack ask'
     (claude -p with the read-only profile).
     """
+    cli.refuse_nested_session(PROG)
     cfg = agent_app.agent_loop_config()
     if cfg is not None:
         code = agent_app.run_ask(cfg, question, json_out=json_out, allow_user=allow_user)

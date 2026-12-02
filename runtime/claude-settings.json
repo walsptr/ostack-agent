@@ -7,6 +7,9 @@
       "Glob(./**)"
     ],
     "deny": [
+      "Bash(ostack chat:*)",
+      "Bash(ostack ask:*)",
+      "Bash(ostack-agent:*)",
       "Bash(openstack:*)",
       "Bash(oc:*)",
       "Bash(kubectl:*)",

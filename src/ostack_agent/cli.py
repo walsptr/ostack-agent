@@ -1340,6 +1340,19 @@ AllowUserOpt = typer.Option(
 )
 
 
+def refuse_nested_session(prog: str) -> None:
+    """Exit 1 with one fixed stderr line when running inside an agent session.
+
+    Checked first by every agent entry point (``ostack chat``/``ask`` and
+    ``ostack-agent``), before the config is read or anything is started.
+    The message never contains the value of the environment variable.
+    """
+    problem = launcher.nested_session_problem(os.environ)
+    if problem is not None:
+        typer.echo(f"{prog}: {problem}", err=True, color=False)
+        raise typer.Exit(code=ERROR_EXIT)
+
+
 def _launch_preflight(allow_user: Optional[str]) -> launcher.Preflight:
     """Config + preflight checks; on failure print one line to stderr and exit 1."""
     try:
@@ -1399,8 +1412,9 @@ def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
     settings.local.json, project settings.json only as a profile copy,
     claude on PATH). OpenStack secret variables are not passed on. Then
     claude replaces this process with a fixed argv, in the deploy root. No
-    other options are passed.
+    other options are passed. Refused inside an agent session.
     """
+    refuse_nested_session("ostack")
     pre = _launch_preflight(allow_user)
     env = _claude_env()
     try:
@@ -1421,8 +1435,10 @@ def ask(
     """Ask the agent one question (claude -p with the read-only profile).
 
     The question is sent on stdin, never as an argument; claude's output is
-    printed unchanged and its exit code is returned.
+    printed unchanged and its exit code is returned. Refused inside an
+    agent session.
     """
+    refuse_nested_session("ostack")
     data = _question_bytes(question)
     pre = _launch_preflight(allow_user)
     env = _claude_env()

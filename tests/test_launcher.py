@@ -20,6 +20,7 @@ import pytest
 from ostack_agent import launcher
 from ostack_agent.launcher import (
     LOCAL_SETTINGS_REL,
+    NESTED_ENV_VARS,
     PROFILE_REL,
     PROFILE_SHA256,
     PROJECT_SETTINGS_REL,
@@ -507,7 +508,8 @@ def test_source_reads_no_extra_args_env():
     assert "CLAUDE_ARGS" not in source
     tree = ast.parse(source)
     # The only environment variable names used as string literals are PATH,
-    # HOME (user settings lookup) and the secret names that are removed.
+    # HOME (user settings lookup), the secret names that are removed and the
+    # nesting-guard names (only tested for presence, never used as arguments).
     env_like = {
         node.value
         for node in ast.walk(tree)
@@ -515,7 +517,7 @@ def test_source_reads_no_extra_args_env():
         and isinstance(node.value, str)
         and re.fullmatch(r"[A-Z][A-Z0-9_]+", node.value)
     }
-    assert env_like <= {"PATH", "HOME"} | set(SECRET_ENV_VARS)
+    assert env_like <= {"PATH", "HOME"} | set(SECRET_ENV_VARS) | set(NESTED_ENV_VARS)
     assert "getenv" not in source
     # Every option-like string literal is one of the fixed argv options.
     options = {

@@ -10,11 +10,15 @@ also replaced by one that finds nothing, so a test calling ``detect`` without
 The ``ostack chat`` / ``ostack ask`` launch hooks are replaced by ones that
 fail hard, so no test can ever start a real ``claude``; tests that need a
 launch install recording fakes.
+
+The nesting-guard variables (``OSTACK_AGENT_SESSION``, ``CLAUDECODE``) are
+removed from every test's environment, so the suite behaves the same when it
+runs inside Claude Code; tests of the guard set them explicitly.
 """
 
 import pytest
 
-from ostack_agent import agent_app, cli
+from ostack_agent import agent_app, cli, launcher
 from ostack_agent import detect as platform_detect
 from ostack_agent.detect import Detection
 
@@ -40,3 +44,9 @@ def _no_claude_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "launcher_exec", _no_real_claude)
     monkeypatch.setattr(cli, "launcher_run", _no_real_claude)
     monkeypatch.setattr(agent_app, "claude_popen", _no_real_claude)
+
+
+@pytest.fixture(autouse=True)
+def _outside_agent_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in launcher.NESTED_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)

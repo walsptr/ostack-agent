@@ -559,12 +559,21 @@ top of that boundary, not a replacement for it.
 
 The operator session always runs with the runtime permission profile
 `runtime/claude-settings.json`. It allows `ostack` commands without a
-prompt (not `ostack-agent`; note that `ostack chat`/`ostack ask` are not
-blocked yet, a nested session runs under the same profile) and the `Read`, `Grep` and `Glob` tools inside the
+prompt and the `Read`, `Grep` and `Glob` tools inside the
 directory the session starts from (`Read(./**)` and so on, that is the
 deploy copy). It denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`,
 `podman` and `sudo`, the `Edit`, `Write` and `NotebookEdit` tools,
-`WebFetch` and `WebSearch`. It also denies reading these secret paths (the
+`WebFetch` and `WebSearch`. A session cannot start a nested agent session,
+in two layers: the profile denies `ostack chat`, `ostack ask` and
+`ostack-agent` (deny wins over the `ostack` allow), and every launched
+session carries the environment marker `OSTACK_AGENT_SESSION=1`; `ostack
+chat`, `ostack ask` and `ostack-agent` (with or without `chat`/`ask`, every
+provider) exit 1 with `refusing to start an agent session inside an agent
+session` before reading `config.yaml` when `OSTACK_AGENT_SESSION` or
+`CLAUDECODE` (set by Claude Code in its tool shell) is present. This also
+refuses starting the agent from inside any other Claude Code session; the
+read-only tool commands (`ostack detect`, `info`, `events`, `logs`,
+`cp-health`, `node`) are not affected. It also denies reading these secret paths (the
 credential secret, ssh keys and director credentials must never reach the
 LLM; `ostack` reads what it needs itself): `~/.config/openstack/**`,
 `~/.ssh/**`, `/etc/openstack/**`, `~/overcloudrc`, `~/stackrc`, any
@@ -936,6 +945,11 @@ Two commands are installed:
 - `ostack` is the strictly read-only tool that the skills call (the runtime
   profile allows `ostack` without a prompt, never `ostack-agent`). It also
   keeps `ostack chat` and `ostack ask`.
+
+Inside an agent session (`OSTACK_AGENT_SESSION` or `CLAUDECODE` in the
+environment) `ostack chat`, `ostack ask` and `ostack-agent` refuse to start
+(exit 1, one line on stderr) before reading `config.yaml`; the read
+commands work as usual.
 
 Every read command accepts `--json` (`ostack chat` does not). Output is plain text without colors, at most 40 lines by
 default (overflow becomes one `... N more` line); `--json` prints valid JSON
@@ -1590,7 +1604,9 @@ no `claude` on `PATH` (the venv `bin` is put first on `PATH`). An invalid
 only prints a warning on stderr. `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
 `OS_APPLICATION_CREDENTIAL_SECRET` and `OS_CLIENT_SECRET` are removed from
 the environment of `claude`, with one stderr warning that names them (never
-their values); `OS_CLOUD` and all other variables are passed on.
+their values); `OS_CLOUD` and all other variables are passed on, and
+`OSTACK_AGENT_SESSION=1` is added (the nesting guard: with it, or with
+`CLAUDECODE`, already set, both commands exit 1 before any other check).
 
 - `ostack chat` replaces itself with `claude --settings
   <deploy-root>/runtime/claude-settings.json`, started in the deploy root.

@@ -45,6 +45,10 @@ REQUIRED_DENY = (
     "NotebookEdit",
     "WebFetch",
     "WebSearch",
+    # M5 nesting guard: no agent session inside an agent session.
+    "Bash(ostack chat:*)",
+    "Bash(ostack ask:*)",
+    "Bash(ostack-agent:*)",
 ) + tuple(f"{tool}({path})" for tool in ("Read", "Grep") for path in SECRET_PATHS)
 # Director (TripleO) secrets of the stack user and /etc/openstack.
 DIRECTOR_SECRET_DENY = (
