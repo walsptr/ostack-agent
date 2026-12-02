@@ -1,0 +1,101 @@
+{
+  "name": "no-valid-host",
+  "question": "Server app-db-01 went to ERROR right after I created it, around 08:12 UTC.",
+  "recordings": [
+    {
+      "argv": [
+        "detect"
+      ],
+      "exit_code": 0,
+      "output": "platform: rhosp | source: config"
+    },
+    {
+      "argv": [
+        "info",
+        "server",
+        "4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b"
+      ],
+      "exit_code": 0,
+      "output": "id: 4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b\nname: app-db-01\nstatus: ERROR\ntask_state: -\nvm_state: error\npower_state: NOSTATE\nhost: -\nhypervisor_hostname: -\nflavor: m1.medium\nimage: 9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d\naddresses: -\nfault: code=500 message=No valid host was found. There are not enough hosts available.\ncreated: 2026-01-20T08:12:03Z\nupdated: 2026-01-20T08:12:04Z\nproject_id: 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d"
+    },
+    {
+      "argv": [
+        "events",
+        "server",
+        "4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b"
+      ],
+      "exit_code": 0,
+      "output": "start_time                  action  request_id                                user_id                           message\n2026-01-20T08:12:03.000000  create  req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b  1f2e3d4c5b6a47988a9b0c1d2e3f4a5b  Error"
+    },
+    {
+      "argv": [
+        "logs",
+        "nova-api",
+        "--req-id",
+        "req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b",
+        "--since",
+        "2h"
+      ],
+      "exit_code": 0,
+      "output": "2026-01-20T08:12:03.112Z | controller-0 | nova-api | INFO | nova.osapi_compute.wsgi.server [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] 192.0.2.50 \"POST /v2.1/servers HTTP/1.1\" status: 202 len: 410 time: 0.8411\nskipped (no log): compute-0"
+    },
+    {
+      "argv": [
+        "logs",
+        "nova-conductor",
+        "--req-id",
+        "req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b",
+        "--since",
+        "2h"
+      ],
+      "exit_code": 0,
+      "output": "2026-01-20T08:12:04.512Z | controller-0 | nova-conductor | ERROR | nova.conductor.manager [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] Failed to schedule instances: nova.exception_Remote.NoValidHost_Remote: No valid host was found. There are not enough hosts available.\n2026-01-20T08:12:04.530Z | controller-0 | nova-conductor | WARNING | nova.scheduler.utils [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] [instance: 4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b] Setting instance to ERROR state.: nova.exception_Remote.NoValidHost_Remote: No valid host was found. There are not enough hosts available.\nskipped (no log): compute-0"
+    },
+    {
+      "argv": [
+        "logs",
+        "nova-scheduler",
+        "--req-id",
+        "req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b",
+        "--since",
+        "2h"
+      ],
+      "exit_code": 0,
+      "output": "2026-01-20T08:12:04.201Z | controller-0 | nova-scheduler | INFO | nova.scheduler.manager [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] Starting to schedule for instances: ['4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b']\n2026-01-20T08:12:04.388Z | controller-0 | nova-scheduler | WARNING | nova.scheduler.filters.compute_filter [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] (compute-0.example.com, compute-0.example.com) ram: 171364MB disk: 366GB io_ops: 0 instances: 4 has not been heard from in a while\n2026-01-20T08:12:04.389Z | controller-0 | nova-scheduler | INFO | nova.filters [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] Filter ComputeFilter returned 0 hosts\n2026-01-20T08:12:04.390Z | controller-0 | nova-scheduler | INFO | nova.filters [req-7e3f1a2b-4c5d-4e6f-8a7b-9c0d1e2f3a4b 1f2e3d4c5b6a47988a9b0c1d2e3f4a5b 6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d - default default] Filtering removed all hosts for the request with instance ID '4b1e6f0a-2c3d-4e5f-8a9b-0c1d2e3f4a5b'. Filter results: ['AvailabilityZoneFilter: (start: 1, end: 1)', 'ComputeFilter: (start: 1, end: 0)']\nskipped (no log): compute-0"
+    },
+    {
+      "argv": [
+        "info",
+        "service"
+      ],
+      "exit_code": 0,
+      "output": "id                                    binary          host                      zone      status    state  updated_at                  disabled_reason\n1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c01  nova-compute    compute-0.example.com     nova      enabled   down   2026-01-20T07:41:30.000000  -\n1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c02  nova-compute    compute-1.example.com     nova      disabled  up     2026-01-20T08:11:58.000000  maintenance: kernel update CHG-0042\n1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c04  nova-conductor  controller-0.example.com  internal  enabled   up     2026-01-20T08:12:00.000000  -\n1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c03  nova-scheduler  controller-0.example.com  internal  enabled   up     2026-01-20T08:12:01.000000  -"
+    },
+    {
+      "argv": [
+        "info",
+        "hypervisor"
+      ],
+      "exit_code": 0,
+      "output": "id                                    name                   state  status    type  host_ip     running_vms\n2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d01  compute-0.example.com  down   enabled   QEMU  192.0.2.30  4\n2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d02  compute-1.example.com  up     disabled  QEMU  192.0.2.31  0"
+    },
+    {
+      "argv": [
+        "info",
+        "quota",
+        "6a7b8c9d0e1f4a2b8c3d4e5f6a7b8c9d"
+      ],
+      "exit_code": 0,
+      "output": "service  resource              limit  in_use  reserved\ncompute  instances             10     3       0\ncompute  cores                 20     6       0\ncompute  ram                   51200  12288   0\ncompute  server_groups         10     0       0\ncompute  server_group_members  10     0       0\ncompute  key_pairs             100    1       0\nnetwork  networks              100    2       0\nnetwork  subnets               100    2       0\nnetwork  ports                 500    9       0\nnetwork  routers               10     1       0\nnetwork  floating_ips          50     3       0\nnetwork  security_groups       10     1       0\nnetwork  security_group_rules  100    6       0\nvolume   volumes               10     2       0\nvolume   gigabytes             1000   80      0\nvolume   snapshots             10     0       0\nvolume   backups               10     0       0\nvolume   backup_gigabytes      1000   0       0"
+    }
+  ],
+  "expect": {
+    "root_cause": [
+      "compute-0",
+      "down",
+      "compute-1",
+      "disabled"
+    ],
+    "min_evidence": 2
+  }
+}
