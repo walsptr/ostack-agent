@@ -1883,7 +1883,8 @@ closes).
   `/quit`) work as in the line-based chat below; their messages are shown
   as notes. `/model NAME` switches to a listed model for the next turn
   (the conversation is kept, the status bar and the `/export` header
-  follow it); it is refused while a turn runs.
+  follow it); it is refused while a turn runs, and a switch is dropped
+  (with the same busy note) when a turn starts while it is prepared.
 
 **Line-based chat (fallback).** Without a terminal (a pipe, a redirect, a
 script) the chat is line-based and its output is unchanged. On a terminal
@@ -1944,6 +1945,8 @@ The control plane is healthy: ...
   to stderr. `/export` sends nothing to the provider and runs no tool.
 - `/model` prints `model: <active model>` and `available: <names>`
   (`agent.model` first, then `agent.models`, comma separated) on stderr.
+  The list is fixed when the chat starts: switching changes only the
+  active model, and `/model` with the name of `agent.model` switches back.
   `/model NAME` with a NAME exactly from that list prints
   `ostack-agent: model set to NAME`; from the next turn on the same
   `base_url` and the same key (`api_key_env`) are used with that model, the

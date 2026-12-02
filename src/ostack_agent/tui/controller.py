@@ -22,12 +22,16 @@ Input rules are those of the line-based chat (:func:`view.parse_command`):
   notes; it writes the history of the finished turns;
 - ``/model`` -> the two lines of :func:`~ostack_agent.agent_app.model_lines`
   (also while a turn runs); ``/model NAME`` -> :func:`~ostack_agent.agent_app.model_command`
-  of the line-based chat: only a NAME of :meth:`AgentConfig.available_models`
-  builds a provider with ``model_provider(NAME)`` (refused with a static
-  note while a turn runs, the factory not called); on success the next turn
-  uses it, the history is kept and ``/export`` names the new model; any
-  other NAME (or no ``model_provider``) gets the fixed ``unknown model``
-  note, never echoed; a failing factory leaves the model unchanged;
+  of the line-based chat: only a NAME of the allowlist
+  (:meth:`AgentConfig.available_models` of the section given at
+  construction, fixed for the session: a switch never changes it) builds a
+  provider with ``model_provider(NAME)`` (refused with a static note while
+  a turn runs, the factory not called). The factory runs outside the lock;
+  when a turn started meanwhile the new provider is dropped with the busy
+  note. On success the next turn uses it, the history is kept and
+  ``/export`` names the new model; any other NAME (or no
+  ``model_provider``) gets the fixed ``unknown model`` note, never echoed;
+  a failing factory leaves the model unchanged;
 - any other command -> ``unknown command``;
 - a question -> refused with a static note while a turn runs
   (:data:`RESULT_BUSY`), when :func:`ostack_agent.cli.question_problem`
@@ -142,6 +146,12 @@ class ChatController:
         self._clock = clock
         self._run_turn = run_turn
         self._model_provider = model_provider
+        # The /model allowlist, fixed for the session (a switch replaces only
+        # the active model).
+        self._models: Tuple[str, ...] = agent_cfg.available_models()
+        # Turns started so far: a /model switch built outside the lock is
+        # dropped when this changed meanwhile.
+        self._turns_started = 0
         self._on_change = on_change
         self._lock = threading.Lock()
         # None: no conversation yet (the next turn starts with build_messages).
@@ -276,15 +286,32 @@ class ChatController:
             if name and self._thread is not None:
                 # The running turn keeps its provider; nothing is built.
                 self._view.add_note(BUSY_NOTE)
+                busy = True
+            else:
+                busy = False
+                agent_cfg = self._agent_cfg
+                turns_started = self._turns_started
+        if busy:
+            self._changed()
+            return RESULT_BUSY
+        # The factory runs outside the lock (UI thread only, like /export):
+        # a slow provider build never blocks the turn thread or a redraw.
+        self._console_notes.clear()
+        try:
+            switched = model_command(
+                self._console, agent_cfg, name, self._model_provider, self._models
+            )
+        finally:
+            notes = self._take_console_notes()
+        with self._lock:
+            if switched is not None and (
+                self._thread is not None or self._turns_started != turns_started
+            ):
+                # A turn started while the provider was built: it is dropped
+                # and the model stays unchanged.
+                self._view.add_note(BUSY_NOTE)
                 result = RESULT_BUSY
             else:
-                self._console_notes.clear()
-                try:
-                    switched = model_command(
-                        self._console, self._agent_cfg, name, self._model_provider
-                    )
-                finally:
-                    notes = self._take_console_notes()
                 if switched is not None:
                     # The history is kept: the next turn continues it.
                     self._provider, self._agent_cfg = switched
@@ -342,6 +369,7 @@ class ChatController:
         self._cancel = cancel
         self._thread = thread
         self._last_thread = thread
+        self._turns_started += 1
         return RESULT_STARTED
 
     # -- turn thread --------------------------------------------------------

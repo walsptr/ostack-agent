@@ -43,7 +43,8 @@ Slash commands: ``/help``, ``/clear``, ``/export [FILE.md]``, ``/model
 
 ``/model`` prints the active model and the allowlist
 (:meth:`AgentConfig.available_models`: ``agent.model``, then
-``agent.models``). ``/model NAME`` with a listed NAME builds a new provider
+``agent.models``, computed once when the chat starts and unchanged by a
+switch). ``/model NAME`` with a listed NAME builds a new provider
 through the same factory, ``agent:`` section and key variable with only the
 model replaced; the conversation is kept and the ``/export`` header follows
 the active model. Any other NAME gets one fixed line (never echoed) and
@@ -1378,9 +1379,17 @@ def model_provider_for(
     return build
 
 
-def model_lines(console: Console, agent_cfg: AgentConfig) -> List[str]:
-    """The two ``/model`` lines: the active model and the allowlist."""
-    models = ", ".join(agent_cfg.available_models())
+def model_lines(
+    console: Console, agent_cfg: AgentConfig, allowed: Optional[Sequence[str]] = None
+) -> List[str]:
+    """The two ``/model`` lines: the active model and the allowlist.
+
+    ``allowed`` is the allowlist fixed when the chat started (default: the
+    :meth:`AgentConfig.available_models` of ``agent_cfg``).
+    """
+    if allowed is None:
+        allowed = agent_cfg.available_models()
+    models = ", ".join(allowed)
     return [
         MODEL_LINE.format(model=console.line(agent_cfg.model or "-")),
         MODELS_LINE.format(models=console.line(models or "-", MAX_MODELS_LINE_CHARS)),
@@ -1392,18 +1401,23 @@ def model_command(
     agent_cfg: AgentConfig,
     name: str,
     model_provider: Optional[ModelProvider],
+    allowed: Optional[Sequence[str]] = None,
 ) -> Optional[Tuple[Provider, AgentConfig]]:
     """Handle ``/model [NAME]``; the new provider and section, or None (unchanged).
 
-    Only a NAME listed in :meth:`AgentConfig.available_models` is used; any
-    other argument gets the fixed :data:`UNKNOWN_MODEL` line (never echoed)
-    and builds nothing.
+    ``allowed`` is the allowlist computed once when the chat started (default:
+    :meth:`AgentConfig.available_models` of ``agent_cfg``); a chat passes the
+    same tuple on every call, so a switch never shrinks it and the first model
+    stays selectable. Only a listed NAME is used; any other argument gets the
+    fixed :data:`UNKNOWN_MODEL` line (never echoed) and builds nothing.
     """
+    if allowed is None:
+        allowed = agent_cfg.available_models()
     if not name:
-        for text in model_lines(console, agent_cfg):
+        for text in model_lines(console, agent_cfg, allowed):
             console.err(text)
         return None
-    if model_provider is None or name not in agent_cfg.available_models():
+    if model_provider is None or name not in allowed:
         console.err(UNKNOWN_MODEL)
         return None
     try:
@@ -1500,6 +1514,9 @@ def _chat_loop(
     provider for ``/model NAME`` (None: ``/model`` only lists)."""
     # None: no conversation yet (the next turn starts with build_messages).
     history: Optional[List[Message]] = None
+    # The /model allowlist is fixed for the session: a switch replaces only
+    # the active model, never the list (the first model stays selectable).
+    allowed = agent_cfg.available_models()
     while True:
         line, code = _read_input(console, read_line)
         if line is None:
@@ -1519,7 +1536,9 @@ def _chat_loop(
             elif text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
                 exporter.export(history, text[len(EXPORT_COMMAND) + 1 :].strip())
             elif is_model_command(text):
-                switched = model_command(console, agent_cfg, model_argument(text), model_provider)
+                switched = model_command(
+                    console, agent_cfg, model_argument(text), model_provider, allowed
+                )
                 if switched is not None:
                     # The history is kept: the next turn continues it.
                     provider, agent_cfg = switched

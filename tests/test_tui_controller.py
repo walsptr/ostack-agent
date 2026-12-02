@@ -685,11 +685,13 @@ def _model_cfg(**kw: Any) -> AgentConfig:
     return _agent_cfg(**kw)
 
 
-def _line_chat_lines(agent_cfg: AgentConfig, name: str, model_provider: Any) -> List[str]:
+def _line_chat_lines(
+    agent_cfg: AgentConfig, name: str, model_provider: Any, allowed: Any = None
+) -> List[str]:
     """The stderr lines of the line-based chat for ``/model [name]``."""
     lines: List[str] = []
     console = agent_app.Console(lines.append, lines.append, _secrets(agent_cfg))
-    agent_app.model_command(console, agent_cfg, name, model_provider)
+    agent_app.model_command(console, agent_cfg, name, model_provider, allowed)
     return lines
 
 
@@ -753,10 +755,12 @@ def test_model_switch_then_list_shows_new_model() -> None:
     c = _make(agent_cfg=agent_cfg, model_provider=ModelProviders())
     assert c.submit("/model small-model") == RESULT_HANDLED
     assert c.submit("/model") == RESULT_HANDLED
-    # Same lines as the line-based chat after the same switch.
+    # Same lines as the line-based chat after the same switch: the active
+    # model changes, the allowlist stays the one of the start.
     switched = dataclasses.replace(agent_cfg, model="small-model")
-    assert _texts(c)[-2:] == _line_chat_lines(switched, "", None)
-    assert _texts(c)[-2] == "model: small-model"
+    expected = _line_chat_lines(switched, "", None, agent_cfg.available_models())
+    assert _texts(c)[-2:] == expected
+    assert expected == ["model: small-model", "available: fake-model, big, small-model"]
 
 
 @pytest.mark.parametrize("name", ["BIG", "Big", "bi g", "big x", "nope", "fake", "big;rm"])
@@ -846,6 +850,133 @@ def test_switch_does_not_change_the_running_turn() -> None:
     assert c.submit("/model big") == RESULT_HANDLED
     _ask(c, "q2")
     assert run_turn.providers == [first, factory.made[0]]
+
+
+# /model: the allowlist is fixed for the session (4d-3)
+
+ABC = dict(model="A", models=("B", "C"))
+
+
+def test_model_allowlist_kept_across_switches(tmp_path: Path) -> None:
+    factory = ModelProviders()
+    run_turn = RecordingRunTurn()
+    first = Scripted([])
+    c = _make(first, agent_cfg=_model_cfg(**ABC), model_provider=factory, run_turn=run_turn)
+    _ask(c, "q1")
+    assert c.submit("/model B") == RESULT_HANDLED
+    assert c.model == "B"
+    assert c.submit("/model") == RESULT_HANDLED
+    assert _texts(c)[-2:] == ["model: B", "available: A, B, C"]
+    _ask(c, "q2")
+    count = len(run_turn.messages[-1])
+    # Back to the first model: a new provider from the same factory.
+    assert c.submit("/model A") == RESULT_HANDLED
+    assert _texts(c)[-1] == agent_app.MODEL_SET.format(model="A")
+    assert c.model == "A"
+    assert c.submit("/model C") == RESULT_HANDLED
+    assert c.model == "C"
+    assert c.submit("/model A") == RESULT_HANDLED
+    assert factory.names == ["B", "A", "C", "A"]
+    assert c.submit("/model") == RESULT_HANDLED
+    assert _texts(c)[-2:] == ["model: A", "available: A, B, C"]
+    for name in ("D", "a", "A B", "fake-model"):
+        assert c.submit(f"/model {name}") == RESULT_HANDLED
+        assert _texts(c)[-1] == agent_app.UNKNOWN_MODEL
+        assert c.model == "A"
+    assert factory.names == ["B", "A", "C", "A"]
+    _ask(c, "q3")
+    # The history is kept across every switch; the last provider is used.
+    assert run_turn.providers == [first, factory.made[0], factory.made[3]]
+    assert len(run_turn.messages[-1]) == count + 2
+    target = tmp_path / "out.md"
+    assert c.submit(f"/export {target}") == RESULT_HANDLED
+    text = target.read_text(encoding="utf-8")
+    assert "- model: A" in text and "- model: B" not in text
+
+
+def test_model_allowlist_kept_after_factory_failure() -> None:
+    class FailOnce(ModelProviders):
+        def __call__(self, name: str) -> Provider:
+            if name == "C":
+                self.names.append(name)
+                raise ProviderError("openai-compat: environment variable X is not set")
+            return super().__call__(name)
+
+    factory = FailOnce()
+    c = _make(agent_cfg=_model_cfg(**ABC), model_provider=factory)
+    assert c.submit("/model B") == RESULT_HANDLED
+    assert c.submit("/model C") == RESULT_HANDLED
+    assert _texts(c)[-1].startswith("ostack-agent: ")
+    assert c.model == "B"
+    assert c.submit("/model") == RESULT_HANDLED
+    assert _texts(c)[-2:] == ["model: B", "available: A, B, C"]
+    assert c.submit("/model A") == RESULT_HANDLED
+    assert c.model == "A"
+
+
+def test_model_factory_runs_outside_the_lock() -> None:
+    seen: List[bool] = []
+    holder: List[ChatController] = []
+
+    def factory(name: str) -> Provider:
+        lock = holder[0]._lock
+        free = lock.acquire(blocking=False)
+        if free:
+            lock.release()
+        seen.append(free)
+        return Scripted([])
+
+    c = _make(agent_cfg=_model_cfg(**ABC), model_provider=factory)
+    holder.append(c)
+    assert c.submit("/model B") == RESULT_HANDLED
+    assert seen == [True]
+    assert c.model == "B"
+
+
+def test_model_switch_dropped_when_turn_started_during_factory() -> None:
+    gate = threading.Event()
+    run_turn = RecordingRunTurn(gate)
+    first = Scripted([])
+    built: List[Provider] = []
+    holder: List[ChatController] = []
+    results: List[str] = []
+
+    def factory(name: str) -> Provider:
+        # A question arrives while the provider is built.
+        results.append(holder[0].submit("q1"))
+        provider = Scripted([])
+        built.append(provider)
+        return provider
+
+    c = _make(first, agent_cfg=_model_cfg(**ABC), model_provider=factory, run_turn=run_turn)
+    holder.append(c)
+    assert c.submit("/model B") == RESULT_BUSY
+    assert results == [RESULT_STARTED]
+    assert _texts(c)[-1] == BUSY_NOTE
+    assert agent_app.MODEL_SET.format(model="B") not in _texts(c)
+    assert c.model == "A" and len(built) == 1
+    gate.set()
+    assert c.wait(WAIT)
+    _ask(c, "q2")
+    assert run_turn.providers == [first, first]
+
+
+def test_model_switch_dropped_when_turn_started_and_ended_during_factory() -> None:
+    run_turn = RecordingRunTurn()
+    first = Scripted([])
+    holder: List[ChatController] = []
+
+    def factory(name: str) -> Provider:
+        _ask(holder[0], "q1")  # a whole turn while the provider is built
+        return Scripted([])
+
+    c = _make(first, agent_cfg=_model_cfg(**ABC), model_provider=factory, run_turn=run_turn)
+    holder.append(c)
+    assert c.submit("/model B") == RESULT_BUSY
+    assert _texts(c)[-1] == BUSY_NOTE
+    assert c.model == "A"
+    _ask(c, "q2")
+    assert run_turn.providers == [first, first]
 
 
 # --------------------------------------------------------------------------

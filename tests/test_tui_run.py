@@ -363,6 +363,30 @@ def test_status_bar_follows_model_switch(env: Dict[str, Any]) -> None:
             assert leak not in text, leak
 
 
+def test_status_bar_and_allowlist_after_switching_back(env: Dict[str, Any]) -> None:
+    """``/model B`` then ``/model A``: back to the first model, list unchanged."""
+    cfg = _config(env, extra="  models: [big-model, small-model]\n")
+    factory = SwitchingFactory()
+    seen: List[str] = []
+    listed: List[List[str]] = []
+
+    def action(controller: ChatController, status: Any) -> int:
+        for line in ("/model big-model", "/model example-model"):
+            assert controller.submit(line) == tui_run_controller.RESULT_HANDLED
+            seen.append(status())
+            assert controller.submit("/model") == tui_run_controller.RESULT_HANDLED
+            listed.append([text for _, text in controller.lines()][-2:])
+        return 0
+
+    code, err, _app = _tui(cfg, factory, app_runner=action)
+    assert code == 0 and err == []
+    assert factory.models == ["example-model", "big-model", "example-model"]
+    assert seen[0].endswith("| model: big-model")
+    assert seen[1].endswith("| model: example-model")
+    available = "available: example-model, big-model, small-model"
+    assert listed == [["model: big-model", available], ["model: example-model", available]]
+
+
 def test_status_bar_after_switch_scrubs_secrets(env: Dict[str, Any]) -> None:
     """A model name holding the key is scrubbed in the status bar too."""
     cfg = _config(env, extra=f"  models: [m-{FAKE_KEY}]\n")

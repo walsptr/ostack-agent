@@ -5,6 +5,7 @@ body), injected ``read_line``/``out``/``err``: no real network, no
 ``claude``. All keys, URLs and model names are fake values.
 """
 
+import dataclasses
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -152,6 +153,124 @@ def test_switch_then_export_header_follows_active_model(env):
     text = (env["tmp"] / EXPORT_NAME).read_text(encoding="utf-8")
     assert "- model: small-model" in text
     assert "- model: example-model" not in text
+
+
+AVAILABLE = "available: example-model, big-model, small-model"
+
+
+def test_allowlist_kept_across_switches_back_to_first_model(env):
+    first, big, back, small, last = (
+        _answers("a1"),
+        _answers("a2"),
+        _answers(),
+        _answers(),
+        _answers("a3"),
+    )
+    factory = Providers(first, big, back, small, last)
+    code, out, err, _r = _chat(
+        _config(env, extra=MODELS),
+        [
+            Q1,
+            "/model big-model",
+            "/model",
+            Q2,
+            "/model example-model",
+            "/model small-model",
+            "/model nope",
+            "/model example-model",
+            "/model",
+            "q3",
+            "/export",
+        ],
+        factory,
+        now=lambda: FIXED,
+    )
+    assert code == 0 and out == ["a1", "a2", "a3"]
+    # Listing after the switch: the active model, then the allowlist of the start.
+    i = err.index("model: big-model")
+    assert err[i + 1] == AVAILABLE
+    assert err[-3:-1] == ["model: example-model", AVAILABLE]
+    assert err.count(AVAILABLE) == 2
+    for name in ("big-model", "example-model", "small-model"):
+        assert agent_app.MODEL_SET.format(model=name) in err
+    assert err.count(agent_app.MODEL_SET.format(model="example-model")) == 2
+    assert err.count(agent_app.UNKNOWN_MODEL) == 1
+    # Each switch built a provider with the same factory and section.
+    assert [cfg.model for cfg in factory.configs] == [
+        "example-model",
+        "big-model",
+        "example-model",
+        "small-model",
+        "example-model",
+    ]
+    assert {(c.base_url, c.api_key_env, c.models) for c in factory.configs} == {
+        (factory.configs[0].base_url, factory.configs[0].api_key_env, factory.configs[0].models)
+    }
+    # History kept: the third turn continues the first two; only the last
+    # provider answered it.
+    assert len(first.calls) == 1 and len(big.calls) == 1 and len(last.calls) == 1
+    assert back.calls == [] and small.calls == []
+    assert [m.content for m in last.calls[0] if m.role == ROLE_USER][-3:] == [Q1, Q2, "q3"]
+    assert len(last.calls[0]) == len(big.calls[0]) + 2
+    # The export header names the active model.
+    assert err[-1] == agent_app.EXPORTED.format(count=6)
+    text = (env["tmp"] / EXPORT_NAME).read_text(encoding="utf-8")
+    assert "- model: example-model" in text
+    assert "- model: big-model" not in text and "- model: small-model" not in text
+
+
+def test_allowlist_kept_after_factory_failure(env):
+    class FailSmall(Providers):
+        def __call__(self, agent_cfg: AgentConfig, environ: Any) -> Any:
+            if agent_cfg.model == "small-model":
+                self.configs.append(agent_cfg)
+                raise ProviderError("openai-compat: environment variable X")
+            return super().__call__(agent_cfg, environ)
+
+    # Providers by build order (the failed build takes index 2).
+    factory = FailSmall(_answers(), _answers(), None, _answers())
+    code, _out, err, _r = _chat(
+        _config(env, extra=MODELS),
+        ["/model big-model", "/model small-model", "/model", "/model example-model", "/model"],
+        factory,
+    )
+    assert code == 0
+    assert "ostack-agent: openai-compat: environment variable X" in err
+    assert err.count(AVAILABLE) == 2
+    i = err.index("model: big-model")
+    assert err[i + 1] == AVAILABLE
+    assert err[-2:] == ["model: example-model", AVAILABLE]
+    assert agent_app.MODEL_SET.format(model="example-model") in err
+
+
+def test_model_command_unit_fixed_allowlist():
+    lines: List[str] = []
+    console = agent_app.Console(lines.append, lines.append, ())
+    start = AgentConfig(provider="openai-compat", model="A", models=("B", "C"))
+    allowed = start.available_models()
+    assert allowed == ("A", "B", "C")
+    built: List[str] = []
+
+    def factory(name: str) -> Any:
+        built.append(name)
+        return object()
+
+    cfg = start
+    for name in ("B", "A", "C", "A"):
+        switched = agent_app.model_command(console, cfg, name, factory, allowed)
+        assert switched is not None
+        cfg = switched[1]
+        assert cfg.model == name
+    assert built == ["B", "A", "C", "A"]
+    assert agent_app.model_command(console, cfg, "D", factory, allowed) is None
+    assert lines[-1] == agent_app.UNKNOWN_MODEL
+    lines.clear()
+    cfg = dataclasses.replace(start, model="B")
+    assert agent_app.model_command(console, cfg, "", factory, allowed) is None
+    assert lines == ["model: B", "available: A, B, C"]
+    assert agent_app.model_lines(console, cfg, allowed) == lines
+    # Without ``allowed``: the section's own list (4d-1 behaviour).
+    assert agent_app.model_lines(console, cfg)[1] == "available: B, C"
 
 
 @pytest.mark.parametrize(
