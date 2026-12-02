@@ -520,6 +520,9 @@ ostack-agent
 keeps working. With `agent: provider: openai-compat` in `config.yaml`,
 `ostack-agent` and `ostack-agent chat` run the in-process agent instead (see
 [`ostack-agent chat` with `openai-compat`](#ostack-agent-chat-with-openai-compat)).
+How to choose a provider, what data leaves the host and the security model
+of each provider are in
+[Agent application (ostack-agent)](#agent-application-ostack-agent).
 
 `ostack-agent` runs the preflight checks first and refuses to start (one line
 on stderr, exit code 1) when one fails: it refuses root and the TripleO
@@ -927,6 +930,156 @@ Exit code 1 before any ssh: `--node` names a node without the role `edpm`
 (`ostack logs: node is not an EDPM node (role 'edpm') for rhoso`; the name
 is not echoed) or an unknown node, or no node has the role `edpm`
 (`no EDPM nodes configured (role 'edpm'); add them to config.yaml`).
+
+## Agent application (ostack-agent)
+
+`ostack-agent` answers questions with an LLM that calls the read-only
+`ostack` commands. The `agent:` section of `config.yaml` (see
+[`agent:`](#agent-llm-provider-of-ostack-agent)) selects the provider.
+Without an `agent:` section, `ostack-agent` is exactly `ostack chat` /
+`ostack ask` (Claude Code started directly).
+
+### Choosing and setting up a provider
+
+| | `openai-compat` | `claude-code` |
+| --- | --- | --- |
+| Who runs the tools | `ostack-agent` itself, in-process: the `ostack` tool allowlist, `load_skill` and `read_reference` | the Claude CLI (`claude -p`); `ostack-agent` only displays its events |
+| Needs the `claude` binary and `runtime/claude-settings.json` | no | yes (checked by the preflight) |
+| Model | `agent.model`; `/model NAME` switches to a name from `agent.models` | chosen by the Claude CLI; `/model` only shows it |
+| `ostack-agent eval` | yes | no (exit 1) |
+| Full-screen chat with the `[tui]` extra | yes | yes |
+| Endpoint the data goes to | `agent.base_url` | the endpoint configured for the Claude CLI |
+
+**`openai-compat` setup.** Any server with an OpenAI-compatible
+`POST {base_url}/chat/completions` API (a hosted service or a model served
+inside your network).
+
+1. Add the `agent:` section with `provider: openai-compat`, `base_url` and
+   `model` as shown in [`agent:`](#agent-llm-provider-of-ostack-agent).
+2. The key is only read from the environment variable whose **name** is in
+   `api_key_env` (for example `OSTACK_LLM_API_KEY`). Set it in the session
+   of the user `ostack-agent`, never in `config.yaml`: `config.yaml`
+   refuses secret-looking keys (such as `api_key:` or `token:`), and
+   `api_key_env` accepts only an upper-case variable name, not a key.
+   `read -rs` keeps the key off the screen and out of the shell history:
+
+   ```sh
+   read -rs OSTACK_LLM_API_KEY    # paste the key, then Enter
+   export OSTACK_LLM_API_KEY
+   ostack-agent
+   ```
+
+3. A local model needs no key (omit `api_key_env`) and may use plain
+   `http://` on a loopback address only, for example
+   `base_url: http://127.0.0.1:8000/v1` (or `http://localhost:8000/v1`);
+   `http://` to any other host is refused, use `https://` there.
+4. Proxy: there is no proxy option in `config.yaml`. An `https://`
+   `base_url` follows the standard `https_proxy` / `no_proxy` environment
+   variables (Python urllib default handling); add the host of an internal
+   endpoint to `no_proxy` to reach it directly. A loopback `http://`
+   `base_url` never goes through a proxy, so the key never leaves the host
+   in clear text.
+
+**`claude-code` setup.**
+
+1. Install the Claude CLI for the user `ostack-agent` and sign it in
+   (not covered here); `claude` must be on `PATH`.
+2. Set `agent: provider: claude-code` (`base_url`, `api_key_env` and
+   `models` are refused; `timeout_s` is the deadline per run).
+3. The preflight is the same as for `ostack ask` (step 7): never root, not
+   `stack`, `claude` on `PATH`, `runtime/claude-settings.json`
+   byte-identical to this version, no `.claude/settings.local.json`.
+4. The model is chosen by the Claude CLI (its own settings);
+   `agent.model` and `agent.max_steps` are not passed to `claude`.
+
+### Data egress
+
+**Data leaves the host with every provider: whatever the model sees is sent
+to the model endpoint.**
+
+- What is sent: the question, the earlier turns of the chat (questions,
+  answers, tool calls and results), every tool output (already redacted),
+  the content of every skill file the model loads and the system prompt
+  (on `openai-compat` the fixed prompt of `ostack-agent`, on `claude-code`
+  the prompt of Claude Code). With `claude-code`, files of the deploy copy
+  read with `Read`, `Grep` or `Glob` are sent too; the deploy copy must hold
+  no secrets (step 7).
+- Redaction (see [Secret redaction](#secret-redaction)) only hides secrets
+  such as passwords, `transport_url`, tokens and keys. Hostnames,
+  IP addresses, server, project and user IDs and names, and log text **are
+  still sent**. Use an endpoint you are allowed to send cloud inventory and
+  log lines to.
+- With `claude-code`, the Claude CLI may also send its own telemetry or
+  session data to its vendor; see the Claude CLI documentation for what it
+  sends and how to turn it off.
+- Air-gapped sites: use `openai-compat` with a local model, on a loopback
+  `http://` address or an internal `https://` endpoint.
+- `ostack-agent eval` sends only the scenario content (the question and the
+  recorded outputs, from fixtures), the skill files the model loads and the
+  system prompt; nothing from your cloud.
+- The `ostack` tool commands themselves never contact an LLM provider;
+  only the agent sessions do (`ostack-agent`, and Claude Code started by
+  `ostack chat` / `ostack ask`).
+
+### Security model per provider
+
+**`openai-compat`:**
+
+- The model has exactly three tools: `ostack`, `load_skill` and
+  `read_reference`. There is no shell, no file write and no network tool.
+- The `ostack` tool is an in-process allowlist (`agent/tools.py`), not a
+  subprocess: it runs only these subcommands: `detect`, `info`, `events`,
+  `logs`, `cp-health`, `node`. `chat` and `ask` are refused at any position,
+  and shell metacharacters and control characters are refused although no
+  shell is involved. Every command then goes through the same `readonly`
+  guard, argument checks and redaction as the CLI, and ssh to the nodes
+  reaches only the node wrapper.
+- `load_skill` and `read_reference` read only `.md` files below
+  `<deploy_root>/.claude/skills`; symlinks are refused below the skills
+  root (checked component by component before opening), and the content is
+  size-capped and redacted.
+- The runtime profile `runtime/claude-settings.json` is **not** used on
+  this path (it applies only to the Claude CLI).
+- The main boundary is the OS user `ostack-agent` (step 1).
+
+**`claude-code`:**
+
+- The Claude CLI runs the tools under the permission profile
+  `runtime/claude-settings.json`, passed with `--settings`; the preflight
+  refuses to start unless the profile is a regular file whose sha256 equals
+  this version.
+- The profile is not an "`ostack` only" allowlist: Claude Code also runs
+  its own built-in read-only commands inside the deploy copy (see
+  [step 7](#7-run-the-agent)).
+- Claude Code merges the profile with other settings files, among them
+  the user settings `~/.claude/settings.json` of `ostack-agent`, which can
+  allow again what the profile does not. The preflight refuses a
+  `.claude/settings.local.json` (and a `.claude/settings.json` that is not
+  an exact copy of the profile) in the deploy root, but only warns about a
+  user-level `~/.claude/settings.json`; keep no allow rules there (see
+  [step 7](#7-run-the-agent)).
+- Every `ostack` command still goes through the `readonly` guard, and ssh
+  to the nodes reaches only the node wrapper.
+- The main boundary is the OS user `ostack-agent` (step 1); the profile is
+  the second layer on top of it.
+- `ostack-agent` only displays the events `claude` reports (cleaned and
+  redacted); it runs no tool itself on this path.
+
+**Both providers:**
+
+- Nesting guard: every agent entry point exits 1 when `OSTACK_AGENT_SESSION`
+  or `CLAUDECODE` is set, so a session cannot start another one.
+- File writes: `openai-compat` gives the model no write tool. On
+  `claude-code` the profile denies `Edit`, `Write` and `NotebookEdit`, but
+  only while no other settings file (user `~/.claude/settings.json`) allows
+  more; the preflight warns about one (see step 7). The only file
+  `ostack-agent` writes is the one the operator asks for with
+  `/export` (a new file, mode `0600`). The Claude CLI keeps its own session
+  data in the home directory of `ostack-agent`.
+- No secrets in `config.yaml`: secret-looking keys are refused, the
+  provider key comes from the environment variable named by `api_key_env`
+  and the OpenStack credential stays in `clouds.yaml`, which the model
+  never sees.
 
 ## Commands
 
@@ -2037,11 +2190,20 @@ repository are scrubbed fixtures.
 
 ## Skills
 
-The runtime agent is Claude Code started in this repository (or a copy of
-`.claude/skills/` in the operator's project). Skills live in
-`.claude/skills/<name>/SKILL.md`; Claude Code picks one by its `description`
-when a question matches, or the operator names it (for example
-`/check-control-plane`).
+Skills live in `.claude/skills/<name>/SKILL.md` of the deploy copy and are
+used by both providers (see
+[Agent application (ostack-agent)](#agent-application-ostack-agent)):
+
+- `claude-code` (and `ostack chat` / `ostack ask`): Claude Code, started in
+  the deploy root, picks a skill by its `description` when a question
+  matches, or the operator names it (for example `/check-control-plane`).
+- `openai-compat`: the in-process agent reads a skill with `load_skill` and
+  its extra files with `read_reference`, only from
+  `<deploy_root>/.claude/skills`; the system prompt tells it which skill
+  fits which kind of question.
+
+The skills are provider-neutral: the same files serve both providers, and
+they name only `ostack` commands, never a provider-specific tool.
 
 | Skill | Use |
 | --- | --- |
