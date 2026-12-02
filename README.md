@@ -1698,7 +1698,9 @@ Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` a
 ### `agent:` (LLM provider of `ostack-agent`)
 
 Optional section for the agent application; the `ostack` tool CLI ignores it.
-Only validated for now (the providers that use it come in later tasks):
+Not wired into `ostack-agent` yet: the `openai-compat` provider exists as a
+library (`ostack_agent.providers.openai_compat`, one non-streaming
+`POST {base_url}/chat/completions`); `claude-code` comes in a later task:
 
 ```yaml
 agent:
@@ -1720,6 +1722,10 @@ agent:
 - `base_url` must use `https://`; `http://` is accepted only for a loopback
   host (`localhost`, `127.0.0.0/8`, `::1`). User info (`user:pass@`), a query
   and a fragment are refused because they could carry a key.
+- `openai-compat` never follows redirects, always verifies TLS certificates,
+  caps responses at 4 MiB and the socket timeout at `min(timeout_s, 300)`
+  seconds, sends loopback `http://` requests without a proxy and never shows
+  the key, the full `base_url` or the response body in an error.
 - `claude-code` refuses `base_url` and `api_key_env`.
 - `model`: 1-128 chars `[A-Za-z0-9._:/@-]`, not starting with `-`.
 

@@ -322,6 +322,16 @@ def _api_key_env(value: Any, where: str) -> str:
     return value
 
 
+def check_agent_base_url(value: Any) -> str:
+    """Re-check ``agent.base_url`` (for providers); raises ConfigError, never echoes."""
+    return _base_url(value, "agent.base_url")
+
+
+def check_agent_api_key_env(value: Any) -> str:
+    """Re-check ``agent.api_key_env`` (for providers); raises ConfigError, never echoes."""
+    return _api_key_env(value, "agent.api_key_env")
+
+
 def _max_steps(value: Any, where: str) -> int:
     if type(value) is not int or not 1 <= value <= AGENT_MAX_STEPS_CAP:
         raise ConfigError(f"{where}: must be an integer from 1 to {AGENT_MAX_STEPS_CAP}")

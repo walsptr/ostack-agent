@@ -26,6 +26,7 @@ src/ostack_agent/          Python package, two entry points (below)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   agent/skills.py          bounded `load_skill`/`read_reference` tools (shipped skill .md only, no symlinks)
   agent/transcript.py      in-memory transcript + redacted, size-capped markdown render (no file I/O)
+  providers/openai_compat.py  openai-compat LLM provider (stdlib HTTP, no redirects, verified TLS, size/timeout caps)
   export.py                only file writer of the agent app: new .md, O_EXCL|O_NOFOLLOW, mode 0600
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
