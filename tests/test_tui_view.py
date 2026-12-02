@@ -738,6 +738,10 @@ def test_no_other_module_imports_tui() -> None:
         "platform/base.py",
         "agent/loop.py",
         "providers/openai_compat.py",
+        "agent_app.py",
+        "agent_cli.py",
+        "claude_runner.py",
+        "export.py",
     ):
         assert required in checked
 
@@ -745,3 +749,70 @@ def test_no_other_module_imports_tui() -> None:
 def test_pyproject_has_no_tui_extra() -> None:
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "prompt_toolkit" not in text and "prompt-toolkit" not in text
+
+
+# --------------------------------------------------------------------------
+# add_note and the 4b-1 follow-ups
+# --------------------------------------------------------------------------
+
+
+def test_add_note_between_and_during_turns() -> None:
+    v = ChatView(SECRETS)
+    v.add_note(f"note {FAKE_KEY} password=hunter2\x1b[31m\nsecond\tline")
+    v.begin_turn("q")
+    v.on_event(TextDelta("live\n"))
+    v.add_note("during the turn")
+    v.end_turn(_result("live\n"))
+    texts = _texts(v)
+    assert texts[0].startswith("note ")
+    assert texts[0] == agent_app.display_line(texts[0])
+    assert texts[1:] == ["q", "live", "during the turn"]
+    assert all(style == STYLE_NOTE for style, text in v.render() if text.startswith("note"))
+    _assert_clean(v)
+
+
+def test_add_note_is_one_bounded_line() -> None:
+    v = ChatView()
+    v.add_note("x" * 1000 + "\n" + "y" * 10)
+    assert len(v.render()) == 1
+    assert len(_texts(v)[0]) == agent_app.MAX_LINE_CHARS
+
+
+def test_add_note_needs_text() -> None:
+    with pytest.raises(TypeError):
+        ChatView().add_note(None)  # type: ignore[arg-type]
+
+
+def test_tool_output_only_matches_current_turn() -> None:
+    v = ChatView()
+    v.begin_turn("q1")
+    v.on_event(_call("reused"))  # no output: the turn was stopped
+    v.end_turn(_result("", STOP_CANCELLED))
+    v.begin_turn("q2")
+    v.on_event(ToolOutput("reused", 0, "must not attach\n"))
+    v.end_turn(_result())
+    assert "  exit_code 0, 1 lines" not in _texts(v)
+    v.begin_turn("q3")
+    v.on_event(_call("reused", ["detect"]))
+    v.on_event(ToolOutput("reused", 0, "mine\n"))
+    v.end_turn(_result())
+    v.toggle_tool(0)
+    v.toggle_tool(1)
+    texts = _texts(v)
+    assert texts.count("  exit_code 0, 1 lines") == 1
+    assert texts[texts.index("> ostack detect") + 1 :][:2] == ["  exit_code 0, 1 lines", "mine"]
+    assert "must not attach" not in texts
+
+
+def test_end_turn_keeps_lines_built_by_close_segment() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta("before the tool\n"))
+    v.on_event(_call("c1"))
+    closed = v._blocks[1]  # noqa: SLF001 - the first answer segment
+    lines = closed.lines
+    assert lines == ["before the tool"]
+    v.on_event(TextDelta("after"))
+    v.end_turn(_result("after"))
+    assert closed.lines is lines
+    assert _texts(v) == ["q", "before the tool", "> ostack info server", "after"]

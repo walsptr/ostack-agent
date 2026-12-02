@@ -18,8 +18,14 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   scrubbed, cleaned, redacted and scrubbed again, each line cut to
   :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`, at most
   :data:`MAX_TOOL_BODY_LINES` lines plus a ``[N more lines]`` marker;
-- unknown tool call ids, other event types and events outside a turn are
-  ignored (no exception, nothing shown);
+- a tool output is matched only against the tool blocks of the current
+  turn (a tool call id reused by an earlier turn never receives it);
+- unknown tool call ids, malformed tool outputs (an id that is not a
+  ``str``, an exit code that is not an ``int``; an output that is not a
+  ``str`` gives an empty body), other event types and events outside a
+  turn are ignored (no exception, nothing shown);
+- ``add_note(text)`` adds one static note line (cleaned, redacted and
+  scrubbed like every other line), during a turn or between turns;
 - ``end_turn(result)`` finishes the last segment; every answer segment then
   shows its final lines (:attr:`LiveText.final_lines`: the answer exactly
   as the line-based chat prints it, plus ``[answer truncated]``), with the
@@ -83,6 +89,7 @@ TURN_ACTIVE = "a turn is already active"
 NO_TURN = "no turn is active"
 NOT_A_RESULT = "result must be a TurnResult"
 QUESTION_NOT_TEXT = "question must be a string"
+NOTE_NOT_TEXT = "note must be a string"
 INPUT_NOT_TEXT = "input must be a string"
 SECRETS_NOT_TEXT = "secrets must be strings"
 INDEX_NOT_INT = "tool index must be an integer"
@@ -220,6 +227,7 @@ class ChatView:
         self._active = False
         self._segment: Optional[_AnswerBlock] = None
         self._turn_answers: List[_AnswerBlock] = []
+        self._turn_tools: List[_ToolBlock] = []
 
     @property
     def turn_active(self) -> bool:
@@ -242,6 +250,7 @@ class ChatView:
         self._active = True
         self._segment = None
         self._turn_answers = []
+        self._turn_tools = []
 
     def on_event(self, event: Any) -> None:
         """Take one ``run_turn`` event; never raises for an unexpected one."""
@@ -262,8 +271,8 @@ class ChatView:
         if not isinstance(result, TurnResult):
             raise TypeError(NOT_A_RESULT)
         self._close_segment()
+        # Every segment was closed (lines = final lines) by _close_segment.
         for block in self._turn_answers:
-            block.lines = [_shown(line, self._secrets) for line in block.live.final_lines]
             block.replaced = block.live.diverged
         if result.stop_reason != STOP_DONE:
             reason = display_line(str(result.stop_reason), secrets=self._secrets)
@@ -274,6 +283,14 @@ class ChatView:
         self._active = False
         self._segment = None
         self._turn_answers = []
+        self._turn_tools = []
+
+    def add_note(self, text: str) -> None:
+        """Add one static note line (cleaned, redacted, scrubbed, bounded)."""
+        if not isinstance(text, str):
+            raise TypeError(NOTE_NOT_TEXT)
+        line = _shown(display_line(text, secrets=self._secrets), self._secrets)
+        self._blocks.append(_NoteBlock(line))
 
     def clear(self) -> None:
         """Remove every block (RuntimeError while a turn is active)."""
@@ -350,7 +367,9 @@ class ChatView:
         self._close_segment()
         call_id = call.id if isinstance(call.id, str) else None
         header = _shown(tool_call_line(call, self._secrets), self._secrets)
-        self._blocks.append(_ToolBlock(call_id=call_id, header=header))
+        block = _ToolBlock(call_id=call_id, header=header)
+        self._blocks.append(block)
+        self._turn_tools.append(block)
 
     def _tool_output(self, output: ToolOutput) -> None:
         if not isinstance(output.tool_call_id, str):
@@ -358,12 +377,8 @@ class ChatView:
         code = output.exit_code
         if isinstance(code, bool) or not isinstance(code, int):
             return
-        for block in reversed(self._blocks):
-            if (
-                isinstance(block, _ToolBlock)
-                and block.status is None
-                and block.call_id == output.tool_call_id
-            ):
+        for block in reversed(self._turn_tools):
+            if block.status is None and block.call_id == output.tool_call_id:
                 block.status = _shown(tool_output_line(output), self._secrets)
                 block.body = self._tool_body(output.output)
                 return
