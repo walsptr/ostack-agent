@@ -116,6 +116,21 @@ connection closed) or SIGTERM arrives as
 stderr, written quietly) and ends ``ask`` and the whole ``chat`` with
 ``128 + signum`` (129, 143).
 
+``ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]``
+(:func:`run_eval_command`, ``openai-compat`` only) runs fixture scenarios
+(``<DIR>/<NAME>/scenario.json``, default ``tests/fixtures/eval``) through
+:func:`ostack_agent.agent.evaluate.run_eval`: every tool call is answered
+from the scenario recordings, no ``ostack`` command is ever run. The file
+is read by :func:`read_scenario` (``O_NOFOLLOW`` directory and file,
+``O_NONBLOCK``, regular file only, byte cap before strict UTF-8 decoding);
+every problem is one fixed line that never shows the path or the file.
+stdout: per scenario ``PASS|FAIL <name> | steps N | tool calls N | evidence
+real R fake F | stop <reason>`` and its fixed reasons, then ``eval: P/T
+passed``; ``--report`` adds the redacted report, ``--json`` prints one
+object instead. Exit codes: 0 all passed, 1 a failure or setup error, 2
+invalid name or more than :data:`MAX_EVAL_SCENARIOS` scenarios, 130 on
+Ctrl-C.
+
 Import direction: only ``agent_cli`` imports this module; no read tool
 module, nothing in ``agent/`` and nothing in ``providers/`` may import it.
 This module is the only importer of :mod:`ostack_agent.claude_runner`; it
@@ -126,17 +141,27 @@ import contextlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
 import unicodedata
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import typer
 
 from ostack_agent import claude_runner, cli, launcher
+from ostack_agent.agent.evaluate import (
+    MAX_SCENARIO_CHARS,
+    NAME_PATTERN,
+    EvalResult,
+    Scenario,
+    ScenarioError,
+    parse_scenario,
+    run_eval,
+)
 from ostack_agent.agent.loop import (
     STOP_DONE,
     STOP_ERROR,
@@ -1574,3 +1599,322 @@ def _chat_loop(
             return ERROR_EXIT
         # Every stop reason: the loop guarantees a tool message per tool call.
         history = list(result.messages)
+
+
+# --------------------------------------------------------------------------
+# `ostack-agent eval`: replay fixture scenarios through the agent loop
+# --------------------------------------------------------------------------
+
+# Relative to the current directory: the scenarios live in a repo checkout
+# (a deployed copy has no tests/).
+EVAL_DEFAULT_DIR = os.path.join("tests", "fixtures", "eval")
+EVAL_SCENARIO_FILE = "scenario.json"
+MAX_EVAL_SCENARIOS = 32
+# UTF-8 needs at most 4 bytes per character: a file above this many bytes
+# can never be a valid scenario, so it is refused before decoding.
+MAX_SCENARIO_BYTES = MAX_SCENARIO_CHARS * 4
+_READ_CHUNK = 64 * 1024
+EVAL_NOT_RUN = "not_run"
+
+EVAL_NOT_OPENAI_COMPAT = f"{PROG} eval: needs 'agent: provider: {PROVIDER_NAME}' in config.yaml"
+EVAL_CLAUDE_CODE = (
+    f"{PROG} eval: agent.provider {CLAUDE_CODE_PROVIDER} is not supported"
+    " (its tools are run by the Claude CLI and cannot be replayed)"
+)
+EVAL_CONFIG_ERROR = f"{PROG} eval: config.yaml: {{error}}"
+EVAL_BAD_NAME = f"{PROG} eval: invalid scenario name (allowed: {NAME_PATTERN})"
+EVAL_TOO_MANY = f"{PROG} eval: more than {MAX_EVAL_SCENARIOS} scenarios"
+EVAL_NO_SCENARIOS = f"{PROG} eval: no scenarios found (directory missing, unreadable or empty)"
+EVAL_SUMMARY = "eval: {passed}/{total} passed"
+EVAL_LINE = (
+    "{verdict} {name} | steps {steps} | tool calls {calls} | evidence real {real}"
+    " fake {fake} | stop {stop}"
+)
+
+# Fixed reasons of a scenario that could not be read: never the path or
+# any part of the file.
+EVAL_READ_MISSING = "eval: the scenario directory or file does not exist"
+EVAL_READ_NOT_DIR = "eval: the scenario directory is not a directory (symlinks are refused)"
+EVAL_READ_NOT_FILE = "eval: scenario.json is not a regular file (symlinks are refused)"
+EVAL_READ_FAILED = "eval: scenario.json cannot be read"
+EVAL_READ_TOO_LARGE = f"eval: scenario.json is larger than {MAX_SCENARIO_BYTES} bytes"
+EVAL_READ_NOT_UTF8 = "eval: scenario.json is not valid UTF-8"
+EVAL_NAME_MISMATCH = "eval: the scenario name does not match its directory name"
+EVAL_NOT_STARTED = "eval: the agent turn could not be started"
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC
+
+
+def valid_scenario_name(name: Any) -> bool:
+    """True when ``name`` matches :data:`evaluate.NAME_PATTERN`."""
+    return isinstance(name, str) and re.fullmatch(NAME_PATTERN, name) is not None
+
+
+def _read_capped(fd: int, limit: int) -> bytes:
+    """At most ``limit + 1`` bytes of ``fd`` (one more shows the file is too large)."""
+    chunks: List[bytes] = []
+    total = 0
+    while total <= limit:
+        chunk = os.read(fd, min(_READ_CHUNK, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def read_scenario(directory: str, name: str) -> Tuple[Optional[Scenario], Optional[str]]:
+    """Read and parse ``<directory>/<name>/scenario.json``.
+
+    Returns ``(scenario, None)`` or ``(None, fixed reason)``; the reason
+    never holds the path or any part of the file. ``name`` must already
+    match :data:`NAME_PATTERN`. The ``name`` directory and the file are
+    opened with ``O_NOFOLLOW`` (a symlink is refused), the file with
+    ``O_NONBLOCK`` (a FIFO never blocks) and must be a regular file; at most
+    :data:`MAX_SCENARIO_BYTES` bytes are accepted, decoded as strict UTF-8
+    and parsed by :func:`parse_scenario`.
+    """
+    if not valid_scenario_name(name):
+        return None, EVAL_BAD_NAME
+    try:
+        dir_fd = os.open(os.path.join(directory, name), _DIR_FLAGS)
+    except FileNotFoundError:
+        return None, EVAL_READ_MISSING
+    except OSError:
+        # ELOOP (symlink), ENOTDIR (a file), EACCES, ...
+        return None, EVAL_READ_NOT_DIR
+    try:
+        try:
+            fd = os.open(EVAL_SCENARIO_FILE, _FILE_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None, EVAL_READ_MISSING
+        except OSError:
+            return None, EVAL_READ_NOT_FILE
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, EVAL_READ_NOT_FILE
+            data = _read_capped(fd, MAX_SCENARIO_BYTES)
+        except OSError:
+            return None, EVAL_READ_FAILED
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    if len(data) > MAX_SCENARIO_BYTES:
+        return None, EVAL_READ_TOO_LARGE
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None, EVAL_READ_NOT_UTF8
+    try:
+        scenario = parse_scenario(text)
+    except ScenarioError as exc:
+        return None, str(exc)  # a fixed message (see evaluate.ScenarioError)
+    if scenario.name != name:
+        return None, EVAL_NAME_MISMATCH
+    return scenario, None
+
+
+def list_scenarios(directory: str) -> Optional[List[str]]:
+    """Names of the scenario entries of ``directory`` (sorted), None if unreadable.
+
+    Every entry whose name matches :data:`NAME_PATTERN` and that is a
+    directory or a symlink (refused later by :func:`read_scenario`, so it
+    shows up as a failure instead of being skipped silently).
+    """
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return None
+    names = []
+    for entry in entries:
+        if not valid_scenario_name(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                names.append(entry.name)
+        except OSError:
+            continue
+    return sorted(names)
+
+
+def _not_run(name: str, reason: str) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "passed": False,
+        "stop_reason": EVAL_NOT_RUN,
+        "steps": 0,
+        "tool_calls": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "missing_headings": [],
+        "root_cause_ok": False,
+        "evidence_real": 0,
+        "evidence_fake": 0,
+        "reasons": [reason],
+        "report": "",
+    }
+
+
+def _eval_record(result: EvalResult) -> Dict[str, Any]:
+    score = result.score
+    return {
+        "name": result.name,
+        "passed": bool(result.passed),
+        "stop_reason": result.stop_reason,
+        "steps": result.steps,
+        "tool_calls": result.tool_calls,
+        "usage": {
+            "input_tokens": result.usage.input_tokens,
+            "output_tokens": result.usage.output_tokens,
+        },
+        "missing_headings": list(score.missing_headings),
+        "root_cause_ok": bool(score.root_cause_ok),
+        "evidence_real": score.evidence_real,
+        "evidence_fake": score.evidence_fake,
+        "reasons": list(score.reasons),
+        # Cleaned of escape/control characters and redacted again.
+        "report": answer_text(result.report),
+    }
+
+
+def _print_eval_record(console: Console, record: Dict[str, Any], show_report: bool) -> None:
+    console.out(
+        EVAL_LINE.format(
+            verdict="PASS" if record["passed"] else "FAIL",
+            name=record["name"],
+            steps=record["steps"],
+            calls=record["tool_calls"],
+            real=record["evidence_real"],
+            fake=record["evidence_fake"],
+            stop=record["stop_reason"],
+        )
+    )
+    for reason in record["reasons"]:
+        console.out("  - " + reason)
+    if show_report and record["report"]:
+        console.out(record["report"])
+
+
+def _eval_names(
+    console: Console, names: Sequence[str], directory: str
+) -> Tuple[Optional[List[str]], int]:
+    """The scenario names to run, or ``(None, exit code)`` after one fixed line."""
+    if names:
+        # Duplicates run once, in the given order.
+        chosen = list(dict.fromkeys(names))
+    else:
+        found = list_scenarios(directory)
+        if not found:
+            console.err(EVAL_NO_SCENARIOS)
+            return None, ERROR_EXIT
+        chosen = found
+    if len(chosen) > MAX_EVAL_SCENARIOS:
+        console.err(EVAL_TOO_MANY)
+        return None, USAGE_EXIT
+    return chosen, OK_EXIT
+
+
+def run_eval_command(
+    names: Sequence[str],
+    *,
+    scenario_dir: str = EVAL_DEFAULT_DIR,
+    json_out: bool = False,
+    show_report: bool = False,
+    allow_user: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+    out: Optional[Writer] = None,
+    err: Optional[Writer] = None,
+    provider_factory: Optional[ProviderFactory] = None,
+    preflight: Optional[AgentPreflightFn] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """``ostack-agent eval``: run fixture scenarios and print their scores.
+
+    Only ``agent: provider: openai-compat``. Every tool call is answered by
+    :class:`~ostack_agent.agent.evaluate.ReplayRunner` (never a real
+    ``ostack`` command). Exit codes: 0 when every scenario passed, 1 when
+    one failed or could not be read and for config/setup errors, 2 for an
+    invalid name or too many scenarios, 130 on Ctrl-C. Defaults as in
+    :func:`run_ask`.
+    """
+    provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
+    console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
+    try:
+        if not isinstance(names, (list, tuple)) or not all(valid_scenario_name(n) for n in names):
+            console.err(EVAL_BAD_NAME)  # the name is never echoed
+            return USAGE_EXIT
+        try:
+            cfg = load_config()
+        except ConfigError as exc:
+            console.err(EVAL_CONFIG_ERROR.format(error=console.line(str(exc))))
+            return ERROR_EXIT
+        agent_cfg = cfg.agent
+        if agent_cfg is not None and agent_cfg.provider == CLAUDE_CODE_PROVIDER:
+            console.err(EVAL_CLAUDE_CODE)
+            return ERROR_EXIT
+        if agent_cfg is None or agent_cfg.provider != PROVIDER_NAME:
+            console.err(EVAL_NOT_OPENAI_COMPAT)
+            return ERROR_EXIT
+        console.secrets = tuple(agent_secrets(agent_cfg, environ))
+        chosen, code = _eval_names(console, list(names), scenario_dir)
+        if chosen is None:
+            return code
+        ready = setup_agent(
+            cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight
+        )
+        if ready is None:
+            return ERROR_EXIT
+        provider, skills = ready
+        records = []
+        for name in chosen:
+            record = _eval_one(console, scenario_dir, name, provider, skills, agent_cfg, clock)
+            records.append(record)
+            if not json_out:
+                _print_eval_record(console, record, show_report)
+        passed = sum(1 for r in records if r["passed"])
+        if json_out:
+            console.out(json.dumps({"results": records, "passed": passed, "total": len(records)}))
+        else:
+            console.out(EVAL_SUMMARY.format(passed=passed, total=len(records)))
+        code = OK_EXIT if passed == len(records) else ERROR_EXIT
+    except KeyboardInterrupt:
+        console.err_quietly(INTERRUPTED)
+        return INTERRUPTED_EXIT
+    except OutputFailed:
+        return ERROR_EXIT
+    return ERROR_EXIT if console.failed else code
+
+
+def _eval_one(
+    console: Console,
+    directory: str,
+    name: str,
+    provider: Provider,
+    skills: SkillLibrary,
+    agent_cfg: AgentConfig,
+    clock: Callable[[], float],
+) -> Dict[str, Any]:
+    """Read, run and score one scenario; the JSON record of its result."""
+    scenario, problem = read_scenario(directory, name)
+    if scenario is None:
+        return _not_run(name, problem or EVAL_READ_FAILED)
+    try:
+        result = run_eval(
+            scenario,
+            provider,
+            max_steps=agent_cfg.max_steps,
+            timeout_s=agent_cfg.timeout_s,
+            clock=clock,
+            skills=skills,
+        )
+    except (TypeError, ValueError):
+        return _not_run(name, EVAL_NOT_STARTED)
+    if result.stop_reason != STOP_DONE:
+        # The provider error text (scrubbed and redacted), on stderr only.
+        line = TURN_STOPPED.format(reason=result.stop_reason)
+        if result.error:
+            line += ": " + console.line(result.error)
+        console.err(line)
+    return _eval_record(result)

@@ -940,7 +940,8 @@ Two commands are installed:
   `agent: provider: openai-compat`, and `ostack-agent ask` renders one
   `claude` stream-json run (`ostack-agent [chat]` a chat of resumed runs,
   full-screen on a terminal with the `[tui]` extra) with
-  `agent: provider: claude-code`. It has no
+  `agent: provider: claude-code`. `ostack-agent eval` scores the agent on
+  recorded scenarios (below). It has no
   read commands: `ostack-agent detect` (or
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
@@ -975,6 +976,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
+| `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -1967,6 +1969,71 @@ Without an `agent:` section, and when `config.yaml` is invalid,
 `ostack-agent` and `ostack-agent chat` are exactly `ostack chat` (for
 `provider: claude-code` see
 [`ostack-agent chat` with `claude-code`](#ostack-agent-chat-with-claude-code)).
+
+### `ostack-agent eval` (scoring the agent on recorded scenarios)
+
+`ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]
+[--allow-user NAME]` checks how well the configured model answers an
+incident, without a cloud. A scenario is one operator question plus the
+recorded output of the `ostack` commands an agent may run to answer it
+(`<DIR>/<NAME>/scenario.json`; format in `src/ostack_agent/agent/evaluate.py`).
+The agent runs one normal turn (same system prompt, skills and limits as
+`ask`), but every `ostack` tool call is answered from the recordings: no
+`ostack` command, ssh, `oc` or OpenStack API call ever runs. A command that
+was not recorded gets a fixed "no recorded output" answer.
+
+```
+$ cd ostack-agent                       # a repo checkout: the scenarios are in tests/
+$ ostack-agent eval
+provider: openai-compat, model: example-model
+PASS no-valid-host | steps 6 | tool calls 9 | evidence real 7 fake 0 | stop done
+eval: 1/1 passed
+```
+
+- Only `agent: provider: openai-compat`. Without an `agent:` section, or
+  with `provider: claude-code` (its tools are run by the Claude CLI and
+  cannot be replayed), it prints one line and exits 1; it never falls
+  back to `ostack ask`. The setup (preflight, provider, skills) is the
+  same as `ask`.
+- `--dir` defaults to `tests/fixtures/eval`, relative to the current
+  directory (a repo checkout; a deployed copy has no `tests/`). Without a
+  NAME every subdirectory whose name matches `[a-z0-9][a-z0-9-]{0,63}`
+  runs, in alphabetical order, at most 32. A NAME must match that pattern
+  (`../x`, `a/b`, `-x` are usage errors, exit 2, not echoed); the
+  `name` inside `scenario.json` must equal its directory name.
+- Reading is bounded: the scenario directory and `scenario.json` must not
+  be symlinks, the file must be a regular file of at most 4 MiB of strict
+  UTF-8 and a valid scenario. Otherwise the scenario counts as failed with
+  one fixed reason (`stop not_run`); the path and the file content are
+  never printed.
+- Output (stdout): per scenario one line
+  `PASS|FAIL <name> | steps N | tool calls N | evidence real R fake F | stop <reason>`,
+  then `  - <reason>` per failure reason, and a last line
+  `eval: P/T passed`. `--report` also prints each (redacted) report.
+  `--json` prints one object `{"results": [...], "passed": P, "total": T}`;
+  each result has `name`, `passed`, `stop_reason`, `steps`, `tool_calls`,
+  `usage` (`input_tokens`, `output_tokens`), `missing_headings`,
+  `root_cause_ok`, `evidence_real`, `evidence_fake`, `reasons` and
+  `report`. The header and a `turn stopped (...)` line go to stderr.
+- PASS means: the turn ended normally (`stop done`), the report has all 8
+  headings of the RCA report template, its `Root cause` section contains
+  every expected root cause phrase and does not say "not proven", and at
+  least the expected number of distinct `Evidence` quotes
+  (`-> "..."`, 12 characters or more) appear in one line of an output that
+  was really replayed during the run, with no fake quote. Each failure
+  reason is a fixed sentence, for example `report: an Evidence quote is not
+  part of one line of the replayed output`.
+- Exit codes: 0 when every scenario passed; 1 when one failed or could not
+  be read, for config or setup errors (only the variable name of a missing
+  key is shown) and when output cannot be written; 2 for an invalid NAME or
+  more than 32 scenarios; 130 on Ctrl-C.
+- The key and the full `base_url` are never printed (replaced with `***`,
+  also inside the report and the JSON).
+
+**Data sent to the provider:** only the scenario content (the question
+and the recorded outputs the model asks for, redacted again) and the
+skill files the model loads; nothing from your cloud. The scenarios in this
+repository are scrubbed fixtures.
 
 ## Skills
 

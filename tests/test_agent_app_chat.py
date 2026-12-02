@@ -620,9 +620,16 @@ def test_agent_app_reads_no_files_and_starts_no_process():
     text = Path(agent_app.__file__).read_text(encoding="utf-8")
     for word in ("subprocess", "os.system", "execv", "Popen", "write_text", "read_text"):
         assert word not in text
-    # No builtin open(); the only os.open is /dev/null after a broken pipe.
+    # No builtin open(). os.open: /dev/null after a broken pipe, and the
+    # read-only scenario reader of `ostack-agent eval` (fixed flags).
     assert re.findall(r"(?<![\w.])open\(", text) == []
-    assert re.findall(r"os\.open\(([^)]*)\)", text) == ["os.devnull, os.O_WRONLY"]
+    assert re.findall(r"os\.open\(([^)]*)\)", text) == [
+        "os.devnull, os.O_WRONLY",
+        "os.path.join(directory, name",
+        "EVAL_SCENARIO_FILE, _FILE_FLAGS, dir_fd=dir_fd",
+    ]
+    assert agent_app._DIR_FLAGS & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) == 0
+    assert agent_app._FILE_FLAGS & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC) == 0
 
 
 def test_broken_pipe_through_cli_has_no_traceback(env, monkeypatch):

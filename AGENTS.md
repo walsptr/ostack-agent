@@ -22,8 +22,8 @@ Supported platforms (in this order of implementation):
   openstack-rca/           RCA workflow + references/<platform>.md
 src/ostack_agent/          Python package, two entry points (below)
   cli.py                   `ostack`: read-only tool CLI; subcommands below
-  agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`)
-  agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat); `ask` via claude_runner (claude-code)
+  agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`, `eval`)
+  agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat); `ask` via claude_runner (claude-code); `eval` replays fixture scenarios (openai-compat)
   agent/prompt.py          fixed system prompt + first-turn messages (pure)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   agent/skills.py          bounded `load_skill`/`read_reference` tools (shipped skill .md only, no symlinks)
@@ -48,13 +48,14 @@ node-wrapper/              Bash ForceCommand wrapper installed on nodes (whiteli
 tests/fixtures/<platform>/ captured sample outputs/logs, scrubbed
 ```
 Entry points: `ostack-agent` is the agent application (no arguments or
-`chat` = interactive session, `ask` = one question; it reuses the launcher of
+`chat` = interactive session, `ask` = one question, `eval` = score the agent
+on recorded fixture scenarios without running any tool; it reuses the launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand with exit 2).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched
 session gets `OSTACK_AGENT_SESSION=1` (`launcher.launch_env`), and every agent
-entry point (`ostack chat`/`ask`, `ostack-agent` with or without `chat`/`ask`)
+entry point (`ostack chat`/`ask`, `ostack-agent` with or without `chat`/`ask`/`eval`)
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,

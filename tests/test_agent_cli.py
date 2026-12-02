@@ -157,7 +157,12 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
     commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
     # chat and ask choose between the agent loop (openai-compat) and
     # cli.chat / cli.ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
-    assert commands == {"chat": agent_cli.chat, "ask": agent_cli.ask}
+    # eval: tests/test_agent_eval_cli.py.
+    assert commands == {
+        "chat": agent_cli.chat,
+        "ask": agent_cli.ask,
+        "eval": agent_cli.eval_command,
+    }
 
 
 def _write_agent(deploy, agent):
@@ -242,10 +247,10 @@ def _help_commands(text):
     return [m.group(1) for m in re.finditer(r"^\s{2}(\S+)\s", section, flags=re.M)]
 
 
-def test_help_lists_only_chat_and_ask():
+def test_help_lists_only_chat_ask_and_eval():
     result = runner.invoke(agent_cli.app, ["--help"])
     assert result.exit_code == 0
-    assert _help_commands(result.stdout) == ["chat", "ask"]
+    assert _help_commands(result.stdout) == ["chat", "ask", "eval"]
     flat = " ".join(result.stdout.split())
     assert "are in 'ostack'" in flat
 

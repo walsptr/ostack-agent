@@ -40,7 +40,14 @@ AGENT_SECTIONS = {
 }
 
 OSTACK_ENTRY_POINTS = [["chat"], ["ask", "why?"], ["ask", "--json", "why?"]]
-AGENT_ENTRY_POINTS = [[], ["chat"], ["ask", "why?"], ["ask", "--json", "why?"]]
+AGENT_ENTRY_POINTS = [
+    [],
+    ["chat"],
+    ["ask", "why?"],
+    ["ask", "--json", "why?"],
+    ["eval"],
+    ["eval", "--json", "no-valid-host"],
+]
 
 
 # --------------------------------------------------------------------------
@@ -156,6 +163,7 @@ def _forbid_everything(monkeypatch) -> Forbidden:
         "run_chat",
         "run_ask_claude_code",
         "run_chat_claude_code",
+        "run_eval_command",
         "claude_popen",
         "claude_preflight",
     ):

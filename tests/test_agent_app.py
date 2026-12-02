@@ -894,6 +894,7 @@ def test_agent_app_imports():
         "json",
         "os",
         "re",
+        "stat",  # read_scenario: regular file check of `eval`
         "threading",  # ClosableClaudeSession (cancel event, lock)
         "sys",
         "time",
@@ -907,6 +908,8 @@ def test_agent_app_imports():
         "ostack_agent.claude_runner",
         "ostack_agent.cli",
         "ostack_agent.launcher",
+        # `ostack-agent eval` (M5 part 5b): parse, replay and score scenarios.
+        "ostack_agent.agent.evaluate",
         "ostack_agent.agent.loop",
         "ostack_agent.agent.prompt",
         "ostack_agent.agent.provider",

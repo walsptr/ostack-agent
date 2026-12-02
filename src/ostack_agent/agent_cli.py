@@ -22,8 +22,11 @@ and extra rules as ``openai-compat``, both inside
 ``claude`` process group is ended and reaped) with exit code ``128 +
 signum``. Otherwise (no ``agent:`` section, invalid
 config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
-preflight, argv, cwd, environment and exit codes). Any other subcommand is a usage error (exit
-2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
+preflight, argv, cwd, environment and exit codes). ``eval`` replays the fixture scenarios
+(``tests/fixtures/eval/<NAME>/scenario.json``) through the agent loop with
+``openai-compat`` only (:func:`ostack_agent.agent_app.run_eval_command`);
+it never runs an ``ostack`` command. Any other subcommand is a usage error
+(exit 2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
 entry point exits 1 before reading the config
 (:func:`ostack_agent.cli.refuse_nested_session`), so an agent session cannot
@@ -36,7 +39,7 @@ read tool module may import this one.
 """
 
 import sys
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 import typer
 
@@ -51,7 +54,8 @@ app = typer.Typer(
     name="ostack-agent",
     help=(
         "OStack Agent: start the read-only OpenStack operations agent. "
-        "Without a command it starts an interactive session (same as 'chat'). "
+        "Without a command it starts an interactive session (same as 'chat'); "
+        "'eval' scores the agent on recorded fixture scenarios. "
         "The read-only commands (detect, info, events, logs, cp-health, node) "
         "are in 'ostack'."
     ),
@@ -218,3 +222,45 @@ def ask(
         )
         raise typer.Exit(code=code)
     cli.ask(question=question, json_out=json_out, allow_user=allow_user)
+
+
+EvalNamesArg = typer.Argument(
+    None,
+    metavar="NAME",
+    help="Scenario names (directories below --dir); default: all of them.",
+)
+
+
+@app.command("eval", context_settings={"ignore_unknown_options": True})
+def eval_command(
+    names: Optional[List[str]] = EvalNamesArg,
+    scenario_dir: str = typer.Option(
+        agent_app.EVAL_DEFAULT_DIR,
+        "--dir",
+        metavar="DIR",
+        help="Directory of the scenarios (<DIR>/<NAME>/scenario.json).",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="JSON output."),
+    show_report: bool = typer.Option(
+        False, "--report", help="Also print the (redacted) report of each scenario."
+    ),
+    allow_user: Optional[str] = cli.AllowUserOpt,
+) -> None:
+    """Score the agent on recorded scenarios (openai-compat only).
+
+    Each scenario is a question plus recorded ostack outputs: the agent's
+    tool calls are answered from the recordings (no ostack command, ssh or
+    cloud access) and its RCA report is scored (headings, root cause,
+    evidence quotes that really appear in the replayed output). Only the
+    scenario content and the loaded skills are sent to the provider. Exit
+    code 0 when every scenario passed, 1 otherwise.
+    """
+    cli.refuse_nested_session(PROG)
+    code = agent_app.run_eval_command(
+        names or [],
+        scenario_dir=scenario_dir,
+        json_out=json_out,
+        show_report=show_report,
+        allow_user=allow_user,
+    )
+    raise typer.Exit(code=code)

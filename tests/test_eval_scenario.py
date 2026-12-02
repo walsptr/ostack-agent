@@ -616,7 +616,8 @@ def test_no_read_tool_module_imports_evaluate() -> None:
     checked = set()
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
-        if rel == "agent/evaluate.py":
+        # agent_app.py runs `ostack-agent eval`; no read tool module may.
+        if rel in ("agent/evaluate.py", "agent_app.py"):
             continue
         checked.add(rel)
         for name in _imported_modules(path):
