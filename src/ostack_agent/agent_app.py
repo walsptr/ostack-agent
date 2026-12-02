@@ -38,8 +38,16 @@ Output (line based, no TUI), the same for ``ask`` and every ``chat`` turn:
 conversation (``TurnResult.messages`` of the last turn plus the new
 question) is kept in memory only; it is refused, never trimmed, above
 :data:`MAX_CHAT_MESSAGES` messages or :data:`MAX_CHAT_CHARS` characters.
-Slash commands: ``/help``, ``/clear``, ``/export [FILE.md]``, ``/exit``,
-``/quit``.
+Slash commands: ``/help``, ``/clear``, ``/export [FILE.md]``, ``/model
+[NAME]``, ``/exit``, ``/quit``.
+
+``/model`` prints the active model and the allowlist
+(:meth:`AgentConfig.available_models`: ``agent.model``, then
+``agent.models``). ``/model NAME`` with a listed NAME builds a new provider
+through the same factory, ``agent:`` section and key variable with only the
+model replaced; the conversation is kept and the ``/export`` header follows
+the active model. Any other NAME gets one fixed line (never echoed) and
+builds nothing.
 
 ``/export`` writes the current conversation (the context of the next turn)
 as markdown through :func:`ostack_agent.export.write_export` (new file only,
@@ -74,7 +82,9 @@ turn that completed (a failed, timed out or interrupted turn, or one whose
 ``result`` is an error, keeps the previous id). Each turn is rendered like
 ``ask`` (the header only once per chat). Slash commands: ``/help``,
 ``/clear`` (forget the session id and the shown history: the next turn
-starts a new conversation), ``/export [FILE.md]``, ``/exit``, ``/quit``.
+starts a new conversation), ``/export [FILE.md]``, ``/model`` (static:
+the model reported by ``claude`` or ``-`` and a fixed line that the Claude
+CLI chooses it; no process is started), ``/exit``, ``/quit``.
 ``/export`` writes what the chat showed, with the same file and path rules
 as above: per turn the question, each tool call (the parser's cleaned,
 redacted input summary), each tool result (``status: ok|error`` and the
@@ -119,6 +129,7 @@ import sys
 import threading
 import time
 import unicodedata
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
@@ -188,6 +199,7 @@ EXIT_COMMANDS = ("/exit", "/quit")
 HELP_COMMAND = "/help"
 CLEAR_COMMAND = "/clear"
 EXPORT_COMMAND = "/export"
+MODEL_COMMAND = "/model"
 # The longest accepted /export path (characters).
 MAX_EXPORT_PATH_CHARS = 4096
 EXPORT_DEFAULT_NAME = PROG + "-{stamp}.md"
@@ -197,6 +209,8 @@ CHAT_HELP = (
     "  /clear            start a new conversation (the history is dropped)",
     "  /export [FILE.md] write the conversation to a new markdown file (mode 0600,",
     "                    never overwritten; default ostack-agent-<UTC time>.md here)",
+    "  /model [NAME]     show the model and the configured ones (agent.model,",
+    "                    agent.models), or use NAME from now on (history kept)",
     "  /exit             leave (also /quit or Ctrl-D)",
     "anything else is sent to the agent as a question",
 )
@@ -208,6 +222,8 @@ CLAUDE_CHAT_HELP = (
     "  /export [FILE.md] write what was shown (tool calls, redacted tool output,",
     "                    answers) to a new markdown file (mode 0600, never",
     "                    overwritten; default ostack-agent-<UTC time>.md here)",
+    "  /model            show the model reported by claude (chosen by the Claude",
+    "                    CLI; it cannot be changed here)",
     "  /exit             leave (also /quit or Ctrl-D)",
     "anything else is sent to the agent as a question",
 )
@@ -228,6 +244,16 @@ TURN_STOPPED = f"{PROG}: turn stopped ({{reason}})"
 INTERRUPTED = f"{PROG}: interrupted"
 CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
 UNKNOWN_COMMAND = f"{PROG}: unknown command (type /help)"
+# /model: the active model, the allowlist (agent.model + agent.models) and
+# the fixed messages. A refused argument is never echoed.
+MODEL_LINE = "model: {model}"
+MODELS_LINE = "available: {models}"
+MODEL_SET = f"{PROG}: model set to {{model}}"
+UNKNOWN_MODEL = f"{PROG}: unknown model (type /model to list)"
+CLAUDE_MODEL_FIXED = f"{PROG}: the model is chosen by the Claude CLI and cannot be changed here"
+# The longest printed model list (agent.models holds at most 16 names of at
+# most 128 characters).
+MAX_MODELS_LINE_CHARS = 2400
 CONVERSATION_TOO_LONG = f"{PROG}: conversation too long; use /clear"
 CONVERSATION_CLEARED = f"{PROG}: conversation cleared"
 INPUT_UNREADABLE = f"{PROG}: cannot read input"
@@ -249,6 +275,7 @@ Writer = Callable[[str], None]
 LineReader = Callable[[str], str]
 Clock = Callable[[], datetime]
 ProviderFactory = Callable[[AgentConfig, Mapping[str, str]], Provider]
+ModelProvider = Callable[[str], Provider]
 AgentPreflightFn = Callable[[Optional[str], Optional[str]], launcher.AgentPreflight]
 ClaudePreflightFn = Callable[[Optional[str], Optional[str]], launcher.Preflight]
 
@@ -1220,6 +1247,10 @@ def _claude_chat_loop(
                     text[len(EXPORT_COMMAND) + 1 :].strip(),
                     omitted=history.omitted,
                 )
+            elif is_model_command(text):
+                # Static: claude chooses its model; nothing is started.
+                console.err(MODEL_LINE.format(model=renderer.model or "-"))
+                console.err(CLAUDE_MODEL_FIXED)
             else:
                 console.err(UNKNOWN_COMMAND)
             continue
@@ -1325,6 +1356,66 @@ class Exporter:
         console.err(EXPORTED.format(count=count))
 
 
+def is_model_command(text: str) -> bool:
+    """True for ``/model`` alone or followed by a space (``text`` is stripped)."""
+    return text == MODEL_COMMAND or text.startswith(MODEL_COMMAND + " ")
+
+
+def model_argument(text: str) -> str:
+    """The stripped NAME of a ``/model NAME`` line (empty for ``/model``)."""
+    return text[len(MODEL_COMMAND) + 1 :].strip()
+
+
+def model_provider_for(
+    agent_cfg: AgentConfig, environ: Mapping[str, str], provider_factory: ProviderFactory
+) -> ModelProvider:
+    """``name -> provider``: the same factory, ``agent:`` section and key
+    environment variable, only the model replaced."""
+
+    def build(name: str) -> Provider:
+        return provider_factory(replace(agent_cfg, model=name), environ)
+
+    return build
+
+
+def model_lines(console: Console, agent_cfg: AgentConfig) -> List[str]:
+    """The two ``/model`` lines: the active model and the allowlist."""
+    models = ", ".join(agent_cfg.available_models())
+    return [
+        MODEL_LINE.format(model=console.line(agent_cfg.model or "-")),
+        MODELS_LINE.format(models=console.line(models or "-", MAX_MODELS_LINE_CHARS)),
+    ]
+
+
+def _model_command(
+    console: Console,
+    agent_cfg: AgentConfig,
+    name: str,
+    model_provider: Optional[ModelProvider],
+) -> Optional[Tuple[Provider, AgentConfig]]:
+    """Handle ``/model [NAME]``; the new provider and section, or None (unchanged).
+
+    Only a NAME listed in :meth:`AgentConfig.available_models` is used; any
+    other argument gets the fixed :data:`UNKNOWN_MODEL` line (never echoed)
+    and builds nothing.
+    """
+    if not name:
+        for text in model_lines(console, agent_cfg):
+            console.err(text)
+        return None
+    if model_provider is None or name not in agent_cfg.available_models():
+        console.err(UNKNOWN_MODEL)
+        return None
+    try:
+        provider = model_provider(name)
+    except (ProviderError, ConfigError, ValueError, TypeError) as exc:
+        # Fixed messages (an environment variable name at most).
+        console.err(_error_line(console, exc))
+        return None
+    console.err(MODEL_SET.format(model=console.line(name)))
+    return provider, replace(agent_cfg, model=name)
+
+
 def conversation_too_long(messages: Sequence[Message]) -> bool:
     """True when ``messages`` exceed :data:`MAX_CHAT_MESSAGES` or :data:`MAX_CHAT_CHARS`."""
     if len(messages) > MAX_CHAT_MESSAGES:
@@ -1378,7 +1469,16 @@ def run_chat(
         provider, skills = ready
         console.err(CHAT_READY)
         exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
-        return _chat_loop(console, provider, skills, agent_cfg, read_line, clock, exporter)
+        return _chat_loop(
+            console,
+            provider,
+            skills,
+            agent_cfg,
+            read_line,
+            clock,
+            exporter,
+            model_provider_for(agent_cfg, environ, provider_factory),
+        )
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
@@ -1394,7 +1494,10 @@ def _chat_loop(
     read_line: LineReader,
     clock: Callable[[], float],
     exporter: "Exporter",
+    model_provider: Optional[ModelProvider] = None,
 ) -> int:
+    """The line-based openai-compat chat; ``model_provider(name)`` builds the
+    provider for ``/model NAME`` (None: ``/model`` only lists)."""
     # None: no conversation yet (the next turn starts with build_messages).
     history: Optional[List[Message]] = None
     while True:
@@ -1415,6 +1518,12 @@ def _chat_loop(
                 console.err(CONVERSATION_CLEARED)
             elif text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
                 exporter.export(history, text[len(EXPORT_COMMAND) + 1 :].strip())
+            elif is_model_command(text):
+                switched = _model_command(console, agent_cfg, model_argument(text), model_provider)
+                if switched is not None:
+                    # The history is kept: the next turn continues it.
+                    provider, agent_cfg = switched
+                    exporter.model = agent_cfg.model or ""
             else:
                 console.err(UNKNOWN_COMMAND)
             continue

@@ -66,6 +66,7 @@ from ostack_agent.agent_app import (
     EXPORT_COMMAND,
     HELP_COMMAND,
     MAX_LINE_CHARS,
+    MODEL_COMMAND,
     SCRUBBED,
     TURN_STOPPED,
     PathAliases,
@@ -100,6 +101,7 @@ CMD_EXIT = "exit"
 CMD_HELP = "help"
 CMD_CLEAR = "clear"
 CMD_EXPORT = "export"
+CMD_MODEL = "model"
 CMD_UNKNOWN = "unknown"
 CMD_QUESTION = "question"
 
@@ -191,7 +193,8 @@ _Block = Union[_UserBlock, _AnswerBlock, _ToolBlock, _NoteBlock]
 class Command:
     """One parsed input line: ``kind`` (``CMD_*``) and its ``argument``.
 
-    ``argument`` is the export path (possibly empty) for ``CMD_EXPORT`` and
+    ``argument`` is the export path (possibly empty) for ``CMD_EXPORT``, the
+    stripped model name (possibly empty) for ``CMD_MODEL`` and
     the stripped question for ``CMD_QUESTION`` (still to be checked with
     :func:`ostack_agent.cli.question_problem`); empty otherwise.
     """
@@ -206,7 +209,8 @@ def parse_command(text: str) -> Command:
     The line is stripped; a blank line is ``CMD_EMPTY``. A line starting
     with ``/`` is a command only when it equals one exactly (``/HELP``,
     ``/exit now`` and ``/export<TAB>x`` are ``CMD_UNKNOWN``); ``/export``
-    alone or followed by a space carries the stripped rest as the path.
+    alone or followed by a space carries the stripped rest as the path,
+    ``/model`` likewise the model name.
     Any other line is ``CMD_QUESTION``.
     """
     if not isinstance(text, str):
@@ -224,6 +228,8 @@ def parse_command(text: str) -> Command:
         return Command(CMD_CLEAR)
     if text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
         return Command(CMD_EXPORT, text[len(EXPORT_COMMAND) + 1 :].strip())
+    if text == MODEL_COMMAND or text.startswith(MODEL_COMMAND + " "):
+        return Command(CMD_MODEL, text[len(MODEL_COMMAND) + 1 :].strip())
     return Command(CMD_UNKNOWN)
 
 

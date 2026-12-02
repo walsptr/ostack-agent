@@ -201,7 +201,19 @@ def test_help_lines_as_notes() -> None:
     assert c.lines() == expected
 
 
-@pytest.mark.parametrize("line", ["/HELP", "/exit now", "/model", "/", "//", "/export\tx"])
+@pytest.mark.parametrize("line", ["/model", " /model ", "/model example-model", "/model x y"])
+def test_model_static_note_no_turn(line: str) -> None:
+    provider = Scripted([[TextDelta("never")]])
+    c = _make(provider)
+    assert c.submit(line) == RESULT_HANDLED
+    assert _texts(c) == [controller_mod.MODEL_NOT_IN_TUI]
+    assert controller_mod.MODEL_NOT_IN_TUI == (
+        "ostack-agent: /model is not available in the full-screen chat yet"
+    )
+    assert not c.busy and provider.calls == []
+
+
+@pytest.mark.parametrize("line", ["/HELP", "/exit now", "/modelx", "/", "//", "/export\tx"])
 def test_unknown_command_not_echoed(line: str) -> None:
     c = _make()
     assert c.submit(line) == RESULT_HANDLED

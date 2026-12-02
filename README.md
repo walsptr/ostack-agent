@@ -1778,7 +1778,11 @@ that path, the tools are run by the Claude CLI itself under
   on stdin, never as an argument.
 - Commands: `/help`, `/clear` (forget the session and the shown history:
   the next question starts a new Claude session), `/export [FILE.md]`,
-  `/exit`, `/quit` or Ctrl-D (exit 0). Any other `/...` line prints
+  `/model`, `/exit`, `/quit` or Ctrl-D (exit 0). `/model` (with or without
+  a name) prints `model: <model reported by claude>` (`-` before the first
+  turn) and that the model is chosen by the Claude CLI and cannot be
+  changed here; it starts no `claude` process and changes neither the
+  session nor the `/export` history. Any other `/...` line prints
   `unknown command`; an invalid question is refused without being echoed
   and the chat goes on.
 - `/export [FILE.md]` follows the same file rules as the
@@ -1827,7 +1831,9 @@ to stderr first.
   input leaves with exit code 0; Ctrl-T opens or closes the last tool
   block.
 - `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
-  the line-based chat above; their messages are shown as notes.
+  the line-based chat above; their messages are shown as notes. `/model`
+  shows only the note `/model is not available in the full-screen chat
+  yet`.
 - On every way out (`/exit`, Ctrl-C, Ctrl-D, an error, `HUP`/`TERM` with
   exit code 129/143) the session is closed: no new turn can start and a
   running `claude` is ended and reaped with its whole process group.
@@ -1873,7 +1879,9 @@ closes).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines).
 - `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
-  the line-based chat below; their messages are shown as notes.
+  the line-based chat below; their messages are shown as notes. `/model`
+  shows only the note `/model is not available in the full-screen chat
+  yet` (use the line-based chat to switch models for now).
 
 **Line-based chat (fallback).** Without a terminal (a pipe, a redirect, a
 script) the chat is line-based and its output is unchanged. On a terminal
@@ -1901,7 +1909,8 @@ The control plane is healthy: ...
   holds only the answers (cleaned and redacted, once per turn).
 - Commands (the whole line, surrounding spaces ignored): `/help` lists
   them, `/clear` starts a new conversation, `/export [FILE.md]` saves it
-  (below), `/exit` or `/quit` (or Ctrl-D)
+  (below), `/model [NAME]` shows or switches the model (below), `/exit` or
+  `/quit` (or Ctrl-D)
   leaves with exit code 0. Any other line starting with `/` is
   `unknown command` (not echoed, nothing is sent). Every other non-empty
   line is sent as a question; empty lines are ignored and a question over
@@ -1931,6 +1940,16 @@ The control plane is healthy: ...
   Before the first turn or after `/clear` it prints `nothing to export`.
   On success one line `ostack-agent: transcript exported (N messages)` goes
   to stderr. `/export` sends nothing to the provider and runs no tool.
+- `/model` prints `model: <active model>` and `available: <names>`
+  (`agent.model` first, then `agent.models`, comma separated) on stderr.
+  `/model NAME` with a NAME exactly from that list prints
+  `ostack-agent: model set to NAME`; from the next turn on the same
+  `base_url` and the same key (`api_key_env`) are used with that model, the
+  conversation is kept, and the `/export` header shows the active model.
+  Any other NAME prints `ostack-agent: unknown model (type /model to list)`
+  (not echoed), nothing is sent and the model stays. Without
+  `agent.models` only `agent.model` is available. The key and `base_url`
+  are never shown.
 - Otherwise the conversation is kept in memory only: nothing is written to
   disk and it is gone when the chat ends. There is no history file (and no
   line editing in the line-based chat).
@@ -2056,6 +2075,9 @@ agent:
   provider: openai-compat              # openai-compat | claude-code
   base_url: https://llm.example.com/v1 # openai-compat only, required
   model: example-model                 # required for openai-compat, optional for claude-code
+  models:                              # openai-compat only, optional: more names for /model
+    - example-model-large
+    - example-model-small
   api_key_env: OSTACK_LLM_API_KEY      # NAME of the env var holding the key, optional
   max_steps: 20                        # 1-50, default 20
   timeout_s: 600                       # seconds, >0 and <=1800, default 600
@@ -2075,8 +2097,13 @@ agent:
   caps responses at 4 MiB and the socket timeout at `min(timeout_s, 300)`
   seconds, sends loopback `http://` requests without a proxy and never shows
   the key, the full `base_url` or the response body in an error.
-- `claude-code` refuses `base_url` and `api_key_env`.
+- `claude-code` refuses `base_url`, `api_key_env` and `models`.
 - `model`: 1-128 chars `[A-Za-z0-9._:/@-]`, not starting with `-`.
+- `models`: optional list of 1-16 different model names (each like
+  `model`) served by the same `base_url` with the same key; the
+  line-based chat can switch to them with `/model NAME`. The allowlist is
+  `model` first, then `models` (a repeat of `model` is listed once); no
+  other name can be chosen in the chat.
 
 ## Read-only guard
 

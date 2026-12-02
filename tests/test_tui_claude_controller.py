@@ -43,7 +43,7 @@ from ostack_agent.tui.claude_controller import (
     TURN_NOT_STARTED,
     ClaudeChatController,
 )
-from ostack_agent.tui.controller import QUESTION_REFUSED
+from ostack_agent.tui.controller import MODEL_NOT_IN_TUI, QUESTION_REFUSED
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -379,7 +379,17 @@ def test_help_lines() -> None:
     assert _styled(c, STYLE_NOTE) == expected == _texts(c)
 
 
-@pytest.mark.parametrize("text", ["/HELP", "/exit now", "/model", "/export\tx"])
+@pytest.mark.parametrize("text", ["/model", "/model opus"])
+def test_model_static_note_no_turn(text: str) -> None:
+    session = FakeSession()
+    c = _make(session)
+    assert c.submit(text) == RESULT_HANDLED
+    assert _texts(c) == [MODEL_NOT_IN_TUI]
+    assert not c.busy
+    assert session.calls == [] and session.resets == 0
+
+
+@pytest.mark.parametrize("text", ["/HELP", "/exit now", "/MODEL", "/export\tx"])
 def test_unknown_command(text: str) -> None:
     session = FakeSession()
     c = _make(session)

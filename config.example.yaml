@@ -41,10 +41,16 @@ log_timezone: UTC
 # api_key_env is the NAME of the env var that holds the key (omit it for a
 # local model without a key); OS_*, PATH, HOME, LD_*, PYTHON*, SSH_* are refused.
 # max_steps: 1-50 (default 20); timeout_s: seconds, above 0 up to 1800 (default 600).
+# models (openai-compat only, optional): 1-16 more model names of the same
+# base_url and key that `/model NAME` in the line-based chat may switch to;
+# `/model` lists model first, then models. Any other name is refused.
 # agent:
 #   provider: openai-compat
 #   base_url: https://llm.example.com/v1
 #   model: example-model
+#   models:
+#     - example-model-large
+#     - example-model-small
 #   api_key_env: OSTACK_LLM_API_KEY
 #   max_steps: 20
 #   timeout_s: 600

@@ -889,6 +889,7 @@ def test_agent_app_imports():
     tops = {n.split(".")[0] for n in names}
     assert tops <= {
         "contextlib",
+        "dataclasses",
         "datetime",
         "json",
         "os",

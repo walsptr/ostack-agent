@@ -71,6 +71,7 @@ from ostack_agent.tui.view import (
     CMD_EXIT,
     CMD_EXPORT,
     CMD_HELP,
+    CMD_MODEL,
     CMD_QUESTION,
     TURN_ACTIVE,
     ChatView,
@@ -90,6 +91,8 @@ RESULT_BUSY = "busy"
 BUSY_NOTE = f"{PROG}: {TURN_ACTIVE}"
 TURN_FAILED = f"{PROG}: the turn failed ({{name}})"
 QUESTION_REFUSED = f"{PROG} chat: {{problem}}"
+# Temporary note for /model (TUI part 4d-2 makes it work here).
+MODEL_NOT_IN_TUI = f"{PROG}: /model is not available in the full-screen chat yet"
 
 RunTurn = Callable[..., TurnResult]
 Clock = Callable[[], datetime]
@@ -188,6 +191,10 @@ class ChatController:
             return self._clear()
         if kind == CMD_EXPORT:
             self._export(command.argument)
+            return RESULT_HANDLED
+        if kind == CMD_MODEL:
+            # Temporary (TUI part 4d-2 adds /model here): no turn, no switch.
+            self._notes((MODEL_NOT_IN_TUI,))
             return RESULT_HANDLED
         if kind == CMD_QUESTION:
             return self._question(command.argument)

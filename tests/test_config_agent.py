@@ -315,6 +315,99 @@ def test_model_error_never_echoes_value():
 
 
 # --------------------------------------------------------------------------
+# models (/model allowlist)
+# --------------------------------------------------------------------------
+
+
+def test_models_absent_is_empty_and_available_is_model_only():
+    cfg = parse_agent(dict(OPENAI))
+    assert cfg.models == ()
+    assert cfg.available_models() == ("example-model",)
+    assert parse_agent(agent(models=None)).models == ()
+
+
+def test_models_accepted_as_tuple_model_first_without_duplicates():
+    cfg = parse_agent(agent(models=["big", "example-model", "org/small@v1"]))
+    assert cfg.models == ("big", "example-model", "org/small@v1")
+    assert isinstance(cfg.models, tuple)
+    assert cfg.model == "example-model"
+    assert cfg.available_models() == ("example-model", "big", "org/small@v1")
+
+
+def test_models_maximum_accepted():
+    names = [f"m{index}" for index in range(config_mod.AGENT_MODELS_MAX)]
+    assert len(parse_agent(agent(models=names)).models) == 16
+
+
+def test_available_models_without_model():
+    assert AgentConfig(provider="claude-code").available_models() == ()
+    assert AgentConfig(provider="x", models=("a", "b")).available_models() == ("a", "b")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        "example-model",
+        {"a": "b"},
+        5,
+        True,
+        ("a",),
+        [f"m{index}" for index in range(17)],
+    ],
+)
+def test_models_shape_rejected(value):
+    msg = rejected(agent(models=value), r"agent\.models: must be a list of 1 to 16")
+    assert "example-model" not in msg.replace("agent.models", "")
+
+
+@pytest.mark.parametrize(
+    "item",
+    ["", "-m", "a" * 129, "m m", "m;rm", "m\n", "mé", 1, None, True, ["m"], {"m": 1}],
+)
+def test_models_item_rejected(item):
+    rejected(agent(models=["ok", item]), r"agent\.models\[1\]: must be 1-128 chars")
+
+
+def test_models_item_error_never_echoes_value():
+    assert MARK not in rejected(agent(models=[f"{MARK} x"]))
+    assert MARK not in rejected(agent(models=[MARK, MARK]))
+
+
+def test_models_duplicate_rejected():
+    rejected(agent(models=["a", "b", "a"]), r"agent\.models: must not list the same model twice")
+
+
+def test_models_from_yaml_tuple(tmp_path):
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "agent:\n  provider: openai-compat\n  base_url: https://llm.example.com/v1\n"
+        "  model: example-model\n  models:\n    - other-model\n",
+        encoding="utf-8",
+    )
+    assert load_config(str(path)).agent.models == ("other-model",)
+
+
+def test_claude_code_refuses_models():
+    rejected({"provider": "claude-code", "models": ["sonnet"]}, "does not accept 'models'")
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        [{"token": MARK}],
+        [{"api_key": MARK}],
+        [{"x": {"passphrase": MARK}}],
+        {"secret": MARK},
+    ],
+)
+def test_models_does_not_open_the_secret_check(models):
+    with pytest.raises(ConfigError, match="must not contain secrets") as info:
+        parse_config({"agent": agent(models=models)})
+    assert MARK not in str(info.value)
+
+
+# --------------------------------------------------------------------------
 # api_key_env
 # --------------------------------------------------------------------------
 
@@ -462,4 +555,5 @@ def test_example_agent_block_parses_when_uncommented():
         api_key_env="OSTACK_LLM_API_KEY",
         max_steps=20,
         timeout_s=600,
+        models=("example-model-large", "example-model-small"),
     )

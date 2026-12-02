@@ -883,12 +883,57 @@ def test_export_model_dash_without_init(env, tmp_path):
     assert "- model: m\n" not in text  # never the configured model
 
 
+# --------------------------------------------------------------------------
+# /model (static: the Claude CLI chooses the model)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("line", ["/model", "  /model  ", "/model opus", "/model sk-not-echoed"])
+def test_model_before_first_turn_static_no_process(env, line):
+    code, out, err = _chat(env, [line], popen=_never)
+    assert code == 0 and out == []
+    assert err == [READY, "model: -", agent_app.CLAUDE_MODEL_FIXED]
+    assert "not-echoed" not in "\n".join(err)
+
+
+def test_model_after_turn_shows_init_model_and_changes_nothing(env, tmp_path):
+    records = [tmp_path / "r0.json", tmp_path / "r1.json"]
+    rec = PlanPopen([{"FAKE_RECORD": str(path)} for path in records])
+    code, out, err = _chat(
+        env, ["one", "/model", "/model other-model", "two", "/export"], popen=rec, now=lambda: FIXED
+    )
+    assert code == 0 and out == [BASIC_ANSWER, BASIC_ANSWER]
+    shown = ["model: claude-model-fixture", agent_app.CLAUDE_MODEL_FIXED]
+    start = err.index(shown[0])
+    assert err[start : start + 4] == shown + shown
+    # No process for /model: the second turn still resumes the first session.
+    assert len(rec.calls) == 2
+    base = _base_argv(env)
+    assert rec.argv(0) == base
+    assert rec.argv(1) == base + ["--resume", SID_BASIC]
+    for path in records:
+        assert "other-model" not in json.loads(path.read_text(encoding="utf-8"))["argv"]
+    assert err[-1] == agent_app.EXPORTED.format(count=8)
+    text = _read(env)
+    assert "- model: claude-model-fixture" in text
+    assert "other-model" not in text and "/model" not in text
+
+
+def test_help_lists_model_line_claude(env):
+    _code, _out, err = _chat(env, ["/help"], popen=_never)
+    assert any(line.lstrip().startswith("/model") for line in err)
+    assert any("cannot be changed here" in line for line in err)
+
+
 def test_readme_documents_claude_code_export():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     start = text.index("### `ostack-agent chat` with `claude-code`")
     section = text[start : text.index("\n### ", start + 1)]
     flat = " ".join(section.split())
-    assert "not available" not in flat
+    # The only "not available" is the temporary full-screen /model note.
+    assert "not available" not in flat.replace(
+        "`/model is not available in the full-screen chat yet`", ""
+    )
     for phrase in (
         "`/export [FILE.md]`",
         "`ostack-agent-YYYYMMDDTHHMMSSZ.md`",

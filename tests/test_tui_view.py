@@ -32,6 +32,7 @@ from ostack_agent.tui.view import (
     CMD_EXIT,
     CMD_EXPORT,
     CMD_HELP,
+    CMD_MODEL,
     CMD_QUESTION,
     CMD_UNKNOWN,
     LIVE_REPLACED,
@@ -557,7 +558,15 @@ def test_status_line_scrubs_before_the_cut() -> None:
         ("/export\tx.md", Command(CMD_UNKNOWN)),
         ("/exports", Command(CMD_UNKNOWN)),
         ("/", Command(CMD_UNKNOWN)),
-        ("/model x", Command(CMD_UNKNOWN)),
+        ("/model", Command(CMD_MODEL, "")),
+        ("  /model  ", Command(CMD_MODEL, "")),
+        ("/model x", Command(CMD_MODEL, "x")),
+        ("/model   big-model  ", Command(CMD_MODEL, "big-model")),
+        ("/model a b", Command(CMD_MODEL, "a b")),
+        ("/modelx", Command(CMD_UNKNOWN)),
+        ("/MODEL", Command(CMD_UNKNOWN)),
+        ("/Model x", Command(CMD_UNKNOWN)),
+        ("/model\tx", Command(CMD_UNKNOWN)),
         ("what is /help?", Command(CMD_QUESTION, "what is /help?")),
         ("  show servers  ", Command(CMD_QUESTION, "show servers")),
     ],
@@ -593,7 +602,13 @@ def _chat_loop_outcome(line: str) -> Command:
             raise EOFError
         return line
 
-    cfg = AgentConfig(provider="openai-compat", max_steps=2, timeout_s=30.0)
+    cfg = AgentConfig(
+        provider="openai-compat",
+        model="model-a",
+        models=("model-b",),
+        max_steps=2,
+        timeout_s=30.0,
+    )
     code = agent_app._chat_loop(
         console,
         provider,
@@ -602,12 +617,20 @@ def _chat_loop_outcome(line: str) -> Command:
         read_line,
         time.monotonic,
         exporter,  # type: ignore[arg-type]
+        lambda name: provider,
     )
     assert code == agent_app.OK_EXIT
     if len(reads) == 1:
         return Command(CMD_EXIT)
     if exporter.calls:
         return Command(CMD_EXPORT, exporter.calls[0][1])
+    if agent_app.MODEL_LINE.format(model="model-a") in err.lines:
+        return Command(CMD_MODEL, "")
+    if agent_app.MODEL_SET.format(model="model-b") in err.lines:
+        return Command(CMD_MODEL, "model-b")
+    if agent_app.UNKNOWN_MODEL in err.lines:
+        # The refused argument is never echoed: not "model-b" and not empty.
+        return Command(CMD_MODEL, "<refused>")
     if agent_app.UNKNOWN_COMMAND in err.lines:
         return Command(CMD_UNKNOWN)
     if agent_app.CONVERSATION_CLEARED in err.lines:
@@ -645,6 +668,12 @@ EQUIVALENCE_INPUTS = (
     "/",
     "//",
     "/model",
+    " /model ",
+    "/model model-b",
+    "/model   model-b  ",
+    "/modelx",
+    "/MODEL",
+    "/model\tmodel-b",
     "is web-1 up?",
     "  why did req-1 fail?  ",
     "x" * (cli.MAX_QUESTION_LEN + 1),
@@ -654,6 +683,12 @@ EQUIVALENCE_INPUTS = (
 @pytest.mark.parametrize("line", EQUIVALENCE_INPUTS)
 def test_parse_command_matches_line_based_chat(line: str) -> None:
     assert parse_command(line) == _chat_loop_outcome(line)
+
+
+@pytest.mark.parametrize("line", ["/model nope", "/model model-b x", "/model model-a\x01"])
+def test_parse_command_model_refused_names_match_line_based_chat(line: str) -> None:
+    assert parse_command(line).kind == CMD_MODEL
+    assert _chat_loop_outcome(line) == Command(CMD_MODEL, "<refused>")
 
 
 # --------------------------------------------------------------------------

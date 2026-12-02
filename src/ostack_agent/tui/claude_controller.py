@@ -74,6 +74,7 @@ from ostack_agent.agent_app import (
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui.controller import (
     BUSY_NOTE,
+    MODEL_NOT_IN_TUI,
     QUESTION_REFUSED,
     RESULT_BUSY,
     RESULT_EXIT,
@@ -88,6 +89,7 @@ from ostack_agent.tui.view import (
     CMD_EXIT,
     CMD_EXPORT,
     CMD_HELP,
+    CMD_MODEL,
     CMD_QUESTION,
     ChatView,
     checked_aliases,
@@ -229,6 +231,10 @@ class ClaudeChatController:
             return self._clear()
         if kind == CMD_EXPORT:
             self._export(command.argument)
+            return RESULT_HANDLED
+        if kind == CMD_MODEL:
+            # Temporary (TUI part 4d-2 adds /model here): no turn, no switch.
+            self._notes((MODEL_NOT_IN_TUI,))
             return RESULT_HANDLED
         if kind == CMD_QUESTION:
             return self._question(command.argument)

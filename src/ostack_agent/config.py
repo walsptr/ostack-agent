@@ -55,7 +55,11 @@ AGENT_MAX_STEPS_CAP = 50
 AGENT_TIMEOUT_CAP_S = 1800
 AGENT_DEFAULT_MAX_STEPS = 20
 AGENT_DEFAULT_TIMEOUT_S = 600
-_AGENT_KEYS = frozenset({"provider", "base_url", "model", "api_key_env", "max_steps", "timeout_s"})
+_AGENT_KEYS = frozenset(
+    {"provider", "base_url", "model", "models", "api_key_env", "max_steps", "timeout_s"}
+)
+# agent.models: extra model names selectable with /model in the chat.
+AGENT_MODELS_MAX = 16
 # The only path where a key containing "key" is allowed (see _reject_secrets).
 _SECRET_EXEMPT_PATHS = frozenset({("agent", "api_key_env")})
 _BASE_URL_MAX = 2048
@@ -95,6 +99,13 @@ class AgentConfig:
     api_key_env: Optional[str] = None
     max_steps: int = AGENT_DEFAULT_MAX_STEPS
     timeout_s: float = AGENT_DEFAULT_TIMEOUT_S
+    # Extra model names (agent.models) the chat may switch to with /model.
+    models: Tuple[str, ...] = ()
+
+    def available_models(self) -> Tuple[str, ...]:
+        """``model`` first, then ``models``, without duplicates (the /model allowlist)."""
+        names = ([self.model] if self.model else []) + list(self.models)
+        return tuple(dict.fromkeys(name for name in names if isinstance(name, str)))
 
 
 @dataclass(frozen=True)
@@ -304,6 +315,16 @@ def _model(value: Any, where: str) -> str:
     return value
 
 
+def _models(value: Any, where: str) -> Tuple[str, ...]:
+    """``agent.models``: 1-16 distinct model names. Never echoed."""
+    if not isinstance(value, list) or not 1 <= len(value) <= AGENT_MODELS_MAX:
+        raise ConfigError(f"{where}: must be a list of 1 to {AGENT_MODELS_MAX} model names")
+    names = tuple(_model(item, f"{where}[{index}]") for index, item in enumerate(value))
+    if len(set(names)) != len(names):
+        raise ConfigError(f"{where}: must not list the same model twice")
+    return names
+
+
 def _api_key_env(value: Any, where: str) -> str:
     """Name (not value) of the env var holding the provider key. Never echoed."""
     error = ConfigError(
@@ -368,7 +389,7 @@ def _agent(raw: Any, where: str) -> Optional[AgentConfig]:
             if raw.get(required) is None:
                 raise ConfigError(f"{where}: provider openai-compat requires {required!r}")
     else:
-        for refused in ("base_url", "api_key_env"):
+        for refused in ("base_url", "api_key_env", "models"):
             if raw.get(refused) is not None:
                 raise ConfigError(f"{where}: provider {provider} does not accept {refused!r}")
 
@@ -378,6 +399,7 @@ def _agent(raw: Any, where: str) -> Optional[AgentConfig]:
 
     max_steps = opt("max_steps", _max_steps)
     timeout_s = opt("timeout_s", _timeout_s)
+    models = opt("models", _models)
     return AgentConfig(
         provider=provider,
         model=opt("model", _model),
@@ -385,6 +407,7 @@ def _agent(raw: Any, where: str) -> Optional[AgentConfig]:
         api_key_env=opt("api_key_env", _api_key_env),
         max_steps=AGENT_DEFAULT_MAX_STEPS if max_steps is None else max_steps,
         timeout_s=AGENT_DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s,
+        models=() if models is None else models,
     )
 
 
