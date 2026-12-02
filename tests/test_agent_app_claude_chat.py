@@ -930,10 +930,8 @@ def test_readme_documents_claude_code_export():
     start = text.index("### `ostack-agent chat` with `claude-code`")
     section = text[start : text.index("\n### ", start + 1)]
     flat = " ".join(section.split())
-    # The only "not available" is the temporary full-screen /model note.
-    assert "not available" not in flat.replace(
-        "`/model is not available in the full-screen chat yet`", ""
-    )
+    assert "not available" not in flat
+    assert "`/model` (with or without a name) shows the model reported by `claude`" in flat
     for phrase in (
         "`/export [FILE.md]`",
         "`ostack-agent-YYYYMMDDTHHMMSSZ.md`",

@@ -20,6 +20,14 @@ Input rules are those of the line-based chat (:func:`view.parse_command`):
 - ``/export [FILE.md]`` -> the existing exporter of the line-based chat
   (same messages, new file mode 0600, the path never echoed), shown as
   notes; it writes the history of the finished turns;
+- ``/model`` -> the two lines of :func:`~ostack_agent.agent_app.model_lines`
+  (also while a turn runs); ``/model NAME`` -> :func:`~ostack_agent.agent_app.model_command`
+  of the line-based chat: only a NAME of :meth:`AgentConfig.available_models`
+  builds a provider with ``model_provider(NAME)`` (refused with a static
+  note while a turn runs, the factory not called); on success the next turn
+  uses it, the history is kept and ``/export`` names the new model; any
+  other NAME (or no ``model_provider``) gets the fixed ``unknown model``
+  note, never echoed; a failing factory leaves the model unchanged;
 - any other command -> ``unknown command``;
 - a question -> refused with a static note while a turn runs
   (:data:`RESULT_BUSY`), when :func:`ostack_agent.cli.question_problem`
@@ -61,7 +69,9 @@ from ostack_agent.agent_app import (
     UNKNOWN_COMMAND,
     Console,
     Exporter,
+    ModelProvider,
     conversation_too_long,
+    model_command,
     utc_now,
 )
 from ostack_agent.config import AgentConfig, Config
@@ -91,8 +101,6 @@ RESULT_BUSY = "busy"
 BUSY_NOTE = f"{PROG}: {TURN_ACTIVE}"
 TURN_FAILED = f"{PROG}: the turn failed ({{name}})"
 QUESTION_REFUSED = f"{PROG} chat: {{problem}}"
-# Temporary note for /model (TUI part 4d-2 makes it work here).
-MODEL_NOT_IN_TUI = f"{PROG}: /model is not available in the full-screen chat yet"
 
 RunTurn = Callable[..., TurnResult]
 Clock = Callable[[], datetime]
@@ -123,6 +131,7 @@ class ChatController:
         now: Optional[Clock] = None,
         run_turn: Optional[RunTurn] = None,
         on_change: Optional[Callable[[], None]] = None,
+        model_provider: Optional[ModelProvider] = None,
     ) -> None:
         _check_on_change(on_change)
         self._secrets: Tuple[str, ...] = checked_secrets(secrets)
@@ -132,6 +141,7 @@ class ChatController:
         self._agent_cfg = agent_cfg
         self._clock = clock
         self._run_turn = run_turn
+        self._model_provider = model_provider
         self._on_change = on_change
         self._lock = threading.Lock()
         # None: no conversation yet (the next turn starts with build_messages).
@@ -142,10 +152,15 @@ class ChatController:
         # True once the active turn delivered an event to the view.
         self._events_seen = False
         self._cancel: Optional[threading.Event] = None
-        # Export messages are collected here (UI thread only), then shown.
-        self._export_notes: List[str] = []
-        console = Console(self._export_notes.append, self._export_notes.append, self._secrets)
-        self._exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
+        # Export and /model messages are collected here (UI thread only),
+        # then shown as notes.
+        self._console_notes: List[str] = []
+        self._console = Console(
+            self._console_notes.append, self._console_notes.append, self._secrets
+        )
+        self._exporter = Exporter(
+            self._console, cfg, agent_cfg, now if now is not None else utc_now
+        )
 
     # -- state for the UI ---------------------------------------------------
 
@@ -154,6 +169,12 @@ class ChatController:
         """True while a turn thread runs."""
         with self._lock:
             return self._thread is not None
+
+    @property
+    def model(self) -> Optional[str]:
+        """The active model name as configured (raw; clean it to show it)."""
+        with self._lock:
+            return self._agent_cfg.model
 
     def lines(self) -> List[Tuple[str, str]]:
         """A copy of the rendered view: ``(style class, text)`` per line."""
@@ -193,9 +214,7 @@ class ChatController:
             self._export(command.argument)
             return RESULT_HANDLED
         if kind == CMD_MODEL:
-            # Temporary (TUI part 4d-2 adds /model here): no turn, no switch.
-            self._notes((MODEL_NOT_IN_TUI,))
-            return RESULT_HANDLED
+            return self._model(command.argument)
         if kind == CMD_QUESTION:
             return self._question(command.argument)
         self._notes((UNKNOWN_COMMAND,))
@@ -245,13 +264,41 @@ class ChatController:
         with self._lock:
             history = None if self._history is None else list(self._history)
         # File I/O outside the lock; the exporter never raises ExportError.
-        self._export_notes.clear()
+        self._console_notes.clear()
         try:
             self._exporter.export(history, path)
         finally:
-            notes = list(self._export_notes)
-            self._export_notes.clear()
+            notes = self._take_console_notes()
         self._notes(notes)
+
+    def _model(self, name: str) -> str:
+        with self._lock:
+            if name and self._thread is not None:
+                # The running turn keeps its provider; nothing is built.
+                self._view.add_note(BUSY_NOTE)
+                result = RESULT_BUSY
+            else:
+                self._console_notes.clear()
+                try:
+                    switched = model_command(
+                        self._console, self._agent_cfg, name, self._model_provider
+                    )
+                finally:
+                    notes = self._take_console_notes()
+                if switched is not None:
+                    # The history is kept: the next turn continues it.
+                    self._provider, self._agent_cfg = switched
+                    self._exporter.model = self._agent_cfg.model or ""
+                for note in notes:
+                    self._view.add_note(note)
+                result = RESULT_HANDLED
+        self._changed()
+        return result
+
+    def _take_console_notes(self) -> List[str]:
+        notes = list(self._console_notes)
+        self._console_notes.clear()
+        return notes
 
     def _question(self, text: str) -> str:
         with self._lock:
@@ -279,8 +326,12 @@ class ChatController:
         cancel = threading.Event()
         self._events_seen = False
         self._view.begin_turn(text)
+        # The turn keeps the provider and limits it started with.
         thread = threading.Thread(
-            target=self._run, args=(messages, cancel), name=THREAD_NAME, daemon=True
+            target=self._run,
+            args=(self._provider, self._agent_cfg, messages, cancel),
+            name=THREAD_NAME,
+            daemon=True,
         )
         try:
             thread.start()
@@ -295,16 +346,22 @@ class ChatController:
 
     # -- turn thread --------------------------------------------------------
 
-    def _run(self, messages: List[Message], cancel: threading.Event) -> None:
+    def _run(
+        self,
+        provider: Provider,
+        agent_cfg: AgentConfig,
+        messages: List[Message],
+        cancel: threading.Event,
+    ) -> None:
         result: Optional[TurnResult] = None
         note: Optional[str] = None
         try:
             run_turn = self._run_turn if self._run_turn is not None else loop.run_turn
             result = run_turn(
-                self._provider,
+                provider,
                 messages,
-                max_steps=self._agent_cfg.max_steps,
-                timeout_s=self._agent_cfg.timeout_s,
+                max_steps=agent_cfg.max_steps,
+                timeout_s=agent_cfg.timeout_s,
                 clock=self._clock,
                 cancel=cancel,
                 on_event=self._on_event,

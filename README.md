@@ -1818,7 +1818,8 @@ full-screen screen as the
 [`openai-compat` chat](#ostack-agent-chat-with-openai-compat): the
 conversation (tool uses and results as collapsed blocks), a status bar
 (`platform: ... | cloud: ... | provider: claude-code | model: ...`, the
-configured model or `-`; the deploy root and `$HOME` shown as `.` and `~`)
+configured model or `-` until `claude` reports its model, then that model;
+the deploy root and `$HOME` shown as `.` and `~`)
 and one input line. The same preflight and environment as the line-based
 chat run before the screen opens; a setup error prints the same fixed
 message and exits 1 without opening the screen, and preflight warnings
@@ -1830,10 +1831,10 @@ to stderr first.
   with no turn running, leaves with exit code 130; Ctrl-D on an empty
   input leaves with exit code 0; Ctrl-T opens or closes the last tool
   block.
-- `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
-  the line-based chat above; their messages are shown as notes. `/model`
-  shows only the note `/model is not available in the full-screen chat
-  yet`.
+- `/help`, `/clear`, `/export [FILE.md]`, `/model`, `/exit` (or `/quit`)
+  work as in the line-based chat above; their messages are shown as notes.
+  `/model` (with or without a name) shows the model reported by `claude`
+  (or `-`) and that it cannot be changed here; no turn is started.
 - On every way out (`/exit`, Ctrl-C, Ctrl-D, an error, `HUP`/`TERM` with
   exit code 129/143) the session is closed: no new turn can start and a
   running `claude` is ended and reaped with its whole process group.
@@ -1864,8 +1865,8 @@ pip install 'ostack-agent[tui]'    # adds prompt_toolkit
 
 The screen has the conversation (your questions, the answers while they
 stream, one collapsed block per tool call), a status bar
-(`platform: ... | cloud: ... | provider: openai-compat | model: ...`, never
-the `base_url` or the key) and one input line. The same preflight runs
+(`platform: ... | cloud: ... | provider: openai-compat | model: ...`, the
+active model, never the `base_url` or the key) and one input line. The same preflight runs
 before the screen opens; a setup error prints the same fixed message as the
 line-based chat and exits 1 without opening the screen. Preflight warnings
 are printed on stderr before the screen opens (visible again when it
@@ -1878,10 +1879,11 @@ closes).
   cancelled first).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines).
-- `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
-  the line-based chat below; their messages are shown as notes. `/model`
-  shows only the note `/model is not available in the full-screen chat
-  yet` (use the line-based chat to switch models for now).
+- `/help`, `/clear`, `/export [FILE.md]`, `/model [NAME]`, `/exit` (or
+  `/quit`) work as in the line-based chat below; their messages are shown
+  as notes. `/model NAME` switches to a listed model for the next turn
+  (the conversation is kept, the status bar and the `/export` header
+  follow it); it is refused while a turn runs.
 
 **Line-based chat (fallback).** Without a terminal (a pipe, a redirect, a
 script) the chat is line-based and its output is unchanged. On a terminal
@@ -2101,7 +2103,8 @@ agent:
 - `model`: 1-128 chars `[A-Za-z0-9._:/@-]`, not starting with `-`.
 - `models`: optional list of 1-16 different model names (each like
   `model`) served by the same `base_url` with the same key; the
-  line-based chat can switch to them with `/model NAME`. The allowlist is
+  chat (line-based and full-screen) can switch to them with `/model NAME`.
+  The allowlist is
   `model` first, then `models` (a repeat of `model` is listed once); no
   other name can be chosen in the chat.
 

@@ -277,11 +277,14 @@ def test_readme_and_example_document_models():
         "`/model [NAME]`",
         "`ostack-agent: model set to NAME`",
         "`ostack-agent: unknown model (type /model to list)`",
-        "`/model is not available in the full-screen chat yet`",
+        "`/model [NAME]`, `/exit`",
+        "switches to a listed model for the next turn",
+        "it is refused while a turn runs",
         "cannot be changed here",
         "`claude-code` refuses `base_url`, `api_key_env` and `models`.",
         "list of 1-16 different model names",
     ):
         assert phrase in flat, phrase
+    assert "not available in the full-screen chat" not in flat
     example = (root / "config.example.yaml").read_text(encoding="utf-8")
     assert "#   models:" in example and "/model" in example

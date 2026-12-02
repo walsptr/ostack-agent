@@ -15,6 +15,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pytest
@@ -25,9 +26,11 @@ from ostack_agent import agent_app, agent_cli, claude_runner, cli
 from ostack_agent.claude_runner import ClaudeCodeSession
 from ostack_agent.config import AgentConfig, Config, load_config
 from ostack_agent.exit_signals import ExitSignals
+from ostack_agent.providers.claude_code import SessionInfo
 from ostack_agent.tui import run as tui_run
 from ostack_agent.tui.claude_controller import (
     RESULT_EXIT,
+    RESULT_HANDLED,
     RESULT_STARTED,
     THREAD_NAME,
     ClaudeChatController,
@@ -75,10 +78,13 @@ class AppRunner:
         self.code = code
         self.raises = raises
         self.action = action
+        # (controller, status bar text at the start); the raw status too.
         self.calls: List[Tuple[Any, str]] = []
+        self.statuses: List[Any] = []
 
-    def __call__(self, controller: Any, status: str) -> Any:
-        self.calls.append((controller, status))
+    def __call__(self, controller: Any, status: Any) -> Any:
+        self.statuses.append(status)
+        self.calls.append((controller, status() if callable(status) else status))
         if self.action is not None:
             self.action(controller)
         if self.raises is not None:
@@ -268,6 +274,36 @@ def test_status_model_dash_without_model(env) -> None:  # noqa: F811
     assert code == 0 and app.calls[0][1].endswith("model: -")
 
 
+def test_status_bar_follows_init_model_with_aliases(monkeypatch) -> None:
+    """Before a turn the configured model; then the model claude reported."""
+    root = "/srv/fake-root"
+
+    class InitSession(FakeSession):
+        def turn(self, question: str, *, cancel: Optional[threading.Event] = None) -> Any:
+            self.turns.append(question)
+            return iter([SessionInfo("fake-session-id", f"{root}/init-model")])
+
+    _fake_setup(monkeypatch, InitSession(), agent_app.path_aliases(root, None))
+    seen: List[str] = []
+
+    def action(controller: Any) -> None:
+        status = app.statuses[0]
+        seen.append(status())
+        assert controller.submit("/model") == RESULT_HANDLED
+        seen.append(status())
+        assert controller.submit("q") == RESULT_STARTED
+        assert controller.wait(WAIT)
+        seen.append(status())
+
+    app = AppRunner(action=action)
+    code = tui_run.run_tui_claude_code(_cfg(), err=_never, app_runner=app)
+    assert code == 0 and callable(app.statuses[0])
+    before, after_model, after_turn = seen
+    assert before.endswith("| provider: claude-code | model: m") and before == after_model
+    assert after_turn.endswith("| model: ./init-model")
+    assert root not in after_turn and "fake-session-id" not in after_turn
+
+
 @pytest.mark.parametrize("returned, expected", [(0, 0), (130, 130), (None, 1), (True, 1)])
 def test_app_exit_code(env, returned: Any, expected: int) -> None:  # noqa: F811
     code, _err, _app = _tui(env, app_runner=AppRunner(code=returned))
@@ -441,7 +477,8 @@ def test_run_tui_controller_or_status_error_is_app_failed(monkeypatch, broken: s
 
     monkeypatch.setattr(tui_run, broken, boom)
     if broken == "status_line":
-        monkeypatch.setattr(tui_run, "ChatController", lambda *args, **kwargs: object())
+        controller = SimpleNamespace(model="m")
+        monkeypatch.setattr(tui_run, "ChatController", lambda *args, **kwargs: controller)
     err: List[str] = []
     app = AppRunner()
     cfg = Config(platform="rhosp", agent=AgentConfig(provider="openai-compat", model="m"))

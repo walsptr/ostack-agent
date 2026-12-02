@@ -11,9 +11,11 @@ returns 1; the application is then never built and the provider never
 called. Preflight warnings go to stderr before the screen opens.
 
 On success one :class:`~ostack_agent.tui.controller.ChatController` is made
-and handed with the status bar text
-(:func:`~ostack_agent.tui.view.status_line`: platform, cloud, provider,
-model; cleaned, redacted, scrubbed of the key and ``base_url``, one line)
+(with :func:`~ostack_agent.agent_app.model_provider_for` for ``/model NAME``)
+and handed with the status bar (a callable without arguments building
+:func:`~ostack_agent.tui.view.status_line` from the controller's active
+model: platform, cloud, provider, model; cleaned, redacted, scrubbed of the
+key and ``base_url``, one line; called once before the application starts)
 to ``app_runner`` (default :func:`ostack_agent.tui.app.run_app`, looked up
 at call time). Its exit code (0 or 130) is returned. Ctrl-C outside the
 application exits 130 with the fixed ``interrupted`` line; an exception of
@@ -55,12 +57,13 @@ from ostack_agent.agent_app import (
     agent_secrets,
     alias_paths,
     interrupted_exit,
+    model_provider_for,
     resolve_defaults,
     setup_agent,
 )
 from ostack_agent.config import Config
 from ostack_agent.tui import app as tui_app
-from ostack_agent.tui.app import tui_available
+from ostack_agent.tui.app import Status, tui_available
 from ostack_agent.tui.claude_controller import ClaudeChatController
 from ostack_agent.tui.controller import ChatController
 from ostack_agent.tui.view import status_line
@@ -70,7 +73,7 @@ __all__ = ["APP_FAILED", "AppRunner", "run_tui", "run_tui_claude_code", "tui_ava
 APP_FAILED = f"{PROG}: the full-screen chat failed ({{name}})"
 
 AppController = Union[ChatController, ClaudeChatController]
-AppRunner = Callable[[AppController, str], int]
+AppRunner = Callable[[AppController, Status], int]
 
 
 def run_tui(
@@ -89,7 +92,7 @@ def run_tui(
 
     Defaults as in :func:`ostack_agent.agent_app.run_chat`; ``err`` is the
     stderr writer of the setup messages, ``app_runner(controller, status)``
-    runs the application.
+    runs the application (``status()`` is the status bar of the active model).
     """
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     writer = agent_app.write_stderr if err is None else err
@@ -116,11 +119,24 @@ def run_tui(
             return ERROR_EXIT
         provider, skills = ready
 
-        def make() -> Tuple[AppController, str]:
+        model_provider = model_provider_for(agent_cfg, environ, provider_factory)
+
+        def make() -> Tuple[AppController, Status]:
             controller = ChatController(
-                provider, skills, agent_cfg, cfg, secrets, clock=clock, now=now
+                provider,
+                skills,
+                agent_cfg,
+                cfg,
+                secrets,
+                clock=clock,
+                now=now,
+                model_provider=model_provider,
             )
-            status = status_line(cfg.platform, cfg.cloud, PROVIDER_NAME, agent_cfg.model, secrets)
+
+            def status() -> str:
+                model = controller.model
+                return status_line(cfg.platform, cfg.cloud, PROVIDER_NAME, model, secrets)
+
             return controller, status
 
         return _run_app(console, make, app_runner, [])
@@ -148,8 +164,9 @@ def run_tui_claude_code(
     preflight once, clean environment, one session; the same fixed messages
     and exit 1 on failure, the application is then never built). On success
     one :class:`~ostack_agent.tui.claude_controller.ClaudeChatController` and
-    the status bar (platform, cloud, ``claude-code``, the configured model;
-    the deploy root and ``$HOME`` aliased) go to ``app_runner``. Whatever
+    the status bar (a callable: platform, cloud, ``claude-code``, the model
+    ``claude`` reported once known, else the configured one; the deploy root
+    and ``$HOME`` aliased) go to ``app_runner``. Whatever
     happens after the session was made (normal end, ``/exit``, Ctrl-C, a
     SIGHUP/SIGTERM turned into an interrupt, an exception), the session is
     closed and the last turn cancelled and waited for (bounded), so no
@@ -178,10 +195,15 @@ def run_tui_claude_code(
         session, aliases = ready
         made: List[AppController] = []
 
-        def make() -> Tuple[AppController, str]:
+        def make() -> Tuple[AppController, Status]:
             controller = ClaudeChatController(session, cfg, agent_cfg, (), aliases, now=now)
-            status = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, agent_cfg.model)
-            return controller, alias_paths(status, aliases)
+
+            def status() -> str:
+                model = controller.model or agent_cfg.model
+                line = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, model)
+                return alias_paths(line, aliases)
+
+            return controller, status
 
         try:
             return _run_app(console, make, app_runner, made)
@@ -200,19 +222,22 @@ def run_tui_claude_code(
 
 def _run_app(
     console: Console,
-    make: Callable[[], Tuple[AppController, str]],
+    make: Callable[[], Tuple[AppController, Status]],
     app_runner: Optional[AppRunner],
     made: List[AppController],
 ) -> int:
     """Build the controller and status bar, run the application; the exit code.
 
-    Any exception of ``make`` or the application (except Ctrl-C and an
-    output error) prints :data:`APP_FAILED` with the type name only and
-    returns 1. ``made`` receives the controller once it exists.
+    Any exception of ``make``, of the first status bar text or of the
+    application (except Ctrl-C and an output error) prints
+    :data:`APP_FAILED` with the type name only and returns 1. ``made``
+    receives the controller once it exists.
     """
     try:
         controller, status = make()
         made.append(controller)
+        if callable(status):
+            status()  # a status bar that cannot be built fails before the screen
         runner = app_runner if app_runner is not None else tui_app.run_app
         code = runner(controller, status)
     except (KeyboardInterrupt, OutputFailed):

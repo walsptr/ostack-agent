@@ -16,7 +16,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 
@@ -159,6 +159,57 @@ def test_module_constants() -> None:
     assert (EXIT_OK, EXIT_INTERRUPTED) == (0, 130)
     assert EXIT_INTERRUPTED == agent_app.INTERRUPTED_EXIT
     assert 0 < EXIT_WAIT_S <= 10
+
+
+# --------------------------------------------------------------------------
+# status bar text (str or callable)
+# --------------------------------------------------------------------------
+
+
+def test_status_source_string_is_flattened_once() -> None:
+    source = app_mod.status_source("a\nb\r\nc")
+    assert source() == "a b  c" and source() == "a b  c"
+    assert app_mod.status_source(STATUS)() == STATUS
+
+
+def test_status_source_callable_evaluated_every_time() -> None:
+    values = ["model: one", "model: two\nnext\rline"]
+    calls: List[int] = []
+
+    def status() -> str:
+        calls.append(1)
+        return values[0]
+
+    source = app_mod.status_source(status)
+    assert calls == []  # nothing evaluated before the first render
+    assert source() == "model: one"
+    values[0] = values[1]
+    assert source() == "model: two next line"
+    assert len(calls) == 2
+
+
+def test_status_source_failure_keeps_last_text_without_traceback() -> None:
+    state = {"fail": True}
+
+    def status() -> str:
+        if state["fail"]:
+            raise RuntimeError(f"boom {FAKE_URL}")
+        return "model: ok"
+
+    source = app_mod.status_source(status)
+    assert source() == app_mod.STATUS_UNKNOWN == "-"
+    state["fail"] = False
+    assert source() == "model: ok"
+    state["fail"] = True
+    assert source() == "model: ok"
+
+
+def test_status_source_bad_str_keeps_last_text() -> None:
+    class Bad:
+        def __str__(self) -> str:
+            raise ValueError("no text")
+
+    assert app_mod.status_source(lambda: Bad())() == "-"
 
 
 # --------------------------------------------------------------------------
@@ -458,6 +509,7 @@ def _drive(
     c: ChatController,
     script: Callable[[Any], None],
     output: Any = None,
+    status: Any = STATUS,
 ) -> int:
     """Run the application while ``script(send)`` types keys in a thread."""
     pytest.importorskip("prompt_toolkit")
@@ -475,7 +527,7 @@ def _drive(
 
         thread = threading.Thread(target=feeder, name="test-feeder", daemon=True)
         thread.start()
-        code = app_mod.run_app(c, STATUS, input=inp, output=output or DummyOutput())
+        code = app_mod.run_app(c, status, input=inp, output=output or DummyOutput())
         thread.join(WAIT)
     assert not errors, errors
     return code
@@ -623,6 +675,56 @@ def test_build_application_layout_and_fragments() -> None:
     assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [("class:status", STATUS)]
     # The chat pane follows the last line.
     assert chat.get_cursor_position().y == len(c.lines()) - 1
+
+
+def test_build_application_callable_status_follows_each_render() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output import DummyOutput
+
+    current = {"text": "model: one", "fail": False}
+
+    def status() -> str:
+        if current["fail"]:
+            raise LookupError("broken")
+        return current["text"]
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, status, input=inp, output=DummyOutput())
+    status_bar = list(application.layout.find_all_windows())[1].content
+
+    def shown() -> List[Tuple[str, str]]:
+        return [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)]
+
+    assert shown() == [("class:status", "model: one")]
+    current["text"] = "model: two\nx"
+    assert shown() == [("class:status", "model: two x")]
+    current["fail"] = True
+    assert shown() == [("class:status", "model: two x")]
+
+
+def test_e2e_callable_status_redrawn() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    screen = io.StringIO()
+    output = Vt100_Output(screen, lambda: Size(rows=20, columns=100), enable_cpr=False)
+    c = _make(FakeTurns())
+    current = {"model": "first-model"}
+
+    def script(send: Callable[[str], None]) -> None:
+        assert _until(lambda: "first-model" in screen.getvalue())
+        current["model"] = "second-model"
+        send("/help\r")  # any change of the view redraws the screen
+        assert _until(lambda: "second-model" in screen.getvalue())
+        send("/exit\r")
+
+    def status() -> str:
+        return f"model: {current['model']}"
+
+    assert _drive(c, script, output=output, status=status) == EXIT_OK
 
 
 def test_view_changes_from_turn_thread_invalidate(monkeypatch) -> None:

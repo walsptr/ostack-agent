@@ -105,6 +105,8 @@ class AgentConfig:
     def available_models(self) -> Tuple[str, ...]:
         """``model`` first, then ``models``, without duplicates (the /model allowlist)."""
         names = ([self.model] if self.model else []) + list(self.models)
+        # The loader only yields strings; the filter guards an AgentConfig
+        # built directly (tests, callers) with a non-string name.
         return tuple(dict.fromkeys(name for name in names if isinstance(name, str)))
 
 

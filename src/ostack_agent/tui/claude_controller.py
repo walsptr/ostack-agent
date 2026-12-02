@@ -20,6 +20,10 @@ Input rules are those of the line-based claude-code chat:
   provider ``claude-code`` and the model of the first ``SessionInfo``
   (empty before), writing :class:`~ostack_agent.agent_app.ShownHistory`
   and its ``omitted`` count;
+- ``/model`` (with or without NAME) -> the static lines of the line-based
+  claude-code chat: ``model: <the model of the first SessionInfo or ->``
+  and :data:`~ostack_agent.agent_app.CLAUDE_MODEL_FIXED` (NAME never
+  echoed, no turn, no process);
 - any other command -> ``unknown command``;
 - a question -> refused with a static note while a turn runs
   (:data:`RESULT_BUSY`) or when :func:`ostack_agent.cli.question_problem`
@@ -56,7 +60,9 @@ from ostack_agent.agent_app import (
     CLAUDE_CANCELLED,
     CLAUDE_CHAT_HELP,
     CLAUDE_CODE_PROVIDER,
+    CLAUDE_MODEL_FIXED,
     CONVERSATION_CLEARED,
+    MODEL_LINE,
     TURN_NOT_STARTED,
     UNKNOWN_COMMAND,
     ClaudeTurn,
@@ -74,7 +80,6 @@ from ostack_agent.agent_app import (
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui.controller import (
     BUSY_NOTE,
-    MODEL_NOT_IN_TUI,
     QUESTION_REFUSED,
     RESULT_BUSY,
     RESULT_EXIT,
@@ -233,8 +238,8 @@ class ClaudeChatController:
             self._export(command.argument)
             return RESULT_HANDLED
         if kind == CMD_MODEL:
-            # Temporary (TUI part 4d-2 adds /model here): no turn, no switch.
-            self._notes((MODEL_NOT_IN_TUI,))
+            # Static: claude chooses its model; nothing is started.
+            self._notes((MODEL_LINE.format(model=self.model or "-"), CLAUDE_MODEL_FIXED))
             return RESULT_HANDLED
         if kind == CMD_QUESTION:
             return self._question(command.argument)

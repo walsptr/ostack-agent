@@ -5,6 +5,7 @@ Every key, URL and password below is a fake value that must never appear in
 a rendered line nor in an exported file. Every test leaves no turn thread.
 """
 
+import dataclasses
 import functools
 import os
 import re
@@ -33,6 +34,7 @@ from ostack_agent.agent.provider import (
     ROLE_USER,
     Message,
     Provider,
+    ProviderError,
     TextDelta,
     ToolCall,
     ToolSpec,
@@ -40,7 +42,7 @@ from ostack_agent.agent.provider import (
 )
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.tools import ToolResult
-from ostack_agent.config import AgentConfig, Config
+from ostack_agent.config import AgentConfig, Config, ConfigError
 from ostack_agent.tui import controller as controller_mod
 from ostack_agent.tui.controller import (
     BUSY_NOTE,
@@ -201,16 +203,7 @@ def test_help_lines_as_notes() -> None:
     assert c.lines() == expected
 
 
-@pytest.mark.parametrize("line", ["/model", " /model ", "/model example-model", "/model x y"])
-def test_model_static_note_no_turn(line: str) -> None:
-    provider = Scripted([[TextDelta("never")]])
-    c = _make(provider)
-    assert c.submit(line) == RESULT_HANDLED
-    assert _texts(c) == [controller_mod.MODEL_NOT_IN_TUI]
-    assert controller_mod.MODEL_NOT_IN_TUI == (
-        "ostack-agent: /model is not available in the full-screen chat yet"
-    )
-    assert not c.busy and provider.calls == []
+# /model: see the "/model" section below.
 
 
 @pytest.mark.parametrize("line", ["/HELP", "/exit now", "/modelx", "/", "//", "/export\tx"])
@@ -636,6 +629,223 @@ def test_export_bad_path_and_nothing_to_export(tmp_path: Path) -> None:
     _ask(c, "q")
     c.submit("/export bad\x07name.md")
     assert _texts(c)[-1] == agent_app.EXPORT_BAD_PATH
+
+
+# --------------------------------------------------------------------------
+# /model
+# --------------------------------------------------------------------------
+
+MODELS = ("big", "small-model")
+
+
+class ModelProviders:
+    """``model_provider``: records the names, returns a new provider each time."""
+
+    def __init__(self, raises: Optional[BaseException] = None) -> None:
+        self.raises = raises
+        self.names: List[str] = []
+        self.made: List[Provider] = []
+
+    def __call__(self, name: str) -> Provider:
+        self.names.append(name)
+        if self.raises is not None:
+            raise self.raises
+        provider = Scripted([[TextDelta(f"from {name}")] for _ in range(4)])
+        self.made.append(provider)
+        return provider
+
+
+class RecordingRunTurn:
+    """Fake ``run_turn``: records the provider and messages of every turn."""
+
+    def __init__(self, gate: Optional[threading.Event] = None) -> None:
+        self.gate = gate
+        self.started = threading.Event()
+        self.providers: List[Any] = []
+        self.messages: List[Tuple[Message, ...]] = []
+
+    def __call__(self, provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        self.providers.append(provider)
+        self.messages.append(tuple(messages))
+        self.started.set()
+        if self.gate is not None:
+            self.gate.wait(WAIT)
+        answer = Message(role=ROLE_ASSISTANT, content=f"answer {len(self.providers)}")
+        return TurnResult(
+            messages=tuple(messages) + (answer,),
+            text=answer.content,
+            stop_reason=STOP_DONE,
+            steps=1,
+            usage=Usage(),
+        )
+
+
+def _model_cfg(**kw: Any) -> AgentConfig:
+    kw.setdefault("models", MODELS)
+    return _agent_cfg(**kw)
+
+
+def _line_chat_lines(agent_cfg: AgentConfig, name: str, model_provider: Any) -> List[str]:
+    """The stderr lines of the line-based chat for ``/model [name]``."""
+    lines: List[str] = []
+    console = agent_app.Console(lines.append, lines.append, _secrets(agent_cfg))
+    agent_app.model_command(console, agent_cfg, name, model_provider)
+    return lines
+
+
+@pytest.mark.parametrize("line", ["/model", "  /model   "])
+def test_model_lists_like_line_chat(line: str) -> None:
+    agent_cfg = _model_cfg()
+    factory = ModelProviders()
+    c = _make(agent_cfg=agent_cfg, model_provider=factory)
+    assert c.submit(line) == RESULT_HANDLED
+    expected = _line_chat_lines(agent_cfg, "", None)
+    assert expected == ["model: fake-model", "available: fake-model, big, small-model"]
+    assert c.lines() == [("class:note", text) for text in expected]
+    assert factory.names == [] and not c.busy and c.model == "fake-model"
+
+
+def test_model_list_is_cleaned_and_redacted() -> None:
+    agent_cfg = _model_cfg(model=f"m-{FAKE_KEY}\x1b[31m", models=("x\ny", "password=hunter2"))
+    c = _make(agent_cfg=agent_cfg)
+    assert c.submit("/model") == RESULT_HANDLED
+    assert len(c.lines()) == 2
+    _assert_clean(c)
+    assert _texts(c) == _line_chat_lines(agent_cfg, "", None)
+
+
+def test_model_list_allowed_while_busy() -> None:
+    provider = Blocking()
+    factory = ModelProviders()
+    c = _make(provider, agent_cfg=_model_cfg(), model_provider=factory)
+    _blocked(c, provider)
+    assert c.submit("/model") == RESULT_HANDLED
+    assert _texts(c)[-2:] == ["model: fake-model", "available: fake-model, big, small-model"]
+    provider.release.set()
+    assert c.wait(WAIT)
+    assert factory.names == []
+
+
+def test_model_switch_uses_new_provider_and_keeps_history(tmp_path: Path) -> None:
+    first = Scripted([])
+    factory = ModelProviders()
+    run_turn = RecordingRunTurn()
+    c = _make(first, agent_cfg=_model_cfg(), model_provider=factory, run_turn=run_turn)
+    _ask(c, "q1")
+    assert c.submit("/model big") == RESULT_HANDLED
+    assert factory.names == ["big"]
+    assert _texts(c)[-1] == agent_app.MODEL_SET.format(model="big")
+    assert _texts(c)[-1] == "ostack-agent: model set to big"
+    assert c.model == "big"
+    _ask(c, "q2")
+    assert run_turn.providers == [first, factory.made[0]]
+    # The history is kept: the second turn continues the first one.
+    contents = [(m.role, m.content) for m in run_turn.messages[1]]
+    assert contents[1:] == [(ROLE_USER, "q1"), (ROLE_ASSISTANT, "answer 1"), (ROLE_USER, "q2")]
+    target = tmp_path / "out.md"
+    assert c.submit(f"/export {target}") == RESULT_HANDLED
+    text = target.read_text(encoding="utf-8")
+    assert "- model: big" in text and "fake-model" not in text
+
+
+def test_model_switch_then_list_shows_new_model() -> None:
+    agent_cfg = _model_cfg()
+    c = _make(agent_cfg=agent_cfg, model_provider=ModelProviders())
+    assert c.submit("/model small-model") == RESULT_HANDLED
+    assert c.submit("/model") == RESULT_HANDLED
+    # Same lines as the line-based chat after the same switch.
+    switched = dataclasses.replace(agent_cfg, model="small-model")
+    assert _texts(c)[-2:] == _line_chat_lines(switched, "", None)
+    assert _texts(c)[-2] == "model: small-model"
+
+
+@pytest.mark.parametrize("name", ["BIG", "Big", "bi g", "big x", "nope", "fake", "big;rm"])
+def test_unknown_model_static_never_echoed(name: str) -> None:
+    factory = ModelProviders()
+    run_turn = RecordingRunTurn()
+    first = Scripted([])
+    c = _make(first, agent_cfg=_model_cfg(), model_provider=factory, run_turn=run_turn)
+    assert c.submit(f"/model {name}") == RESULT_HANDLED
+    assert _texts(c) == [agent_app.UNKNOWN_MODEL]
+    assert agent_app.UNKNOWN_MODEL == "ostack-agent: unknown model (type /model to list)"
+    assert all(name not in text for text in _texts(c))
+    assert factory.names == [] and c.model == "fake-model"
+    _ask(c, "q")
+    assert run_turn.providers == [first]
+
+
+def test_model_without_model_provider_is_unknown() -> None:
+    c = _make(agent_cfg=_model_cfg())
+    assert c.submit("/model big") == RESULT_HANDLED
+    assert _texts(c) == [agent_app.UNKNOWN_MODEL]
+    assert c.model == "fake-model"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ProviderError(f"openai-compat: environment variable {ENV_NAME} is not set"),
+        ConfigError("agent.model must be a string"),
+        ValueError("bad value"),
+        TypeError("bad type"),
+    ],
+)
+def test_model_factory_failure_static_note_model_kept(exc: BaseException) -> None:
+    agent_cfg = _model_cfg()
+    factory = ModelProviders(raises=exc)
+    first = Scripted([])
+    run_turn = RecordingRunTurn()
+    c = _make(first, agent_cfg=agent_cfg, model_provider=factory, run_turn=run_turn)
+    assert c.submit("/model big") == RESULT_HANDLED
+    expected = _line_chat_lines(agent_cfg, "big", ModelProviders(raises=exc))
+    assert len(expected) == 1 and _texts(c) == expected
+    assert _texts(c)[0].startswith("ostack-agent: ")
+    assert agent_app.MODEL_SET.format(model="big") not in _texts(c)
+    assert factory.names == ["big"] and c.model == "fake-model"
+    _ask(c, "q")
+    assert run_turn.providers == [first]
+
+
+def test_model_factory_failure_shows_no_secret() -> None:
+    agent_cfg = _model_cfg()
+    factory = ModelProviders(raises=ProviderError(f"failed {FAKE_KEY} at {FAKE_URL}"))
+    c = _make(agent_cfg=agent_cfg, model_provider=factory)
+    assert c.submit("/model big") == RESULT_HANDLED
+    assert len(c.lines()) == 1
+    _assert_clean(c)
+
+
+def test_model_switch_while_busy_refused() -> None:
+    gate = threading.Event()
+    run_turn = RecordingRunTurn(gate)
+    factory = ModelProviders()
+    first = Scripted([])
+    c = _make(first, agent_cfg=_model_cfg(), model_provider=factory, run_turn=run_turn)
+    assert c.submit("q1") == RESULT_STARTED
+    assert run_turn.started.wait(WAIT)
+    assert c.submit("/model big") == RESULT_BUSY
+    assert _texts(c)[-1] == BUSY_NOTE
+    assert factory.names == [] and c.model == "fake-model"
+    gate.set()
+    assert c.wait(WAIT)
+    _ask(c, "q2")
+    assert run_turn.providers == [first, first]
+
+
+def test_switch_does_not_change_the_running_turn() -> None:
+    """A switch right after a turn ends never reaches a turn already started."""
+    gate = threading.Event()
+    run_turn = RecordingRunTurn(gate)
+    factory = ModelProviders()
+    first = Scripted([])
+    c = _make(first, agent_cfg=_model_cfg(max_steps=3), model_provider=factory, run_turn=run_turn)
+    assert c.submit("q1") == RESULT_STARTED
+    assert run_turn.started.wait(WAIT)
+    gate.set()
+    assert c.wait(WAIT)
+    assert c.submit("/model big") == RESULT_HANDLED
+    _ask(c, "q2")
+    assert run_turn.providers == [first, factory.made[0]]
 
 
 # --------------------------------------------------------------------------

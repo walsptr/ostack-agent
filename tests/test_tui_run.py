@@ -26,6 +26,7 @@ from ostack_agent.agent.provider import ProviderError, TextDelta
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui import app as tui_app
+from ostack_agent.tui import controller as tui_run_controller
 from ostack_agent.tui import run as tui_run
 from ostack_agent.tui.controller import THREAD_NAME, ChatController
 from ostack_agent.tui.view import status_line
@@ -73,10 +74,13 @@ class AppRunner:
     def __init__(self, code: Any = 0, raises: Optional[BaseException] = None) -> None:
         self.code = code
         self.raises = raises
+        # (controller, status bar text at the start); the raw status too.
         self.calls: List[Tuple[ChatController, str]] = []
+        self.statuses: List[Any] = []
 
-    def __call__(self, controller: ChatController, status: str) -> Any:
-        self.calls.append((controller, status))
+    def __call__(self, controller: ChatController, status: Any) -> Any:
+        self.statuses.append(status)
+        self.calls.append((controller, status() if callable(status) else status))
         if self.raises is not None:
             raise self.raises
         return self.code
@@ -304,8 +308,76 @@ def test_controller_gets_the_same_setup(env: Dict[str, Any], monkeypatch) -> Non
     assert agent_cfg is cfg.agent and got_cfg is cfg
     assert list(secrets) == agent_app.agent_secrets(cfg.agent, {ENV_NAME: FAKE_KEY})
     assert FAKE_KEY in secrets
+    model_provider = kwargs.pop("model_provider")
     assert kwargs == {"clock": clock, "now": now}
     assert isinstance(app.calls[0][0], Recording)
+    # /model NAME: the same factory (it returns ``provider`` for any model).
+    assert callable(model_provider)
+    assert model_provider("example-model") is provider
+
+
+# --------------------------------------------------------------------------
+# 2b. dynamic status bar: follows /model
+# --------------------------------------------------------------------------
+
+
+class SwitchingFactory:
+    """Provider factory recording the models it was asked for."""
+
+    def __init__(self) -> None:
+        self.models: List[Any] = []
+        self.environs: List[Any] = []
+
+    def __call__(self, agent_cfg: AgentConfig, environ: Any) -> Any:
+        self.models.append(agent_cfg.model)
+        self.environs.append(environ)
+        return Scripted([])
+
+
+def test_status_bar_follows_model_switch(env: Dict[str, Any]) -> None:
+    cfg = _config(env, extra="  models: [big-model, small-model]\n")
+    factory = SwitchingFactory()
+    seen: List[str] = []
+    notes: List[List[str]] = []
+
+    def action(controller: ChatController, status: Any) -> int:
+        seen.append(status())
+        assert controller.submit("/model big-model") == tui_run_controller.RESULT_HANDLED
+        notes.append([text for _, text in controller.lines()])
+        seen.append(status())
+        assert controller.submit("/model NOPE") == tui_run_controller.RESULT_HANDLED
+        seen.append(status())
+        return 0
+
+    code, err, _app = _tui(cfg, factory, app_runner=action)
+    assert code == 0 and err == []
+    assert factory.models == ["example-model", "big-model"]
+    assert factory.environs == [{ENV_NAME: FAKE_KEY}] * 2
+    assert notes == [[agent_app.MODEL_SET.format(model="big-model")]]
+    first, switched, after_unknown = seen
+    assert first.endswith("| model: example-model")
+    assert switched.endswith("| model: big-model") and "example-model" not in switched
+    assert after_unknown == switched
+    for text in seen:
+        for leak in (*LEAKS, "base_url", "127.0.0.1"):
+            assert leak not in text, leak
+
+
+def test_status_bar_after_switch_scrubs_secrets(env: Dict[str, Any]) -> None:
+    """A model name holding the key is scrubbed in the status bar too."""
+    cfg = _config(env, extra=f"  models: [m-{FAKE_KEY}]\n")
+    texts: List[str] = []
+
+    def action(controller: ChatController, status: Any) -> int:
+        controller.submit(f"/model m-{FAKE_KEY}")
+        texts.append(status())
+        return 0
+
+    code, _err, _app = _tui(cfg, SwitchingFactory(), app_runner=action)
+    assert code == 0
+    assert texts[0].startswith("platform: ") and "| model: m-" in texts[0]
+    for leak in LEAKS:
+        assert leak not in texts[0], leak
 
 
 @pytest.mark.parametrize("returned", [0, 130, 1])

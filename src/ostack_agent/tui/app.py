@@ -6,8 +6,10 @@ needs it, and :func:`tui_available` tells whether it can be used.
 
 Screen: the chat pane (the lines of :meth:`ChatController.lines`, each one
 a plain text fragment with a fixed style per ``class:*``, never parsed as
-HTML or ANSI, following the bottom line), one status bar line (the given
-string, shown as is) and one input line.
+HTML or ANSI, following the bottom line), one status bar line and one input
+line. The status is a string (shown as is) or a callable without arguments
+evaluated at every redraw (:func:`status_source`: line breaks flattened; when
+it raises, the last text it gave, ``-`` before any, never a traceback).
 
 Keys (the pure ``*_action`` functions below, testable without
 ``prompt_toolkit``):
@@ -27,7 +29,7 @@ file access.
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.view import (
@@ -64,6 +66,10 @@ STYLE_RULES = {
 }
 
 _LINE_BREAKS = str.maketrans({"\n": " ", "\r": " "})
+# Status bar text before a callable status has ever succeeded.
+STATUS_UNKNOWN = "-"
+
+Status = Union[str, Callable[[], str]]
 
 
 def tui_available() -> bool:
@@ -132,12 +138,35 @@ def chat_fragments(lines: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     return out
 
 
+def status_source(status: Status) -> Callable[[], str]:
+    """A ``() -> str`` giving the one-line status bar text.
+
+    A string is flattened once. A callable is called at every use; its
+    result is flattened, and any exception gives the last text that
+    succeeded (:data:`STATUS_UNKNOWN` before any), never its message.
+    """
+    if not callable(status):
+        fixed = str(status).translate(_LINE_BREAKS)
+        return lambda: fixed
+    last = [STATUS_UNKNOWN]
+
+    def current() -> str:
+        try:
+            text = str(status()).translate(_LINE_BREAKS)
+        except Exception:  # a broken status must never break the screen
+            return last[0]
+        last[0] = text
+        return text
+
+    return current
+
+
 # -- prompt_toolkit application -------------------------------------------------
 
 
 def build_application(
     controller: ChatController,
-    status: str,
+    status: Status,
     *,
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,
@@ -152,7 +181,7 @@ def build_application(
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
     from prompt_toolkit.styles import Style
 
-    status_text = str(status).translate(_LINE_BREAKS)
+    status_text = status_source(status)
     state = {"rows": 0}
 
     def chat_text() -> List[Tuple[str, str]]:
@@ -170,7 +199,7 @@ def build_application(
         always_hide_cursor=True,
     )
     status_bar = Window(
-        FormattedTextControl(lambda: [(STYLE_STATUS, status_text)], focusable=False),
+        FormattedTextControl(lambda: [(STYLE_STATUS, status_text())], focusable=False),
         height=1,
         style=STYLE_STATUS,
     )
@@ -223,7 +252,7 @@ def build_application(
 
 def run_app(
     controller: ChatController,
-    status: str,
+    status: Status,
     *,
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,

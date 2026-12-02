@@ -1387,7 +1387,7 @@ def model_lines(console: Console, agent_cfg: AgentConfig) -> List[str]:
     ]
 
 
-def _model_command(
+def model_command(
     console: Console,
     agent_cfg: AgentConfig,
     name: str,
@@ -1519,7 +1519,7 @@ def _chat_loop(
             elif text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
                 exporter.export(history, text[len(EXPORT_COMMAND) + 1 :].strip())
             elif is_model_command(text):
-                switched = _model_command(console, agent_cfg, model_argument(text), model_provider)
+                switched = model_command(console, agent_cfg, model_argument(text), model_provider)
                 if switched is not None:
                     # The history is kept: the next turn continues it.
                     provider, agent_cfg = switched

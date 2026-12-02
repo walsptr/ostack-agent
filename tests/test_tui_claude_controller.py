@@ -43,7 +43,7 @@ from ostack_agent.tui.claude_controller import (
     TURN_NOT_STARTED,
     ClaudeChatController,
 )
-from ostack_agent.tui.controller import MODEL_NOT_IN_TUI, QUESTION_REFUSED
+from ostack_agent.tui.controller import QUESTION_REFUSED
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -379,14 +379,46 @@ def test_help_lines() -> None:
     assert _styled(c, STYLE_NOTE) == expected == _texts(c)
 
 
-@pytest.mark.parametrize("text", ["/model", "/model opus"])
-def test_model_static_note_no_turn(text: str) -> None:
+@pytest.mark.parametrize("text", ["/model", "  /model  ", "/model opus", "/model sk-not-echoed"])
+def test_model_static_before_first_turn_no_turn(text: str) -> None:
     session = FakeSession()
     c = _make(session)
     assert c.submit(text) == RESULT_HANDLED
-    assert _texts(c) == [MODEL_NOT_IN_TUI]
+    # The lines of the line-based claude-code chat before any turn.
+    assert _texts(c) == ["model: -", agent_app.CLAUDE_MODEL_FIXED]
+    assert _texts(c)[1] == (
+        "ostack-agent: the model is chosen by the Claude CLI and cannot be changed here"
+    )
+    assert "not-echoed" not in " ".join(_texts(c)) and "opus" not in " ".join(_texts(c))
     assert not c.busy
     assert session.calls == [] and session.resets == 0
+
+
+def test_model_static_after_turn_shows_init_model() -> None:
+    session = FakeSession(_items("session_basic.jsonl"), _items("session_basic.jsonl"))
+    c = _make(session)
+    _ask(c, "q1")
+    before = len(c.lines())
+    assert c.submit("/model") == RESULT_HANDLED
+    assert c.submit("/model other-model") == RESULT_HANDLED
+    shown = ["model: claude-model-fixture", agent_app.CLAUDE_MODEL_FIXED]
+    assert _texts(c)[before:] == shown + shown
+    assert "other-model" not in " ".join(_texts(c))
+    # No turn for /model; the next question is the second turn.
+    assert len(session.calls) == 1 and session.resets == 0
+    _ask(c, "q2")
+    assert len(session.calls) == 2
+
+
+def test_model_static_redacts_init_model() -> None:
+    session = FakeSession([SessionInfo(SESSION_ID, f"model {FAKE_KEY}\x1b[31m")])
+    c = _make(session, secrets=(FAKE_KEY,))
+    _ask(c, "q")
+    assert c.submit("/model") == RESULT_HANDLED
+    shown = _texts(c)[-2:]
+    assert shown[1] == agent_app.CLAUDE_MODEL_FIXED
+    assert shown[0].startswith("model: model ")
+    assert FAKE_KEY not in shown[0] and "\x1b" not in shown[0]
 
 
 @pytest.mark.parametrize("text", ["/HELP", "/exit now", "/MODEL", "/export\tx"])
