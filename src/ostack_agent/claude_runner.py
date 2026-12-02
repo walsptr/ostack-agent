@@ -26,6 +26,10 @@ Security and robustness properties:
 The generator should be exhausted or closed (``contextlib.closing``) by the
 caller; process cleanup runs in its ``finally``.
 
+:class:`ClaudeCodeSession` keeps one conversation across turns: the first
+turn runs without ``--resume``, every later turn resumes the session id of
+the last turn that completed (in memory only, never written to disk).
+
 This module lives outside ``providers/`` and ``agent/`` (both are kept free
 of ``os``/``subprocess``). Read tool modules, ``agent/`` and ``providers/``
 never import it.
@@ -43,6 +47,7 @@ from ostack_agent.launcher import SECRET_ENV_VARS, Preflight
 from ostack_agent.providers.claude_code import (
     MAX_LINE_BYTES,
     ClaudeStreamState,
+    SessionInfo,
     StreamItem,
     stream_argv,
 )
@@ -64,6 +69,7 @@ INVALID_QUESTION = "claude-code: invalid question"
 QUESTION_TOO_LONG = "claude-code: question is too long"
 INVALID_TIMEOUT = "claude-code: invalid timeout"
 ENV_REFUSED = "claude-code: OpenStack secret variables must not be passed to claude"
+TURN_ACTIVE = "claude-code: a turn is already running"
 
 
 class _Watchdog:
@@ -99,11 +105,16 @@ class _Watchdog:
             self._thread.join()
 
     def check(self) -> Optional[str]:
-        """Trip now if the deadline passed or cancel is set; return the reason."""
+        """Trip now if the deadline passed or cancel is set; return the reason.
+
+        A clock that fails or returns a bad value counts as an expired
+        deadline (see :func:`_now`), so the process never outlives a broken
+        clock.
+        """
         if self._reason is None:
             if self._cancel is not None and self._cancel.is_set():
                 self.trip(CANCELLED)
-            elif self._clock() >= self._deadline:
+            elif _now(self._clock) >= self._deadline:
                 self.trip(TIMED_OUT)
         return self._reason
 
@@ -119,6 +130,17 @@ class _Watchdog:
         while not self._stop.wait(POLL_S):
             if self.check() is not None:
                 return
+
+
+def _now(clock: Callable[[], float]) -> float:
+    """``clock()``, or ``inf`` (deadline passed) if it raises or is not a finite number."""
+    try:
+        value = clock()
+    except Exception:  # an injected clock must never stop the watchdog
+        return math.inf
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return math.inf
+    return float(value)
 
 
 def _validate_question(question: Any) -> None:
@@ -148,11 +170,13 @@ def _validate_timeout(timeout_s: Any) -> float:
 def _validate_env(env: Any) -> dict:
     if not isinstance(env, Mapping):
         raise TypeError("env must be a mapping")
-    if any(name in env for name in SECRET_ENV_VARS):
-        raise ValueError(ENV_REFUSED)
+    # Copy once, then check only the copy: a Mapping that answers
+    # differently on a later access cannot slip a secret past the check.
     clean = dict(env)
     if not all(type(k) is str and type(v) is str for k, v in clean.items()):
         raise TypeError("env must map str to str")
+    if any(name in clean for name in SECRET_ENV_VARS):
+        raise ValueError(ENV_REFUSED)
     return clean
 
 
@@ -185,6 +209,154 @@ def run_stream(
         raise TypeError("cancel must be a threading.Event")
     argv = stream_argv(pre, resume)
     return _stream(argv, pre.deploy_root, clean_env, question, timeout, cancel, popen, clock)
+
+
+class ClaudeCodeSession:
+    """One ``claude`` conversation; each :meth:`turn` is one ``run_stream``.
+
+    ``pre``, ``env`` and ``timeout_s`` are checked here, before any process
+    (same rules as :func:`run_stream`; ``env`` is copied once). The session
+    id is kept in memory and only updated by a turn whose iterator ended
+    without an error and reported a :class:`SessionInfo`; a failed, timed
+    out, cancelled or early-closed turn leaves it unchanged. If a resumed
+    turn reports another id (the CLI may fork the session on resume), the
+    new id is used from then on. One turn at a time per session.
+    """
+
+    def __init__(
+        self,
+        pre: Preflight,
+        env: Mapping[str, str],
+        *,
+        timeout_s: float,
+        popen: Callable[..., Any] = subprocess.Popen,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not isinstance(pre, Preflight):
+            raise TypeError("pre must be a launcher.Preflight")
+        self._timeout = _validate_timeout(timeout_s)
+        self._env = _validate_env(env)
+        self._pre = pre
+        self._popen = popen
+        self._clock = clock
+        self._lock = threading.Lock()
+        # A token, not the turn itself: a turn the caller drops can still be
+        # garbage collected (its ``__del__`` closes it and frees the session).
+        self._active: Optional[object] = None
+        self._session_id: Optional[str] = None
+
+    @property
+    def session_id(self) -> Optional[str]:
+        """Id the next turn resumes, ``None`` before the first completed turn."""
+        return self._session_id
+
+    def reset(self) -> None:
+        """Forget the session id: the next turn starts a new conversation.
+
+        ``RuntimeError`` while a turn is running (close it first).
+        """
+        with self._lock:
+            if self._active is not None:
+                raise RuntimeError(TURN_ACTIVE)
+            self._session_id = None
+
+    def turn(
+        self, question: str, *, cancel: Optional[threading.Event] = None
+    ) -> Iterator[StreamItem]:
+        """Run one turn; return an iterator of its items (as :func:`run_stream`).
+
+        ``question`` must be a ``str`` (sent UTF-8 encoded on stdin);
+        ``ValueError`` with a fixed message for an empty, too long or
+        non-encodable question, ``RuntimeError`` while the previous turn's
+        iterator is neither exhausted nor closed. The iterator should be
+        exhausted or closed (``contextlib.closing``).
+        """
+        if type(question) is not str:
+            raise ValueError(INVALID_QUESTION)
+        encoded = None
+        with suppress(UnicodeEncodeError):
+            encoded = question.encode("utf-8")
+        if encoded is None:
+            raise ValueError(INVALID_QUESTION)
+        _validate_question(encoded)
+        with self._lock:
+            if self._active is not None:
+                raise RuntimeError(TURN_ACTIVE)
+            inner = run_stream(
+                self._pre,
+                encoded,
+                self._env,
+                resume=self._session_id,
+                timeout_s=self._timeout,
+                cancel=cancel,
+                popen=self._popen,
+                clock=self._clock,
+            )
+            token = object()
+            self._active = token
+        return _Turn(self, token, inner)
+
+    def _finish(self, token: object, session_id: Optional[str]) -> None:
+        with self._lock:
+            if self._active is token:
+                self._active = None
+                if session_id is not None:
+                    self._session_id = session_id
+
+
+class _Turn:
+    """Iterator of one session turn; releases the session when it ends."""
+
+    def __init__(
+        self, session: ClaudeCodeSession, token: object, inner: Iterator[StreamItem]
+    ) -> None:
+        self._session = session
+        self._token = token
+        self._inner = inner
+        self._seen: Optional[str] = None
+        self._done = False
+
+    def __iter__(self) -> "_Turn":
+        return self
+
+    def __next__(self) -> StreamItem:
+        if self._done:
+            raise StopIteration
+        ok = False
+        exhausted = False
+        try:
+            try:
+                item = next(self._inner)
+            except StopIteration:
+                exhausted = True
+            ok = True
+        finally:
+            if not ok:  # ProviderError, KeyboardInterrupt, ...: keep the old id
+                self._end(None)
+        if exhausted:
+            self._end(self._seen)
+            raise StopIteration
+        if isinstance(item, SessionInfo):
+            self._seen = item.session_id
+        return item
+
+    def close(self) -> None:
+        """Stop the turn early: the process is killed and reaped, the id kept."""
+        if self._done:
+            return
+        try:
+            self._inner.close()  # type: ignore[attr-defined]
+        finally:
+            self._end(None)
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
+
+    def _end(self, session_id: Optional[str]) -> None:
+        if not self._done:
+            self._done = True
+            self._session._finish(self._token, session_id)
 
 
 def _start(popen: Callable[..., Any], argv: List[str], cwd: str, env: dict) -> Any:
@@ -220,8 +392,8 @@ def _send(proc: Any, question: bytes) -> None:
 
 def _wait_exit(proc: Any, watchdog: _Watchdog, deadline: float, clock: Callable[[], float]) -> None:
     """Wait for the exit after EOF, within the rest of the deadline."""
-    remaining = deadline - clock()
-    if remaining <= 0:
+    remaining = deadline - _now(clock)
+    if not remaining > 0:
         watchdog.trip(TIMED_OUT)
         remaining = KILL_WAIT_S
     expired = False
@@ -242,24 +414,39 @@ def _status_error(returncode: Any) -> Optional[str]:
 
 
 def _cleanup(proc: Any, watchdog: _Watchdog) -> None:
-    """Stop the watchdog, end and reap the process, close the pipes."""
-    watchdog.stop()
+    """Stop the watchdog, end and reap the process, close the pipes.
+
+    Nested ``try``/``finally``: an exception in one step (e.g. a
+    ``KeyboardInterrupt`` during a wait) still runs the kill and the pipe
+    closing after it, then propagates.
+    """
     try:
+        watchdog.stop()
+    finally:
+        try:
+            _end_process(proc)
+        finally:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with suppress(OSError, ValueError):
+                        pipe.close()
+
+
+def _end_process(proc: Any) -> None:
+    """Terminate, wait briefly, then kill and reap if it is still running."""
+    if proc.poll() is not None:
+        return
+    try:
+        with suppress(OSError):
+            proc.terminate()
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=TERMINATE_WAIT_S)
+    finally:
         if proc.poll() is None:
             with suppress(OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=TERMINATE_WAIT_S)
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    proc.kill()
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=KILL_WAIT_S)
-    finally:
-        for pipe in (proc.stdin, proc.stdout):
-            if pipe is not None:
-                with suppress(OSError, ValueError):
-                    pipe.close()
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=KILL_WAIT_S)
 
 
 def _stream(
@@ -272,7 +459,10 @@ def _stream(
     popen: Callable[..., Any],
     clock: Callable[[], float],
 ) -> Iterator[StreamItem]:
-    deadline = clock() + timeout
+    start = _now(clock)
+    if start == math.inf:
+        raise ProviderError(TIMED_OUT)
+    deadline = start + timeout
     proc = _start(popen, argv, cwd, env)
     watchdog = _Watchdog(proc, deadline, clock, cancel)
     try:

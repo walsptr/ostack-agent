@@ -1700,7 +1700,12 @@ Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` a
 Optional section for the agent application; the `ostack` tool CLI ignores it.
 Not wired into `ostack-agent` yet: the `openai-compat` provider exists as a
 library (`ostack_agent.providers.openai_compat`, one non-streaming
-`POST {base_url}/chat/completions`); `claude-code` comes in a later task:
+`POST {base_url}/chat/completions`). `claude-code` also exists only as a
+library (`ostack_agent.claude_runner`: `run_stream` runs one
+`claude -p --output-format stream-json` turn with the question on stdin, a
+total deadline and cancel; `ClaudeCodeSession` resumes the same Claude
+session on later turns with `--resume <id>`, kept in memory only); wiring
+both into `ostack-agent` comes in a later task:
 
 ```yaml
 agent:

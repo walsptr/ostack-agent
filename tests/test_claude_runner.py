@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 import pytest
 
@@ -378,6 +378,7 @@ def _never(*args: Any, **kwargs: Any) -> None:
         (b"", INVALID_QUESTION),
         (b"  \n\t ", INVALID_QUESTION),
         (b"\xff\xfe password=hunter2", INVALID_QUESTION),
+        (b"\xff\xfe", INVALID_QUESTION),
         (b"a" * (MAX_QUESTION_BYTES + 1), QUESTION_TOO_LONG),
     ],
 )
@@ -419,6 +420,72 @@ def test_secret_env_refused(fake: Preflight, name: str) -> None:
         run_stream(fake, QUESTION, {name: FAKE_OS_PASSWORD}, timeout_s=10, popen=_never)
     assert str(info.value) == ENV_REFUSED
     assert FAKE_OS_PASSWORD not in str(info.value)
+
+
+class _HidingMapping(Mapping):
+    """Hides ``OS_PASSWORD`` from ``in``/``get`` but yields it when iterated."""
+
+    def __init__(self) -> None:
+        self._data = {"PATH": "/usr/bin", "OS_PASSWORD": FAKE_OS_PASSWORD}
+
+    def __contains__(self, key: object) -> bool:
+        return key != "OS_PASSWORD" and key in self._data
+
+    def __getitem__(self, key: str) -> str:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class _ChangingMapping(Mapping):
+    """First full read is clean; every later read shows ``OS_PASSWORD``."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def _data(self) -> Dict[str, str]:
+        data = {"PATH": "/usr/bin"}
+        if self.reads > 1:
+            data["OS_PASSWORD"] = FAKE_OS_PASSWORD
+        return data
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data()
+
+    def __getitem__(self, key: str) -> str:
+        return self._data()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        self.reads += 1
+        return iter(self._data())
+
+    def __len__(self) -> int:
+        return len(self._data())
+
+
+def test_env_secret_hidden_from_membership_is_refused(fake: Preflight) -> None:
+    with pytest.raises(ValueError) as info:
+        run_stream(fake, QUESTION, _HidingMapping(), timeout_s=10, popen=_never)
+    assert str(info.value) == ENV_REFUSED
+    assert FAKE_OS_PASSWORD not in str(info.value)
+
+
+def test_env_is_copied_once_before_checks(fake: Preflight) -> None:
+    calls: List[Dict[str, Any]] = []
+    proc = FakeProc(_fixture_lines())
+
+    def popen(*args: Any, **kwargs: Any) -> FakeProc:
+        calls.append(kwargs)
+        return proc
+
+    env = _ChangingMapping()
+    _collect(run_stream(fake, QUESTION, env, timeout_s=10, popen=popen))
+    assert calls[0]["env"] == {"PATH": "/usr/bin"}  # the checked copy, not a later read
+    assert "OS_PASSWORD" in dict(env)  # a later read of the mapping does differ
 
 
 def test_bad_pre_env_cancel(fake: Preflight) -> None:
@@ -579,6 +646,49 @@ def test_injected_clock_deadline(fake: Preflight, tmp_path: Path) -> None:
     _assert_clean(rec)
 
 
+def test_clock_error_in_watchdog_kills_process(fake: Preflight) -> None:
+    """A clock that fails in the watchdog thread trips TIMED_OUT, no hang until EOF."""
+
+    def clock() -> float:
+        if threading.current_thread().name == WATCHDOG_THREAD_NAME:
+            raise RuntimeError("clock broke")
+        return time.monotonic()
+
+    rec = Recorder()
+    start = time.monotonic()
+    exc = _error(_run(fake, _env("init-then-hang"), popen=rec, timeout_s=60, clock=clock))
+    assert str(exc) == TIMED_OUT
+    assert time.monotonic() - start < 10
+    _assert_clean(rec)
+
+
+@pytest.mark.parametrize("bad", [RuntimeError("x"), "now", float("nan"), None])
+def test_clock_error_in_main_thread(fake: Preflight, bad: Any) -> None:
+    calls = [0]
+
+    def clock() -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            return 100.0
+        if isinstance(bad, Exception):
+            raise bad
+        return bad
+
+    rec = Recorder()
+    exc = _error(_run(fake, _env("hang"), popen=rec, timeout_s=60, clock=clock))
+    assert str(exc) == TIMED_OUT
+    _assert_clean(rec)
+
+
+def test_clock_error_at_start_starts_nothing(fake: Preflight) -> None:
+    def clock() -> float:
+        raise RuntimeError("clock broke")
+
+    exc = _error(run_stream(fake, QUESTION, {}, timeout_s=10, popen=_never, clock=clock))
+    assert str(exc) == TIMED_OUT
+    assert _watchdogs() == []
+
+
 def test_cancel_kills_hanging_claude(fake: Preflight) -> None:
     rec = Recorder()
     cancel = threading.Event()
@@ -713,6 +823,49 @@ def test_cleanup_terminates_then_kills() -> None:
     assert _watchdogs() == []
 
 
+def test_cleanup_kills_and_closes_after_interrupted_wait() -> None:
+    class Interrupted(FakeProc):
+        def terminate(self) -> None:
+            self.actions.append("terminate")  # ignored by the process
+
+        def wait(self, timeout: Optional[float] = None) -> int:
+            self.actions.append("wait")
+            if self.actions.count("wait") == 1:
+                raise KeyboardInterrupt
+            assert self.returncode is not None
+            return self.returncode
+
+    proc = Interrupted([])
+    watchdog = claude_runner._Watchdog(proc, 1e9, time.monotonic, None)
+    watchdog.start()
+    with pytest.raises(KeyboardInterrupt):
+        claude_runner._cleanup(proc, watchdog)
+    assert proc.actions == ["terminate", "wait", "kill", "wait"]
+    assert proc.returncode == -9
+    assert proc.stdin.closed and proc.stdout.closed
+    assert _watchdogs() == []
+
+
+def test_cleanup_closes_pipes_when_kill_wait_interrupted() -> None:
+    class Interrupted(FakeProc):
+        def terminate(self) -> None:
+            self.actions.append("terminate")
+
+        def kill(self) -> None:
+            self.actions.append("kill")
+
+        def wait(self, timeout: Optional[float] = None) -> int:
+            self.actions.append("wait")
+            raise KeyboardInterrupt
+
+    proc = Interrupted([])
+    watchdog = claude_runner._Watchdog(proc, 1e9, time.monotonic, None)
+    with pytest.raises(KeyboardInterrupt):
+        claude_runner._cleanup(proc, watchdog)
+    assert proc.actions == ["terminate", "wait", "kill", "wait"]
+    assert proc.stdin.closed and proc.stdout.closed
+
+
 def test_cleanup_skips_signals_for_exited_process() -> None:
     proc = FakeProc([])
     proc.returncode = 0
@@ -842,6 +995,7 @@ def test_runner_imports() -> None:
         "ostack_agent.providers.claude_code",
         "ostack_agent.providers.claude_code.MAX_LINE_BYTES",
         "ostack_agent.providers.claude_code.ClaudeStreamState",
+        "ostack_agent.providers.claude_code.SessionInfo",
         "ostack_agent.providers.claude_code.StreamItem",
         "ostack_agent.providers.claude_code.stream_argv",
     }
