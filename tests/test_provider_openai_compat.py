@@ -969,6 +969,7 @@ def test_providers_never_start_processes() -> None:
 def test_providers_import_only_allowed_modules() -> None:
     allowed = {
         "contextlib",
+        "dataclasses",
         "json",
         "math",
         "ssl",

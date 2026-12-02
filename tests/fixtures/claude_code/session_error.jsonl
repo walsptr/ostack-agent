@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","cwd":"/home/agent/ostack-agent","session_id":"9f8e7d6c-5b4a-4392-8170-fedcba987654","tools":["Bash"],"mcp_servers":[],"model":"claude-model-fixture","apiKeySource":"none"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_fixture_02","name":"Bash","input":{"command":"ostack logs nova-compute --since 1h"}}]},"session_id":"9f8e7d6c-5b4a-4392-8170-fedcba987654"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fixture_02","content":[{"type":"text","text":"ostack: error: no nodes configured"}],"is_error":true}]},"session_id":"9f8e7d6c-5b4a-4392-8170-fedcba987654"}
+{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":1,"session_id":"9f8e7d6c-5b4a-4392-8170-fedcba987654","usage":{"input_tokens":300,"output_tokens":10}}

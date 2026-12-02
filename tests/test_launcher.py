@@ -639,13 +639,28 @@ def test_launcher_imports_only_stdlib_and_config():
             assert top in STDLIB_ALLOWED, name
 
 
+# The claude-code provider (never imported by read tool modules) may use the
+# Preflight data type for its argv builder, nothing else of the launcher.
+_LAUNCHER_TYPE_IMPORTS = {
+    "providers/claude_code.py": {"ostack_agent.launcher", "ostack_agent.launcher.Preflight"},
+}
+
+
 def test_only_cli_imports_launcher():
     offenders = []
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
         if rel in ("cli.py", "launcher.py"):
             continue
+        allowed = _LAUNCHER_TYPE_IMPORTS.get(rel, set())
         for name in _imports(path):
+            if name in allowed:
+                continue
             if name.endswith("launcher") or ".launcher." in name or name == ".launcher":
                 offenders.append((rel, name))
     assert offenders == []
+
+
+def test_claude_code_imports_only_preflight_from_launcher():
+    names = {name for name in _imports(PKG / "providers" / "claude_code.py") if "launcher" in name}
+    assert names == {"ostack_agent.launcher", "ostack_agent.launcher.Preflight"}
