@@ -1,0 +1,747 @@
+"""Tests for the pure chat view model ``ostack_agent.tui.view``.
+
+Fake events only: no network, no process, no terminal. Every key, URL and
+password below is a fake value that must never appear in a rendered line.
+"""
+
+import ast
+import re
+import time
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+
+import pytest
+
+from ostack_agent import agent_app, cli
+from ostack_agent.agent import live_text
+from ostack_agent.agent.loop import (
+    STOP_CANCELLED,
+    STOP_DONE,
+    STOP_ERROR,
+    STOP_MAX_STEPS,
+    STOP_TIMEOUT,
+    ToolOutput,
+    TurnResult,
+)
+from ostack_agent.agent.provider import Message, TextDelta, ToolCall, Usage
+from ostack_agent.config import AgentConfig
+from ostack_agent.tui import view
+from ostack_agent.tui.view import (
+    CMD_CLEAR,
+    CMD_EMPTY,
+    CMD_EXIT,
+    CMD_EXPORT,
+    CMD_HELP,
+    CMD_QUESTION,
+    CMD_UNKNOWN,
+    LIVE_REPLACED,
+    MAX_TOOL_BODY_LINES,
+    STYLE_ANSWER,
+    STYLE_NOTE,
+    STYLE_TOOL,
+    STYLE_TOOL_BODY,
+    STYLE_TOOL_STATUS,
+    STYLE_USER,
+    ChatView,
+    Command,
+    parse_command,
+    status_line,
+)
+from tests.test_agent_app import Scripted
+from tests.test_agent_cli import _imported_modules
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG = ROOT / "src" / "ostack_agent"
+
+FAKE_KEY = "sk-view-FAKEKEY-0123456789abcdef"  # noqa: S105  # fake
+FAKE_URL = "https://llm.example.invalid/v1"
+SECRETS = (FAKE_KEY, FAKE_URL)
+LEAKS = (
+    FAKE_KEY,
+    FAKE_URL,
+    "FAKEKEY",
+    "llm.example.invalid",
+    "hunter2",
+    "MIIEfakeViewBody1",
+    "fakeViewBody2",
+    "\x1b",
+    "\x9b",
+    "\x07",
+)
+
+
+def _result(text: str = "", reason: str = STOP_DONE, error: Optional[str] = None) -> TurnResult:
+    return TurnResult(
+        messages=(), text=text, stop_reason=reason, steps=1, usage=Usage(), error=error
+    )
+
+
+def _texts(v: ChatView) -> List[str]:
+    return [text for _, text in v.render()]
+
+
+def _assert_clean(v: ChatView) -> None:
+    for style, text in v.render():
+        assert isinstance(style, str) and isinstance(text, str)
+        for leak in LEAKS:
+            assert leak not in text, (leak, text)
+        assert "\n" not in text and "\r" not in text
+        assert not re.search(r"[\x00-\x1f\x7f-\x9f  ]", text), repr(text)
+
+
+def _expected_answer(raw: str) -> List[str]:
+    scrub = agent_app._scrub
+    printed = scrub(agent_app._answer_text(scrub(raw, SECRETS)), SECRETS)
+    return printed.split("\n") if printed else []
+
+
+def _call(call_id: str, argv: Any = ("info", "server")) -> ToolCall:
+    return ToolCall(id=call_id, name="ostack", arguments={"argv": list(argv)})
+
+
+# --------------------------------------------------------------------------
+# construction and turns
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["abc", [1], (b"x",), None, 5])
+def test_secrets_must_be_a_sequence_of_strings(bad: Any) -> None:
+    with pytest.raises(TypeError):
+        ChatView(secrets=bad)
+
+
+def test_default_secrets_and_empty_render() -> None:
+    v = ChatView()
+    assert v.render() == []
+    assert not v.turn_active and v.tool_count == 0
+
+
+def test_begin_turn_adds_one_user_line() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn(f"why\tdid  it\nfail? key {FAKE_KEY} password=hunter2")
+    rendered = v.render()
+    assert len(rendered) == 1
+    style, text = rendered[0]
+    assert style == STYLE_USER
+    assert text == agent_app.display_line(
+        f"why\tdid  it\nfail? key {FAKE_KEY} password=hunter2", secrets=SECRETS
+    )
+    assert v.turn_active
+    _assert_clean(v)
+
+
+def test_begin_turn_twice_is_a_static_error() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    with pytest.raises(RuntimeError) as info:
+        v.begin_turn("other question with password=hunter2")
+    assert str(info.value) == view.TURN_ACTIVE
+
+
+def test_begin_turn_needs_text() -> None:
+    with pytest.raises(TypeError):
+        ChatView().begin_turn(None)  # type: ignore[arg-type]
+
+
+def test_end_turn_without_turn_and_bad_result() -> None:
+    v = ChatView()
+    with pytest.raises(RuntimeError):
+        v.end_turn(_result())
+    v.begin_turn("q")
+    with pytest.raises(TypeError):
+        v.end_turn("done")  # type: ignore[arg-type]
+
+
+def test_events_outside_a_turn_are_ignored() -> None:
+    v = ChatView()
+    v.on_event(TextDelta("hello\n"))
+    v.on_event(_call("c1"))
+    assert v.render() == []
+    v.begin_turn("q")
+    v.end_turn(_result("x"))
+    v.on_event(TextDelta("late\n"))
+    assert "late" not in _texts(v)
+
+
+# --------------------------------------------------------------------------
+# text deltas
+# --------------------------------------------------------------------------
+
+
+def test_only_released_lines_are_shown_during_the_turn() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta("first line\nsecond"))
+    assert _texts(v)[1:] == ["first line"]
+    v.on_event(TextDelta(" part\nthird"))
+    assert _texts(v)[1:] == ["first line", "second part"]
+    v.end_turn(_result())
+    assert _texts(v)[1:] == ["first line", "second part", "third"]
+    assert all(style == STYLE_ANSWER for style, _ in v.render()[1:])
+
+
+def test_usage_and_unknown_events_are_ignored() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    for event in (Usage(1, 2), object(), "raw password=hunter2", None, 42):
+        v.on_event(event)
+    v.on_event(TextDelta(""))
+    assert _texts(v) == ["q"]
+    _assert_clean(v)
+
+
+def test_answer_lines_match_line_based_chat_per_segment() -> None:
+    raw1 = "\n\nIntro\twith tab\nKey follows: password=hunter2\n\n"
+    raw2 = "Done.\r\nline two three\n"
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    for ch in raw1:
+        v.on_event(TextDelta(ch))
+    v.on_event(_call("c1"))
+    for ch in raw2:
+        v.on_event(TextDelta(ch))
+    v.end_turn(_result(raw2))
+    expected = (
+        ["q"]
+        + [line.replace("\t", view.TAB) for line in _expected_answer(raw1)]
+        + [agent_app.tool_call_line(_call("c1"), SECRETS)]
+        + _expected_answer(raw2)
+    )
+    assert _texts(v) == expected
+    _assert_clean(v)
+
+
+def test_tool_call_closes_the_segment_with_its_final_lines() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(TextDelta("partial line without break"))
+    assert _texts(v) == ["q"]
+    v.on_event(_call("c1"))
+    assert _texts(v) == ["q", "partial line without break", agent_app.tool_call_line(_call("c1"))]
+
+
+def test_diverged_segment_is_replaced_with_a_static_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(TextDelta("alpha\n"))
+    assert _texts(v) == ["q", "alpha"]
+    real = live_text.redact_text
+
+    def disagree(text: str) -> str:
+        return real(text).replace("alpha", "ALPHA")
+
+    monkeypatch.setattr(live_text, "redact_text", disagree)
+    v.on_event(TextDelta("beta\n"))
+    v.end_turn(_result("alpha\nbeta\n"))
+    assert _texts(v) == ["q", "ALPHA", "beta", LIVE_REPLACED]
+    assert v.render()[-1] == (STYLE_NOTE, LIVE_REPLACED)
+
+
+def test_truncated_answer_gets_the_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(live_text, "MAX_LIVE_CHARS", 10)
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(TextDelta("abc\n"))
+    v.on_event(TextDelta("0123456789\n"))
+    v.end_turn(_result())
+    assert _texts(v) == ["q", "abc", live_text.TRUNCATED_LINE]
+
+
+def test_blank_answer_shows_nothing() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(TextDelta("\n  \n\t\n"))
+    v.end_turn(_result())
+    assert _texts(v) == ["q"]
+
+
+# --------------------------------------------------------------------------
+# tool blocks
+# --------------------------------------------------------------------------
+
+
+def test_tool_block_collapsed_by_default_then_expanded() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    call = _call("c1", ["info", "server", "web-1"])
+    v.on_event(call)
+    assert v.render()[-1] == (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS))
+    output = ToolOutput("c1", 0, "ID   Name\n1    web-1\n")
+    v.on_event(output)
+    status = agent_app.tool_output_line(output)
+    assert v.render()[1:] == [
+        (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS)),
+        (STYLE_TOOL_STATUS, status),
+    ]
+    assert v.toggle_tool(0) is True
+    assert v.render()[1:] == [
+        (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS)),
+        (STYLE_TOOL_STATUS, status),
+        (STYLE_TOOL_BODY, "ID   Name"),
+        (STYLE_TOOL_BODY, "1    web-1"),
+    ]
+    assert v.toggle_last_tool() is False
+    assert len(v.render()) == 3
+
+
+def test_tool_header_never_shows_raw_model_data() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(ToolCall(id="c1", name="evil\x1b]0;x\x07", arguments={"password": "hunter2"}))
+    v.on_event(ToolCall(id="c2", name="ostack", arguments={"argv": "password=hunter2"}))
+    assert _texts(v)[1:] == [agent_app.UNKNOWN_TOOL_LINE, "> ostack " + agent_app.INVALID_ARGUMENTS]
+    _assert_clean(v)
+
+
+def test_tool_output_attaches_by_id() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("a"))
+    v.on_event(_call("b", ["detect"]))
+    v.on_event(ToolOutput("b", 1, "bee\n"))
+    v.on_event(ToolOutput("a", 0, "ay\n"))
+    v.toggle_tool(0)
+    v.toggle_tool(1)
+    assert _texts(v)[1:] == [
+        "> ostack info server",
+        "  exit_code 0, 1 lines",
+        "ay",
+        "> ostack detect",
+        "  exit_code 1, 1 lines",
+        "bee",
+    ]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        ToolOutput("unknown-id", 0, "password=hunter2 raw output"),
+        ToolOutput(None, 0, "hunter2"),  # type: ignore[arg-type]
+        ToolOutput("c1", "0", "hunter2"),  # type: ignore[arg-type]
+        ToolOutput("c1", True, "hunter2"),  # type: ignore[arg-type]
+    ],
+)
+def test_unknown_or_malformed_tool_output_is_ignored(event: ToolOutput) -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    v.on_event(event)
+    assert _texts(v) == ["q", "> ostack info server"]
+
+
+def test_second_output_for_the_same_id_is_ignored() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    v.on_event(ToolOutput("c1", 0, "one\n"))
+    v.on_event(ToolOutput("c1", 3, "two\n"))
+    v.toggle_last_tool()
+    assert _texts(v)[2:] == ["  exit_code 0, 1 lines", "one"]
+
+
+def test_non_text_tool_output_has_an_empty_body() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    v.on_event(ToolOutput("c1", 0, b"bytes"))  # type: ignore[arg-type]
+    v.toggle_last_tool()
+    assert _texts(v)[1:] == ["> ostack info server", "  exit_code 0, 0 lines"]
+
+
+def test_tool_body_is_redacted_cut_and_capped() -> None:
+    long_line = "x" * (agent_app.MAX_LINE_CHARS + 50)
+    lines = [f"line {i}" for i in range(MAX_TOOL_BODY_LINES + 7)]
+    output = "\n".join(
+        [
+            f"password=hunter2 key={FAKE_KEY}",
+            "\x1b[31mred\x1b[0m \x1b]0;title\x07after",
+            "\ttabbed",
+            long_line,
+        ]
+        + lines
+    )
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    v.on_event(ToolOutput("c1", 0, output))
+    v.toggle_last_tool()
+    body = [text for style, text in v.render() if style == STYLE_TOOL_BODY]
+    assert len(body) == MAX_TOOL_BODY_LINES + 1
+    assert body[-1] == "[11 more lines]"
+    assert body[1] == "red after"
+    assert body[2] == view.TAB + "tabbed"
+    assert body[3] == "x" * agent_app.MAX_LINE_CHARS
+    assert all(len(text) <= agent_app.MAX_LINE_CHARS for text in body)
+    _assert_clean(v)
+
+
+def test_empty_tool_output_has_no_body() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    v.on_event(ToolOutput("c1", 0, "\n \n"))
+    v.toggle_last_tool()
+    assert [s for s, _ in v.render()] == [STYLE_USER, STYLE_TOOL, STYLE_TOOL_STATUS]
+
+
+def test_toggle_tool_index_rules() -> None:
+    v = ChatView()
+    assert v.toggle_last_tool() is None
+    with pytest.raises(IndexError):
+        v.toggle_tool(0)
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    assert v.tool_count == 1
+    with pytest.raises(IndexError):
+        v.toggle_tool(1)
+    with pytest.raises(IndexError):
+        v.toggle_tool(-1)
+    with pytest.raises(TypeError):
+        v.toggle_tool(True)
+    with pytest.raises(TypeError):
+        v.toggle_tool("0")  # type: ignore[arg-type]
+    # Expanding a block without output shows the header only.
+    assert v.toggle_tool(0) is True
+    assert _texts(v) == ["q", "> ostack info server"]
+
+
+def test_clear_empties_the_view_but_not_during_a_turn() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1"))
+    with pytest.raises(RuntimeError):
+        v.clear()
+    v.end_turn(_result())
+    v.clear()
+    assert v.render() == [] and v.tool_count == 0
+    v.begin_turn("again")
+    assert _texts(v) == ["again"]
+
+
+# --------------------------------------------------------------------------
+# stop line
+# --------------------------------------------------------------------------
+
+
+class _Lines:
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+
+    def __call__(self, text: str) -> None:
+        self.lines.append(text)
+
+
+@pytest.mark.parametrize(
+    "reason, error",
+    [
+        (STOP_TIMEOUT, None),
+        (STOP_MAX_STEPS, None),
+        (STOP_CANCELLED, None),
+        (STOP_ERROR, "provider error (URLError)"),
+        (STOP_ERROR, f"provider error at {FAKE_URL} password=hunter2"),
+    ],
+)
+def test_stop_line_matches_report_stop(reason: str, error: Optional[str]) -> None:
+    err = _Lines()
+    console = agent_app._Console(_Lines(), err, SECRETS)
+    result = _result("partial", reason, error)
+    agent_app._report_stop(console, result)
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.end_turn(result)
+    assert v.render()[-1] == (STYLE_NOTE, err.lines[0])
+    _assert_clean(v)
+
+
+def test_done_adds_no_stop_line() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.end_turn(_result("", STOP_DONE, "ignored"))
+    assert _texts(v) == ["q"]
+
+
+# --------------------------------------------------------------------------
+# security
+# --------------------------------------------------------------------------
+
+PEM = (
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEfakeViewBody1\nfakeViewBody2\n"
+    "-----END RSA PRIVATE KEY-----\n"
+)
+ANSWER = (
+    "Checking. password=hunter2 here\n"
+    f"key {FAKE_KEY} via {FAKE_URL}/chat\n"
+    "\x1b[31mred\x1b[0m and \x1b]8;;http://x\x07link\x1b]8;;\x07\n"
+    "Key:\n" + PEM + "after the key\n"
+)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 7, 13, 64])
+def test_no_secret_in_render_after_any_event(size: int) -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn(f"q {FAKE_KEY} password=hunter2")
+    _assert_clean(v)
+    chunks = [ANSWER[i : i + size] for i in range(0, len(ANSWER), size)]
+    for chunk in chunks[: len(chunks) // 2]:
+        v.on_event(TextDelta(chunk))
+        _assert_clean(v)
+    v.on_event(_call("c1", ["logs", "nova-api", f"--x={FAKE_KEY}"]))
+    _assert_clean(v)
+    v.on_event(ToolOutput("c1", 0, "transport_url=rabbit://u:hunter2@h/\n" + PEM + FAKE_URL))
+    v.toggle_last_tool()
+    _assert_clean(v)
+    for chunk in chunks[len(chunks) // 2 :]:
+        v.on_event(TextDelta(chunk))
+        _assert_clean(v)
+    v.end_turn(_result(ANSWER, STOP_ERROR, f"boom {FAKE_KEY} password=hunter2"))
+    _assert_clean(v)
+    assert "after the key" in _texts(v)
+
+
+def test_secret_split_across_deltas_never_shown() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    half = len(FAKE_KEY) // 2
+    for chunk in ("start\nk=" + FAKE_KEY[:half], FAKE_KEY[half:] + "\nend\n"):
+        v.on_event(TextDelta(chunk))
+        _assert_clean(v)
+    v.end_turn(_result())
+    assert _texts(v) == ["q", "start", "k=***", "end"]
+
+
+# --------------------------------------------------------------------------
+# status line and commands
+# --------------------------------------------------------------------------
+
+
+def test_status_line_format() -> None:
+    assert status_line("rhosp", "overcloud", "openai-compat", "example-model") == (
+        "platform: rhosp | cloud: overcloud | provider: openai-compat | model: example-model"
+    )
+    assert status_line(None, "", "  ", None) == ("platform: - | cloud: - | provider: - | model: -")
+
+
+def test_status_line_is_one_clean_bounded_line() -> None:
+    line = status_line("rh\nosp\x1b[31m", "c" * 500, FAKE_URL, f"m {FAKE_KEY}", secrets=SECRETS)
+    assert "\n" not in line and "\x1b" not in line
+    assert FAKE_KEY not in line and FAKE_URL not in line
+    assert len(line) <= agent_app.MAX_LINE_CHARS
+    assert line.startswith("platform: rh osp | cloud: ccc")
+    with pytest.raises(TypeError):
+        status_line("a", "b", "c", "d", secrets="abc")
+
+
+def test_status_line_scrubs_before_the_cut() -> None:
+    # A secret spanning a value boundary, with the length cut inside it.
+    spanning = "pp | cloud: cc"
+    line = status_line("x" * 180 + "pp", "cc" + "y" * 50, "p", "m", secrets=(spanning,))
+    assert len(line) <= agent_app.MAX_LINE_CHARS
+    assert "pp | cloud" not in line
+    assert "x" * 180 + "***" in line
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("", Command(CMD_EMPTY)),
+        ("   \t ", Command(CMD_EMPTY)),
+        ("/exit", Command(CMD_EXIT)),
+        ("  /quit  ", Command(CMD_EXIT)),
+        ("/help", Command(CMD_HELP)),
+        ("/clear", Command(CMD_CLEAR)),
+        ("/export", Command(CMD_EXPORT, "")),
+        ("/export   notes.md  ", Command(CMD_EXPORT, "notes.md")),
+        ("/export ./a b.md", Command(CMD_EXPORT, "./a b.md")),
+        ("/HELP", Command(CMD_UNKNOWN)),
+        ("/exit now", Command(CMD_UNKNOWN)),
+        ("/export\tx.md", Command(CMD_UNKNOWN)),
+        ("/exports", Command(CMD_UNKNOWN)),
+        ("/", Command(CMD_UNKNOWN)),
+        ("/model x", Command(CMD_UNKNOWN)),
+        ("what is /help?", Command(CMD_QUESTION, "what is /help?")),
+        ("  show servers  ", Command(CMD_QUESTION, "show servers")),
+    ],
+)
+def test_parse_command(line: str, expected: Command) -> None:
+    assert parse_command(line) == expected
+
+
+def test_parse_command_needs_text() -> None:
+    with pytest.raises(TypeError):
+        parse_command(None)  # type: ignore[arg-type]
+
+
+class _Exporter:
+    def __init__(self) -> None:
+        self.calls: List[Tuple[Any, str]] = []
+
+    def export(self, history: Any, path: str) -> None:
+        self.calls.append((history, path))
+
+
+def _chat_loop_outcome(line: str) -> Command:
+    """What the line-based ``_chat_loop`` does with one input line."""
+    out, err = _Lines(), _Lines()
+    console = agent_app._Console(out, err, ())
+    provider = Scripted([[TextDelta("ok")]])
+    exporter = _Exporter()
+    reads: List[str] = []
+
+    def read_line(prompt: str) -> str:
+        reads.append(prompt)
+        if len(reads) > 1:
+            raise EOFError
+        return line
+
+    cfg = AgentConfig(provider="openai-compat", max_steps=2, timeout_s=30.0)
+    code = agent_app._chat_loop(
+        console,
+        provider,
+        None,
+        cfg,
+        read_line,
+        time.monotonic,
+        exporter,  # type: ignore[arg-type]
+    )
+    assert code == agent_app.OK_EXIT
+    if len(reads) == 1:
+        return Command(CMD_EXIT)
+    if exporter.calls:
+        return Command(CMD_EXPORT, exporter.calls[0][1])
+    if agent_app.UNKNOWN_COMMAND in err.lines:
+        return Command(CMD_UNKNOWN)
+    if agent_app.CONVERSATION_CLEARED in err.lines:
+        return Command(CMD_CLEAR)
+    if agent_app.CHAT_HELP[0] in err.lines:
+        return Command(CMD_HELP)
+    if provider.calls:
+        asked = provider.calls[0][-1]
+        assert isinstance(asked, Message)
+        return Command(CMD_QUESTION, asked.content)
+    if any(text.startswith(f"{agent_app.PROG} chat: ") for text in err.lines):
+        return Command(CMD_QUESTION, line.strip())  # refused by question_problem
+    assert err.lines == [] and out.lines == []
+    return Command(CMD_EMPTY)
+
+
+EQUIVALENCE_INPUTS = (
+    "",
+    "  ",
+    "\t",
+    "/exit",
+    " /quit ",
+    "/exit now",
+    "/EXIT",
+    "/help",
+    "/HELP",
+    "/help me",
+    "/clear",
+    "/clear\t",
+    "/export",
+    "/export out.md",
+    "/export   spaced name.md   ",
+    "/export\tout.md",
+    "/exporter",
+    "/",
+    "//",
+    "/model",
+    "is web-1 up?",
+    "  why did req-1 fail?  ",
+    "x" * (cli.MAX_QUESTION_LEN + 1),
+)
+
+
+@pytest.mark.parametrize("line", EQUIVALENCE_INPUTS)
+def test_parse_command_matches_line_based_chat(line: str) -> None:
+    assert parse_command(line) == _chat_loop_outcome(line)
+
+
+# --------------------------------------------------------------------------
+# isolation
+# --------------------------------------------------------------------------
+
+_ALLOWED_STDLIB = {"dataclasses", "typing"}
+_ALLOWED_PACKAGE = (
+    "ostack_agent.agent",
+    "ostack_agent.agent_app",
+    "ostack_agent.redact",
+)
+
+
+def _allowed(name: str) -> bool:
+    if name.split(".")[0] in _ALLOWED_STDLIB:
+        return True
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in _ALLOWED_PACKAGE)
+
+
+def test_view_imports_only_pure_modules() -> None:
+    path = PKG / "tui" / "view.py"
+    names = _imported_modules(path)
+    assert names, "no imports found"
+    for name in names:
+        assert _allowed(name), name
+    text = path.read_text(encoding="utf-8")
+    for word in ("prompt_toolkit", "subprocess", "socket", "threading", "open("):
+        assert word not in text, word
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            assert called not in ("open", "exec", "eval", "system", "Popen", "run"), called
+
+
+def test_tui_package_init_imports_nothing() -> None:
+    assert _imported_modules(PKG / "tui" / "__init__.py") == set()
+
+
+def _imports_tui(name: str) -> bool:
+    if name.startswith("."):
+        bare = name.lstrip(".")
+        return bare == "tui" or bare.startswith("tui.")
+    return name == "ostack_agent.tui" or name.startswith("ostack_agent.tui.")
+
+
+def test_tui_import_matcher() -> None:
+    assert _imports_tui("ostack_agent.tui")
+    assert _imports_tui("ostack_agent.tui.view")
+    assert _imports_tui(".tui")
+    assert _imports_tui("..tui.view")
+    assert not _imports_tui("ostack_agent.tuis")
+    assert not _imports_tui(".tuix")
+
+
+def test_no_other_module_imports_tui() -> None:
+    offenders = []
+    checked = set()
+    for path in PKG.rglob("*.py"):
+        rel = path.relative_to(PKG).as_posix()
+        if rel.startswith("tui/"):
+            continue
+        checked.add(rel)
+        for name in _imported_modules(path):
+            if _imports_tui(name):
+                offenders.append((rel, name))
+        if re.search(r"ostack_agent\.tui\b", path.read_text(encoding="utf-8")):
+            offenders.append((rel, "string reference"))
+    assert offenders == []
+    for required in (
+        "cli.py",
+        "normalize.py",
+        "cphealth.py",
+        "readonly.py",
+        "redact.py",
+        "config.py",
+        "detect.py",
+        "launcher.py",
+        "api/client.py",
+        "platform/base.py",
+        "agent/loop.py",
+        "providers/openai_compat.py",
+    ):
+        assert required in checked
+
+
+def test_pyproject_has_no_tui_extra() -> None:
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "prompt_toolkit" not in text and "prompt-toolkit" not in text

@@ -532,3 +532,89 @@ def test_long_pending_text_backs_off_without_changing_output() -> None:
     assert ["intro"] + rest + buffer.finish() == ["intro", "***", "ok"] + ["z"] * (
         4 * EAGER_TAIL_CHARS
     )
+
+
+def test_escape_start_in_partial_line_holds_blank_lines() -> None:
+    # Regression (4a follow-up): "\x1b" swallows the next character, and the
+    # partial "\x1bsec" becomes "\x1b***" -> "" once the secret completes.
+    # The blank line before it must not be returned and then dropped.
+    secrets = ("secret",)
+    buffer = LiveText(secrets)
+    shown: List[str] = []
+    for chunk in ("a\n", "\n\x1bsec", "ret\n"):
+        new = buffer.feed(chunk)
+        assert "" not in new
+        shown.extend(new)
+    shown.extend(buffer.finish())
+    assert not buffer.diverged
+    assert shown == _expected("a\n\n\x1bsecret\n", secrets) == ["a"]
+    assert list(buffer.final_lines) == shown
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ("a\n", "\n\x1b", "x\n"),
+        ("a\n", "\n\x9b", "1m\n"),
+        ("a\n", "\n\x1b]0;t", "itle\x07\n"),
+        ("a\n", "\nse", "cret\n"),
+        ("a\n", "\n\x1bsecre", "t\n"),
+    ],
+)
+def test_unsure_partial_line_is_not_content(chunks: Sequence[str]) -> None:
+    secrets = ("secret",)
+    shown, buffer = _run(chunks, secrets)
+    assert not buffer.diverged
+    assert shown == _expected("".join(chunks), secrets)
+
+
+def test_unsure_partial_detection() -> None:
+    buffer = LiveText(("secret",))
+    assert buffer._unsure_partial("done\nab\x1b")
+    assert buffer._unsure_partial("ab\x9dx")
+    assert buffer._unsure_partial("done\nwe have sec")
+    assert buffer._unsure_partial("s")
+    assert not buffer._unsure_partial("done\nsecret")  # whole secret: scrubbed now
+    assert not buffer._unsure_partial("\x1b\nplain")
+    assert not buffer._unsure_partial("done\nplain text")
+    assert not buffer._unsure_partial("done\n")
+    assert not LiveText()._unsure_partial("x")
+
+
+def test_partial_line_with_plain_text_still_releases_blank_lines() -> None:
+    buffer = LiveText(("secret",))
+    assert buffer.feed("a\n") == ["a"]
+    assert buffer.feed("\nplain") == [""]
+    assert buffer.feed(" more\n") == ["plain more"]
+    assert buffer.finish() == []
+
+
+def test_final_lines_after_finish_only() -> None:
+    buffer = LiveText()
+    with pytest.raises(RuntimeError):
+        _ = buffer.final_lines
+    assert buffer.feed("x\ny") == ["x"]
+    assert buffer.finish() == ["y"]
+    assert buffer.final_lines == ("x", "y")
+
+
+def test_final_lines_hold_the_whole_answer_when_diverged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = LiveText()
+    assert buffer.feed("alpha\n") == ["alpha"]
+    real = live_text.redact_text
+    monkeypatch.setattr(live_text, "redact_text", lambda t: real(t).replace("alpha", "ALPHA"))
+    assert buffer.feed("beta\n") == []
+    buffer.finish()
+    assert buffer.diverged
+    assert buffer.final_lines == ("ALPHA", "beta")
+
+
+def test_final_lines_include_the_truncation_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(live_text, "MAX_LIVE_CHARS", 8)
+    buffer = LiveText()
+    buffer.feed("abc\n")
+    buffer.feed("too long text\n")
+    assert buffer.finish() == [TRUNCATED_LINE]
+    assert buffer.final_lines == ("abc", TRUNCATED_LINE)

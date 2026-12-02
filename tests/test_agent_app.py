@@ -855,7 +855,8 @@ def test_only_agent_cli_imports_agent_app():
     checked = set()
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
-        if rel in ("agent_app.py", "agent_cli.py"):
+        # tui/ is the full-screen chat of the agent application (M5.4).
+        if rel in ("agent_app.py", "agent_cli.py") or rel.startswith("tui/"):
             continue
         checked.add(rel)
         names = _imported_modules(path)

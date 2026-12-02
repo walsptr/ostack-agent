@@ -17,7 +17,9 @@ and is never changed afterwards:
   from a sensitive YAML block header (``password: |``) until a complete line
   that ends the block; blank lines are held until later text shows that they
   are not trailing (the printed answer drops leading and trailing blank
-  lines);
+  lines); an incomplete last line does not count as such text while it
+  holds an escape start character or ends with the start of a secret (both
+  can still make it vanish);
 - a secret that contains a line break disables live output entirely: every
   line is returned by ``finish``;
 - stability: before more lines are returned, the redaction of the new text
@@ -60,6 +62,7 @@ TRUNCATED_LINE = "[answer truncated]"
 SCRUBBED = REDACTED
 
 FINISHED = "live text already finished"
+NOT_FINISHED = "live text not finished yet"
 NOT_TEXT = "delta must be a string"
 SECRETS_NOT_TEXT = "secrets must be strings"
 
@@ -152,11 +155,25 @@ class LiveText:
         self._diverged = False
         self._truncated = False
         self._finished = False
+        self._final: Tuple[str, ...] = ()
 
     @property
     def diverged(self) -> bool:
         """True once a new redaction disagreed with the lines already returned."""
         return self._diverged
+
+    @property
+    def final_lines(self) -> Tuple[str, ...]:
+        """Every display line of the final redaction (after :meth:`finish`).
+
+        The whole answer as the line-based chat prints it (configured
+        secrets scrubbed), plus :data:`TRUNCATED_LINE` when the text was
+        capped; also when the buffer :attr:`diverged`. RuntimeError before
+        :meth:`finish`.
+        """
+        if not self._finished:
+            raise RuntimeError(NOT_FINISHED)
+        return self._final
 
     def _pipeline(self, raw: str) -> str:
         return _scrub(redact_text(_clean(_scrub(raw, self._secrets))), self._secrets)
@@ -195,7 +212,11 @@ class LiveText:
         cleaned = _clean(_scrub(raw, self._secrets))
         shown = _scrub(redact_text(cleaned), self._secrets)
         lines = shown.split("\n")
-        self._open_text = bool(lines[-1].strip())
+        # A partial line that may still vanish (an escape start can swallow
+        # the next characters, a secret start can be scrubbed together with
+        # them) is not content yet: blank lines before it stay held.
+        unsure = self._unsure_partial(raw)
+        self._open_text = bool(lines[-1].strip()) or unsure
         complete = lines[:-1]
         known = self._tail_lines
         if complete[: len(known)] != known:
@@ -209,7 +230,8 @@ class LiveText:
             if limit < len(known):
                 self._diverged = True
                 return []
-        last_content = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
+        last = len(lines) - 1 if unsure else len(lines)
+        last_content = max((i for i in range(last) if lines[i].strip()), default=-1)
         out: List[str] = []
         first = len(known)
         for line in complete[first : min(limit, last_content + 1)]:
@@ -226,6 +248,23 @@ class LiveText:
         else:
             self._next_run = 0
         return out
+
+    def _unsure_partial(self, raw: str) -> bool:
+        """True when the raw text after the last line break may still change.
+
+        It holds an escape start character (the escape can swallow the
+        characters that follow), or it ends with the start of a configured
+        secret (the whole secret is scrubbed once it arrives).
+        """
+        start = max(raw.rfind(ch) for ch in _BREAKS) + 1
+        partial = _scrub(raw[start:], self._secrets)
+        if any(ch in partial for ch in _ESCAPE_STARTS):
+            return True
+        for secret in self._secrets:
+            for size in range(min(len(secret) - 1, len(partial)), 0, -1):
+                if partial.endswith(secret[:size]):
+                    return True
+        return False
 
     def _advance(self, raw: str, shown: str) -> None:
         """Move the split point to a checked line start, keeping one line of context.
@@ -291,6 +330,8 @@ class LiveText:
         out = final[count:]
         if self._truncated:
             out.append(TRUNCATED_LINE)
+            final.append(TRUNCATED_LINE)
+        self._final = tuple(final)
         return out
 
     def _scrub_partial(self, text: str) -> str:

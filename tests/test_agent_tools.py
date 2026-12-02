@@ -499,7 +499,9 @@ def test_no_read_tool_module_imports_agent_package() -> None:
         # module imports it (tests/test_claude_runner.py).
         # agent_app.py is the agent application (`ostack-agent ask`); only
         # agent_cli.py imports it (tests/test_agent_app.py).
-        if rel.startswith(("agent/", "providers/")) or rel in (
+        # tui/ is the full-screen chat of the agent application; no read
+        # tool module imports it (tests/test_tui_view.py).
+        if rel.startswith(("agent/", "providers/", "tui/")) or rel in (
             "agent_cli.py",
             "agent_app.py",
             "claude_runner.py",
