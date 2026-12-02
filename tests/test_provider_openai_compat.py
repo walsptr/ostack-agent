@@ -378,7 +378,7 @@ def test_request_body_exact(server: FakeServer) -> None:
         Message(role="user", content="Thanks"),
     ]
     provider = _provider(server.base)
-    list(provider.stream(messages, (ostack_tool_spec(), skill_spec)))
+    provider.complete(messages, (ostack_tool_spec(), skill_spec))
     expected = {
         "model": "example-model",
         "messages": [
@@ -764,9 +764,11 @@ def test_read_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
 
     provider = OpenAICompatProvider(base_url="https://llm.example.com/v1", model="m")
     monkeypatch.setattr(provider, "_opener", lambda: FakeOpener())
-    with pytest.raises(ProviderError):
-        list(provider.stream(HELLO, ()))
-    assert sizes == [MAX_RESPONSE_BYTES + 1]
+    with pytest.raises(ProviderError) as info:
+        provider.complete(HELLO, ())
+    assert str(info.value) == "openai-compat: response too large"
+    # Read in bounded chunks; stops at the first read past the limit.
+    assert sizes == [openai_compat.READ_CHUNK_BYTES]
 
 
 # --------------------------------------------------------------------------
@@ -970,6 +972,7 @@ def test_providers_import_only_allowed_modules() -> None:
         "json",
         "math",
         "ssl",
+        "time",
         "urllib",
         "typing",
         "ostack_agent",

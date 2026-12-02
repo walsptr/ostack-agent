@@ -4,7 +4,8 @@ A :class:`Provider` turns a conversation (a sequence of :class:`Message`)
 plus the declared tools (:class:`ToolSpec`) into a stream of events:
 :class:`TextDelta` (a piece of assistant text), :class:`ToolCall` (the
 model asks to run a tool) and :class:`Usage` (token counts). Concrete
-providers (``openai-compat``, ``claude-code``) come in later tasks; this
+providers live outside this package (``openai-compat`` in
+the separate ``providers`` package; ``claude-code`` comes later); this
 module has no network or process access of its own.
 
 All types are frozen dataclasses. A provider that fails raises
