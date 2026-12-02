@@ -970,7 +970,7 @@ def test_agent_app_starts_no_process():
         and isinstance(node.value, ast.Name)
         and node.value.id == "claude_runner"
     }
-    assert runner_calls == {"run_stream", "ClaudeCodeSession", "TIMED_OUT"}
+    assert runner_calls == {"run_stream", "ClaudeCodeSession", "TIMED_OUT", "CANCELLED"}
 
 
 # --------------------------------------------------------------------------

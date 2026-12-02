@@ -1,0 +1,425 @@
+"""UI-less controller of the full-screen ``ostack-agent`` chat (claude-code).
+
+:class:`ClaudeChatController` has the interface of
+:class:`~ostack_agent.tui.controller.ChatController` (``submit``,
+``cancel``, ``wait``, ``lines``, ``toggle_last_tool``, ``set_on_change``,
+``busy`` and the same ``RESULT_*`` values), so
+:mod:`ostack_agent.tui.app` drives either one. The Claude session is
+injected (duck-typed: ``turn(question, *, cancel)`` returning an iterator
+of stream items, and ``reset()``); this module starts no process itself.
+
+Input rules are those of the line-based claude-code chat:
+
+- blank -> ignored; ``/exit``, ``/quit`` -> the active turn is cancelled,
+  then :data:`RESULT_EXIT`;
+- ``/help`` -> the lines of :data:`~ostack_agent.agent_app.CLAUDE_CHAT_HELP`;
+- ``/clear`` -> ``session.reset()``, view and export history cleared,
+  ``conversation cleared`` (refused with a static note while a turn runs,
+  ``reset()`` not called);
+- ``/export [FILE.md]`` -> the exporter of the line-based chat with
+  provider ``claude-code`` and the model of the first ``SessionInfo``
+  (empty before), writing :class:`~ostack_agent.agent_app.ShownHistory`
+  and its ``omitted`` count;
+- any other command -> ``unknown command``;
+- a question -> refused with a static note while a turn runs
+  (:data:`RESULT_BUSY`) or when :func:`ostack_agent.cli.question_problem`
+  refuses it (never echoed); otherwise a turn starts.
+
+A turn runs in one daemon thread named :data:`THREAD_NAME`: ``session.turn``
+gets a fresh ``threading.Event`` as ``cancel``, the iterator is always
+closed (``contextlib.closing``) and the iteration stops at a ``result``
+that is an error, when ``cancel`` is set, or on a ``ProviderError``. Every
+item is shown through :class:`~ostack_agent.tui.view.ChatView` (texts
+joined like the line-based chat with the deploy root and ``$HOME`` aliased
+as in ``/export``, tool uses and results as tool blocks,
+nothing for ``SessionInfo``, ``Usage`` and ``ResultInfo``); at the end the
+answer is the whole final answer of the line-based chat (paths aliased) and a turn that
+stopped adds its stop line. The export messages are those of the
+line-based chat; a cancelled turn, a turn that did not start (``ValueError``
+/``RuntimeError`` from ``session.turn``: :data:`TURN_NOT_STARTED` with the
+type name only) and a failed turn (any other exception: :data:`TURN_FAILED`)
+are not recorded. :meth:`~ClaudeChatController.wait` returns True only
+after the last turn thread, including its final ``on_change``, finished.
+
+No terminal, no UI library, no child process, no network access.
+"""
+
+import contextlib
+import threading
+from datetime import datetime
+from typing import Any, Callable, List, Optional, Sequence, Tuple
+
+from ostack_agent import cli
+from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, TurnResult
+from ostack_agent.agent.provider import Message, ProviderError, TextDelta
+from ostack_agent.agent_app import (
+    CLAUDE_CANCELLED,
+    CLAUDE_CHAT_HELP,
+    CLAUDE_CODE_PROVIDER,
+    CONVERSATION_CLEARED,
+    TURN_NOT_STARTED,
+    UNKNOWN_COMMAND,
+    ClaudeTurn,
+    Console,
+    Exporter,
+    PathAliases,
+    SessionInfo,
+    ShownHistory,
+    alias_paths,
+    answer_text,
+    display_line,
+    stops_turn,
+    utc_now,
+)
+from ostack_agent.config import AgentConfig, Config
+from ostack_agent.tui.controller import (
+    BUSY_NOTE,
+    QUESTION_REFUSED,
+    RESULT_BUSY,
+    RESULT_EXIT,
+    RESULT_HANDLED,
+    RESULT_IGNORED,
+    RESULT_STARTED,
+    TURN_FAILED,
+)
+from ostack_agent.tui.view import (
+    CMD_CLEAR,
+    CMD_EMPTY,
+    CMD_EXIT,
+    CMD_EXPORT,
+    CMD_HELP,
+    CMD_QUESTION,
+    ChatView,
+    checked_aliases,
+    checked_secrets,
+    parse_command,
+)
+
+__all__ = [
+    "BUSY_NOTE",
+    "RESULT_BUSY",
+    "RESULT_EXIT",
+    "RESULT_HANDLED",
+    "RESULT_IGNORED",
+    "RESULT_STARTED",
+    "THREAD_NAME",
+    "TURN_FAILED",
+    "TURN_NOT_STARTED",
+    "ClaudeChatController",
+]
+
+THREAD_NAME = "ostack-agent-claude-turn"
+# Texts of one turn are joined like ClaudeTurn.raw_answer joins them.
+TEXT_SEPARATOR = "\n\n"
+SESSION_INVALID = "session must have callable turn() and reset()"
+
+Clock = Callable[[], datetime]
+
+
+def _check_on_change(on_change: Any) -> None:
+    if on_change is not None and not callable(on_change):
+        raise TypeError("on_change must be callable")
+
+
+def _result(stop_reason: str, error: Optional[str], turn: ClaudeTurn) -> TurnResult:
+    steps = turn.result.num_turns if turn.result is not None else 0
+    return TurnResult(
+        messages=(),
+        text="",
+        stop_reason=stop_reason,
+        steps=steps,
+        usage=turn.usage,
+        error=error,
+    )
+
+
+def _closing_result() -> TurnResult:
+    """A result that closes the view's turn without a stop line."""
+    return _result(STOP_DONE, None, ClaudeTurn())
+
+
+class ClaudeChatController:
+    """One claude-code chat session for a UI (see module doc)."""
+
+    def __init__(
+        self,
+        session: Any,
+        cfg: Config,
+        agent_cfg: AgentConfig,
+        secrets: Sequence[str],
+        aliases: PathAliases,
+        *,
+        now: Optional[Clock] = None,
+        on_change: Optional[Callable[[], None]] = None,
+    ) -> None:
+        if not callable(getattr(session, "turn", None)) or not callable(
+            getattr(session, "reset", None)
+        ):
+            raise TypeError(SESSION_INVALID)
+        _check_on_change(on_change)
+        self._secrets: Tuple[str, ...] = checked_secrets(secrets)
+        self._aliases = checked_aliases(aliases)
+        self._view = ChatView(self._secrets, self._aliases)
+        self._session = session
+        self._on_change = on_change
+        self._lock = threading.Lock()
+        self._history = ShownHistory()
+        # The cleaned model of the first SessionInfo (never the id or cwd).
+        self._model: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._last_thread: Optional[threading.Thread] = None
+        self._cancel: Optional[threading.Event] = None
+        self._export_notes: List[str] = []
+        console = Console(self._export_notes.append, self._export_notes.append, self._secrets)
+        self._exporter = Exporter(
+            console,
+            cfg,
+            agent_cfg,
+            now if now is not None else utc_now,
+            provider=CLAUDE_CODE_PROVIDER,
+        )
+
+    # -- state for the UI ---------------------------------------------------
+
+    @property
+    def busy(self) -> bool:
+        """True while a turn thread runs."""
+        with self._lock:
+            return self._thread is not None
+
+    @property
+    def model(self) -> Optional[str]:
+        """The model ``claude`` reported first (cleaned), None before."""
+        with self._lock:
+            return self._model
+
+    def lines(self) -> List[Tuple[str, str]]:
+        """A copy of the rendered view: ``(style class, text)`` per line."""
+        with self._lock:
+            return list(self._view.render())
+
+    def set_on_change(self, on_change: Optional[Callable[[], None]]) -> None:
+        """Install (or remove with None) the redraw callback."""
+        _check_on_change(on_change)
+        self._on_change = on_change
+
+    def toggle_last_tool(self) -> Optional[bool]:
+        """Expand or collapse the last tool block (None when there is none)."""
+        with self._lock:
+            state = self._view.toggle_last_tool()
+        if state is not None:
+            self._changed()
+        return state
+
+    # -- input --------------------------------------------------------------
+
+    def submit(self, text: str) -> str:
+        """Handle one input line; one of the ``RESULT_*`` constants."""
+        command = parse_command(text)
+        kind = command.kind
+        if kind == CMD_EMPTY:
+            return RESULT_IGNORED
+        if kind == CMD_EXIT:
+            self.cancel()
+            return RESULT_EXIT
+        if kind == CMD_HELP:
+            self._notes(CLAUDE_CHAT_HELP)
+            return RESULT_HANDLED
+        if kind == CMD_CLEAR:
+            return self._clear()
+        if kind == CMD_EXPORT:
+            self._export(command.argument)
+            return RESULT_HANDLED
+        if kind == CMD_QUESTION:
+            return self._question(command.argument)
+        self._notes((UNKNOWN_COMMAND,))
+        return RESULT_HANDLED
+
+    def cancel(self) -> bool:
+        """Ask the active turn to stop; False (no effect) when none runs."""
+        with self._lock:
+            if self._thread is None or self._cancel is None:
+                return False
+            self._cancel.set()
+            return True
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """Wait for the last turn thread; True when it has fully finished."""
+        with self._lock:
+            thread = self._last_thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        if thread.is_alive():
+            return False
+        with self._lock:
+            if self._last_thread is thread:
+                self._last_thread = None
+        return True
+
+    # -- commands -----------------------------------------------------------
+
+    def _clear(self) -> str:
+        with self._lock:
+            if self._thread is not None:
+                self._view.add_note(BUSY_NOTE)
+                result = RESULT_BUSY
+            else:
+                result = self._reset()
+        self._changed()
+        return result
+
+    def _reset(self) -> str:
+        """``/clear`` with no turn thread (lock held)."""
+        try:
+            # No turn iterator is open: every turn is closed in _run.
+            self._session.reset()
+        except RuntimeError:  # the session still holds a turn: keep everything
+            self._view.add_note(BUSY_NOTE)
+            return RESULT_BUSY
+        self._history.clear()
+        self._view.clear()
+        self._view.add_note(CONVERSATION_CLEARED)
+        return RESULT_HANDLED
+
+    def _export(self, path: str) -> None:
+        with self._lock:
+            messages = self._history.messages()
+            omitted = self._history.omitted
+            model = self._model
+        # File I/O outside the lock; the exporter never raises ExportError.
+        self._export_notes.clear()
+        try:
+            self._exporter.model = model or ""
+            self._exporter.export(messages, path, omitted=omitted)
+        finally:
+            notes = list(self._export_notes)
+            self._export_notes.clear()
+        self._notes(notes)
+
+    def _question(self, text: str) -> str:
+        with self._lock:
+            if self._thread is not None:
+                self._view.add_note(BUSY_NOTE)
+                result = RESULT_BUSY
+            else:
+                result = self._start(text)
+        self._changed()
+        return result
+
+    def _start(self, text: str) -> str:
+        """Start a turn (lock held); RESULT_HANDLED when refused."""
+        problem = cli.question_problem(text)
+        if problem is not None:
+            self._view.add_note(QUESTION_REFUSED.format(problem=problem))
+            return RESULT_HANDLED
+        cancel = threading.Event()
+        self._view.begin_turn(text)
+        thread = threading.Thread(
+            target=self._run, args=(text, cancel), name=THREAD_NAME, daemon=True
+        )
+        try:
+            thread.start()
+        except RuntimeError as exc:  # no thread available: close the turn
+            self._view.end_turn(_closing_result())
+            self._view.add_note(TURN_NOT_STARTED.format(name=type(exc).__name__))
+            return RESULT_HANDLED
+        self._cancel = cancel
+        self._thread = thread
+        self._last_thread = thread
+        return RESULT_STARTED
+
+    # -- turn thread --------------------------------------------------------
+
+    def _run(self, question: str, cancel: threading.Event) -> None:
+        turn = ClaudeTurn()
+        result: Optional[TurnResult] = None
+        answer: Optional[str] = None
+        messages: Optional[List[Message]] = None
+        note: Optional[str] = None
+        try:
+            try:
+                stream = self._session.turn(question, cancel=cancel)
+            except (ValueError, RuntimeError) as exc:
+                # Fixed runner messages; only the type name is shown.
+                note = TURN_NOT_STARTED.format(name=type(exc).__name__)
+                stream = None
+            if stream is not None:
+                cancelled = self._play(stream, turn, cancel)
+                answer = turn.raw_answer()
+                if cancelled:
+                    result = _result(STOP_CANCELLED, CLAUDE_CANCELLED, turn)
+                else:
+                    stop_reason, error = turn.stop()
+                    result = _result(stop_reason, error, turn)
+                    text = answer_text(answer)
+                    messages = turn.messages(question, text, stop_reason, self._aliases)
+        except Exception as exc:  # never a traceback or exception text on screen
+            result, answer, messages = None, None, None
+            note = TURN_FAILED.format(name=type(exc).__name__)
+        finally:
+            with self._lock:
+                if result is not None:
+                    shown = None if answer is None else alias_paths(answer, self._aliases)
+                    self._view.end_turn(result, answer=shown)
+                else:
+                    self._view.end_turn(_closing_result())
+                if note is not None:
+                    self._view.add_note(note)
+                if messages is not None:
+                    self._history.add(messages)
+                self._thread = None
+                self._cancel = None
+            self._changed()
+
+    def _play(self, stream: Any, turn: ClaudeTurn, cancel: threading.Event) -> bool:
+        """Show and collect the items of ``stream``; True when cancelled."""
+        with contextlib.closing(stream):
+            try:
+                for item in stream:
+                    if cancel.is_set():  # nothing more is shown once cancelled
+                        return True
+                    self._item(item, turn)
+                    if stops_turn(item):
+                        break
+            except ProviderError as exc:
+                if cancel.is_set():
+                    return True
+                # Fixed messages of the runner and the parser (no output, no path).
+                turn.error = str(exc)
+        return False
+
+    def _item(self, item: Any, turn: ClaudeTurn) -> None:
+        with self._lock:
+            if isinstance(item, SessionInfo):
+                if self._model is None and isinstance(item.model, str):
+                    self._model = display_line(item.model, secrets=self._secrets)
+            elif isinstance(item, TextDelta):
+                if not isinstance(item.text, str):
+                    return
+                prefix = TEXT_SEPARATOR if turn.texts else ""
+                # Each text is a whole block after a blank line: aliasing it
+                # alone gives the same result as aliasing the joined answer.
+                shown = alias_paths(prefix + item.text, self._aliases)
+                self._view.on_event(TextDelta(shown))
+            else:
+                self._view.on_event(item)
+            turn.add(item, self._aliases)
+        self._changed()
+
+    # -- helpers ------------------------------------------------------------
+
+    def _notes(self, notes: Sequence[str]) -> None:
+        with self._lock:
+            for note in notes:
+                self._view.add_note(note)
+        self._changed()
+
+    def _changed(self) -> None:
+        callback = self._on_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # noqa: S110  # nosec B110  # a broken redraw must not end a turn
+            pass

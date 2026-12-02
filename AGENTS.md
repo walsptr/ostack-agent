@@ -31,6 +31,7 @@ src/ostack_agent/          Python package, two entry points (below)
   agent/live_text.py       redacted live answer buffer: complete, never-changing lines only (pure)
   tui/view.py              pure chat view model: blocks, redacted display lines, commands (no UI library)
   tui/controller.py        UI-less chat controller: one turn thread, cancel, history, slash commands
+  tui/claude_controller.py UI-less claude-code chat controller: injected session, same interface
   providers/openai_compat.py  openai-compat LLM provider (stdlib HTTP, no redirects, verified TLS, size/timeout caps)
   claude_runner.py         runs `claude -p` stream-json (fixed argv, stdin question, deadline/cancel watchdog, always reaped)
   export.py                only file writer of the agent app: new .md, O_EXCL|O_NOFOLLOW, mode 0600

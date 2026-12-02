@@ -201,6 +201,9 @@ CLAUDE_CHAT_HELP = (
 NOT_OPENAI_COMPAT = f"{PROG}: agent.provider is not {PROVIDER_NAME}"
 NOT_CLAUDE_CODE = f"{PROG}: agent.provider is not {CLAUDE_CODE_PROVIDER}"
 CLAUDE_RUN_ERROR = "claude-code: the run ended with an error ({subtype})"
+# The fixed message of a cancelled claude-code turn (for the full-screen chat,
+# which must not import the runner itself).
+CLAUDE_CANCELLED = claude_runner.CANCELLED
 DROPPED_ENV_NOTICE = (
     "WARNING: not passing {names} to claude; "
     "ostack reads the credential from clouds.yaml (OS_CLOUD)"
@@ -445,14 +448,14 @@ def _error_line(console: Console, exc: BaseException) -> str:
     return f"{PROG}: " + console.line(str(exc), limit=MAX_LINE_CHARS * 2)
 
 
-def _answer_text(raw: str) -> str:
+def answer_text(raw: str) -> str:
     """The answer as printed: cleaned, then redacted as a whole; blank -> ""."""
     text = redact_text(clean_text(raw)).strip("\n")
     return text if text.strip() else ""
 
 
 def _answer(result: TurnResult) -> str:
-    return _answer_text(result.text)
+    return answer_text(result.text)
 
 
 def setup_agent(
@@ -690,7 +693,8 @@ _PREFIX_START = r"(?<![\w./-])"
 _PREFIX_END = r"(?![^/\s\"'`,;:)}\]])"
 
 
-def _alias_paths(text: str, aliases: PathAliases) -> str:
+def alias_paths(text: str, aliases: PathAliases) -> str:
+    """``text`` with each alias prefix (:func:`path_aliases`) replaced."""
     for prefix, alias in aliases:
         text = re.sub(_PREFIX_START + re.escape(prefix) + _PREFIX_END, alias, text)
     return text
@@ -706,7 +710,7 @@ def tool_use_line(view: ToolUseView, secrets: Sequence[str] = (), aliases: PathA
     if view.name == BASH_TOOL_NAME:
         shown = view.summary
     else:
-        shown = f"{view.name} {_alias_paths(view.summary, aliases)}"
+        shown = f"{view.name} {alias_paths(view.summary, aliases)}"
     return display_line(f"> {shown}", secrets=secrets)
 
 
@@ -760,16 +764,41 @@ def run_ask_claude_code(
     return ERROR_EXIT if console.failed else code
 
 
-class _ClaudeTurn:
-    """What one ``claude`` run reported (the answer is printed only at the end)."""
+class ClaudeTurn:
+    """What one ``claude`` run reported (the answer is shown only at the end).
+
+    :meth:`add` collects the stream items (the line-based chat and the
+    full-screen chat share it): the answer texts, the summed usage, the
+    ``result`` and, for ``/export``, each tool use and result as
+    :class:`Message` items (only the summary and output already cleaned,
+    redacted and capped by the parser, with the deploy root and ``$HOME``
+    aliased by :func:`path_aliases`, for every tool).
+    """
 
     def __init__(self) -> None:
         self.texts: List[str] = []
         self.usage = Usage()
         self.result: Optional[ResultInfo] = None
         self.error: Optional[str] = None
-        # /export: the tool calls and results as shown (see _ClaudeRenderer).
+        # /export: the tool calls and results as shown.
         self.tools: List[Message] = []
+
+    def add(self, item: Any, aliases: PathAliases) -> None:
+        """Record one stream item (:class:`SessionInfo` and others are ignored)."""
+        if isinstance(item, ToolUseView):
+            self.tools.append(claude_tool_call_message(item, aliases))
+        elif isinstance(item, ToolResultView):
+            self.tools.append(claude_tool_result_message(item, aliases))
+        elif isinstance(item, TextDelta):
+            self.texts.append(item.text)
+        elif isinstance(item, Usage):
+            self.usage = self.usage + item
+        elif isinstance(item, ResultInfo):
+            self.result = item
+
+    def raw_answer(self) -> str:
+        """The answer texts joined as the line-based chat joins them."""
+        return "\n\n".join(self.texts)
 
     def stop(self) -> Tuple[str, Optional[str]]:
         """Stop reason and its fixed message (None when done)."""
@@ -782,18 +811,55 @@ class _ClaudeTurn:
             return STOP_ERROR, CLAUDE_RUN_ERROR.format(subtype=self.result.subtype)
         return STOP_DONE, None
 
+    def messages(
+        self, question: str, text: str, stop_reason: str, aliases: PathAliases
+    ) -> List[Message]:
+        """The ``/export`` messages of this turn.
+
+        The question, the tool calls and results as recorded, ``text`` (the
+        answer as shown) and, for a turn that stopped, the fixed note
+        ``turn stopped (<reason>)`` (never the raw error output); paths
+        aliased.
+        """
+        messages = [Message(role=ROLE_USER, content=alias_paths(question, aliases))]
+        messages.extend(self.tools)
+        if text:
+            messages.append(Message(role=ROLE_ASSISTANT, content=alias_paths(text, aliases)))
+        if stop_reason != STOP_DONE:
+            note = CLAUDE_EXPORT_STOPPED.format(reason=stop_reason)
+            messages.append(Message(role=ROLE_ASSISTANT, content=note))
+        return messages
+
+
+def claude_tool_call_message(view: ToolUseView, aliases: PathAliases) -> Message:
+    """The ``/export`` message of one tool use (summary only, paths aliased)."""
+    summary = alias_paths(view.summary, aliases)
+    call = ToolCall(id=view.id, name=view.name, arguments={CLAUDE_EXPORT_INPUT_KEY: summary})
+    return Message(role=ROLE_ASSISTANT, content="", tool_calls=(call,))
+
+
+def claude_tool_result_message(view: ToolResultView, aliases: PathAliases) -> Message:
+    """The ``/export`` message of one tool result (status line + output, aliased)."""
+    status = CLAUDE_EXPORT_STATUS.format(status="error" if view.is_error else "ok")
+    return Message(
+        role=ROLE_TOOL,
+        content=status + alias_paths(view.output, aliases),
+        tool_call_id=view.tool_use_id,
+    )
+
+
+def stops_turn(item: Any) -> bool:
+    """True for a ``result`` that is an error (the chat stops the turn there)."""
+    return isinstance(item, ResultInfo) and item.is_error
+
 
 class _ClaudeRenderer:
     """Prints the stream items of ``claude`` runs on stderr (one per ask/chat).
 
     The ``provider: ..., model: ...`` header is printed for the first
     :class:`SessionInfo` only, so a chat shows it once; :attr:`model` keeps
-    that cleaned model name (None until then).
-
-    Each tool use and result is also recorded in ``turn.tools`` as
-    :class:`Message` items for ``/export``: only the summary and output
-    already cleaned, redacted and capped by the parser, with the deploy
-    root and ``$HOME`` aliased (:func:`path_aliases`, for every tool).
+    that cleaned model name (None until then). Everything else is collected
+    by :meth:`ClaudeTurn.add`.
     """
 
     def __init__(self, console: Console, aliases: PathAliases) -> None:
@@ -802,7 +868,7 @@ class _ClaudeRenderer:
         self.header_shown = False
         self.model: Optional[str] = None
 
-    def render(self, stream: Any, turn: _ClaudeTurn, stop_on_error_result: bool = False) -> None:
+    def render(self, stream: Any, turn: ClaudeTurn, stop_on_error_result: bool = False) -> None:
         """Print ``stream`` on stderr and collect the rest into ``turn``.
 
         With ``stop_on_error_result`` the iteration stops at a ``result``
@@ -819,31 +885,11 @@ class _ClaudeRenderer:
                     self.header_shown = True
             elif isinstance(item, ToolUseView):
                 console.err(tool_use_line(item, console.secrets, self.aliases))
-                turn.tools.append(self._tool_call_message(item))
             elif isinstance(item, ToolResultView):
                 console.err(tool_result_line(item))
-                turn.tools.append(self._tool_result_message(item))
-            elif isinstance(item, TextDelta):
-                turn.texts.append(item.text)
-            elif isinstance(item, Usage):
-                turn.usage = turn.usage + item
-            elif isinstance(item, ResultInfo):
-                turn.result = item
-                if stop_on_error_result and item.is_error:
-                    return
-
-    def _tool_call_message(self, view: ToolUseView) -> Message:
-        summary = _alias_paths(view.summary, self.aliases)
-        call = ToolCall(id=view.id, name=view.name, arguments={CLAUDE_EXPORT_INPUT_KEY: summary})
-        return Message(role=ROLE_ASSISTANT, content="", tool_calls=(call,))
-
-    def _tool_result_message(self, view: ToolResultView) -> Message:
-        status = CLAUDE_EXPORT_STATUS.format(status="error" if view.is_error else "ok")
-        return Message(
-            role=ROLE_TOOL,
-            content=status + _alias_paths(view.output, self.aliases),
-            tool_call_id=view.tool_use_id,
-        )
+            turn.add(item, self.aliases)
+            if stop_on_error_result and stops_turn(item):
+                return
 
 
 def _claude_prepare(
@@ -871,13 +917,13 @@ def _renderer(console: Console, pre: launcher.Preflight) -> _ClaudeRenderer:
     return _ClaudeRenderer(console, path_aliases(pre.deploy_root, os.path.expanduser("~")))
 
 
-def _print_claude_answer(console: Console, turn: _ClaudeTurn) -> Tuple[str, str]:
+def _print_claude_answer(console: Console, turn: ClaudeTurn) -> Tuple[str, str]:
     """Print the answer (if any) and the stop line (if any).
 
     Return the stop reason and the answer exactly as printed ("" if none).
     """
     stop_reason, message = turn.stop()
-    text = _answer_text("\n\n".join(turn.texts))
+    text = answer_text(turn.raw_answer())
     if text:
         console.out(text)
     if message is not None:
@@ -913,7 +959,7 @@ def _ask_claude_code(
         console.err(TURN_NOT_STARTED.format(name=type(exc).__name__))
         return ERROR_EXIT
 
-    turn = _ClaudeTurn()
+    turn = ClaudeTurn()
     with contextlib.closing(stream):
         try:
             _renderer(console, pre).render(stream, turn)
@@ -928,7 +974,7 @@ def _ask_claude_code(
     console.out(
         json.dumps(
             {
-                "text": _answer_text("\n\n".join(turn.texts)),
+                "text": answer_text(turn.raw_answer()),
                 "stop_reason": stop_reason,
                 "steps": turn.result.num_turns if turn.result is not None else 0,
                 "usage": {
@@ -1012,7 +1058,7 @@ def _claude_chat_turn(
     fixed note ``turn stopped (<reason>)`` (never the raw error output).
     """
     stream = session.turn(question)
-    turn = _ClaudeTurn()
+    turn = ClaudeTurn()
     # closing(): on Ctrl-C or an output error claude is killed and reaped and
     # the session keeps its id.
     with contextlib.closing(stream):
@@ -1022,18 +1068,10 @@ def _claude_chat_turn(
             # Fixed messages of the runner and the parser (no output, no path).
             turn.error = str(exc)
     stop_reason, text = _print_claude_answer(renderer.console, turn)
-    aliases = renderer.aliases
-    messages = [Message(role=ROLE_USER, content=_alias_paths(question, aliases))]
-    messages.extend(turn.tools)
-    if text:
-        messages.append(Message(role=ROLE_ASSISTANT, content=_alias_paths(text, aliases)))
-    if stop_reason != STOP_DONE:
-        note = CLAUDE_EXPORT_STOPPED.format(reason=stop_reason)
-        messages.append(Message(role=ROLE_ASSISTANT, content=note))
-    return messages
+    return turn.messages(question, text, stop_reason, renderer.aliases)
 
 
-class _ShownHistory:
+class ShownHistory:
     """What the claude-code chat showed, by turn, for ``/export`` only.
 
     Not the model context (that is the Claude session). Above
@@ -1066,7 +1104,7 @@ def _claude_chat_loop(
     read_line: LineReader,
     exporter: "Exporter",
 ) -> int:
-    history = _ShownHistory()
+    history = ShownHistory()
     while True:
         line, code = _read_input(console, read_line)
         if line is None:

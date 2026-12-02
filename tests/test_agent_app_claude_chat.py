@@ -512,14 +512,14 @@ def test_path_aliases_rules():
 def test_path_alias_after_shell_and_punctuation(char):
     aliases = agent_app.path_aliases("/srv/deploy", "/home/op")
     text = f"x{char}/srv/deploy/a y{char}/home/op/b"
-    assert agent_app._alias_paths(text, aliases) == f"x{char}./a y{char}~/b"
+    assert agent_app.alias_paths(text, aliases) == f"x{char}./a y{char}~/b"
 
 
 @pytest.mark.parametrize("before", ["a", "_", ".", "/", "-", "9"])
 def test_path_alias_not_inside_a_word_or_path(before):
     aliases = agent_app.path_aliases("/srv/deploy", "/home/op")
     text = f"{before}/srv/deploy/a {before}/home/op/b"
-    assert agent_app._alias_paths(text, aliases) == text
+    assert agent_app.alias_paths(text, aliases) == text
 
 
 # --------------------------------------------------------------------------

@@ -91,7 +91,7 @@ def _assert_clean(v: ChatView) -> None:
 
 def _expected_answer(raw: str) -> List[str]:
     scrub = agent_app._scrub
-    printed = scrub(agent_app._answer_text(scrub(raw, SECRETS)), SECRETS)
+    printed = scrub(agent_app.answer_text(scrub(raw, SECRETS)), SECRETS)
     return printed.split("\n") if printed else []
 
 
@@ -824,3 +824,108 @@ def test_end_turn_keeps_lines_built_by_close_segment() -> None:
     v.end_turn(_result("after"))
     assert closed.lines is lines
     assert _texts(v) == ["q", "before the tool", "> ostack info server", "after"]
+
+
+# --------------------------------------------------------------------------
+# claude-code stream items (4c-1)
+# --------------------------------------------------------------------------
+
+DEPLOY_ROOT = "/srv/fake-deploy/ostack-agent"
+ALIASES = agent_app.path_aliases(DEPLOY_ROOT, "/home/fake-operator")
+
+
+def test_claude_tool_use_and_result_blocks() -> None:
+    from ostack_agent.providers.claude_code import ResultInfo, SessionInfo
+    from ostack_agent.providers.claude_code import ToolResultView as TRV
+    from ostack_agent.providers.claude_code import ToolUseView as TUV
+
+    v = ChatView(SECRETS, ALIASES)
+    v.begin_turn("q")
+    v.on_event(SessionInfo("0b1c2d3e-4f50-4617-8899-aabbccddeeff", "fake-model"))
+    use = TUV("t1", "Read", f'{{"file_path":"{DEPLOY_ROOT}/a {FAKE_KEY}"}}')
+    v.on_event(use)
+    v.on_event(TUV("t2", "Bash", "ostack detect password=hunter2"))
+    result = TRV("t1", True, f"{DEPLOY_ROOT}/a\npassword=hunter2\n\x1b[2J{FAKE_URL}")
+    v.on_event(result)
+    v.on_event(TRV("unknown", False, "x"))
+    v.on_event(Usage(1, 2))
+    v.on_event(ResultInfo(False, "success", 1))
+    v.end_turn(_result())
+    assert v.tool_count == 2
+    v.toggle_tool(0)
+    assert v.render() == [
+        (STYLE_USER, "q"),
+        (STYLE_TOOL, agent_app.tool_use_line(use, SECRETS, ALIASES)),
+        (STYLE_TOOL_STATUS, agent_app.tool_result_line(result)),
+        (STYLE_TOOL_BODY, "./a"),
+        (STYLE_TOOL_BODY, "password=***"),
+        (STYLE_TOOL_BODY, "***"),
+        (STYLE_TOOL, "> ostack detect password=***"),
+    ]
+    assert "./a" in _texts(v)[1]
+    _assert_clean(v)
+
+
+def test_claude_tool_result_malformed_ignored() -> None:
+    from ostack_agent.providers.claude_code import ToolResultView as TRV
+    from ostack_agent.providers.claude_code import ToolUseView as TUV
+
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(TUV("t1", "Bash", "ostack detect"))
+    v.on_event(TUV(None, "Bash", "ostack x"))  # type: ignore[arg-type]
+    v.on_event(TUV("t3", 5, "ostack x"))  # type: ignore[arg-type]
+    v.on_event(TRV(5, False, "x"))  # type: ignore[arg-type]
+    v.on_event(TRV("t1", 1, "x"))  # type: ignore[arg-type]
+    v.on_event(TRV("t1", False, 7))  # type: ignore[arg-type]
+    v.end_turn(_result())
+    assert v.tool_count == 2
+    v.toggle_tool(0)
+    assert _texts(v) == ["q", "> ostack detect", "  exit ok, 0 lines", "> ostack x"]
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ["one", "two\n\nthree"],
+        ["a\n", "b"],
+        ["\n\n  \n"],
+        [
+            f"key {FAKE_KEY}\n-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEfakeViewBody1\n-----END RSA PRIVATE KEY-----",
+        ],
+    ],
+)
+def test_end_turn_with_answer_replaces_segments(texts: List[str]) -> None:
+    from ostack_agent.providers.claude_code import ToolUseView as TUV
+
+    raw = "\n\n".join(texts)
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta(texts[0]))
+    v.on_event(TUV("t1", "Bash", "ostack detect"))
+    for text in texts[1:]:
+        v.on_event(TextDelta("\n\n" + text))
+    v.end_turn(_result(reason=STOP_ERROR, error="claude-code: timed out"), answer=raw)
+    expected = _expected_answer(raw)
+    assert _texts(v) == [
+        "q",
+        "> ostack detect",
+        *expected,
+        "ostack-agent: turn stopped (error): claude-code: timed out",
+    ]
+    assert LIVE_REPLACED not in _texts(v)
+    _assert_clean(v)
+
+
+def test_end_turn_answer_must_be_text() -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    with pytest.raises(TypeError):
+        v.end_turn(_result(), answer=5)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("aliases", ["/a", [("/a",)], [("/a", 1)], [5], 7])
+def test_aliases_checked(aliases: Any) -> None:
+    with pytest.raises(TypeError):
+        ChatView((), aliases)

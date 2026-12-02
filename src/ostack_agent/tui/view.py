@@ -20,6 +20,15 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   :data:`MAX_TOOL_BODY_LINES` lines plus a ``[N more lines]`` marker;
 - a tool output is matched only against the tool blocks of the current
   turn (a tool call id reused by an earlier turn never receives it);
+- the stream items of the ``claude-code`` provider are shown the same way:
+  ``ToolUseView`` adds a tool
+  block whose header is :func:`~ostack_agent.agent_app.tool_use_line` (with
+  the ``aliases`` given at construction) and
+  ``ToolResultView`` gives it the
+  status line :func:`~ostack_agent.agent_app.tool_result_line` and a body
+  made like the one of a ``ToolOutput`` (paths aliased first); a
+  ``SessionInfo`` (session id,
+  cwd), ``Usage`` and ``ResultInfo`` show nothing;
 - unknown tool call ids, malformed tool outputs (an id that is not a
   ``str``, an exit code that is not an ``int``; an output that is not a
   ``str`` gives an empty body), other event types and events outside a
@@ -31,7 +40,10 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   as the line-based chat prints it, plus ``[answer truncated]``), with the
   static line :data:`LIVE_REPLACED` after a segment whose live view
   diverged; a turn that did not finish adds the stop line of the line-based
-  chat (``turn stopped (<reason>)[: <error>]``).
+  chat (``turn stopped (<reason>)[: <error>]``). With ``answer`` (the
+  ``claude-code`` chat), the answer segments of the turn are replaced by
+  one answer block after the turn's tool blocks: the final lines of
+  ``answer`` as a whole, exactly as the line-based chat prints it.
 
 :meth:`ChatView.render` returns ``(style class, text)`` pairs, one per
 display line; no text holds a line break or a control character (a tab is
@@ -56,9 +68,15 @@ from ostack_agent.agent_app import (
     MAX_LINE_CHARS,
     SCRUBBED,
     TURN_STOPPED,
+    PathAliases,
+    ToolResultView,
+    ToolUseView,
+    alias_paths,
     display_line,
     tool_call_line,
     tool_output_line,
+    tool_result_line,
+    tool_use_line,
 )
 from ostack_agent.redact import redact_text
 
@@ -92,6 +110,8 @@ QUESTION_NOT_TEXT = "question must be a string"
 NOTE_NOT_TEXT = "note must be a string"
 INPUT_NOT_TEXT = "input must be a string"
 SECRETS_NOT_TEXT = "secrets must be strings"
+ALIASES_INVALID = "aliases must be (prefix, alias) string pairs"
+ANSWER_NOT_TEXT = "answer must be a string"
 INDEX_NOT_INT = "tool index must be an integer"
 NO_SUCH_TOOL = "no such tool block"
 
@@ -107,6 +127,20 @@ def checked_secrets(secrets: Sequence[str]) -> Tuple[str, ...]:
         raise TypeError(SECRETS_NOT_TEXT)
     # Longest first, so a secret inside another one is replaced with it.
     return tuple(sorted((item for item in items if item), key=len, reverse=True))
+
+
+def checked_aliases(aliases: Sequence[Tuple[str, str]]) -> PathAliases:
+    """``aliases`` as a tuple of ``(prefix, alias)`` string pairs (TypeError otherwise)."""
+    if isinstance(aliases, str):
+        raise TypeError(ALIASES_INVALID)
+    try:
+        items = tuple(tuple(pair) for pair in aliases)
+    except TypeError:
+        raise TypeError(ALIASES_INVALID) from None
+    for pair in items:
+        if len(pair) != 2 or not all(isinstance(part, str) for part in pair):
+            raise TypeError(ALIASES_INVALID)
+    return tuple((prefix, alias) for prefix, alias in items)
 
 
 def _scrub(text: str, secrets: Sequence[str]) -> str:
@@ -221,8 +255,9 @@ def status_line(
 class ChatView:
     """Blocks of one chat session as redacted display lines (see module doc)."""
 
-    def __init__(self, secrets: Sequence[str] = ()) -> None:
+    def __init__(self, secrets: Sequence[str] = (), aliases: PathAliases = ()) -> None:
         self._secrets = checked_secrets(secrets)
+        self._aliases = checked_aliases(aliases)
         self._blocks: List[_Block] = []
         self._active = False
         self._segment: Optional[_AnswerBlock] = None
@@ -262,15 +297,27 @@ class ChatView:
             self._tool_call(event)
         elif isinstance(event, ToolOutput):
             self._tool_output(event)
+        elif isinstance(event, ToolUseView):
+            self._tool_use(event)
+        elif isinstance(event, ToolResultView):
+            self._tool_result(event)
         # Usage and anything else: nothing to show.
 
-    def end_turn(self, result: TurnResult) -> None:
-        """Finish the turn: final answer lines and the stop line, if any."""
+    def end_turn(self, result: TurnResult, answer: Optional[str] = None) -> None:
+        """Finish the turn: final answer lines and the stop line, if any.
+
+        With ``answer``, the turn's answer segments are replaced by one
+        block of the final lines of ``answer`` (see module doc).
+        """
         if not self._active:
             raise RuntimeError(NO_TURN)
         if not isinstance(result, TurnResult):
             raise TypeError(NOT_A_RESULT)
+        if answer is not None and not isinstance(answer, str):
+            raise TypeError(ANSWER_NOT_TEXT)
         self._close_segment()
+        if answer is not None:
+            self._replace_answers(answer)
         # Every segment was closed (lines = final lines) by _close_segment.
         for block in self._turn_answers:
             block.replaced = block.live.diverged
@@ -363,6 +410,18 @@ class ChatView:
         segment.lines = [_shown(line, self._secrets) for line in segment.live.final_lines]
         self._segment = None
 
+    def _replace_answers(self, answer: str) -> None:
+        segments = {id(block) for block in self._turn_answers}
+        self._blocks = [block for block in self._blocks if id(block) not in segments]
+        live = LiveText(self._secrets)
+        live.feed(answer)
+        live.finish()
+        block = _AnswerBlock(live, [_shown(line, self._secrets) for line in live.final_lines])
+        # One whole final answer: nothing was shown live from this buffer.
+        self._turn_answers = []
+        if block.lines:
+            self._blocks.append(block)
+
     def _tool_call(self, call: ToolCall) -> None:
         self._close_segment()
         call_id = call.id if isinstance(call.id, str) else None
@@ -381,6 +440,28 @@ class ChatView:
             if block.status is None and block.call_id == output.tool_call_id:
                 block.status = _shown(tool_output_line(output), self._secrets)
                 block.body = self._tool_body(output.output)
+                return
+
+    def _tool_use(self, view: ToolUseView) -> None:
+        if not isinstance(view.name, str) or not isinstance(view.summary, str):
+            return
+        self._close_segment()
+        call_id = view.id if isinstance(view.id, str) else None
+        header = _shown(tool_use_line(view, self._secrets, self._aliases), self._secrets)
+        block = _ToolBlock(call_id=call_id, header=header)
+        self._blocks.append(block)
+        self._turn_tools.append(block)
+
+    def _tool_result(self, view: ToolResultView) -> None:
+        if not isinstance(view.tool_use_id, str) or not isinstance(view.is_error, bool):
+            return
+        for block in reversed(self._turn_tools):
+            if block.status is None and block.call_id == view.tool_use_id:
+                block.status = _shown(tool_result_line(view), self._secrets)
+                output = view.output
+                if isinstance(output, str):
+                    output = alias_paths(output, self._aliases)
+                block.body = self._tool_body(output)
                 return
 
     def _tool_body(self, output: Any) -> List[str]:

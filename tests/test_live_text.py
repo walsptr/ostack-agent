@@ -96,7 +96,7 @@ CORPUS: Tuple[str, ...] = (
 
 
 def _expected(text: str, secrets: Sequence[str] = SECRETS) -> List[str]:
-    printed = agent_app._scrub(agent_app._answer_text(agent_app._scrub(text, secrets)), secrets)
+    printed = agent_app._scrub(agent_app.answer_text(agent_app._scrub(text, secrets)), secrets)
     return printed.split("\n") if printed else []
 
 
