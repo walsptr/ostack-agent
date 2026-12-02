@@ -33,7 +33,18 @@ Output (line based, no TUI), the same for ``ask`` and every ``chat`` turn:
 conversation (``TurnResult.messages`` of the last turn plus the new
 question) is kept in memory only; it is refused, never trimmed, above
 :data:`MAX_CHAT_MESSAGES` messages or :data:`MAX_CHAT_CHARS` characters.
-Slash commands: ``/help``, ``/clear``, ``/exit``, ``/quit``.
+Slash commands: ``/help``, ``/clear``, ``/export [FILE.md]``, ``/exit``,
+``/quit``.
+
+``/export`` writes the current conversation (the context of the next turn)
+as markdown through :func:`ostack_agent.export.write_export` (new file only,
+mode 0600, never overwritten, last path component never a symlink). The
+document is :func:`render_markdown` output (system prompt omitted, redacted)
+with the provider key and ``base_url`` replaced as well; its header holds
+only provider, model, export time and platform. Without a path the file is
+``ostack-agent-YYYYMMDDTHHMMSSZ.md`` (UTC) in the current directory; a path
+is never echoed and only a leading ``~/`` is expanded. An export error
+prints a fixed message and the session goes on.
 
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
@@ -50,6 +61,8 @@ import json
 import os
 import sys
 import time
+import unicodedata
+from datetime import datetime, timezone
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 import typer
@@ -61,6 +74,7 @@ from ostack_agent.agent.provider import (
     LOAD_SKILL_TOOL_NAME,
     OSTACK_TOOL_NAME,
     READ_REFERENCE_TOOL_NAME,
+    ROLE_SYSTEM,
     ROLE_USER,
     Message,
     Provider,
@@ -68,8 +82,9 @@ from ostack_agent.agent.provider import (
     ToolCall,
 )
 from ostack_agent.agent.skills import SkillLibrary
-from ostack_agent.agent.transcript import clean_text
+from ostack_agent.agent.transcript import DEFAULT_TITLE, clean_text, render_markdown
 from ostack_agent.config import AgentConfig, Config, ConfigError, load_config
+from ostack_agent.export import ExportError, write_export
 from ostack_agent.providers.openai_compat import PROVIDER_NAME, OpenAICompatProvider
 from ostack_agent.redact import redact_text
 
@@ -94,11 +109,17 @@ MAX_INPUT_CHARS = cli.MAX_QUESTION_LEN + 1
 EXIT_COMMANDS = ("/exit", "/quit")
 HELP_COMMAND = "/help"
 CLEAR_COMMAND = "/clear"
+EXPORT_COMMAND = "/export"
+# The longest accepted /export path (characters).
+MAX_EXPORT_PATH_CHARS = 4096
+EXPORT_DEFAULT_NAME = PROG + "-{stamp}.md"
 CHAT_HELP = (
     "commands:",
-    "  /help   show this help",
-    "  /clear  start a new conversation (the history is dropped)",
-    "  /exit   leave (also /quit or Ctrl-D)",
+    "  /help             show this help",
+    "  /clear            start a new conversation (the history is dropped)",
+    "  /export [FILE.md] write the conversation to a new markdown file (mode 0600,",
+    "                    never overwritten; default ostack-agent-<UTC time>.md here)",
+    "  /exit             leave (also /quit or Ctrl-D)",
     "anything else is sent to the agent as a question",
 )
 
@@ -112,11 +133,16 @@ UNKNOWN_COMMAND = f"{PROG}: unknown command (type /help)"
 CONVERSATION_TOO_LONG = f"{PROG}: conversation too long; use /clear"
 CONVERSATION_CLEARED = f"{PROG}: conversation cleared"
 INPUT_UNREADABLE = f"{PROG}: cannot read input"
+NOTHING_TO_EXPORT = f"{PROG}: nothing to export"
+EXPORT_BAD_PATH = f"{PROG}: export: invalid file name"
+EXPORT_FAILED = f"{PROG}: export: cannot write file"
+EXPORTED = f"{PROG}: transcript exported ({{count}} messages)"
 UNKNOWN_TOOL_LINE = "> (unknown tool)"
 INVALID_ARGUMENTS = "(invalid arguments)"
 
 Writer = Callable[[str], None]
 LineReader = Callable[[str], str]
+Clock = Callable[[], datetime]
 ProviderFactory = Callable[[AgentConfig, Mapping[str, str]], Provider]
 AgentPreflightFn = Callable[[Optional[str], Optional[str]], launcher.AgentPreflight]
 
@@ -487,6 +513,68 @@ def _ask(
     return OK_EXIT if result.stop_reason == STOP_DONE else ERROR_EXIT
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def export_path_problem(path: str) -> Optional[str]:
+    """Why ``path`` (an ``/export`` argument) is refused, or None."""
+    if len(path) > MAX_EXPORT_PATH_CHARS:
+        return "too long"
+    if any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in path):
+        return "control character"
+    return None
+
+
+class _Exporter:
+    """``/export``: render the conversation and write it to a new file."""
+
+    def __init__(self, console: _Console, cfg: Config, agent_cfg: AgentConfig, now: Clock):
+        self._console = console
+        self._platform = cfg.platform if isinstance(cfg.platform, str) else ""
+        self._model = agent_cfg.model if isinstance(agent_cfg.model, str) else ""
+        self._now = now
+
+    def export(self, history: Optional[Sequence[Message]], path: str) -> None:
+        """Write ``history`` to ``path`` (default name when empty); never raises ExportError."""
+        console = self._console
+        if not history:
+            console.err(NOTHING_TO_EXPORT)
+            return
+        if export_path_problem(path) is not None:
+            console.err(EXPORT_BAD_PATH)
+            return
+        stamp = self._now()
+        stamp = (
+            stamp.replace(tzinfo=timezone.utc)
+            if stamp.tzinfo is None
+            else stamp.astimezone(timezone.utc)
+        )
+        if not path:
+            path = EXPORT_DEFAULT_NAME.format(stamp=stamp.strftime("%Y%m%dT%H%M%SZ"))
+        elif path.startswith("~/"):
+            # Only the home prefix: no environment variables, no globbing.
+            path = os.path.expanduser(path)
+        meta = {
+            "platform": self._platform,
+            "provider": PROVIDER_NAME,
+            "model": self._model,
+            "exported_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        document = render_markdown(history, title=DEFAULT_TITLE, meta=meta)
+        # The same last layer as the console: provider key and base_url.
+        document = _scrub(document, console.secrets)
+        try:
+            write_export(path, document)
+        except ExportError as exc:
+            # Fixed messages of the export module; the path is never echoed.
+            message = str(exc)
+            console.err(f"{PROG}: {message}" if message.startswith("export: ") else EXPORT_FAILED)
+            return
+        count = sum(1 for message in history if message.role != ROLE_SYSTEM)
+        console.err(EXPORTED.format(count=count))
+
+
 def conversation_too_long(messages: Sequence[Message]) -> bool:
     """True when ``messages`` exceed :data:`MAX_CHAT_MESSAGES` or :data:`MAX_CHAT_CHARS`."""
     if len(messages) > MAX_CHAT_MESSAGES:
@@ -512,12 +600,14 @@ def run_chat(
     provider_factory: Optional[ProviderFactory] = None,
     preflight: Optional[AgentPreflightFn] = None,
     clock: Callable[[], float] = time.monotonic,
+    now: Optional[Clock] = None,
 ) -> int:
     """Line-based chat with the agent loop; return the exit code.
 
     ``read_line(prompt)`` returns one input line and raises ``EOFError`` at
     the end of input; the default (looked up at call time) writes
-    ``prompt`` to stderr and reads stdin. Other defaults as in
+    ``prompt`` to stderr and reads stdin. ``now`` is the wall clock of
+    ``/export`` (default: the current UTC time). Other defaults as in
     :func:`run_ask`.
     """
     provider_factory, preflight, environ = _resolve(provider_factory, preflight, environ)
@@ -535,7 +625,8 @@ def run_chat(
             return ERROR_EXIT
         provider, skills = ready
         console.err(CHAT_READY)
-        return _chat_loop(console, provider, skills, agent_cfg, read_line, clock)
+        exporter = _Exporter(console, cfg, agent_cfg, now if now is not None else _utc_now)
+        return _chat_loop(console, provider, skills, agent_cfg, read_line, clock, exporter)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
@@ -550,6 +641,7 @@ def _chat_loop(
     agent_cfg: AgentConfig,
     read_line: LineReader,
     clock: Callable[[], float],
+    exporter: "_Exporter",
 ) -> int:
     # None: no conversation yet (the next turn starts with build_messages).
     history: Optional[List[Message]] = None
@@ -576,6 +668,8 @@ def _chat_loop(
             elif text == CLEAR_COMMAND:
                 history = None
                 console.err(CONVERSATION_CLEARED)
+            elif text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
+                exporter.export(history, text[len(EXPORT_COMMAND) + 1 :].strip())
             else:
                 console.err(UNKNOWN_COMMAND)
             continue

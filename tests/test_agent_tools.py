@@ -554,7 +554,8 @@ def test_no_read_tool_module_imports_export() -> None:
     checked = set()
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
-        if rel in ("export.py", "agent_cli.py"):
+        # agent_app.py is the agent application (`/export` in chat).
+        if rel in ("export.py", "agent_cli.py", "agent_app.py"):
             continue
         checked.add(rel)
         for name in _imported_modules(path):

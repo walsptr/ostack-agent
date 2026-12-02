@@ -460,7 +460,7 @@ def test_help_lists_commands_on_stderr(env):
     code, out, err, _r = _chat(cfg, ["/help"], Factory(provider))
     assert code == 0 and out == [] and provider.calls == []
     text = "\n".join(err)
-    for command in ("/help", "/clear", "/exit", "/quit"):
+    for command in ("/help", "/clear", "/export [FILE.md]", "/exit", "/quit"):
         assert command in text
 
 
@@ -473,7 +473,9 @@ def test_clear_restarts_with_build_messages(env):
     assert agent_app.CONVERSATION_CLEARED in err
 
 
-@pytest.mark.parametrize("line", ["/foo", "/export secret-file.md", "/", "/HELP", "/exit now"])
+@pytest.mark.parametrize(
+    "line", ["/foo", "/exportx secret-file.md", "/EXPORT", "/", "/HELP", "/exit now"]
+)
 def test_unknown_command_not_echoed(env, line):
     cfg = _config(env)
     provider = _answers("x")

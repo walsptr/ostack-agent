@@ -883,7 +883,17 @@ def test_only_agent_cli_imports_agent_app():
 def test_agent_app_imports():
     names = _imported_modules(PKG / "agent_app.py")
     tops = {n.split(".")[0] for n in names}
-    assert tops <= {"json", "os", "sys", "time", "typing", "typer", "ostack_agent"}
+    assert tops <= {
+        "datetime",
+        "json",
+        "os",
+        "sys",
+        "time",
+        "typing",
+        "typer",
+        "unicodedata",
+        "ostack_agent",
+    }
     package = {n for n in names if n.startswith("ostack_agent")}
     allowed_prefixes = (
         "ostack_agent.cli",
@@ -894,12 +904,14 @@ def test_agent_app_imports():
         "ostack_agent.agent.skills",
         "ostack_agent.agent.transcript",
         "ostack_agent.config",
+        "ostack_agent.export",
         "ostack_agent.providers.openai_compat",
         "ostack_agent.redact",
     )
     for name in package - {"ostack_agent"}:
         assert name.startswith(allowed_prefixes), name
-    assert not any("claude" in n or "export" in n for n in names)
+    # export: the only file writer, used by `/export` in chat.
+    assert not any("claude" in n for n in names)
 
 
 def test_agent_app_uses_only_agent_preflight_from_launcher():

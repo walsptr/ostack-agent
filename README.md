@@ -1697,7 +1697,8 @@ The control plane is healthy: ...
 - The `> ` prompt, the tool lines and all messages go to stderr; stdout
   holds only the answers (cleaned and redacted, once per turn).
 - Commands (the whole line, surrounding spaces ignored): `/help` lists
-  them, `/clear` starts a new conversation, `/exit` or `/quit` (or Ctrl-D)
+  them, `/clear` starts a new conversation, `/export [FILE.md]` saves it
+  (below), `/exit` or `/quit` (or Ctrl-D)
   leaves with exit code 0. Any other line starting with `/` is
   `unknown command` (not echoed, nothing is sent). Every other non-empty
   line is sent as a question; empty lines are ignored and a question over
@@ -1710,8 +1711,26 @@ The control plane is healthy: ...
   a turn drops that turn (the conversation stays as before the question)
   and prints `ostack-agent: interrupted`; Ctrl-C at the prompt leaves with
   exit code 130. Setup errors and output that cannot be written exit 1.
-- The conversation is kept in memory only: nothing is written to disk and
-  it is gone when the chat ends. There is no line editing or history file.
+- `/export [FILE.md]` writes the current conversation (what the next turn
+  would see) to a new markdown file. Without a name the file is
+  `ostack-agent-YYYYMMDDTHHMMSSZ.md` (UTC time) in the current directory;
+  a name is relative to the current directory, must end with `.md`, is at
+  most 4096 characters without control characters and is never echoed.
+  Only a leading `~/` is expanded (no environment variables, no globbing).
+  The file is created with mode 0600 and is never overwritten: an existing
+  file, directory or symlink, a missing directory or a write error prints a
+  fixed message (such as `export: file exists, choose another name`) and
+  the session goes on; you are not asked. `O_NOFOLLOW` covers only the last
+  path component: a symlinked parent directory is followed. The content is
+  redacted like all output (tool output, answers; the provider key and
+  `base_url` are replaced with `***`), the system prompt is not exported
+  and the header holds only provider, model, export time and platform.
+  Before the first turn or after `/clear` it prints `nothing to export`.
+  On success one line `ostack-agent: transcript exported (N messages)` goes
+  to stderr. `/export` sends nothing to the provider and runs no tool.
+- Otherwise the conversation is kept in memory only: nothing is written to
+  disk and it is gone when the chat ends. There is no line editing or
+  history file.
 
 **Data leaves the host** here too: every question, the earlier turns of the
 conversation, the (redacted) tool output and the loaded skill files are
