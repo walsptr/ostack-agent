@@ -588,7 +588,14 @@ def test_session_turn_not_started_is_static(env, monkeypatch, error):
 # --------------------------------------------------------------------------
 
 
-def test_ctrl_c_during_turn_reaps_and_keeps_session(env, tmp_path):
+def test_ctrl_c_during_turn_reaps_and_keeps_session(env, tmp_path, monkeypatch):
+    groups: List[Tuple[int, int]] = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        groups.append((pgid, sig))
+        os.killpg(pgid, sig)
+
+    monkeypatch.setattr(claude_runner, "killpg", killpg)
     partial = tmp_path / "partial.jsonl"
     lines = (FIXTURES / "session_basic.jsonl").read_text(encoding="utf-8").splitlines(True)
     partial.write_text("".join(lines[:2]), encoding="utf-8")
@@ -610,7 +617,8 @@ def test_ctrl_c_during_turn_reaps_and_keeps_session(env, tmp_path):
     assert rec.argv(2) == base + ["--resume", SID_PATHS]
     interrupted = rec.procs[1]
     assert "wait" in interrupted.methods
-    assert "terminate" in interrupted.methods or "kill" in interrupted.methods
+    # claude leads its own process group: Ctrl-C ends the whole group.
+    assert groups and {pgid for pgid, _ in groups} == {interrupted.proc.pid}
     assert interrupted.proc.returncode is not None and interrupted.proc.returncode != 0
     rec.assert_reaped()
 

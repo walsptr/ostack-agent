@@ -19,6 +19,15 @@ Security and robustness properties:
   generator, an exception in the consumer, ``KeyboardInterrupt``) ends the
   process (terminate, short wait, kill), reaps it, closes the pipes and stops
   the watchdog;
+- ``claude`` runs in a new session (``start_new_session=True``), so it is the
+  leader of its own process group: timeout, cancel, ``close()`` and
+  ``KeyboardInterrupt`` signal the whole group, which also ends the tools it
+  started (``ostack``, ``ssh``). A group is only signalled while its leader
+  is not yet reaped (``returncode is None``), so the group id can never name
+  a reused pid; a normal exit sends no group signal. If ``killpg`` fails, the
+  leader alone is signalled as before. A terminal Ctrl-C no longer reaches
+  ``claude`` directly: the caller gets ``KeyboardInterrupt`` and the cleanup
+  ends the group;
 - every error is a :class:`~ostack_agent.agent.provider.ProviderError` with
   a fixed message (no question, no output, no path, no environment value),
   raised outside ``except`` blocks so no exception is chained.
@@ -36,6 +45,8 @@ never import it.
 """
 
 import math
+import os
+import signal
 import subprocess  # nosec B404  # fixed argv list, no shell (see run_stream)
 import threading
 import time
@@ -70,6 +81,45 @@ QUESTION_TOO_LONG = "claude-code: question is too long"
 INVALID_TIMEOUT = "claude-code: invalid timeout"
 ENV_REFUSED = "claude-code: OpenStack secret variables must not be passed to claude"
 TURN_ACTIVE = "claude-code: a turn is already running"
+
+# Injection point for tests; resolved at call time. Only ever called with the
+# pid of a process this module started (never with input).
+killpg: Callable[[int, int], None] = os.killpg
+
+
+def _signal_group(proc: Any, sig: int) -> bool:
+    """Send ``sig`` to the process group led by ``proc``; ``True`` if sent.
+
+    Only while ``proc`` is not reaped (``returncode is None``, the same guard
+    as ``Popen.send_signal``): until it is reaped its pid, and so the group
+    id, cannot be reused. ``False`` (nothing sent) for a reaped process, a
+    process object without a valid pid, or an ``OSError`` from ``killpg``
+    (``ProcessLookupError``, ``PermissionError``, ...).
+    """
+    if getattr(proc, "returncode", None) is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        killpg(pid, sig)
+    except OSError:
+        return False
+    return True
+
+
+def _terminate(proc: Any) -> None:
+    """SIGTERM to the group, else ``proc.terminate()``."""
+    if not _signal_group(proc, signal.SIGTERM):
+        with suppress(OSError):
+            proc.terminate()
+
+
+def _kill(proc: Any) -> None:
+    """SIGKILL to the group, else ``proc.kill()``."""
+    if not _signal_group(proc, signal.SIGKILL):
+        with suppress(OSError):
+            proc.kill()
 
 
 class _Watchdog:
@@ -119,12 +169,11 @@ class _Watchdog:
         return self._reason
 
     def trip(self, reason: str) -> None:
-        """Record ``reason`` (first one wins) and kill the process."""
+        """Record ``reason`` (first one wins) and kill the process group."""
         with self._lock:
             if self._reason is None:
                 self._reason = reason
-        with suppress(OSError):
-            self._proc.kill()
+        _kill(self._proc)
 
     def _run(self) -> None:
         while not self._stop.wait(POLL_S):
@@ -239,7 +288,9 @@ class ClaudeCodeSession:
         self._pre = pre
         self._popen = popen
         self._clock = clock
-        self._lock = threading.Lock()
+        # Reentrant: a dropped turn's ``__del__`` (-> ``_finish``) may run from
+        # the garbage collector in a thread that already holds this lock.
+        self._lock = threading.RLock()
         # A token, not the turn itself: a turn the caller drops can still be
         # garbage collected (its ``__del__`` closes it and frees the session).
         self._active: Optional[object] = None
@@ -372,6 +423,7 @@ def _start(popen: Callable[..., Any], argv: List[str], cwd: str, env: dict) -> A
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             close_fds=True,
+            start_new_session=True,
         )
     except OSError as exc:
         error = type(exc).__name__
@@ -433,18 +485,16 @@ def _cleanup(proc: Any, watchdog: _Watchdog) -> None:
 
 
 def _end_process(proc: Any) -> None:
-    """Terminate, wait briefly, then kill and reap if it is still running."""
+    """Terminate the group, wait briefly, then kill and reap if still running."""
     if proc.poll() is not None:
         return
     try:
-        with suppress(OSError):
-            proc.terminate()
+        _terminate(proc)
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=TERMINATE_WAIT_S)
     finally:
         if proc.poll() is None:
-            with suppress(OSError):
-                proc.kill()
+            _kill(proc)
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=KILL_WAIT_S)
 

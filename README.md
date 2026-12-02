@@ -1793,6 +1793,9 @@ that path, the tools are run by the Claude CLI itself under
 - Ctrl-C during a turn ends that turn (`claude` is ended and reaped, the
   session id is unchanged) and the chat goes on; Ctrl-C at the prompt exits
   130. When the output cannot be written the chat exits 1.
+- `claude` runs in its own process group: Ctrl-C, a timeout or a cancel
+  ends the whole group, including the `ostack`/`ssh` commands it started
+  (the same for `ostack-agent ask`).
 
 **Data leaves the host** as with `ostack chat`: Claude Code sends every
 question, the earlier turns of the session, the tool output and the loaded

@@ -333,6 +333,7 @@ def test_popen_called_with_exact_arguments(fake: Preflight) -> None:
         "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "start_new_session": True,
     }
     assert kwargs["env"] is not env  # a copy
     assert proc.stdin.written == QUESTION and proc.stdin.closed
@@ -982,6 +983,8 @@ def test_runner_imports() -> None:
     assert tops <= {
         "contextlib",
         "math",
+        "os",
+        "signal",
         "subprocess",
         "threading",
         "time",
