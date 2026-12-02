@@ -1007,7 +1007,10 @@ def test_no_other_module_imports_providers() -> None:
     checked = set()
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
-        if rel.startswith("providers/"):
+        # claude_runner.py runs the claude-code provider's process; it is
+        # itself never imported by read tool modules, agent/ or providers/
+        # (tests/test_claude_runner.py).
+        if rel.startswith("providers/") or rel == "claude_runner.py":
             continue
         checked.add(rel)
         for name in _imported_modules(path):

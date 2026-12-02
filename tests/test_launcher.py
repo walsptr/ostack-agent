@@ -639,10 +639,17 @@ def test_launcher_imports_only_stdlib_and_config():
             assert top in STDLIB_ALLOWED, name
 
 
-# The claude-code provider (never imported by read tool modules) may use the
-# Preflight data type for its argv builder, nothing else of the launcher.
+# The claude-code provider and its process runner (never imported by read
+# tool modules) may use the Preflight data type (and the runner the secret
+# variable names), nothing else of the launcher.
 _LAUNCHER_TYPE_IMPORTS = {
     "providers/claude_code.py": {"ostack_agent.launcher", "ostack_agent.launcher.Preflight"},
+    # The claude-code process runner also refuses the secret variable names.
+    "claude_runner.py": {
+        "ostack_agent.launcher",
+        "ostack_agent.launcher.Preflight",
+        "ostack_agent.launcher.SECRET_ENV_VARS",
+    },
 }
 
 
