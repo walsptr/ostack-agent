@@ -58,6 +58,11 @@ runner = CliRunner()
 
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
+    return make_env(tmp_path, monkeypatch)
+
+
+def make_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
+    """Deploy root with the shipped skills, fake key in the environment."""
     root = tmp_path / "deploy"
     shutil.copytree(SKILLS_DIR, root / ".claude" / "skills")
     home = tmp_path / "home"
@@ -878,7 +883,7 @@ def test_only_agent_cli_imports_agent_app():
 def test_agent_app_imports():
     names = _imported_modules(PKG / "agent_app.py")
     tops = {n.split(".")[0] for n in names}
-    assert tops <= {"json", "os", "time", "typing", "typer", "ostack_agent"}
+    assert tops <= {"json", "os", "sys", "time", "typing", "typer", "ostack_agent"}
     package = {n for n in names if n.startswith("ostack_agent")}
     allowed_prefixes = (
         "ostack_agent.cli",
@@ -913,3 +918,114 @@ def test_agent_app_starts_no_process():
     text = (PKG / "agent_app.py").read_text(encoding="utf-8")
     for word in ("subprocess", "os.system", "execv", "Popen", "shell=True", "claude_runner"):
         assert word not in text
+
+
+# --------------------------------------------------------------------------
+# 11. wiring part 1 follow-ups (shared with chat)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pad", range(180, 200))
+def test_key_across_line_cut_never_partly_shown(env, pad):
+    cfg = _config(env)
+    argv = ["logs", "a" * pad + FAKE_KEY]
+    provider = Scripted([[_call("ostack", {"argv": argv})], [TextDelta("done")]])
+    code, _out, err = _run(cfg, factory=Factory(provider))
+    assert code == 0
+    for line in err:
+        assert FAKE_KEY[: agent_app.MIN_SCRUB_CHARS] not in line
+
+
+@pytest.mark.parametrize("pad", range(380, 400))
+def test_key_across_error_line_cut_never_partly_shown(env, pad):
+    cfg = _config(env)
+    factory = Factory(raises=ProviderError("b" * pad + FAKE_KEY))
+    code, _out, err = _run(cfg, factory=factory)
+    assert code == 1
+    assert FAKE_KEY[: agent_app.MIN_SCRUB_CHARS] not in err[-1]
+
+
+def test_display_line_scrubs_before_cut():
+    text = "x" * 195 + FAKE_KEY
+    assert agent_app.display_line(text, secrets=[FAKE_KEY]) == "x" * 195 + "***"
+    assert agent_app.display_line(text, limit=197, secrets=[FAKE_KEY]) == "x" * 195 + "**"
+
+
+class _BrokenWriter:
+    def __init__(self, after: int = 0, exc: Optional[BaseException] = None) -> None:
+        self.after = after
+        self.lines: List[str] = []
+        self.exc = exc if exc is not None else BrokenPipeError(32, "Broken pipe")
+
+    def __call__(self, text: str) -> None:
+        if len(self.lines) >= self.after:
+            raise self.exc
+        self.lines.append(text)
+
+
+@pytest.mark.parametrize("exc", [BrokenPipeError(32, "Broken pipe"), OSError(5, "I/O error")])
+@pytest.mark.parametrize("json_out", [False, True])
+def test_stdout_write_error_exits_1(env, exc, json_out):
+    cfg = _config(env)
+    provider = Scripted([[TextDelta("answer")]])
+    err: List[str] = []
+    code = agent_app.run_ask(
+        cfg,
+        QUESTION,
+        json_out=json_out,
+        out=_BrokenWriter(0, exc),
+        err=err.append,
+        provider_factory=Factory(provider),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )
+    assert code == 1
+
+
+@pytest.mark.parametrize("after", [0, 1, 2])
+def test_stderr_write_error_exits_1(env, after):
+    cfg = _config(env)
+    provider = Scripted([[_call("ostack", {"argv": ["detect"]})], [TextDelta("a")]])
+    out: List[str] = []
+    code = agent_app.run_ask(
+        cfg,
+        QUESTION,
+        out=out.append,
+        err=_BrokenWriter(after),
+        provider_factory=Factory(provider),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )
+    assert code == 1
+
+
+def test_stderr_write_error_on_invalid_question_exits_1(env):
+    cfg = _config(env)
+    code = agent_app.run_ask(cfg, "", out=lambda t: None, err=_BrokenWriter(0))
+    assert code == 1
+
+
+def test_broken_pipe_through_cli_has_no_traceback(env):
+    _write_config(env, _openai_agent())
+    env["monkeypatch"].setattr(launcher, "agent_preflight", _user_preflight())
+    env["monkeypatch"].setattr(
+        agent_app.OpenAICompatProvider,
+        "from_config",
+        lambda *a: Scripted([[TextDelta("answer")]]),
+    )
+
+    def broken(text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    env["monkeypatch"].setattr(agent_app, "_stdout", broken)
+    result = runner.invoke(agent_cli.app, ["ask", QUESTION])
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("answer", ["   ", "\n\n", " \t\n  \n"])
+def test_whitespace_only_answer_not_printed(env, answer):
+    cfg = _config(env)
+    code, out, _err = _run(cfg, factory=Factory(Scripted([[TextDelta(answer)]])))
+    assert code == 0 and out == []

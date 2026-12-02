@@ -3,11 +3,11 @@
 ``ostack-agent`` starts the operator agent; the read-only commands that the
 skills call (``detect``, ``info``, ``events``, ``logs``, ``cp-health``,
 ``node``) live only in ``ostack`` (:mod:`ostack_agent.cli`). Without a
-subcommand it does exactly what ``ostack chat`` does; ``chat`` is the same
-command function as ``ostack chat``. ``ask`` runs the in-process agent loop
-(:mod:`ostack_agent.agent_app`) when ``config.yaml`` has ``agent: provider:
-openai-compat``; otherwise (no ``agent:`` section, ``claude-code``, invalid
-config) it calls ``ostack ask`` unchanged (same preflight, argv, cwd,
+subcommand it is the same as ``chat``. ``chat`` and ``ask`` run the
+in-process agent loop (:mod:`ostack_agent.agent_app`: a line-based session
+or one turn) when ``config.yaml`` has ``agent: provider: openai-compat``;
+otherwise (no ``agent:`` section, ``claude-code``, invalid config) they
+call ``ostack chat`` / ``ostack ask`` unchanged (same preflight, argv, cwd,
 environment and exit codes). Any other subcommand is a usage error (exit
 2), so the runtime profile only needs ``Bash(ostack:*)`` and an agent
 session cannot start a nested agent.
@@ -57,11 +57,27 @@ def main(
 ) -> None:
     """Start the agent; without a command this is the same as 'chat'."""
     if ctx.invoked_subcommand is None:
-        cli.chat(allow_user=None)
+        _chat(allow_user=None)
 
 
-# The same function as `ostack chat`: no duplicated preflight.
-app.command("chat")(cli.chat)
+def _chat(allow_user: Optional[str]) -> None:
+    cfg = agent_app.agent_loop_config()
+    if cfg is None:
+        # Exactly `ostack chat` (no duplicated preflight).
+        cli.chat(allow_user=allow_user)
+        return
+    raise typer.Exit(code=agent_app.run_chat(cfg, allow_user=allow_user))
+
+
+@app.command("chat")
+def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
+    """Start an interactive agent session.
+
+    With 'agent: provider: openai-compat' in config.yaml: a line-based chat
+    with the in-process agent (/help lists the commands). Otherwise exactly
+    'ostack chat' (claude with the read-only profile).
+    """
+    _chat(allow_user)
 
 
 @app.command("ask")

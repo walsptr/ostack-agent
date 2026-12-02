@@ -154,9 +154,9 @@ def test_ask_invalid_question_exits_2_like_ostack(deploy, monkeypatch, args):
 
 def test_chat_reuses_cli_function_and_ask_dispatches():
     commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
-    # ask chooses between the agent loop (openai-compat) and cli.ask
-    # (tests/test_agent_app.py); chat is unchanged.
-    assert commands == {"chat": cli.chat, "ask": agent_cli.ask}
+    # chat and ask choose between the agent loop (openai-compat) and
+    # cli.chat / cli.ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
+    assert commands == {"chat": agent_cli.chat, "ask": agent_cli.ask}
 
 
 # --------------------------------------------------------------------------

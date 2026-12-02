@@ -517,7 +517,9 @@ ostack-agent
 
 `ostack-agent` without arguments is the same as `ostack-agent chat` and as
 `ostack chat` (same preflight checks, same `claude` command); `ostack chat`
-keeps working.
+keeps working. With `agent: provider: openai-compat` in `config.yaml`,
+`ostack-agent` and `ostack-agent chat` run the in-process agent instead (see
+[`ostack-agent chat` with `openai-compat`](#ostack-agent-chat-with-openai-compat)).
 
 `ostack-agent` runs the preflight checks first and refuses to start (one line
 on stderr, exit code 1) when one fails: it refuses root and the TripleO
@@ -924,8 +926,9 @@ Two commands are installed:
 - `ostack-agent` is the agent application: without arguments (or with
   `chat`) it starts an interactive session, `ostack-agent ask QUESTION`
   asks one question. It is the same launcher as `ostack chat` /
-  `ostack ask` below, except that `ostack-agent ask` runs the in-process
-  agent when `config.yaml` has `agent: provider: openai-compat`. It has no
+  `ostack ask` below, except that `ostack-agent [chat]` and
+  `ostack-agent ask` run the in-process agent when `config.yaml` has
+  `agent: provider: openai-compat`. It has no
   read commands: `ostack-agent detect` (or
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
@@ -953,7 +956,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
-| `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`) |
+| `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead |
 | `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
@@ -1571,8 +1574,7 @@ range) keeps the verdict `DEGRADED`.
 
 Operator launcher for the runtime agent. `ostack-agent` (no arguments),
 `ostack-agent chat` and `ostack-agent ask` run exactly these commands
-(`ostack-agent ask` only without `agent: provider: openai-compat`, see
-below). Both run the same preflight checks
+(only without `agent: provider: openai-compat`, see below). Both run the same preflight checks
 first and refuse to start (one line on stderr, exit code 1) when any fails:
 running as root (euid 0) or as the TripleO `stack` user, deploy root
 (`deploy_root` in `config.yaml`, default `~/ostack-agent`) or its
@@ -1644,12 +1646,16 @@ The control plane is healthy: ...
   `usage` (`input_tokens`, `output_tokens`).
 - The key and the full `base_url` are never printed; any line that would
   contain them has them replaced by `***`.
+- stderr lines have the key and `base_url` replaced before the 200
+  character cut, so a key is never shown in part; a blank answer prints
+  nothing.
 - Exit codes: 0 when the model answered; 1 when the turn stopped otherwise
   (`ostack-agent: turn stopped (max_steps|timeout|error)`, a provider error
   shows only its type), for preflight, config or provider setup errors
-  (for example the key variable not set; only its name is shown); 2 for an
-  empty question or one longer than 8000 characters (not echoed; use `--`
-  before a question starting with `-`); 130 on Ctrl-C.
+  (for example the key variable not set; only its name is shown) and when
+  the output cannot be written (for example a closed pipe; no traceback);
+  2 for an empty question or one longer than 8000 characters (not echoed;
+  use `--` before a question starting with `-`); 130 on Ctrl-C.
 - Preflight: the same user checks as `ostack ask` (never root, not `stack`
   unless `--allow-user stack`), and the deploy root and its
   `.claude/skills` must exist. `claude` and `runtime/claude-settings.json`
@@ -1663,7 +1669,57 @@ inventory and log lines to (for example a model served inside your network).
 
 Without an `agent:` section or with `provider: claude-code`, and when
 `config.yaml` is invalid, `ostack-agent ask` is exactly `ostack ask`.
-`ostack ask`, `ostack chat` and `ostack-agent chat` always use `claude`.
+`ostack ask` and `ostack chat` always use `claude`.
+
+### `ostack-agent chat` with `openai-compat`
+
+With `agent: provider: openai-compat`, `ostack-agent` (no arguments) and
+`ostack-agent chat [--allow-user NAME]` start a line-based chat with the
+same in-process agent, preflight, tools and output rules as
+[`ostack-agent ask`](#ostack-agent-ask-with-openai-compat). Each line is one
+turn; the conversation (questions, answers and tool results) is carried to
+the next turn.
+
+```
+$ ostack-agent
+provider: openai-compat, model: example-model
+ostack-agent: type /help for commands, /exit to leave
+> is the control plane healthy?
+> load_skill check-control-plane
+  exit_code 0, 120 lines
+> ostack cp-health
+  exit_code 0, 14 lines
+The control plane is healthy: ...
+> and the computes?
+...
+```
+
+- The `> ` prompt, the tool lines and all messages go to stderr; stdout
+  holds only the answers (cleaned and redacted, once per turn).
+- Commands (the whole line, surrounding spaces ignored): `/help` lists
+  them, `/clear` starts a new conversation, `/exit` or `/quit` (or Ctrl-D)
+  leaves with exit code 0. Any other line starting with `/` is
+  `unknown command` (not echoed, nothing is sent). Every other non-empty
+  line is sent as a question; empty lines are ignored and a question over
+  8000 characters is refused (not echoed) and the session goes on.
+- Context limit: when the conversation would exceed 400 messages or
+  1,000,000 characters, the question is refused with
+  `conversation too long; use /clear`. Nothing is trimmed silently.
+- A turn that stops (`max_steps`, `timeout`, `error`) prints
+  `ostack-agent: turn stopped (...)` and the session goes on. Ctrl-C during
+  a turn drops that turn (the conversation stays as before the question)
+  and prints `ostack-agent: interrupted`; Ctrl-C at the prompt leaves with
+  exit code 130. Setup errors and output that cannot be written exit 1.
+- The conversation is kept in memory only: nothing is written to disk and
+  it is gone when the chat ends. There is no line editing or history file.
+
+**Data leaves the host** here too: every question, the earlier turns of the
+conversation, the (redacted) tool output and the loaded skill files are
+sent to `base_url` on every turn.
+
+Without an `agent:` section or with `provider: claude-code`, and when
+`config.yaml` is invalid, `ostack-agent` and `ostack-agent chat` are
+exactly `ostack chat`.
 
 ## Skills
 
@@ -1762,8 +1818,9 @@ Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` a
 Optional section for the agent application; the `ostack` tool CLI ignores it.
 `openai-compat` is used by `ostack-agent ask` (see
 [`ostack-agent ask` with `openai-compat`](#ostack-agent-ask-with-openai-compat);
-`POST {base_url}/chat/completions`); `ostack-agent chat` does not use it
-yet. `claude-code` exists only as a
+`POST {base_url}/chat/completions`) and by `ostack-agent [chat]` (see
+[`ostack-agent chat` with `openai-compat`](#ostack-agent-chat-with-openai-compat)).
+`claude-code` exists only as a
 library (`ostack_agent.claude_runner`: `run_stream` runs one
 `claude -p --output-format stream-json` turn with the question on stdin, a
 total deadline and cancel; `ClaudeCodeSession` resumes the same Claude

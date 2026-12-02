@@ -23,7 +23,7 @@ Supported platforms (in this order of implementation):
 src/ostack_agent/          Python package, two entry points (below)
   cli.py                   `ostack`: read-only tool CLI; subcommands below
   agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`)
-  agent_app.py             `ostack-agent ask` via the in-process agent loop (openai-compat)
+  agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat)
   agent/prompt.py          fixed system prompt + first-turn messages (pure)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   agent/skills.py          bounded `load_skill`/`read_reference` tools (shipped skill .md only, no symlinks)
