@@ -11,16 +11,19 @@ its environment once). All secrets below are fake values.
 
 import functools
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 from typer.testing import CliRunner
 
-from ostack_agent import agent_app, agent_cli, claude_runner, cli, launcher
+from ostack_agent import agent_app, agent_cli, claude_runner, cli, export, launcher
 from ostack_agent.config import load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from ostack_agent.providers.claude_code import ToolUseView, stream_argv
@@ -39,7 +42,14 @@ HEADER = "provider: claude-code, model: claude-model-fixture"
 BASIC_ANSWER = "Checking the server status.\n\nThe server is in ERROR after a failed connection."
 READY = "ostack-agent: type /help for commands, /exit to leave"
 
-FAKE = FAKE_CLAUDE + 'elif mode == "replay-hang":\n    replay()\n    time.sleep(60)\n'
+FAKE = (
+    FAKE_CLAUDE
+    + 'elif mode == "replay-hang":\n    replay()\n    time.sleep(60)\n'
+    + 'elif mode == "replay-stderr":\n'
+    + '    sys.stderr.write("STDERR-MARKER password=hunter2\\n")\n'
+    + "    sys.stderr.flush()\n"
+    + "    replay()\n"
+)
 
 runner = CliRunner()
 
@@ -183,6 +193,7 @@ def _chat(
     out: Any = None,
     err: Any = None,
     allow_user: Optional[str] = None,
+    now: Any = None,
 ) -> Tuple[int, List[str], List[str]]:
     stdout: List[str] = []
     stderr: List[str] = []
@@ -194,6 +205,7 @@ def _chat(
         err=err if err is not None else stderr.append,
         preflight=preflight if preflight is not None else _preflight(env),
         popen=popen if popen is not None else PlanPopen(),
+        now=now,
     )
     return code, stdout, stderr
 
@@ -496,6 +508,20 @@ def test_path_aliases_rules():
     assert line("Bash", "ostack logs /srv/deploy/x") == "> ostack logs /srv/deploy/x"
 
 
+@pytest.mark.parametrize("char", ["|", "<", ">", "!", "&", "*", "@", "+", " ", "(", "="])
+def test_path_alias_after_shell_and_punctuation(char):
+    aliases = agent_app.path_aliases("/srv/deploy", "/home/op")
+    text = f"x{char}/srv/deploy/a y{char}/home/op/b"
+    assert agent_app._alias_paths(text, aliases) == f"x{char}./a y{char}~/b"
+
+
+@pytest.mark.parametrize("before", ["a", "_", ".", "/", "-", "9"])
+def test_path_alias_not_inside_a_word_or_path(before):
+    aliases = agent_app.path_aliases("/srv/deploy", "/home/op")
+    text = f"{before}/srv/deploy/a {before}/home/op/b"
+    assert agent_app._alias_paths(text, aliases) == text
+
+
 # --------------------------------------------------------------------------
 # 7. commands and invalid input
 # --------------------------------------------------------------------------
@@ -505,7 +531,7 @@ def test_help_lists_claude_commands(env):
     code, out, err = _chat(env, ["/help"], popen=_never)
     assert code == 0 and out == []
     assert err[1:] == list(agent_app.CLAUDE_CHAT_HELP)
-    assert not any("/export" in line for line in err)
+    assert any(line.lstrip().startswith("/export [FILE.md]") for line in err)
 
 
 @pytest.mark.parametrize("lines", [["/exit"], ["/quit"], [], ["  /exit  "]])
@@ -524,15 +550,6 @@ def test_unknown_command_not_echoed(env):
     assert err == [READY, agent_app.UNKNOWN_COMMAND, agent_app.UNKNOWN_COMMAND]
 
 
-@pytest.mark.parametrize("line", ["/export", "/export notes.md", "/export ~/x.md"])
-def test_export_not_available(env, line):
-    code, out, err = _chat(env, ["one", line], popen=PlanPopen())
-    assert code == 0 and len(out) == 1
-    assert err[-1] == "ostack-agent: export is not available with claude-code"
-    assert list(env["work"].iterdir()) == []
-    assert list(env["home"].iterdir()) == []
-
-
 @pytest.mark.parametrize("question", ["x" * (cli.MAX_QUESTION_LEN + 1), "a\udcff"])
 def test_invalid_question_not_echoed_no_process(env, question):
     code, out, err = _chat(env, [question, "/help"], popen=_never)
@@ -542,21 +559,25 @@ def test_invalid_question_not_echoed_no_process(env, question):
     assert err[2:] == list(agent_app.CLAUDE_CHAT_HELP)
 
 
-def test_session_turn_value_error_is_static(env, monkeypatch):
+@pytest.mark.parametrize(
+    "error", [ValueError(claude_runner.INVALID_QUESTION), RuntimeError(claude_runner.TURN_ACTIVE)]
+)
+def test_session_turn_not_started_is_static(env, monkeypatch, error):
     real_turn = claude_runner.ClaudeCodeSession.turn
     calls: List[str] = []
 
     def turn(self: Any, question: str, **kwargs: Any) -> Any:
         calls.append(question)
         if len(calls) == 1:
-            raise ValueError(claude_runner.INVALID_QUESTION)
+            raise error
         return real_turn(self, question, **kwargs)
 
     monkeypatch.setattr(claude_runner.ClaudeCodeSession, "turn", turn)
     rec = PlanPopen()
     code, out, err = _chat(env, ["first password=hunter2", "second"], popen=rec)
     assert code == 0
-    assert err[1] == "ostack-agent: cannot start the turn (ValueError)"
+    name = type(error).__name__
+    assert err[1] == f"ostack-agent: cannot start the turn ({name})"
     assert len(rec.calls) == 1 and rec.argv(0) == _base_argv(env)
     assert out == [BASIC_ANSWER]
     assert all(FAKE_SECRET not in line for line in err)
@@ -632,3 +653,241 @@ def test_input_read_error_exit_1(env):
     code, out, err = _chat(env, [OSError("io")], popen=_never)
     assert code == 1 and out == []
     assert err == [READY, "ostack-agent: cannot read input"]
+
+
+# --------------------------------------------------------------------------
+# 9. /export (wiring part 3c)
+# --------------------------------------------------------------------------
+
+
+FIXED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+DEFAULT_NAME = "ostack-agent-20260102T030405Z.md"
+
+
+def _export(env: Dict[str, Any], lines: Sequence[Any], plan: Sequence[Dict[str, str]] = (), **kw):
+    rec = PlanPopen(plan)
+    code, out, err = _chat(env, lines, popen=rec, now=lambda: FIXED, **kw)
+    return code, out, err, rec
+
+
+def _work_files(env: Dict[str, Any]) -> List[str]:
+    return sorted(p.name for p in env["work"].iterdir())
+
+
+def _read(env: Dict[str, Any], name: str = DEFAULT_NAME) -> str:
+    return (env["work"] / name).read_text(encoding="utf-8")
+
+
+def test_export_default_name_mode_and_content(env):
+    old = os.umask(0)
+    try:
+        code, out, err, rec = _export(env, [QUESTION, "/export"])
+    finally:
+        os.umask(old)
+    assert code == 0 and out == [BASIC_ANSWER]
+    assert err[-1] == agent_app.EXPORTED.format(count=4)
+    assert _work_files(env) == [DEFAULT_NAME]
+    assert stat.S_IMODE((env["work"] / DEFAULT_NAME).stat().st_mode) == 0o600
+    assert len(rec.calls) == 1  # /export starts no process
+    text = _read(env)
+    assert text.startswith("# OStack Agent transcript\n")
+    assert "- platform: rhosp" in text
+    assert "- provider: claude-code" in text
+    assert "- model: claude-model-fixture" in text
+    assert "- exported_at: 2026-01-02T03:04:05Z" in text
+    order = [
+        "### User",
+        QUESTION,
+        "### Tool call",
+        "Bash\n"
+        + json.dumps(
+            {"input": "ostack info server 11111111-2222-4333-8444-555555555555"}, sort_keys=True
+        ),
+        "### Tool output",
+        "status: ok\nid: 11111111-2222-4333-8444-555555555555",
+        "### Assistant",
+        BASIC_ANSWER,
+    ]
+    positions = [text.index(part) for part in order]
+    assert positions == sorted(positions)
+    # Never: the fake secret, the session id, the init cwd/tool list/apiKeySource.
+    for absent in (FAKE_SECRET, SID_BASIC, "/home/agent", "apiKeySource", "mcp_servers"):
+        assert absent not in text, absent
+    assert '"Read"' not in text and "Glob" not in text
+
+
+def test_export_explicit_and_home_paths_not_echoed(env):
+    (env["work"] / "sub").mkdir()
+    code, _out, err, _rec = _export(
+        env, [QUESTION, "  /export   sub/my notes.md  ", "/export ~/x.md", "/export $HOME/y.md"]
+    )
+    assert code == 0
+    assert (env["work"] / "sub" / "my notes.md").is_file()
+    assert sorted(p.name for p in env["home"].iterdir()) == ["x.md"]
+    assert err[-3:-1] == [agent_app.EXPORTED.format(count=4)] * 2
+    assert err[-1] == "ostack-agent: " + export.ERR_DIRECTORY
+    assert not any("my notes" in line or "x.md" in line for line in err)
+
+
+@pytest.mark.parametrize("path", ["bad\x1bname.md", "a" * 4094 + ".md", "bad‮name.md"])
+def test_export_bad_path_refused(env, path):
+    code, _out, err, _rec = _export(env, [QUESTION, "/export " + path])
+    assert code == 0 and err[-1] == agent_app.EXPORT_BAD_PATH
+    assert _work_files(env) == []
+
+
+def test_export_never_overwrites_and_chat_goes_on(env, tmp_path):
+    (env["work"] / "t.md").write_bytes(b"old\n")
+    victim = tmp_path / "victim.md"
+    victim.write_bytes(b"keep\n")
+    (env["work"] / "link.md").symlink_to(victim)
+    code, out, err, rec = _export(env, [QUESTION, "/export t.md", "/export link.md", "again"])
+    assert code == 0 and out == [BASIC_ANSWER, BASIC_ANSWER]
+    assert err.count("ostack-agent: " + export.ERR_EXISTS) == 2
+    assert (env["work"] / "t.md").read_bytes() == b"old\n"
+    assert victim.read_bytes() == b"keep\n"
+    assert len(rec.calls) == 2
+
+
+@pytest.mark.parametrize("lines", [["/export"], [QUESTION, "/clear", "/export"]])
+def test_export_nothing_to_export(env, lines):
+    code, _out, err, _rec = _export(env, lines)
+    assert code == 0 and err[-1] == agent_app.NOTHING_TO_EXPORT
+    assert _work_files(env) == []
+
+
+def test_export_after_clear_has_only_new_turns(env):
+    code, _out, _err, _rec = _export(env, ["first one", "/clear", "second one", "/export"])
+    assert code == 0
+    text = _read(env)
+    assert "second one" in text and "first one" not in text
+
+
+def test_export_redacts_tool_output_and_answer(env):
+    plan = {"FAKE_MODE": "replay-stderr", "FAKE_FIXTURE": str(FIXTURES / "session_escape.jsonl")}
+    code, _out, err, _rec = _export(env, ["one", "/export"], [plan])
+    assert code == 0 and err[-1] == agent_app.EXPORTED.format(count=6)
+    text = _read(env)
+    assert "connection password=" in text and "shows password=" in text
+    assert FAKE_SECRET not in text
+    assert "STDERR-MARKER" not in text
+    assert "\x1b" not in text and "\x07" not in text and "example.invalid" not in text
+    assert "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d" not in text
+
+
+def test_export_aliases_deploy_root_and_home(env):
+    code, _out, _err, _rec = _export(
+        env, [f"read {env['root']}/x and {env['home']}/y", "/export"], [_paths_plan(env)]
+    )
+    assert code == 0
+    text = _read(env)
+    for absent in (str(env["root"]), str(env["home"]), str(env["tmp"]), SID_PATHS):
+        assert absent not in text
+    assert "read ./x and ~/y" in text
+    assert "./.claude/skills/openstack-rca/SKILL.md" in text
+    assert "status: ok\n~/notes/a.md" in text
+    assert "The skill was read." in text
+
+
+def test_export_skips_interrupted_turn(env, tmp_path):
+    partial = tmp_path / "partial.jsonl"
+    lines = (FIXTURES / "session_basic.jsonl").read_text(encoding="utf-8").splitlines(True)
+    partial.write_text("".join(lines[:2]), encoding="utf-8")
+    hang = {"FAKE_MODE": "replay-hang", "FAKE_FIXTURE": str(partial)}
+
+    def err(text: str) -> None:
+        if text.startswith("> ostack info server"):
+            raise KeyboardInterrupt
+
+    code, _out, _ = _chat(
+        env,
+        ["first one", "second one", "/export"],
+        popen=PlanPopen([_paths_plan(env), hang]),
+        err=err,
+        now=lambda: FIXED,
+    )
+    assert code == 0
+    text = _read(env)
+    assert "first one" in text and "second one" not in text
+    assert "11111111-2222-4333-8444-555555555555" not in text
+
+
+@pytest.mark.parametrize(
+    "plan, kept",
+    [
+        ({"FAKE_FIXTURE": str(FIXTURES / "session_error.jsonl")}, "status: error\nostack: error"),
+        ({"FAKE_MODE": "exit", "FAKE_STATUS": "4"}, BASIC_ANSWER),
+    ],
+)
+def test_export_keeps_stopped_turn_with_static_note(env, plan, kept):
+    code, out, err, _rec = _export(env, ["first one", "/export"], [plan])
+    assert code == 0
+    text = _read(env)
+    assert "first one" in text and kept in text
+    assert "turn stopped (error)" in text
+    assert "claude-code:" not in text and "exited with status" not in text
+    assert SID_ERROR not in text and SID_BASIC not in text
+
+
+def test_export_runtime_error_turn_not_recorded(env, monkeypatch):
+    real_turn = claude_runner.ClaudeCodeSession.turn
+    calls: List[str] = []
+
+    def turn(self: Any, question: str, **kwargs: Any) -> Any:
+        calls.append(question)
+        if len(calls) == 1:
+            raise RuntimeError(claude_runner.TURN_ACTIVE)
+        return real_turn(self, question, **kwargs)
+
+    monkeypatch.setattr(claude_runner.ClaudeCodeSession, "turn", turn)
+    code, _out, err, _rec = _export(env, ["first one", "second one", "/export"])
+    assert code == 0
+    assert "ostack-agent: cannot start the turn (RuntimeError)" in err
+    text = _read(env)
+    assert "second one" in text and "first one" not in text
+
+
+@pytest.mark.parametrize("limit", ["messages", "chars"])
+def test_export_drops_oldest_whole_turns(env, monkeypatch, limit):
+    if limit == "messages":
+        monkeypatch.setattr(agent_app, "MAX_CHAT_MESSAGES", 5)
+    else:
+        monkeypatch.setattr(agent_app, "MAX_CHAT_CHARS", 400)
+    code, out, err, rec = _export(env, ["turn one", "turn two", "turn three", "/export", "four"])
+    assert code == 0 and len(out) == 4 and len(rec.calls) == 4
+    assert agent_app.EXPORTED.format(count=4) in err
+    text = _read(env)
+    assert "... 8 earlier messages omitted" in text
+    assert "turn three" in text
+    assert "turn one" not in text and "turn two" not in text
+    # The Claude context is not affected: every later turn still resumes.
+    assert rec.argv(3) == _base_argv(env) + ["--resume", SID_BASIC]
+
+
+def test_export_model_dash_without_init(env, tmp_path):
+    fixture = tmp_path / "no_init.jsonl"
+    lines = (FIXTURES / "session_basic.jsonl").read_text(encoding="utf-8").splitlines(True)
+    fixture.write_text("".join(lines[1:]), encoding="utf-8")
+    code, _out, _err, _rec = _export(env, ["one", "/export"], [{"FAKE_FIXTURE": str(fixture)}])
+    assert code == 0
+    text = _read(env)
+    assert "- model: -" in text
+    assert "- model: m\n" not in text  # never the configured model
+
+
+def test_readme_documents_claude_code_export():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    start = text.index("### `ostack-agent chat` with `claude-code`")
+    section = text[start : text.index("\n### ", start + 1)]
+    flat = " ".join(section.split())
+    assert "not available" not in flat
+    for phrase in (
+        "`/export [FILE.md]`",
+        "`ostack-agent-YYYYMMDDTHHMMSSZ.md`",
+        "mode `0600`",
+        "never overwritten",
+        "input summary",
+        "redacted",
+        "answer as printed",
+    ):
+        assert phrase in flat, phrase

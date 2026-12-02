@@ -73,9 +73,18 @@ without ``--resume``, every later one resumes the session id of the last
 turn that completed (a failed, timed out or interrupted turn, or one whose
 ``result`` is an error, keeps the previous id). Each turn is rendered like
 ``ask`` (the header only once per chat). Slash commands: ``/help``,
-``/clear`` (forget the session id: the next turn starts a new
-conversation), ``/exit``, ``/quit``; ``/export`` is not available on this
-path yet (fixed message, no file).
+``/clear`` (forget the session id and the shown history: the next turn
+starts a new conversation), ``/export [FILE.md]``, ``/exit``, ``/quit``.
+``/export`` writes what the chat showed, with the same file and path rules
+as above: per turn the question, each tool call (the parser's cleaned,
+redacted input summary), each tool result (``status: ok|error`` and the
+parser's redacted, capped output), the answer as printed and, for a turn
+that stopped, the fixed note ``turn stopped (<reason>)``. The deploy root
+and ``$HOME`` are written as ``.`` and ``~`` in every field. Never the
+session id, the cwd, the ``init`` tool list or the stderr of ``claude``. A
+turn interrupted with Ctrl-C is not recorded; above the chat limits the
+oldest whole turns are left out (counted as omitted). The header model is
+the one ``claude`` reported (``-`` before the first turn).
 
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
@@ -116,7 +125,9 @@ from ostack_agent.agent.provider import (
     LOAD_SKILL_TOOL_NAME,
     OSTACK_TOOL_NAME,
     READ_REFERENCE_TOOL_NAME,
+    ROLE_ASSISTANT,
     ROLE_SYSTEM,
+    ROLE_TOOL,
     ROLE_USER,
     Message,
     Provider,
@@ -180,6 +191,9 @@ CLAUDE_CHAT_HELP = (
     "commands:",
     "  /help             show this help",
     "  /clear            start a new conversation (the session is not resumed)",
+    "  /export [FILE.md] write what was shown (tool calls, redacted tool output,",
+    "                    answers) to a new markdown file (mode 0600, never",
+    "                    overwritten; default ostack-agent-<UTC time>.md here)",
     "  /exit             leave (also /quit or Ctrl-D)",
     "anything else is sent to the agent as a question",
 )
@@ -204,10 +218,14 @@ NOTHING_TO_EXPORT = f"{PROG}: nothing to export"
 EXPORT_BAD_PATH = f"{PROG}: export: invalid file name"
 EXPORT_FAILED = f"{PROG}: export: cannot write file"
 EXPORTED = f"{PROG}: transcript exported ({{count}} messages)"
-EXPORT_UNAVAILABLE = f"{PROG}: export is not available with {CLAUDE_CODE_PROVIDER}"
 SESSION_NOT_STARTED = f"{PROG}: cannot start the session ({{name}})"
 UNKNOWN_TOOL_LINE = "> (unknown tool)"
 INVALID_ARGUMENTS = "(invalid arguments)"
+# claude-code /export: the argument key of a recorded tool call, the first
+# line of a recorded tool result and the note of a turn that stopped.
+CLAUDE_EXPORT_INPUT_KEY = "input"
+CLAUDE_EXPORT_STATUS = "status: {status}\n"
+CLAUDE_EXPORT_STOPPED = "turn stopped ({reason})"
 
 Writer = Callable[[str], None]
 LineReader = Callable[[str], str]
@@ -643,9 +661,10 @@ def path_aliases(deploy_root: Optional[str], home: Optional[str]) -> PathAliases
     return tuple(aliases)
 
 
-# A path prefix is replaced only where a path starts and where it ends a
-# path component (so /x/home/op and /home/op2 are left alone).
-_PREFIX_START = r"(?<![^\s\"'`,;:=({\[])"
+# A path prefix is replaced only where a path starts (not after a word
+# character, ".", "/" or "-") and where it ends a path component (so
+# /x/home/op and /home/op2 are left alone).
+_PREFIX_START = r"(?<![\w./-])"
 _PREFIX_END = r"(?![^/\s\"'`,;:)}\]])"
 
 
@@ -727,6 +746,8 @@ class _ClaudeTurn:
         self.usage = Usage()
         self.result: Optional[ResultInfo] = None
         self.error: Optional[str] = None
+        # /export: the tool calls and results as shown (see _ClaudeRenderer).
+        self.tools: List[Message] = []
 
     def stop(self) -> Tuple[str, Optional[str]]:
         """Stop reason and its fixed message (None when done)."""
@@ -744,13 +765,20 @@ class _ClaudeRenderer:
     """Prints the stream items of ``claude`` runs on stderr (one per ask/chat).
 
     The ``provider: ..., model: ...`` header is printed for the first
-    :class:`SessionInfo` only, so a chat shows it once.
+    :class:`SessionInfo` only, so a chat shows it once; :attr:`model` keeps
+    that cleaned model name (None until then).
+
+    Each tool use and result is also recorded in ``turn.tools`` as
+    :class:`Message` items for ``/export``: only the summary and output
+    already cleaned, redacted and capped by the parser, with the deploy
+    root and ``$HOME`` aliased (:func:`path_aliases`, for every tool).
     """
 
     def __init__(self, console: _Console, aliases: PathAliases) -> None:
         self.console = console
         self.aliases = aliases
         self.header_shown = False
+        self.model: Optional[str] = None
 
     def render(self, stream: Any, turn: _ClaudeTurn, stop_on_error_result: bool = False) -> None:
         """Print ``stream`` on stderr and collect the rest into ``turn``.
@@ -764,14 +792,15 @@ class _ClaudeRenderer:
             if isinstance(item, SessionInfo):
                 if not self.header_shown:
                     # Never the session id or the cwd.
-                    console.err(
-                        f"provider: {CLAUDE_CODE_PROVIDER}, model: " + console.line(item.model)
-                    )
+                    self.model = console.line(item.model)
+                    console.err(f"provider: {CLAUDE_CODE_PROVIDER}, model: " + self.model)
                     self.header_shown = True
             elif isinstance(item, ToolUseView):
                 console.err(tool_use_line(item, console.secrets, self.aliases))
+                turn.tools.append(self._tool_call_message(item))
             elif isinstance(item, ToolResultView):
                 console.err(tool_result_line(item))
+                turn.tools.append(self._tool_result_message(item))
             elif isinstance(item, TextDelta):
                 turn.texts.append(item.text)
             elif isinstance(item, Usage):
@@ -780,6 +809,19 @@ class _ClaudeRenderer:
                 turn.result = item
                 if stop_on_error_result and item.is_error:
                     return
+
+    def _tool_call_message(self, view: ToolUseView) -> Message:
+        summary = _alias_paths(view.summary, self.aliases)
+        call = ToolCall(id=view.id, name=view.name, arguments={CLAUDE_EXPORT_INPUT_KEY: summary})
+        return Message(role=ROLE_ASSISTANT, content="", tool_calls=(call,))
+
+    def _tool_result_message(self, view: ToolResultView) -> Message:
+        status = CLAUDE_EXPORT_STATUS.format(status="error" if view.is_error else "ok")
+        return Message(
+            role=ROLE_TOOL,
+            content=status + _alias_paths(view.output, self.aliases),
+            tool_call_id=view.tool_use_id,
+        )
 
 
 def _claude_prepare(
@@ -807,15 +849,18 @@ def _renderer(console: _Console, pre: launcher.Preflight) -> _ClaudeRenderer:
     return _ClaudeRenderer(console, path_aliases(pre.deploy_root, os.path.expanduser("~")))
 
 
-def _print_claude_answer(console: _Console, turn: _ClaudeTurn) -> str:
-    """Print the answer (if any) and the stop line (if any); return the stop reason."""
+def _print_claude_answer(console: _Console, turn: _ClaudeTurn) -> Tuple[str, str]:
+    """Print the answer (if any) and the stop line (if any).
+
+    Return the stop reason and the answer exactly as printed ("" if none).
+    """
     stop_reason, message = turn.stop()
     text = _answer_text("\n\n".join(turn.texts))
     if text:
         console.out(text)
     if message is not None:
         console.err(TURN_STOPPED.format(reason=stop_reason) + ": " + console.line(message))
-    return stop_reason
+    return stop_reason, text
 
 
 def _ask_claude_code(
@@ -855,7 +900,8 @@ def _ask_claude_code(
             turn.error = str(exc)
 
     if not json_out:
-        return OK_EXIT if _print_claude_answer(console, turn) == STOP_DONE else ERROR_EXIT
+        stop_reason, _text = _print_claude_answer(console, turn)
+        return OK_EXIT if stop_reason == STOP_DONE else ERROR_EXIT
     stop_reason, message = turn.stop()
     console.out(
         json.dumps(
@@ -884,13 +930,14 @@ def run_chat_claude_code(
     err: Optional[Writer] = None,
     preflight: Optional[ClaudePreflightFn] = None,
     popen: Optional[Callable[..., Any]] = None,
+    now: Optional[Clock] = None,
 ) -> int:
     """Line-based chat through one :class:`ClaudeCodeSession`; return the exit code.
 
     The full launcher preflight and the environment are made once, before
     the first prompt; each question is one session turn (resumed after the
-    first completed one). Defaults as in :func:`run_ask_claude_code` and
-    :func:`run_chat`.
+    first completed one). ``now`` is the wall clock of ``/export``. Defaults
+    as in :func:`run_ask_claude_code` and :func:`run_chat`.
     """
     if preflight is None:
         preflight = claude_preflight
@@ -917,7 +964,14 @@ def run_chat_claude_code(
             console.err(SESSION_NOT_STARTED.format(name=type(exc).__name__))
             return ERROR_EXIT
         console.err(CHAT_READY)
-        return _claude_chat_loop(console, session, _renderer(console, pre), read_line)
+        exporter = _Exporter(
+            console,
+            cfg,
+            agent_cfg,
+            now if now is not None else _utc_now,
+            provider=CLAUDE_CODE_PROVIDER,
+        )
+        return _claude_chat_loop(console, session, _renderer(console, pre), read_line, exporter)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
@@ -927,8 +981,14 @@ def run_chat_claude_code(
 
 def _claude_chat_turn(
     session: "claude_runner.ClaudeCodeSession", renderer: _ClaudeRenderer, question: str
-) -> None:
-    """One session turn, rendered; ``ValueError`` (fixed message) if not started."""
+) -> List[Message]:
+    """One session turn, rendered; return its messages for ``/export``.
+
+    ``ValueError``/``RuntimeError`` (fixed messages) if not started. The
+    messages are the question, the tool calls and results as recorded by
+    the renderer, the answer as printed and, for a turn that stopped, the
+    fixed note ``turn stopped (<reason>)`` (never the raw error output).
+    """
     stream = session.turn(question)
     turn = _ClaudeTurn()
     # closing(): on Ctrl-C or an output error claude is killed and reaped and
@@ -939,7 +999,42 @@ def _claude_chat_turn(
         except ProviderError as exc:
             # Fixed messages of the runner and the parser (no output, no path).
             turn.error = str(exc)
-    _print_claude_answer(renderer.console, turn)
+    stop_reason, text = _print_claude_answer(renderer.console, turn)
+    aliases = renderer.aliases
+    messages = [Message(role=ROLE_USER, content=_alias_paths(question, aliases))]
+    messages.extend(turn.tools)
+    if text:
+        messages.append(Message(role=ROLE_ASSISTANT, content=_alias_paths(text, aliases)))
+    if stop_reason != STOP_DONE:
+        note = CLAUDE_EXPORT_STOPPED.format(reason=stop_reason)
+        messages.append(Message(role=ROLE_ASSISTANT, content=note))
+    return messages
+
+
+class _ShownHistory:
+    """What the claude-code chat showed, by turn, for ``/export`` only.
+
+    Not the model context (that is the Claude session). Above
+    :data:`MAX_CHAT_MESSAGES` messages or :data:`MAX_CHAT_CHARS` characters
+    the oldest whole turns are dropped and their messages counted in
+    :attr:`omitted`.
+    """
+
+    def __init__(self) -> None:
+        self._turns: List[List[Message]] = []
+        self.omitted = 0
+
+    def messages(self) -> List[Message]:
+        return [message for turn in self._turns for message in turn]
+
+    def add(self, messages: Sequence[Message]) -> None:
+        self._turns.append(list(messages))
+        while self._turns and conversation_too_long(self.messages()):
+            self.omitted += len(self._turns.pop(0))
+
+    def clear(self) -> None:
+        self._turns = []
+        self.omitted = 0
 
 
 def _claude_chat_loop(
@@ -947,7 +1042,9 @@ def _claude_chat_loop(
     session: "claude_runner.ClaudeCodeSession",
     renderer: _ClaudeRenderer,
     read_line: LineReader,
+    exporter: "_Exporter",
 ) -> int:
+    history = _ShownHistory()
     while True:
         line, code = _read_input(console, read_line)
         if line is None:
@@ -963,9 +1060,15 @@ def _claude_chat_loop(
                     console.err(help_line)
             elif text == CLEAR_COMMAND:
                 session.reset()  # never during a turn: every turn is closed
+                history.clear()
                 console.err(CONVERSATION_CLEARED)
             elif text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
-                console.err(EXPORT_UNAVAILABLE)
+                exporter.model = renderer.model or ""
+                exporter.export(
+                    history.messages(),
+                    text[len(EXPORT_COMMAND) + 1 :].strip(),
+                    omitted=history.omitted,
+                )
             else:
                 console.err(UNKNOWN_COMMAND)
             continue
@@ -974,17 +1077,19 @@ def _claude_chat_loop(
             console.err(f"{PROG} chat: {problem}")
             continue
         try:
-            _claude_chat_turn(session, renderer, text)
+            messages = _claude_chat_turn(session, renderer, text)
         except KeyboardInterrupt:
-            # claude is reaped (closing); the session id is unchanged.
+            # claude is reaped (closing); the session id is unchanged and the
+            # turn is not recorded for /export.
             console.err(INTERRUPTED)
             continue
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             # Fixed runner messages; the question is never echoed.
             console.err(TURN_NOT_STARTED.format(name=type(exc).__name__))
             continue
         if console.failed:
             return ERROR_EXIT
+        history.add(messages)
 
 
 def _utc_now() -> datetime:
@@ -1001,16 +1106,33 @@ def export_path_problem(path: str) -> Optional[str]:
 
 
 class _Exporter:
-    """``/export``: render the conversation and write it to a new file."""
+    """``/export``: render the conversation and write it to a new file.
 
-    def __init__(self, console: _Console, cfg: Config, agent_cfg: AgentConfig, now: Clock):
+    ``provider`` and :attr:`model` go into the header (``model`` starts as
+    the configured one; the claude-code chat sets the model reported by
+    ``claude``).
+    """
+
+    def __init__(
+        self,
+        console: _Console,
+        cfg: Config,
+        agent_cfg: AgentConfig,
+        now: Clock,
+        provider: str = PROVIDER_NAME,
+    ):
         self._console = console
         self._platform = cfg.platform if isinstance(cfg.platform, str) else ""
-        self._model = agent_cfg.model if isinstance(agent_cfg.model, str) else ""
+        self._provider = provider
+        self.model = agent_cfg.model if isinstance(agent_cfg.model, str) else ""
         self._now = now
 
-    def export(self, history: Optional[Sequence[Message]], path: str) -> None:
-        """Write ``history`` to ``path`` (default name when empty); never raises ExportError."""
+    def export(self, history: Optional[Sequence[Message]], path: str, omitted: int = 0) -> None:
+        """Write ``history`` to ``path`` (default name when empty); never raises ExportError.
+
+        ``omitted`` earlier messages (already dropped by the caller) are
+        counted in the ``... N earlier messages omitted`` line.
+        """
         console = self._console
         if not history:
             console.err(NOTHING_TO_EXPORT)
@@ -1031,11 +1153,11 @@ class _Exporter:
             path = os.path.expanduser(path)
         meta = {
             "platform": self._platform,
-            "provider": PROVIDER_NAME,
-            "model": self._model,
+            "provider": self._provider,
+            "model": self.model,
             "exported_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
-        document = render_markdown(history, title=DEFAULT_TITLE, meta=meta)
+        document = render_markdown(history, title=DEFAULT_TITLE, meta=meta, omitted=omitted)
         # The same last layer as the console: provider key and base_url.
         document = _scrub(document, console.secrets)
         try:

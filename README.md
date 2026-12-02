@@ -1769,12 +1769,27 @@ that path, the tools are run by the Claude CLI itself under
   `agent.timeout_s`) prints `ostack-agent: turn stopped (...)`, and the
   next turn resumes the last good session again. The question always goes
   on stdin, never as an argument.
-- Commands: `/help`, `/clear` (forget the session: the next question
-  starts a new Claude session), `/exit`, `/quit` or Ctrl-D (exit 0).
-  `/export` is not available on this path yet (it prints
-  `ostack-agent: export is not available with claude-code` and writes no
-  file). Any other `/...` line prints `unknown command`; an invalid
-  question is refused without being echoed and the chat goes on.
+- Commands: `/help`, `/clear` (forget the session and the shown history:
+  the next question starts a new Claude session), `/export [FILE.md]`,
+  `/exit`, `/quit` or Ctrl-D (exit 0). Any other `/...` line prints
+  `unknown command`; an invalid question is refused without being echoed
+  and the chat goes on.
+- `/export [FILE.md]` follows the same file rules as the
+  [`openai-compat` chat](#ostack-agent-chat-with-openai-compat) (new file
+  only, mode `0600`, never overwritten, default
+  `ostack-agent-YYYYMMDDTHHMMSSZ.md` in the current directory, only a
+  leading `~/` expanded, the path never echoed, the same messages). The
+  file holds what the chat showed, not the Claude session: per turn the
+  question, each tool call as its input summary, each tool result as
+  `status: ok|error` plus the redacted (and size-capped) tool output, the
+  answer as printed, and `turn stopped (<reason>)` for a turn that
+  stopped. The deploy root and `$HOME` are written as `.` and `~`; the
+  session id, the working directory, the tool list of `claude` and its
+  stderr are never written. A turn interrupted with Ctrl-C is not
+  recorded; above the chat limits the oldest whole turns are left out
+  (`... N earlier messages omitted`). The header holds platform,
+  `provider: claude-code`, the model reported by `claude` and the export
+  time. `/export` starts no `claude` process.
 - Ctrl-C during a turn ends that turn (`claude` is ended and reaped, the
   session id is unchanged) and the chat goes on; Ctrl-C at the prompt exits
   130. When the output cannot be written the chat exits 1.
