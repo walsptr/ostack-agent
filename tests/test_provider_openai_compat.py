@@ -1010,7 +1010,9 @@ def test_no_other_module_imports_providers() -> None:
         # claude_runner.py runs the claude-code provider's process; it is
         # itself never imported by read tool modules, agent/ or providers/
         # (tests/test_claude_runner.py).
-        if rel.startswith("providers/") or rel == "claude_runner.py":
+        # agent_app.py (`ostack-agent ask`) builds the openai-compat provider;
+        # only agent_cli.py imports it (tests/test_agent_app.py).
+        if rel.startswith("providers/") or rel in ("claude_runner.py", "agent_app.py"):
             continue
         checked.add(rel)
         for name in _imported_modules(path):

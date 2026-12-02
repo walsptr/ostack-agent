@@ -26,6 +26,10 @@ Security properties:
   admin credentials; ``allow_user`` lifts the ``stack`` refusal for one
   exact user name (lab tests only) and never allows root.
 
+:func:`agent_preflight` is the lighter check of the in-process agent path
+(``ostack-agent ask`` with the ``openai-compat`` provider): the same user,
+deploy root and skills directory checks, without ``claude`` or the profile.
+
 Only the standard library is used, and the read tools (``api/``,
 ``platform/``, ``normalize``, ...) never import this module. All I/O is
 injectable so the checks can be tested without a real ``claude``.
@@ -78,6 +82,15 @@ class Preflight:
     deploy_root: str  # absolute deploy root (cwd for claude)
     # Non-fatal findings (allow_user used, user settings present); the
     # caller prints each on stderr before starting claude.
+    warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentPreflight:
+    """Result of a successful :func:`agent_preflight`."""
+
+    deploy_root: str  # absolute deploy root
+    skills_dir: str  # absolute <deploy_root>/.claude/skills
     warnings: Tuple[str, ...] = ()
 
 
@@ -227,6 +240,47 @@ def _is_dir(stat_fn: Callable[[str], os.stat_result], path: str) -> bool:
         return False
 
 
+def _check_deploy_root(
+    deploy_root: Optional[str], stat_fn: Callable[[str], os.stat_result]
+) -> Tuple[str, str]:
+    """Absolute, normalized deploy root and its skills directory; both must exist."""
+    root = os.path.expanduser(deploy_root if deploy_root is not None else DEFAULT_DEPLOY_ROOT)
+    if not os.path.isabs(root):
+        raise LaunchError("deploy root must be an absolute path")
+    root = os.path.normpath(root)
+    if not _is_dir(stat_fn, root):
+        raise LaunchError(f"deploy root is not a directory: {root}")
+    skills = os.path.join(root, SKILLS_REL)
+    if not _is_dir(stat_fn, skills):
+        raise LaunchError(f"skills directory missing in deploy root: {skills}")
+    return root, skills
+
+
+def agent_preflight(
+    deploy_root: Optional[str],
+    allow_user: Optional[str] = None,
+    *,
+    geteuid: Callable[[], int] = os.geteuid,
+    username: Callable[[int], str] = _username,
+    stat_fn: Callable[[str], os.stat_result] = os.stat,
+) -> AgentPreflight:
+    """Checks before the in-process agent (``openai-compat``) starts a turn.
+
+    The same user checks as :func:`preflight` (never root, not ``stack``
+    unless ``allow_user`` names it) and the same deploy root and
+    ``.claude/skills`` checks. Neither the ``claude`` binary nor the runtime
+    profile is required: that profile only applies to the Claude Code CLI;
+    this path runs ``ostack`` in-process behind the tool allowlist.
+    """
+    euid = geteuid()
+    warnings: List[str] = []
+    user_warning = _check_user(euid, username(euid), allow_user)
+    if user_warning:
+        warnings.append(user_warning)
+    root, skills = _check_deploy_root(deploy_root, stat_fn)
+    return AgentPreflight(deploy_root=root, skills_dir=skills, warnings=tuple(warnings))
+
+
 def preflight(
     deploy_root: Optional[str],
     allow_user: Optional[str] = None,
@@ -257,15 +311,7 @@ def preflight(
     if user_warning:
         warnings.append(user_warning)
 
-    root = os.path.expanduser(deploy_root if deploy_root is not None else DEFAULT_DEPLOY_ROOT)
-    if not os.path.isabs(root):
-        raise LaunchError("deploy root must be an absolute path")
-    root = os.path.normpath(root)
-    if not _is_dir(stat_fn, root):
-        raise LaunchError(f"deploy root is not a directory: {root}")
-    skills = os.path.join(root, SKILLS_REL)
-    if not _is_dir(stat_fn, skills):
-        raise LaunchError(f"skills directory missing in deploy root: {skills}")
+    root, _skills = _check_deploy_root(deploy_root, stat_fn)
 
     profile = os.path.join(root, PROFILE_REL)
     try:

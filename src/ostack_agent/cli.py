@@ -1365,18 +1365,28 @@ def _claude_env() -> Dict[str, str]:
     return launcher.launch_env(os.environ)
 
 
+def question_problem(question: str) -> Optional[str]:
+    """Fixed reason why ``question`` is not accepted (never echoes it), or None.
+
+    The rules of ``ostack ask``, shared with ``ostack-agent ask``: not empty
+    or blank, at most :data:`MAX_QUESTION_LEN` characters, valid UTF-8.
+    """
+    if not question.strip():
+        return "question is empty"
+    if len(question) > MAX_QUESTION_LEN:
+        return f"question is too long (max {MAX_QUESTION_LEN} characters)"
+    try:
+        question.encode("utf-8")
+    except UnicodeEncodeError:
+        return "question is not valid UTF-8"
+    return None
+
+
 def _question_bytes(question: str) -> bytes:
     """Validated UTF-8 question; exit 2 (without echoing it) when invalid."""
-    problem = None
-    if not question.strip():
-        problem = "question is empty"
-    elif len(question) > MAX_QUESTION_LEN:
-        problem = f"question is too long (max {MAX_QUESTION_LEN} characters)"
-    else:
-        try:
-            return question.encode("utf-8")
-        except UnicodeEncodeError:
-            problem = "question is not valid UTF-8"
+    problem = question_problem(question)
+    if problem is None:
+        return question.encode("utf-8")
     typer.echo(f"ostack ask: {problem}", err=True, color=False)
     raise typer.Exit(code=USAGE_EXIT)
 

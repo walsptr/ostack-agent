@@ -16,4 +16,6 @@ Modules:
   events and the abstract :class:`~ostack_agent.agent.provider.Provider`.
 - :mod:`ostack_agent.agent.loop`: :func:`~ostack_agent.agent.loop.run_turn`,
   the bounded agent loop (steps, timeout, cancel, tool calls).
+- :mod:`ostack_agent.agent.prompt`: the fixed system prompt and the
+  messages of a new conversation.
 """

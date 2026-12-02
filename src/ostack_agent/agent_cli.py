@@ -3,19 +3,24 @@
 ``ostack-agent`` starts the operator agent; the read-only commands that the
 skills call (``detect``, ``info``, ``events``, ``logs``, ``cp-health``,
 ``node``) live only in ``ostack`` (:mod:`ostack_agent.cli`). Without a
-subcommand it does exactly what ``ostack chat`` does; ``chat`` and ``ask``
-are the same command functions as ``ostack chat`` / ``ostack ask`` (same
-preflight, argv, cwd, environment and exit codes). Any other subcommand is a
-usage error (exit 2), so the runtime profile only needs ``Bash(ostack:*)``
-and an agent session cannot start a nested agent.
+subcommand it does exactly what ``ostack chat`` does; ``chat`` is the same
+command function as ``ostack chat``. ``ask`` runs the in-process agent loop
+(:mod:`ostack_agent.agent_app`) when ``config.yaml`` has ``agent: provider:
+openai-compat``; otherwise (no ``agent:`` section, ``claude-code``, invalid
+config) it calls ``ostack ask`` unchanged (same preflight, argv, cwd,
+environment and exit codes). Any other subcommand is a usage error (exit
+2), so the runtime profile only needs ``Bash(ostack:*)`` and an agent
+session cannot start a nested agent.
 
-Import direction: this module imports :mod:`ostack_agent.cli`; no read tool
-module may import this one.
+Import direction: this module imports :mod:`ostack_agent.cli` and
+:mod:`ostack_agent.agent_app`; no read tool module may import this one.
 """
+
+from typing import Optional
 
 import typer
 
-from ostack_agent import __version__, cli
+from ostack_agent import __version__, agent_app, cli
 
 app = typer.Typer(
     name="ostack-agent",
@@ -55,6 +60,27 @@ def main(
         cli.chat(allow_user=None)
 
 
-# The same functions as `ostack chat` / `ostack ask`: no duplicated preflight.
+# The same function as `ostack chat`: no duplicated preflight.
 app.command("chat")(cli.chat)
-app.command("ask")(cli.ask)
+
+
+@app.command("ask")
+def ask(
+    question: str = typer.Argument(
+        ..., help="The question (use -- before a leading '-'); never passed as an option."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="JSON output."),
+    allow_user: Optional[str] = cli.AllowUserOpt,
+) -> None:
+    """Ask the agent one question.
+
+    With 'agent: provider: openai-compat' in config.yaml: one bounded turn of
+    the in-process agent (tool calls on stderr, the answer on stdout).
+    Otherwise exactly 'ostack ask' (claude -p with the read-only profile).
+    """
+    cfg = agent_app.agent_loop_config()
+    if cfg is None:
+        cli.ask(question=question, json_out=json_out, allow_user=allow_user)
+        return
+    code = agent_app.run_ask(cfg, question, json_out=json_out, allow_user=allow_user)
+    raise typer.Exit(code=code)

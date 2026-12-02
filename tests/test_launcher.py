@@ -650,6 +650,8 @@ _LAUNCHER_TYPE_IMPORTS = {
         "ostack_agent.launcher.Preflight",
         "ostack_agent.launcher.SECRET_ENV_VARS",
     },
+    # `ostack-agent ask` with openai-compat: the lighter agent preflight only.
+    "agent_app.py": {"ostack_agent.launcher"},
 }
 
 

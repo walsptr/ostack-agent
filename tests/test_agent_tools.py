@@ -497,7 +497,13 @@ def test_no_read_tool_module_imports_agent_package() -> None:
         # imports providers/ (tests/test_provider_openai_compat.py).
         # claude_runner.py is agent-app code (ProviderError); no read tool
         # module imports it (tests/test_claude_runner.py).
-        if rel.startswith(("agent/", "providers/")) or rel in ("agent_cli.py", "claude_runner.py"):
+        # agent_app.py is the agent application (`ostack-agent ask`); only
+        # agent_cli.py imports it (tests/test_agent_app.py).
+        if rel.startswith(("agent/", "providers/")) or rel in (
+            "agent_cli.py",
+            "agent_app.py",
+            "claude_runner.py",
+        ):
             continue
         checked.add(rel)
         for name in _imported_modules(path):

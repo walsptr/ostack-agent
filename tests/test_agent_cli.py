@@ -152,9 +152,11 @@ def test_ask_invalid_question_exits_2_like_ostack(deploy, monkeypatch, args):
     assert agent_calls == tool_calls == []
 
 
-def test_chat_and_ask_reuse_cli_functions():
+def test_chat_reuses_cli_function_and_ask_dispatches():
     commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
-    assert commands == {"chat": cli.chat, "ask": cli.ask}
+    # ask chooses between the agent loop (openai-compat) and cli.ask
+    # (tests/test_agent_app.py); chat is unchanged.
+    assert commands == {"chat": cli.chat, "ask": agent_cli.ask}
 
 
 # --------------------------------------------------------------------------
@@ -296,15 +298,16 @@ def test_no_tool_module_imports_agent_cli():
     assert offenders == []
 
 
-def test_agent_cli_imports_only_typer_and_cli():
+def test_agent_cli_imports_only_typer_cli_and_agent_app():
     for name in _imported_modules(PKG / "agent_cli.py"):
         top = name.split(".")[0]
-        assert top in ("typer", "ostack_agent"), name
+        assert top in ("typer", "typing", "ostack_agent"), name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",
                 "ostack_agent.__version__",
                 "ostack_agent.cli",
+                "ostack_agent.agent_app",
             ), name
 
 
