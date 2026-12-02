@@ -10,4 +10,11 @@ Modules:
 
 - :mod:`ostack_agent.tui.view`: the pure chat view model (blocks, redacted
   display lines, command parsing); no I/O and no UI library.
+- :mod:`ostack_agent.tui.controller`: the UI-less chat controller (input,
+  turn thread, history, slash commands).
+- :mod:`ostack_agent.tui.app`: the full-screen application (the only module
+  that uses the optional UI library, inside its functions only).
+- :mod:`ostack_agent.tui.run`: :func:`~ostack_agent.tui.run.run_tui`, the
+  setup of ``ostack-agent [chat]`` with ``openai-compat`` before the screen
+  opens; ``agent_cli`` imports it inside a function only.
 """

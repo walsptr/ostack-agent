@@ -304,7 +304,12 @@ def tool_output_line(output: ToolOutput) -> str:
     return f"  exit_code {int(output.exit_code)}, {count} lines"
 
 
-def _secrets(agent_cfg: AgentConfig, environ: Mapping[str, str]) -> List[str]:
+def agent_secrets(agent_cfg: AgentConfig, environ: Mapping[str, str]) -> List[str]:
+    """The values replaced with ``***`` in every output: provider key and ``base_url``.
+
+    The key is the value of ``agent.api_key_env`` in ``environ`` (skipped
+    when shorter than :data:`MIN_SCRUB_CHARS`); longest first.
+    """
     found: List[str] = []
     if agent_cfg.api_key_env:
         value = environ.get(agent_cfg.api_key_env)
@@ -318,11 +323,14 @@ def _secrets(agent_cfg: AgentConfig, environ: Mapping[str, str]) -> List[str]:
     return sorted(found, key=len, reverse=True)
 
 
-class _OutputFailed(Exception):
-    """Internal: writing to stdout or stderr failed (for example a broken pipe)."""
+class OutputFailed(Exception):
+    """Writing to stdout or stderr failed (for example a broken pipe).
+
+    Raised by :class:`Console`; the callers end the command with exit code 1.
+    """
 
 
-class _Console:
+class Console:
     """The two output streams with the last-layer scrub and failure tracking."""
 
     def __init__(self, out: Writer, err: Writer, secrets: Sequence[str]) -> None:
@@ -344,18 +352,18 @@ class _Console:
         """Write to stderr, ignoring a failure (used while already exiting)."""
         try:
             self.err(text)
-        except _OutputFailed:
+        except OutputFailed:
             pass
 
     def _write(self, writer: Writer, text: str) -> None:
         if self.failed:
-            raise _OutputFailed()
+            raise OutputFailed()
         try:
             writer(_scrub(text, self.secrets))
         except OSError:
             # BrokenPipeError and other write errors: never a traceback.
             self.failed = True
-            raise _OutputFailed() from None
+            raise OutputFailed() from None
 
 
 def _silence(stream: Any) -> None:
@@ -384,7 +392,8 @@ def _stdout(text: str) -> None:
         raise
 
 
-def _stderr(text: str) -> None:
+def write_stderr(text: str) -> None:
+    """Default stderr writer: one line; on a write error stderr is silenced, then re-raised."""
     try:
         typer.echo(text, err=True, color=False)
     except OSError:
@@ -405,7 +414,7 @@ def _read_line(prompt: str) -> str:
         sys.stderr.flush()
     except OSError:
         _silence(sys.stderr)
-        raise _OutputFailed() from None
+        raise OutputFailed() from None
     line = sys.stdin.readline(MAX_INPUT_CHARS)
     if line == "":
         raise EOFError
@@ -417,7 +426,7 @@ def _read_line(prompt: str) -> str:
     return line.rstrip("\r\n")
 
 
-def _read_input(console: _Console, read_line: LineReader) -> Tuple[Optional[str], int]:
+def _read_input(console: Console, read_line: LineReader) -> Tuple[Optional[str], int]:
     """One chat input line, or ``(None, exit code)`` at EOF or on a read error."""
     try:
         line = read_line(CHAT_PROMPT)
@@ -432,7 +441,7 @@ def _read_input(console: _Console, read_line: LineReader) -> Tuple[Optional[str]
     return line, OK_EXIT
 
 
-def _error_line(console: _Console, exc: BaseException) -> str:
+def _error_line(console: Console, exc: BaseException) -> str:
     return f"{PROG}: " + console.line(str(exc), limit=MAX_LINE_CHARS * 2)
 
 
@@ -446,16 +455,24 @@ def _answer(result: TurnResult) -> str:
     return _answer_text(result.text)
 
 
-def _setup(
+def setup_agent(
     cfg: Config,
     agent_cfg: AgentConfig,
     allow_user: Optional[str],
     environ: Mapping[str, str],
-    console: _Console,
+    console: Console,
     provider_factory: ProviderFactory,
     preflight: AgentPreflightFn,
+    *,
+    header: bool = True,
 ) -> Optional[Tuple[Provider, SkillLibrary]]:
-    """Preflight, provider and skills, then the header; None on failure."""
+    """Preflight, provider and skills, then the header; None on failure.
+
+    Every failure writes one fixed (scrubbed) line to ``console.err``;
+    nothing is sent to the provider. ``header=False`` leaves out the
+    ``provider: ..., model: ...`` line (the full-screen chat shows a status
+    bar instead).
+    """
     try:
         pre = preflight(cfg.deploy_root, allow_user)
     except launcher.LaunchError as exc:
@@ -477,12 +494,13 @@ def _setup(
         console.err(SKILLS_UNUSABLE)
         return None
 
-    console.err(f"provider: {PROVIDER_NAME}, model: " + console.line(agent_cfg.model or ""))
+    if header:
+        console.err(f"provider: {PROVIDER_NAME}, model: " + console.line(agent_cfg.model or ""))
     return provider, skills
 
 
 def _turn(
-    console: _Console,
+    console: Console,
     provider: Provider,
     skills: SkillLibrary,
     agent_cfg: AgentConfig,
@@ -509,7 +527,7 @@ def _turn(
     )
 
 
-def _report_stop(console: _Console, result: TurnResult) -> None:
+def _report_stop(console: Console, result: TurnResult) -> None:
     """The fixed stderr line of a turn that did not finish (nothing when done)."""
     if result.stop_reason == STOP_DONE:
         return
@@ -519,12 +537,16 @@ def _report_stop(console: _Console, result: TurnResult) -> None:
     console.err(line)
 
 
-def _resolve(
+def resolve_defaults(
     provider_factory: Optional[ProviderFactory],
     preflight: Optional[AgentPreflightFn],
     environ: Optional[Mapping[str, str]],
 ) -> Tuple[ProviderFactory, AgentPreflightFn, Mapping[str, str]]:
-    # Looked up at call time, so tests can replace them.
+    """The defaults of the openai-compat setup for every argument that is None.
+
+    ``OpenAICompatProvider.from_config``, :func:`launcher.agent_preflight`
+    and ``os.environ``, looked up at call time so tests can replace them.
+    """
     return (
         provider_factory if provider_factory is not None else OpenAICompatProvider.from_config,
         preflight if preflight is not None else launcher.agent_preflight,
@@ -552,8 +574,8 @@ def run_ask(
     ``out``/``err`` to stdout/stderr (all looked up at call time, so tests
     can replace them).
     """
-    provider_factory, preflight, environ = _resolve(provider_factory, preflight, environ)
-    console = _Console(_stdout if out is None else out, _stderr if err is None else err, ())
+    provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
+    console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
     try:
         problem = cli.question_problem(question)
         if problem is not None:
@@ -563,7 +585,7 @@ def run_ask(
         if agent_cfg is None or agent_cfg.provider != PROVIDER_NAME:
             console.err(NOT_OPENAI_COMPAT)
             return ERROR_EXIT
-        console.secrets = tuple(_secrets(agent_cfg, environ))
+        console.secrets = tuple(agent_secrets(agent_cfg, environ))
         code = _ask(
             cfg,
             agent_cfg,
@@ -579,7 +601,7 @@ def run_ask(
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
-    except _OutputFailed:
+    except OutputFailed:
         return ERROR_EXIT
     return ERROR_EXIT if console.failed else code
 
@@ -591,12 +613,12 @@ def _ask(
     json_out: bool,
     allow_user: Optional[str],
     environ: Mapping[str, str],
-    console: _Console,
+    console: Console,
     provider_factory: ProviderFactory,
     preflight: AgentPreflightFn,
     clock: Callable[[], float],
 ) -> int:
-    ready = _setup(cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight)
+    ready = setup_agent(cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight)
     if ready is None:
         return ERROR_EXIT
     provider, skills = ready
@@ -716,7 +738,7 @@ def run_ask_claude_code(
         preflight = claude_preflight
     if popen is None:
         popen = claude_popen
-    console = _Console(_stdout if out is None else out, _stderr if err is None else err, ())
+    console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
     try:
         problem = cli.question_problem(question)
         if problem is not None:
@@ -733,7 +755,7 @@ def run_ask_claude_code(
         # The stream is closed by contextlib.closing: claude is reaped.
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
-    except _OutputFailed:
+    except OutputFailed:
         return ERROR_EXIT
     return ERROR_EXIT if console.failed else code
 
@@ -774,7 +796,7 @@ class _ClaudeRenderer:
     root and ``$HOME`` aliased (:func:`path_aliases`, for every tool).
     """
 
-    def __init__(self, console: _Console, aliases: PathAliases) -> None:
+    def __init__(self, console: Console, aliases: PathAliases) -> None:
         self.console = console
         self.aliases = aliases
         self.header_shown = False
@@ -827,7 +849,7 @@ class _ClaudeRenderer:
 def _claude_prepare(
     cfg: Config,
     allow_user: Optional[str],
-    console: _Console,
+    console: Console,
     preflight: ClaudePreflightFn,
 ) -> Optional[Tuple[launcher.Preflight, Mapping[str, str]]]:
     """Full launcher preflight and the clean ``claude`` environment; None on failure."""
@@ -845,11 +867,11 @@ def _claude_prepare(
     return pre, launcher.launch_env(os.environ)
 
 
-def _renderer(console: _Console, pre: launcher.Preflight) -> _ClaudeRenderer:
+def _renderer(console: Console, pre: launcher.Preflight) -> _ClaudeRenderer:
     return _ClaudeRenderer(console, path_aliases(pre.deploy_root, os.path.expanduser("~")))
 
 
-def _print_claude_answer(console: _Console, turn: _ClaudeTurn) -> Tuple[str, str]:
+def _print_claude_answer(console: Console, turn: _ClaudeTurn) -> Tuple[str, str]:
     """Print the answer (if any) and the stop line (if any).
 
     Return the stop reason and the answer exactly as printed ("" if none).
@@ -869,7 +891,7 @@ def _ask_claude_code(
     question: str,
     json_out: bool,
     allow_user: Optional[str],
-    console: _Console,
+    console: Console,
     preflight: ClaudePreflightFn,
     popen: Optional[Callable[..., Any]],
 ) -> int:
@@ -945,7 +967,7 @@ def run_chat_claude_code(
         popen = claude_popen
     if read_line is None:
         read_line = _read_line
-    console = _Console(_stdout if out is None else out, _stderr if err is None else err, ())
+    console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
     try:
         agent_cfg = cfg.agent
         if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
@@ -964,18 +986,18 @@ def run_chat_claude_code(
             console.err(SESSION_NOT_STARTED.format(name=type(exc).__name__))
             return ERROR_EXIT
         console.err(CHAT_READY)
-        exporter = _Exporter(
+        exporter = Exporter(
             console,
             cfg,
             agent_cfg,
-            now if now is not None else _utc_now,
+            now if now is not None else utc_now,
             provider=CLAUDE_CODE_PROVIDER,
         )
         return _claude_chat_loop(console, session, _renderer(console, pre), read_line, exporter)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
-    except _OutputFailed:
+    except OutputFailed:
         return ERROR_EXIT
 
 
@@ -1038,11 +1060,11 @@ class _ShownHistory:
 
 
 def _claude_chat_loop(
-    console: _Console,
+    console: Console,
     session: "claude_runner.ClaudeCodeSession",
     renderer: _ClaudeRenderer,
     read_line: LineReader,
-    exporter: "_Exporter",
+    exporter: "Exporter",
 ) -> int:
     history = _ShownHistory()
     while True:
@@ -1092,7 +1114,8 @@ def _claude_chat_loop(
         history.add(messages)
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
+    """The current UTC time (default wall clock of ``/export``)."""
     return datetime.now(timezone.utc)
 
 
@@ -1105,7 +1128,7 @@ def export_path_problem(path: str) -> Optional[str]:
     return None
 
 
-class _Exporter:
+class Exporter:
     """``/export``: render the conversation and write it to a new file.
 
     ``provider`` and :attr:`model` go into the header (``model`` starts as
@@ -1115,7 +1138,7 @@ class _Exporter:
 
     def __init__(
         self,
-        console: _Console,
+        console: Console,
         cfg: Config,
         agent_cfg: AgentConfig,
         now: Clock,
@@ -1206,38 +1229,40 @@ def run_chat(
     ``/export`` (default: the current UTC time). Other defaults as in
     :func:`run_ask`.
     """
-    provider_factory, preflight, environ = _resolve(provider_factory, preflight, environ)
+    provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     if read_line is None:
         read_line = _read_line
-    console = _Console(_stdout if out is None else out, _stderr if err is None else err, ())
+    console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
     try:
         agent_cfg = cfg.agent
         if agent_cfg is None or agent_cfg.provider != PROVIDER_NAME:
             console.err(NOT_OPENAI_COMPAT)
             return ERROR_EXIT
-        console.secrets = tuple(_secrets(agent_cfg, environ))
-        ready = _setup(cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight)
+        console.secrets = tuple(agent_secrets(agent_cfg, environ))
+        ready = setup_agent(
+            cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight
+        )
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
         console.err(CHAT_READY)
-        exporter = _Exporter(console, cfg, agent_cfg, now if now is not None else _utc_now)
+        exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
         return _chat_loop(console, provider, skills, agent_cfg, read_line, clock, exporter)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
-    except _OutputFailed:
+    except OutputFailed:
         return ERROR_EXIT
 
 
 def _chat_loop(
-    console: _Console,
+    console: Console,
     provider: Provider,
     skills: SkillLibrary,
     agent_cfg: AgentConfig,
     read_line: LineReader,
     clock: Callable[[], float],
-    exporter: "_Exporter",
+    exporter: "Exporter",
 ) -> int:
     # None: no conversation yet (the next turn starts with build_messages).
     history: Optional[List[Message]] = None

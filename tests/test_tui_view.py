@@ -443,7 +443,7 @@ class _Lines:
 )
 def test_stop_line_matches_report_stop(reason: str, error: Optional[str]) -> None:
     err = _Lines()
-    console = agent_app._Console(_Lines(), err, SECRETS)
+    console = agent_app.Console(_Lines(), err, SECRETS)
     result = _result("partial", reason, error)
     agent_app._report_stop(console, result)
     v = ChatView(SECRETS)
@@ -582,7 +582,7 @@ class _Exporter:
 def _chat_loop_outcome(line: str) -> Command:
     """What the line-based ``_chat_loop`` does with one input line."""
     out, err = _Lines(), _Lines()
-    console = agent_app._Console(out, err, ())
+    console = agent_app.Console(out, err, ())
     provider = Scripted([[TextDelta("ok")]])
     exporter = _Exporter()
     reads: List[str] = []
@@ -719,6 +719,10 @@ def test_no_other_module_imports_tui() -> None:
         if rel.startswith("tui/"):
             continue
         checked.add(rel)
+        if rel == "agent_cli.py":
+            # The one lazy import of the entry point (tests/test_agent_cli.py
+            # proves it is inside _chat_openai_compat only).
+            continue
         for name in _imported_modules(path):
             if _imports_tui(name):
                 offenders.append((rel, name))
@@ -739,7 +743,6 @@ def test_no_other_module_imports_tui() -> None:
         "agent/loop.py",
         "providers/openai_compat.py",
         "agent_app.py",
-        "agent_cli.py",
         "claude_runner.py",
         "export.py",
     ):

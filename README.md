@@ -1801,11 +1801,45 @@ skill files to its configured model endpoint.
 ### `ostack-agent chat` with `openai-compat`
 
 With `agent: provider: openai-compat`, `ostack-agent` (no arguments) and
-`ostack-agent chat [--allow-user NAME]` start a line-based chat with the
-same in-process agent, preflight, tools and output rules as
-[`ostack-agent ask`](#ostack-agent-ask-with-openai-compat). Each line is one
-turn; the conversation (questions, answers and tool results) is carried to
-the next turn.
+`ostack-agent chat [--allow-user NAME]` start a chat with the same
+in-process agent, preflight, tools and output rules as
+[`ostack-agent ask`](#ostack-agent-ask-with-openai-compat). Each question is
+one turn; the conversation (questions, answers and tool results) is carried
+to the next turn.
+
+**Full-screen chat.** When stdin and stdout are both a terminal and the
+optional extra is installed, the chat opens full-screen:
+
+```
+pip install 'ostack-agent[tui]'    # adds prompt_toolkit
+```
+
+The screen has the conversation (your questions, the answers while they
+stream, one collapsed block per tool call), a status bar
+(`platform: ... | cloud: ... | provider: openai-compat | model: ...`, never
+the `base_url` or the key) and one input line. The same preflight runs
+before the screen opens; a setup error prints the same fixed message as the
+line-based chat and exits 1 without opening the screen. Preflight warnings
+are printed on stderr before the screen opens (visible again when it
+closes).
+
+- Enter sends the line (a question or a command).
+- Ctrl-C cancels the running turn (the conversation stays as before the
+  question); with no turn running it leaves with exit code 130.
+- Ctrl-D on an empty input leaves with exit code 0 (a running turn is
+  cancelled first).
+- Ctrl-T opens or closes the last tool block (its redacted output, at most
+  200 lines).
+- `/help`, `/clear`, `/export [FILE.md]`, `/exit` (or `/quit`) work as in
+  the line-based chat below; their messages are shown as notes.
+
+**Line-based chat (fallback).** Without a terminal (a pipe, a redirect, a
+script) the chat is line-based and its output is unchanged. On a terminal
+without the extra it is line-based too, after one line on stderr:
+
+```
+ostack-agent: full-screen chat needs the optional extra: pip install 'ostack-agent[tui]'
+```
 
 ```
 $ ostack-agent
@@ -1856,8 +1890,8 @@ The control plane is healthy: ...
   On success one line `ostack-agent: transcript exported (N messages)` goes
   to stderr. `/export` sends nothing to the provider and runs no tool.
 - Otherwise the conversation is kept in memory only: nothing is written to
-  disk and it is gone when the chat ends. There is no line editing or
-  history file.
+  disk and it is gone when the chat ends. There is no history file (and no
+  line editing in the line-based chat).
 
 **Data leaves the host** here too: every question, the earlier turns of the
 conversation, the (redacted) tool output and the loaded skill files are

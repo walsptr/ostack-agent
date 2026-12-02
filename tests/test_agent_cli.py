@@ -369,14 +369,34 @@ def test_no_tool_module_imports_agent_cli():
 def test_agent_cli_imports_only_typer_cli_and_agent_app():
     for name in _imported_modules(PKG / "agent_cli.py"):
         top = name.split(".")[0]
-        assert top in ("typer", "typing", "ostack_agent"), name
+        assert top in ("sys", "typer", "typing", "ostack_agent"), name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",
                 "ostack_agent.__version__",
                 "ostack_agent.cli",
                 "ostack_agent.agent_app",
+                "ostack_agent.config",
+                "ostack_agent.config.Config",
+                # Inside _chat_openai_compat only (see the test below).
+                "ostack_agent.tui",
+                "ostack_agent.tui.run",
             ), name
+
+
+def test_agent_cli_imports_tui_only_inside_a_function():
+    tree = ast.parse((PKG / "agent_cli.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+            assert not any("tui" in n.split(".") for n in names), names
+    lazy = []
+    for func in ast.walk(tree):
+        if isinstance(func, ast.FunctionDef):
+            for node in ast.walk(func):
+                if isinstance(node, ast.ImportFrom) and node.module == "ostack_agent.tui":
+                    lazy.append(func.name)
+    assert lazy == ["_chat_openai_compat"]
 
 
 def test_entry_points():

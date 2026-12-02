@@ -59,10 +59,10 @@ from ostack_agent.agent_app import (
     PROG,
     TURN_NOT_STARTED,
     UNKNOWN_COMMAND,
-    _Console,
-    _Exporter,
-    _utc_now,
+    Console,
+    Exporter,
     conversation_too_long,
+    utc_now,
 )
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui.view import (
@@ -74,7 +74,7 @@ from ostack_agent.tui.view import (
     CMD_QUESTION,
     TURN_ACTIVE,
     ChatView,
-    _checked_secrets,
+    checked_secrets,
     parse_command,
 )
 
@@ -122,7 +122,7 @@ class ChatController:
         on_change: Optional[Callable[[], None]] = None,
     ) -> None:
         _check_on_change(on_change)
-        self._secrets: Tuple[str, ...] = _checked_secrets(secrets)
+        self._secrets: Tuple[str, ...] = checked_secrets(secrets)
         self._view = ChatView(self._secrets)
         self._provider = provider
         self._skills = skills
@@ -141,8 +141,8 @@ class ChatController:
         self._cancel: Optional[threading.Event] = None
         # Export messages are collected here (UI thread only), then shown.
         self._export_notes: List[str] = []
-        console = _Console(self._export_notes.append, self._export_notes.append, self._secrets)
-        self._exporter = _Exporter(console, cfg, agent_cfg, now if now is not None else _utc_now)
+        console = Console(self._export_notes.append, self._export_notes.append, self._secrets)
+        self._exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
 
     # -- state for the UI ---------------------------------------------------
 

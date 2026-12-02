@@ -6,6 +6,12 @@ skills call (``detect``, ``info``, ``events``, ``logs``, ``cp-health``,
 subcommand it is the same as ``chat``. ``chat`` and ``ask`` run the
 in-process agent loop (:mod:`ostack_agent.agent_app`: a line-based session
 or one turn) when ``config.yaml`` has ``agent: provider: openai-compat``.
+``chat`` with ``openai-compat`` opens the full-screen chat
+(:func:`ostack_agent.tui.run.run_tui`) when stdin and stdout are both
+terminals and the optional UI library (extra ``[tui]``) can be imported; on a
+terminal without the extra it prints :data:`TUI_HINT` on stderr and runs
+the line-based chat; without a terminal (pipe, redirect) it runs the
+line-based chat exactly as before, without importing :mod:`ostack_agent.tui`.
 With ``agent: provider: claude-code``, ``ask`` runs one rendered
 ``claude`` stream-json turn (:func:`ostack_agent.agent_app.run_ask_claude_code`)
 and ``chat`` is a line-based chat of resumed ``claude`` turns
@@ -19,16 +25,20 @@ entry point exits 1 before reading the config
 start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli` and
-:mod:`ostack_agent.agent_app`; no read tool module may import this one.
+:mod:`ostack_agent.agent_app` (and :mod:`ostack_agent.tui.run` inside
+:func:`_chat_openai_compat` only); no read tool module may import this one.
 """
 
-from typing import Optional
+import sys
+from typing import Callable, Optional
 
 import typer
 
 from ostack_agent import __version__, agent_app, cli
+from ostack_agent.config import Config
 
 PROG = "ostack-agent"
+TUI_HINT = f"{PROG}: full-screen chat needs the optional extra: pip install 'ostack-agent[tui]'"
 
 app = typer.Typer(
     name="ostack-agent",
@@ -68,11 +78,43 @@ def main(
         _chat(allow_user=None)
 
 
+def _stdio_isatty() -> bool:
+    """True when stdin and stdout are both terminals; never raises."""
+    try:
+        return bool(sys.stdin.isatty()) and bool(sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):  # closed or replaced streams
+        return False
+
+
+# Looked up at call time, so tests can replace it.
+stdio_isatty: Callable[[], bool] = _stdio_isatty
+
+
+def _hint() -> None:
+    try:
+        agent_app.write_stderr(TUI_HINT)
+    except OSError:
+        pass  # the line-based chat reports output errors itself
+
+
+def _chat_openai_compat(cfg: Config, allow_user: Optional[str]) -> int:
+    """The full-screen chat on a terminal with the extra, else the line-based one."""
+    if not stdio_isatty():
+        return agent_app.run_chat(cfg, allow_user=allow_user)
+    # Imported here only: `ask` and the line-based paths never load the UI.
+    from ostack_agent.tui import run as tui_run
+
+    if not tui_run.tui_available():
+        _hint()
+        return agent_app.run_chat(cfg, allow_user=allow_user)
+    return tui_run.run_tui(cfg, allow_user=allow_user)
+
+
 def _chat(allow_user: Optional[str]) -> None:
     cli.refuse_nested_session(PROG)
     cfg = agent_app.agent_loop_config()
     if cfg is not None:
-        raise typer.Exit(code=agent_app.run_chat(cfg, allow_user=allow_user))
+        raise typer.Exit(code=_chat_openai_compat(cfg, allow_user))
     cfg = agent_app.claude_code_config()
     if cfg is not None:
         raise typer.Exit(code=agent_app.run_chat_claude_code(cfg, allow_user=allow_user))
@@ -84,8 +126,11 @@ def _chat(allow_user: Optional[str]) -> None:
 def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     """Start an interactive agent session.
 
-    With 'agent: provider: openai-compat' in config.yaml: a line-based chat
-    with the in-process agent (/help lists the commands). With 'agent:
+    With 'agent: provider: openai-compat' in config.yaml: a chat with the
+    in-process agent, full-screen on a terminal when the optional extra is
+    installed (pip install 'ostack-agent[tui]'; Enter sends, Ctrl-C cancels
+    the turn or leaves, Ctrl-D leaves, Ctrl-T opens the last tool block),
+    line-based otherwise (/help lists the commands). With 'agent:
     provider: claude-code': a line-based chat whose turns are claude -p
     stream-json runs of one resumed session, rendered like 'ask'. Otherwise
     exactly 'ostack chat' (claude with the read-only profile).

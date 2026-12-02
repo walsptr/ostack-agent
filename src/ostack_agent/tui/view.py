@@ -96,7 +96,7 @@ INDEX_NOT_INT = "tool index must be an integer"
 NO_SUCH_TOOL = "no such tool block"
 
 
-def _checked_secrets(secrets: Sequence[str]) -> Tuple[str, ...]:
+def checked_secrets(secrets: Sequence[str]) -> Tuple[str, ...]:
     if isinstance(secrets, str):
         raise TypeError(SECRETS_NOT_TEXT)
     try:
@@ -205,7 +205,7 @@ def status_line(
     Every value goes through :func:`display_line` (``None`` or blank ->
     ``-``); the line is at most :data:`MAX_LINE_CHARS` characters.
     """
-    scrub = _checked_secrets(secrets)
+    scrub = checked_secrets(secrets)
     parts = []
     for name, value in (
         ("platform", platform),
@@ -222,7 +222,7 @@ class ChatView:
     """Blocks of one chat session as redacted display lines (see module doc)."""
 
     def __init__(self, secrets: Sequence[str] = ()) -> None:
-        self._secrets = _checked_secrets(secrets)
+        self._secrets = checked_secrets(secrets)
         self._blocks: List[_Block] = []
         self._active = False
         self._segment: Optional[_AnswerBlock] = None

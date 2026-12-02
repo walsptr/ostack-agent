@@ -88,7 +88,7 @@ def _agent_cfg(**kw: Any) -> AgentConfig:
 
 
 def _secrets(agent_cfg: AgentConfig) -> List[str]:
-    return agent_app._secrets(agent_cfg, {ENV_NAME: FAKE_KEY})
+    return agent_app.agent_secrets(agent_cfg, {ENV_NAME: FAKE_KEY})
 
 
 def _make(
