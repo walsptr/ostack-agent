@@ -17,8 +17,11 @@
 # non-empty inventory group) and ostack_skip_ssh_verify, so a wrong group
 # fails instead of ending with "no hosts matched".
 #
-# Play 2 tasks: input validation first (part 1), then the wrapper, the
-# read-only user, its root-owned key file and, on controllers only, the
+# Play 2 tasks: input validation first (part 1), then the read-only
+# sshd_config checks (no Include line; a "Match User ostack-ro" block without
+# the markers is adopted only when it is exactly the INSTALL.md block and the
+# last block, any other one stops the run before any change on the node; see
+# filter_plugins/ostack_sshd.py), then the wrapper, the read-only user, its root-owned key file and, on controllers only, the
 # sudoers file (part 2a), the log ACLs (part 2b), the sshd Match block with
 # its checks (part 3a) and, last, the end-to-end check from the agent host
 # (part 3b). Every task uses an ansible.builtin module, except the ACL tasks
@@ -118,6 +121,46 @@
       run_once: true
       delegate_to: localhost
       become: false
+
+    # Step 4 checks first, before anything changes on the node: read
+    # sshd_config, refuse an Include line, and classify the Match blocks of
+    # the read-only user with the ostack_sshd_scan filter
+    # (filter_plugins/ostack_sshd.py). An unmarked block (INSTALL.md manual
+    # step 4) is adopted only when it is exactly ostack_sshd_match_lines and
+    # the last block of the file; any other unmarked block stops the run here.
+    - name: Read sshd_config
+      ansible.builtin.slurp:
+        src: "{{ ostack_sshd_config }}"
+      register: ostack_sshd_config_before
+
+    - name: Refuse an sshd_config with an Include line
+      ansible.builtin.assert:
+        that:
+          - >-
+            ostack_sshd_config_before.content | b64decode
+            is not search(ostack_sshd_include_regex, multiline=True, ignorecase=True)
+        fail_msg: >-
+          sshd_config has an Include line; the installer only supports the Match
+          block at the end of sshd_config (see INSTALL.md step 4). Nothing was changed.
+        quiet: true
+
+    - name: Classify the Match blocks of the read-only user in sshd_config
+      ansible.builtin.set_fact:
+        ostack_sshd_plan: >-
+          {{ ostack_sshd_config_before.content | b64decode
+             | ostack_sshd_scan(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user) }}
+
+    - name: Refuse a Match block of the read-only user that cannot be adopted
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_plan.action in ['blockinfile', 'adopt']
+        fail_msg: >-
+          sshd_config has a Match block of the read-only user without the installer
+          markers that the installer cannot adopt: its lines differ from INSTALL.md
+          step 4, it is not the last block, there is more than one, the marked block
+          is there too, or the markers are broken. Nothing was changed on this node;
+          fix sshd_config by hand (see INSTALL.md, Install with Ansible).
+        quiet: true
 
     # Step 1: wrapper.
     - name: Install the wrapper
@@ -324,27 +367,13 @@
         validate: /usr/sbin/visudo -cf %s
       when: inventory_hostname in groups.get(ostack_controller_group, [])
 
-    # Step 4: sshd Match block at the end of sshd_config. Read-only checks
-    # first (no Include line, global settings of root), then the block with a
-    # backup and "sshd -t" validation. A block that is not the last one is
-    # restored from the backup before any reload; after the reload the global
-    # settings of root are compared again and restored on any difference.
-    - name: Read sshd_config
-      ansible.builtin.slurp:
-        src: "{{ ostack_sshd_config }}"
-      register: ostack_sshd_config_before
-
-    - name: Refuse an sshd_config with an Include line
-      ansible.builtin.assert:
-        that:
-          - >-
-            ostack_sshd_config_before.content | b64decode
-            is not search(ostack_sshd_include_regex, multiline=True, ignorecase=True)
-        fail_msg: >-
-          sshd_config has an Include line; the installer only supports the Match
-          block at the end of sshd_config (see INSTALL.md step 4). Nothing was changed.
-        quiet: true
-
+    # Step 4: sshd Match block at the end of sshd_config, written from the
+    # plan of the read-only checks above: an unmarked manual block is
+    # replaced by the marked block (copy, "adopt"), otherwise blockinfile
+    # adds or keeps the marked block; both keep a backup and validate with
+    # "sshd -t". A block that is not the last one is restored from the backup
+    # before any reload; after the reload the global settings of root are
+    # compared again and restored on any difference.
     - name: Read the global sshd settings of root before the change
       ansible.builtin.command:
         argv:
@@ -356,6 +385,18 @@
       changed_when: false
       check_mode: false
 
+    - name: Replace the unmarked Match block by the marked block
+      ansible.builtin.copy:
+        content: >-
+          {{ ostack_sshd_config_before.content | b64decode
+             | ostack_sshd_adopt(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user) }}
+        dest: "{{ ostack_sshd_config }}"
+        backup: true
+        validate: /usr/sbin/sshd -t -f %s
+      register: ostack_sshd_adopt
+      notify: Reload sshd
+      when: ostack_sshd_plan.action == 'adopt'
+
     - name: Add the Match block at the end of sshd_config
       ansible.builtin.blockinfile:
         path: "{{ ostack_sshd_config }}"
@@ -366,6 +407,13 @@
         validate: /usr/sbin/sshd -t -f %s
       register: ostack_sshd_block
       notify: Reload sshd
+      when: ostack_sshd_plan.action == 'blockinfile'
+
+    - name: Collect the result of the sshd_config change
+      ansible.builtin.set_fact:
+        ostack_sshd_changed: "{{ ostack_sshd_adopt is changed or ostack_sshd_block is changed }}"
+        ostack_sshd_backup: >-
+          {{ ostack_sshd_adopt.backup_file | default(ostack_sshd_block.backup_file | default('')) }}
 
     - name: Read sshd_config after the change
       ansible.builtin.slurp:
@@ -382,17 +430,20 @@
                 + [ostack_sshd_marker | replace('{mark}', 'END')]
              and (ostack_sshd_config_after.content | b64decode).splitlines()
                | select('equalto', ostack_sshd_marker | replace('{mark}', 'BEGIN'))
-               | list | length == 1 }}
+               | list | length == 1
+             and (ostack_sshd_config_after.content | b64decode
+               | ostack_sshd_scan(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user))
+               .unmarked == 0 }}
       when: not ansible_check_mode
 
     - name: Restore sshd_config when the Match block is not the last block
       ansible.builtin.copy:
-        src: "{{ ostack_sshd_block.backup_file }}"
+        src: "{{ ostack_sshd_backup }}"
         dest: "{{ ostack_sshd_config }}"
         remote_src: true
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
         - not ostack_sshd_block_last | bool
 
     - name: Verify that the Match block is the last block of sshd_config (changed)
@@ -401,12 +452,12 @@
           - ostack_sshd_block_last | bool
         fail_msg: >-
           The Match block is not the last block of sshd_config (another line follows
-          it, or it is there twice). sshd_config was restored from the backup; sshd
+          it, it is there twice, or another Match block names the read-only user). sshd_config was restored from the backup; sshd
           was not reloaded.
         quiet: true
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
 
     - name: Verify that the Match block is the last block of sshd_config (unchanged)
       ansible.builtin.assert:
@@ -414,12 +465,12 @@
           - ostack_sshd_block_last | bool
         fail_msg: >-
           The Match block is not the last block of sshd_config (another line follows
-          it, or it is there twice). This run did not change sshd_config and did not
+          it, it is there twice, or another Match block names the read-only user). This run did not change sshd_config and did not
           reload sshd; move the block to the end of sshd_config by hand.
         quiet: true
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is not defined
+        - ostack_sshd_backup | length == 0
 
     - name: Reload sshd now
       ansible.builtin.meta: flush_handlers
@@ -447,12 +498,12 @@
 
     - name: Restore sshd_config when the global settings changed
       ansible.builtin.copy:
-        src: "{{ ostack_sshd_block.backup_file }}"
+        src: "{{ ostack_sshd_backup }}"
         dest: "{{ ostack_sshd_config }}"
         remote_src: true
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
         - ostack_sshd_root_changed | bool
 
     - name: Reload sshd after the restore
@@ -461,7 +512,7 @@
         state: reloaded
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
         - ostack_sshd_root_changed | bool
 
     - name: Stop when the global settings changed
@@ -475,7 +526,7 @@
         - ostack_sshd_root_changed | bool
 
     # In check mode the block is only predicted, so the check runs only when
-    # the block is already in place (blockinfile reports no change).
+    # the marked block is already in place (no change reported).
     - name: Read the effective sshd settings of the read-only user
       ansible.builtin.command:
         argv:
@@ -486,7 +537,7 @@
       register: ostack_sshd_ro
       changed_when: false
       check_mode: false
-      when: not ansible_check_mode or not ostack_sshd_block.changed
+      when: not ansible_check_mode or not ostack_sshd_changed | bool
 
     - name: Verify the forced command and key file of the read-only user
       ansible.builtin.assert:
@@ -506,7 +557,7 @@
           {{ ostack_sshd_ro_lines | map('regex_replace', ' .*$', '') | map('lower')
              | zip(ostack_sshd_ro_lines | map('regex_replace', '^[^ ]* ', ''))
              | map('join', ' ') | list }}
-      when: not ansible_check_mode or not ostack_sshd_block.changed
+      when: not ansible_check_mode or not ostack_sshd_changed | bool
 
     # Step 7: end-to-end check, after the reload. The agent user on the
     # control node runs the read-only wrapper request "version" over ssh with

@@ -11,9 +11,11 @@
 # Play 1 runs on localhost only and checks both inputs, so a wrong group
 # fails instead of ending with "no hosts matched".
 #
-# Play 2 first revokes ssh access: it removes the agent key file (before
-# the Match block, so the key never works without the forced command), then
-# removes the sshd Match block that install.yml added (only the lines between
+# Play 2 first reads sshd_config and stops before any change when a
+# "Match User ostack-ro" block without the installer markers (added by hand)
+# or broken markers are found. Then it revokes ssh access: it removes the
+# agent key file (before the Match block, so the key never works without the
+# forced command), then removes the sshd Match block that install.yml added (only the lines between
 # its markers; a backup is kept and the result is validated with "sshd -t"),
 # reloads sshd, compares the global sshd settings of root before and after
 # (restore from the backup, reload and stop on any difference) and checks
@@ -79,7 +81,33 @@
   vars_files:
     - install-vars.yml
   tasks:
-    # Step 3 reversed, first: remove the agent key file before the Match block
+    # Read-only check first: a "Match User ostack-ro" block without the
+    # installer markers (INSTALL.md manual step 4) is not removed by this
+    # playbook, so stop before any change (before the key file goes). The
+    # ostack_sshd_scan filter lives in filter_plugins/ostack_sshd.py.
+    - name: Read sshd_config
+      ansible.builtin.slurp:
+        src: "{{ ostack_sshd_config }}"
+      register: ostack_sshd_config_before
+
+    - name: Refuse a Match block of the read-only user without the installer markers
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_plan.markers_ok
+          - ostack_sshd_plan.unmarked == 0
+        fail_msg: >-
+          sshd_config has a Match block of the read-only user without the installer
+          markers (added by hand, INSTALL.md step 4), or broken installer markers.
+          Nothing was changed on this node. Remove the key file and that block by
+          hand as in INSTALL.md (Install with Ansible, Remove), or run install.yml
+          first to adopt an exact manual block, then run uninstall.yml again.
+        quiet: true
+      vars:
+        ostack_sshd_plan: >-
+          {{ ostack_sshd_config_before.content | b64decode
+             | ostack_sshd_scan(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user) }}
+
+    # Step 3 reversed: remove the agent key file before the Match block
     # (and its ForceCommand) goes, so the key can never log in without the
     # forced command, not even when a later task fails.
     - name: Remove the agent key file
@@ -109,6 +137,11 @@
       register: ostack_sshd_block
       notify: Reload sshd
 
+    - name: Collect the result of the sshd_config change
+      ansible.builtin.set_fact:
+        ostack_sshd_changed: "{{ ostack_sshd_block is changed }}"
+        ostack_sshd_backup: "{{ ostack_sshd_block.backup_file | default('') }}"
+
     - name: Reload sshd now
       ansible.builtin.meta: flush_handlers
 
@@ -135,12 +168,12 @@
 
     - name: Restore sshd_config when the global settings changed
       ansible.builtin.copy:
-        src: "{{ ostack_sshd_block.backup_file }}"
+        src: "{{ ostack_sshd_backup }}"
         dest: "{{ ostack_sshd_config }}"
         remote_src: true
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
         - ostack_sshd_root_changed | bool
 
     - name: Reload sshd after the restore
@@ -149,7 +182,7 @@
         state: reloaded
       when:
         - not ansible_check_mode
-        - ostack_sshd_block.backup_file is defined
+        - ostack_sshd_backup | length > 0
         - ostack_sshd_root_changed | bool
 
     - name: Stop when the global settings changed
@@ -174,7 +207,7 @@
       register: ostack_sshd_ro
       changed_when: false
       check_mode: false
-      when: not ansible_check_mode or not ostack_sshd_block.changed
+      when: not ansible_check_mode or not ostack_sshd_changed | bool
 
     - name: Verify that the read-only user no longer gets the forced command
       ansible.builtin.assert:
@@ -185,7 +218,7 @@
           wrapper; another Match block (without the installer markers, or in an
           included file) remains. Remove it by hand.
         quiet: true
-      when: not ansible_check_mode or not ostack_sshd_block.changed
+      when: not ansible_check_mode or not ostack_sshd_changed | bool
 
     # Step 6 and step 1 reversed: sudoers file (every host of the group, not
     # only controllers) and the wrapper.

@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M5
+STATUS: IN PROGRESS
+TARGET: M5.1
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -328,10 +328,13 @@ Follow-up M5 README 6 (reviewer LOW): langkah 3 setup `claude-code` belum menyeb
 
 **M5 selesai → STATUS: DONE (2026-12-03, planner).** Verifikasi terhadap ROADMAP M5: (1) pemisahan entry point — `agent_cli.py` punya `chat`/`ask`/`eval`, profil runtime men-deny `Bash(ostack-agent:*)`/`ostack chat`/`ostack ask` dan tidak lagi meng-allow `ostack-agent`; (2) inti agent — `agent/provider.py`, `loop.py`, `tools.py`, `skills.py`, `transcript.py`, `export.py`; (3) provider — `providers/openai_compat.py` (stdlib HTTP, SSE) dan `providers/claude_code.py` + `claude_runner.py` (stream-json, resume, preflight); (4) TUI — `tui/view.py`, `controller.py`, `claude_controller.py`, `app.py` (status bar, Ctrl-C batal turn), `run.py`, `/model` `/clear` `/export`, extra `[tui]` + fallback berbasis baris; (5) eval — `agent/evaluate.py` + `ostack-agent eval` dengan fixture `tests/fixtures/eval/no-valid-host/`; (6) README `## Agent application (ostack-agent)` dengan setup provider, egress data, model keamanan per provider. Test arah impor (`tests/test_agent_cli.py`, `test_agent_app.py`, `test_provider_openai_compat.py`) ada. Tidak ada pertanyaan terbuka di DECISIONS yang memblokir (sisa uji lab manual). Follow-up LOW/Info yang tercatat tetap terbuka untuk iterasi berikutnya bila TARGET dinaikkan (M6 kolla, M7 alert RCA).
 
+Follow-up M5.1 R3-4 (reviewer/tester, LOW/Info): adopsi menulis isi `sshd_config` dari pembacaan awal play (baca ulang/cek checksum tepat sebelum copy); kasus `{{`/`{%` di `sshd_config` belum diuji end-to-end lewat Ansible; pola wildcard `Match User ostack-*`/`Match all` sebelum blok tidak dihitung (sudah begitu sebelumnya, ditangkap cek `sshd -T` setelah reload); adopsi file CRLF menulis blok LF; baris komentar/`fail_msg` terlalu panjang.
+
 ## Next task
 -
 
 ## Selesai
+2026-12-07 | M5.1 R3-4: `install.yml` mengadopsi blok `Match User ostack-ro` manual (filter plugin `node-wrapper/filter_plugins/ostack_sshd.py`), kasus lain berhenti sebelum perubahan; `uninstall.yml` berhenti bila ada blok tanpa penanda | sukses tanpa putaran perbaikan (tester PASS juga di ansible-core 2.14.2, reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up), 9335 test (6 skip), ruff/bandit bersih | M5.1: lab fixes round 3 — install.yml adopts a manual Match block (R3-4)
 2026-12-03 | M5: README + skills bagian 6 — setup provider, egress data, model keamanan per provider | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: klaim "model tidak bisa menulis file" untuk `claude-code` tanpa syarat padahal settings user digabung dan preflight hanya memberi peringatan; + 2 LOW + 1 Info; semua diperbaiki dengan test frasa), tester PASS, reviewer APPROVE (1 LOW jadi follow-up), 9261 test (6 skip), ruff/bandit bersih | M5: README + skills part 6 — agent provider setup, data egress and security model per provider
 2026-12-03 | M5: eval bagian 5b — perintah `ostack-agent eval` + README | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 3 LOW jadi follow-up), 9166 test (6 skip), ruff/bandit bersih | M5: eval part 5b — ostack-agent eval command and README
 2026-12-03 | M5: eval bagian 5a-2 — `score_report` + `run_eval` (murni, provider palsu) + `ReplayRunner.calls` hashable | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 3 Info; LOW generator `outputs_seen` dan anotasi `Set[str]` diperbaiki langsung + test, sisanya follow-up), 9101 test (6 skip), ruff/bandit bersih
@@ -604,3 +607,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-03 | M5: eval bagian 5b — perintah `ostack-agent eval` + README | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 3 LOW jadi follow-up), 9166 test (6 skip), ruff/bandit bersih | M5: eval part 5b — ostack-agent eval command and README
 2026-12-03 | M5: README + skills bagian 6 — setup provider, egress data, model keamanan per provider | sukses setelah 1 putaran perbaikan (reviewer REJECT MEDIUM: klaim "model tidak bisa menulis file" untuk `claude-code` tanpa syarat padahal settings user digabung dan preflight hanya memberi peringatan; + 2 LOW + 1 Info; semua diperbaiki dengan test frasa), tester PASS, reviewer APPROVE (1 LOW jadi follow-up), 9261 test (6 skip), ruff/bandit bersih | M5: README + skills part 6 — agent provider setup, data egress and security model per provider
 2026-12-03 | planner: verifikasi M5 terhadap ROADMAP (6 item: entry split, inti agent, provider openai-compat/claude-code, TUI, eval, README/skills) cocok dengan kode dan test; tidak ada perbaikan yang harus didahulukan | M5 selesai → STATUS: DONE (TARGET M5) | -
+2026-12-07 | M5.1 R3-4: `install.yml` mengadopsi blok `Match User ostack-ro` manual (filter plugin `node-wrapper/filter_plugins/ostack_sshd.py`), kasus lain berhenti sebelum perubahan; `uninstall.yml` berhenti bila ada blok tanpa penanda | sukses tanpa putaran perbaikan (tester PASS juga di ansible-core 2.14.2, reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up), 9335 test (6 skip), ruff/bandit bersih | M5.1: lab fixes round 3 — install.yml adopts a manual Match block (R3-4)

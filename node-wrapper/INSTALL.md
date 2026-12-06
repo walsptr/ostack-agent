@@ -121,6 +121,41 @@ It removes the key file first (so the key never works without the forced
 command), then the `Match` block, the sudoers file and the wrapper, then the
 log ACL entries, the home and the `ostack-ro` user.
 
+### Nodes where the Match block was added by hand
+
+The playbooks mark their block in `sshd_config` with two comment lines,
+`# BEGIN ostack-agent read-only access (node-wrapper/install.yml)` and
+`# END ...`. A block added by hand with the manual step 4 has no such lines.
+Before it changes anything on a node (before the wrapper, the user, the key,
+the ACLs and sudoers), `install.yml` reads `sshd_config` and looks for
+`Match` lines that name `ostack-ro` outside the marked block (the keyword
+in any case, for example `match user ostack-ro` or
+`Match User ostack-ro,backup`):
+
+- **Adopted.** Exactly one such block, no marked block, its lines are exactly
+  the 12 lines of step 4 (only leading and trailing spaces may differ, no
+  comment or blank line inside), and it is the last block of the file (only
+  blank lines after it). The playbook replaces it with the marked block in
+  one write, with a backup, `sshd -t` validation, the reload and the
+  `root` settings check as for a new block. `--check --diff` shows the two
+  marker lines being added (task "Replace the unmarked Match block by the
+  marked block"); a second real run reports 0 changed.
+- **Stop.** Any other case: the lines differ, it is not the last block,
+  there is more than one, a marked block is there too, or the marker lines
+  are broken (not exactly one `BEGIN` before one `END`). The play stops on
+  that node with "cannot adopt" and nothing on the node is changed. Fix
+  `sshd_config` by hand as root (back it up first, keep exactly one block of
+  step 4 at the end of the file, `sshd -t && systemctl reload sshd`), then
+  run the playbook again.
+
+`uninstall.yml` never removes a block without the markers. When it finds
+one (or broken marker lines) it stops before any change, before the key
+file is removed. Either remove the key file
+`/etc/ssh/authorized_keys/ostack-ro` and then the block by hand (back up
+`sshd_config`, `sshd -t && systemctl reload sshd`) and run `uninstall.yml`
+again, or run `install.yml` first so that it adopts an exact block, then
+`uninstall.yml`.
+
 ### Prerequisites and limits
 
 - **Re-run after every deploy.** Run `install.yml` again after every

@@ -397,6 +397,24 @@ provider module (AST/import test, as for `launcher`).
   are refused; the API key value never appears in config, transcript,
   export, logs or error messages; read-tool modules do not import the agent.
 
+## M5.1 — lab fixes round 3 (from RHOSP 17.1 lab test 3, 2026-12-07)
+- R3-4 (High): `node-wrapper/install.yml` appends a second `Match User
+  ostack-ro` block on a node where the block was added by hand (INSTALL.md
+  step 4, no `# BEGIN/END` marker); the "last block" check only counts the
+  markers, so the duplicate passes. `uninstall.yml` would leave the unmarked
+  block behind. Fix: adopt an unmarked block that is exactly the INSTALL.md
+  block and the last block of `sshd_config` (replace it by the marked block,
+  backup + `sshd -t` validation + the existing root-settings check); stop
+  without any change for any other unmarked `Match User ostack-ro`
+  (different lines, not last, more than one). `uninstall.yml` stops before
+  any change when an unmarked block is present. Works and shows a diff in
+  `--check --diff`; second run 0 changed.
+  Acceptance: tests with sample `sshd_config` contents (unmarked exact block
+  last → adopted, one marked block; unmarked block not last / different /
+  twice / marked + unmarked → stop, file unchanged; no block → append as
+  today; marked block → unchanged), playbook values still equal INSTALL.md;
+  INSTALL.md documents the adoption; syntax-check/ansible-lint as before.
+
 ## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 

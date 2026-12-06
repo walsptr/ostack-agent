@@ -50,10 +50,14 @@ HOME_WHEN = [
     "not ostack_ro_home_stat.stat.islnk",
 ]
 # (module, register or None, name) of every node task, in order.
+UNMARKED_NAME = "Refuse a Match block of the read-only user without the installer markers"
 SEQUENCE = (
+    ("ansible.builtin.slurp", "ostack_sshd_config_before", "Read sshd_config"),
+    ("ansible.builtin.assert", None, UNMARKED_NAME),
     ("ansible.builtin.file", None, "Remove the agent key file"),
     (SSHD_T, "ostack_sshd_root_before", "Read the global sshd settings of root before the change"),
     ("ansible.builtin.blockinfile", "ostack_sshd_block", "Remove the Match block from sshd_config"),
+    ("ansible.builtin.set_fact", None, "Collect the result of the sshd_config change"),
     ("ansible.builtin.meta", None, "Reload sshd now"),
     (SSHD_T, "ostack_sshd_root_after", "Read the global sshd settings of root after the change"),
     ("ansible.builtin.set_fact", None, "Compare the global sshd settings of root before and after"),
@@ -83,6 +87,7 @@ SEQUENCE = (
 )
 # Tasks that must be identical to their install.yml counterparts.
 SAME_AS_INSTALL = (
+    "Read sshd_config",
     "Read the global sshd settings of root before the change",
     "Reload sshd now",
     "Read the global sshd settings of root after the change",
@@ -330,9 +335,10 @@ def test_files_are_removed_on_every_host() -> None:
     ]
     for task in files:
         assert set(task) == {"name", "ansible.builtin.file"}
-    # The key file goes first, before the sshd block; sudoers and the
-    # wrapper go last in part 4a, after the sshd checks, before the user.
-    assert _tasks()[0] == files[0]
+    # The key file goes first (after the read-only sshd_config check), before
+    # the sshd block; sudoers and the wrapper go last in part 4a, after the
+    # sshd checks, before the user.
+    assert _tasks()[2] == files[0]
     assert _part_4a()[-2:] == files[1:]
     # Neither the key directory nor the controller group is used.
     text = str(_plays())
@@ -341,6 +347,28 @@ def test_files_are_removed_on_every_host() -> None:
     # Part 4a never touches the user or the log ACLs.
     for word in ("ostack_log", "ostack_ro_home", "ansible.builtin.user", "ansible.posix", "acl"):
         assert word not in str(_part_4a()), word
+
+
+def test_unmarked_block_check_comes_first() -> None:
+    read, refuse = _tasks()[:2]
+    assert read == _install_task("Read sshd_config")
+    assert refuse["name"] == UNMARKED_NAME
+    assert set(refuse) == {"name", "ansible.builtin.assert", "vars"}
+    body = refuse["ansible.builtin.assert"]
+    assert body["that"] == ["ostack_sshd_plan.markers_ok", "ostack_sshd_plan.unmarked == 0"]
+    assert body["quiet"] is True
+    msg = " ".join(body["fail_msg"].split())
+    assert "{{" not in msg
+    assert "Match block of the read-only user without the installer markers" in msg
+    assert "Nothing was changed on this node" in msg
+    assert "INSTALL.md" in msg
+    plan = " ".join(refuse["vars"]["ostack_sshd_plan"].split())
+    assert plan == f"{{{{ ostack_sshd_config_before.content | b64decode | {inst.SCAN_ARGS} }}}}"
+    collect = _task("Collect the result of the sshd_config change")
+    assert collect["ansible.builtin.set_fact"] == {
+        "ostack_sshd_changed": "{{ ostack_sshd_block is changed }}",
+        "ostack_sshd_backup": "{{ ostack_sshd_block.backup_file | default('') }}",
+    }
 
 
 def test_key_file_is_removed_before_the_match_block() -> None:
@@ -470,6 +498,55 @@ def test_block_is_removed_exactly(tmp_path: Path, at_end: bool) -> None:
     assert len(_backups(tmp_path)) == 1
 
 
+def _precheck_and_key_tasks() -> List[Dict[str, Any]]:
+    return _tasks()[:3]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    (
+        "Match User ostack-ro\n    ForceCommand /bin/true\n",
+        "\n".join(inst._vars()["ostack_sshd_match_lines"]) + "\n",
+        "match user ostack-ro\n",
+        # Marked and unmarked together; broken markers.
+        inst._rendered_block(inst._vars()) + "Match User ostack-ro\n",
+        inst._rendered_block(inst._vars()) * 2,
+    ),
+)
+def test_unmarked_block_stops_before_any_change(tmp_path: Path, tail: str) -> None:
+    _require_ansible()
+    config = tmp_path / "sshd_config"
+    original = SAMPLE_HEAD + tail
+    config.write_text(original, encoding="utf-8")
+    key = tmp_path / "ro-key"
+    key.write_text("x\n", encoding="utf-8")
+    extra = {"ostack_sshd_config": str(config), "ostack_key_file": str(key)}
+    run = inst._sshd_run(tmp_path, _precheck_and_key_tasks(), extra)
+    for args in (("--check",), ()):
+        result = run(*args)
+        assert result.returncode != 0
+        assert "Nothing was changed on this node" in result.stdout, result.stdout
+        assert "Remove the agent key file" not in result.stdout
+        assert key.read_text(encoding="utf-8") == "x\n"
+        assert config.read_text(encoding="utf-8") == original
+    assert _backups(tmp_path) == []
+
+
+@pytest.mark.parametrize("marked", (True, False))
+def test_marked_or_no_block_passes_the_check(tmp_path: Path, marked: bool) -> None:
+    _require_ansible()
+    config = tmp_path / "sshd_config"
+    original = SAMPLE_HEAD + (inst._rendered_block(inst._vars()) if marked else "") + SAMPLE_TAIL
+    config.write_text(original, encoding="utf-8")
+    key = tmp_path / "ro-key"
+    key.write_text("x\n", encoding="utf-8")
+    extra = {"ostack_sshd_config": str(config), "ostack_key_file": str(key)}
+    result = inst._sshd_run(tmp_path, _precheck_and_key_tasks(), extra)()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not key.exists()
+    assert config.read_text(encoding="utf-8") == original
+
+
 def test_file_without_block_is_unchanged(tmp_path: Path) -> None:
     _require_ansible()
     config = tmp_path / "sshd_config"
@@ -519,14 +596,11 @@ def test_root_comparison_with_ansible(
     config.write_text("new\n", encoding="utf-8")
     saved = tmp_path / "sshd_config.backup"
     saved.write_text("old\n", encoding="utf-8")
-    block: Dict[str, Any] = {"changed": backup}
-    if backup:
-        block["backup_file"] = str(saved)
     extra = {
         "ostack_sshd_config": str(config),
         "ostack_sshd_root_before": {"stdout_lines": before},
         "ostack_sshd_root_after": {"stdout_lines": after},
-        "ostack_sshd_block": block,
+        "ostack_sshd_backup": str(saved) if backup else "",
     }
     result = inst._sshd_run(tmp_path, _compare_tasks(), extra)()
     assert (result.returncode != 0) is fails, result.stdout + result.stderr
@@ -551,7 +625,7 @@ def test_ro_check_with_ansible(
     tmp_path: Path, lines: List[str], changed: bool, check: bool, ok: bool
 ) -> None:
     _require_ansible()
-    extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_block": {"changed": changed}}
+    extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_changed": changed}
     run = inst._sshd_run(tmp_path, [_task(RO_CHECK_NAME)], extra)
     result = run("--check") if check else run()
     assert (result.returncode == 0) is ok, result.stdout + result.stderr

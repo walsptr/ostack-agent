@@ -698,7 +698,7 @@ def test_idempotent_and_check_mode_structure() -> None:
         assert "when" not in task or NOT_CHECK_MODE not in str(task["when"])
     # The sshd and ssh check tasks have their own check mode rules
     # (test_sshd_* and test_ssh_version_*).
-    own = _sshd_tasks() + _verify_tasks()
+    own = _sshd_precheck_tasks() + _sshd_tasks() + _verify_tasks()
     registered = [
         t["register"] for t in _tasks() if "register" in t and t not in lookups and t not in own
     ]
@@ -1199,15 +1199,30 @@ SSHD_CONFIG = _ref("ostack_sshd_config")
 ROOT_SPEC = "user=root,host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}"
 RO_SPEC = "user={{ ostack_ro_user }},host={{ ostack_sshd_check_host }},addr={{ ostack_agent_addr }}"
 BLOCK = "{{ ostack_sshd_match_lines | join('\n') }}"
-BACKUP_FILE = "{{ ostack_sshd_block.backup_file }}"
-HAS_BACKUP = "ostack_sshd_block.backup_file is defined"
-RO_WHEN = "not ansible_check_mode or not ostack_sshd_block.changed"
-# (module, register or None, name fragment) of every sshd task, in order.
-SSHD_SEQUENCE = (
+BACKUP_FILE = "{{ ostack_sshd_backup }}"
+HAS_BACKUP = "ostack_sshd_backup | length > 0"
+NO_BACKUP = "ostack_sshd_backup | length == 0"
+RO_WHEN = "not ansible_check_mode or not ostack_sshd_changed | bool"
+SCAN_ARGS = "ostack_sshd_scan(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user)"
+ADOPT_ARGS = "ostack_sshd_adopt(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user)"
+ADOPT_NAME = "Replace the unmarked Match block by the marked block"
+BLOCK_NAME = "Add the Match block at the end of sshd_config"
+UNADOPTABLE_NAME = "Refuse a Match block of the read-only user that cannot be adopted"
+FILTER_PLUGINS = NODE_WRAPPER / "filter_plugins"
+# (module, register or None, name fragment) of the read-only sshd_config
+# checks that run right after the input validation, before any change.
+SSHD_PRECHECK_SEQUENCE = (
     ("ansible.builtin.slurp", "ostack_sshd_config_before", "Read sshd_config"),
     ("ansible.builtin.assert", None, "Include"),
+    ("ansible.builtin.set_fact", None, "Classify the Match blocks"),
+    ("ansible.builtin.assert", None, "cannot be adopted"),
+)
+# (module, register or None, name fragment) of every step 4 task, in order.
+SSHD_SEQUENCE = (
     (SSHD_T_MODULE, "ostack_sshd_root_before", "root before"),
+    ("ansible.builtin.copy", "ostack_sshd_adopt", "Replace the unmarked Match block"),
     ("ansible.builtin.blockinfile", "ostack_sshd_block", "Add the Match block"),
+    ("ansible.builtin.set_fact", None, "Collect the result"),
     ("ansible.builtin.slurp", "ostack_sshd_config_after", "after the change"),
     ("ansible.builtin.set_fact", None, "last block"),
     ("ansible.builtin.copy", None, "not the last block"),
@@ -1247,6 +1262,12 @@ def _sshd_t_tasks() -> List[Dict[str, Any]]:
 RO_CHECK_NAME = "Verify the forced command and key file of the read-only user"
 
 
+def _sshd_precheck_tasks() -> List[Dict[str, Any]]:
+    """Read-only sshd_config checks: the first tasks after the input validation."""
+    tasks = _node_tasks()
+    return tasks[: len(SSHD_PRECHECK_SEQUENCE)]
+
+
 def _sshd_tasks() -> List[Dict[str, Any]]:
     """Step 4 tasks: after the sudoers task up to the ostack-ro sshd -T check."""
     tasks = _tasks()
@@ -1263,7 +1284,7 @@ def _verify_tasks() -> List[Dict[str, Any]]:
 
 
 def _sshd_task(name: str) -> Dict[str, Any]:
-    found = [t for t in _sshd_tasks() if t["name"] == name]
+    found = [t for t in _sshd_precheck_tasks() + _sshd_tasks() if t["name"] == name]
     assert len(found) == 1, name
     return found[0]
 
@@ -1378,18 +1399,29 @@ def test_sshd_root_comparison(before: List[str], after: List[str], changed: bool
 
 
 def test_sshd_tasks_sequence() -> None:
+    pre = _sshd_precheck_tasks()
+    assert [_module(t) for t in pre] == [m for m, _, _ in SSHD_PRECHECK_SEQUENCE]
+    for task, (_, register, fragment) in zip(pre, SSHD_PRECHECK_SEQUENCE):
+        assert task.get("register") == register, task
+        assert fragment in task["name"], task
+    # The checks come right after the input validation and before the first
+    # task that can change the node (the wrapper copy).
+    tasks = _tasks()
+    first = tasks.index(pre[0])
+    assert all(_is_validation(t) for t in tasks[:first])
+    assert tasks[first + len(pre)] == _one("ansible.builtin.copy", "src", WRAPPER_SRC)
     sshd = _sshd_tasks()
     assert [_module(t) for t in sshd] == [m for m, _, _ in SSHD_SEQUENCE]
     for task, (_, register, fragment) in zip(sshd, SSHD_SEQUENCE):
         assert task.get("register") == register, task
         assert fragment in task["name"], task
-    # Every sshd_config or sshd mention lives in the step 4 tasks.
+    # Every sshd_config or sshd mention lives in the sshd tasks.
     for task in _all_tasks():
-        if task not in sshd:
+        if task not in sshd and task not in pre:
             assert "sshd" not in str(task), task
-    # The Include check and the first root sshd -T come before any change.
-    first_change = sshd.index(_sshd_task("Add the Match block at the end of sshd_config"))
-    assert first_change == 3
+    # The first root sshd -T comes before any change.
+    assert sshd.index(_sshd_task(ADOPT_NAME)) == 1
+    assert sshd.index(_sshd_task(BLOCK_NAME)) == 2
 
 
 def test_sshd_t_commands_use_a_fixed_argv() -> None:
@@ -1445,6 +1477,7 @@ def test_sshd_t_rule_rejects(task: Dict[str, Any]) -> None:
 
 def test_sshd_include_and_last_block_checks() -> None:
     read = _sshd_task("Read sshd_config")
+    assert set(read) == {"name", "ansible.builtin.slurp", "register"}
     assert _body(read) == {"src": SSHD_CONFIG}
     assert "when" not in read
     include = _sshd_task("Refuse an sshd_config with an Include line")
@@ -1468,7 +1501,9 @@ def test_sshd_include_and_last_block_checks() -> None:
         "[-(ostack_sshd_match_lines | length + 2):] "
         f"== [{begin}] + ostack_sshd_match_lines + [{end}] "
         "and (ostack_sshd_config_after.content | b64decode).splitlines() "
-        f"| select('equalto', {begin}) | list | length == 1 }}}}"
+        f"| select('equalto', {begin}) | list | length == 1 "
+        "and (ostack_sshd_config_after.content | b64decode "
+        f"| {SCAN_ARGS}) .unmarked == 0 }}}}"
     )
     assert last["when"] == NOT_CHECK_MODE
     restore = _sshd_task("Restore sshd_config when the Match block is not the last block")
@@ -1480,14 +1515,55 @@ def test_sshd_include_and_last_block_checks() -> None:
         assert "{{" not in _body(verify)["fail_msg"]
     # "restored from the backup" only when blockinfile wrote a backup.
     assert changed["when"] == [NOT_CHECK_MODE, HAS_BACKUP]
-    assert same["when"] == [NOT_CHECK_MODE, "ostack_sshd_block.backup_file is not defined"]
+    assert same["when"] == [NOT_CHECK_MODE, NO_BACKUP]
     assert "restored from the backup" in _body(changed)["fail_msg"]
     assert "restored" not in _body(same)["fail_msg"]
     assert "did not change sshd_config" in _body(same)["fail_msg"]
 
 
+def test_sshd_scan_and_stop_before_any_change() -> None:
+    classify = _sshd_task("Classify the Match blocks of the read-only user in sshd_config")
+    assert set(classify) == {"name", "ansible.builtin.set_fact"}
+    expr = " ".join(_body(classify)["ostack_sshd_plan"].split())
+    assert expr == f"{{{{ ostack_sshd_config_before.content | b64decode | {SCAN_ARGS} }}}}"
+    stop = _sshd_task(UNADOPTABLE_NAME)
+    assert set(stop) == {"name", "ansible.builtin.assert"}
+    assert _body(stop)["that"] == ["ostack_sshd_plan.action in ['blockinfile', 'adopt']"]
+    assert _body(stop)["quiet"] is True
+    msg = " ".join(_body(stop)["fail_msg"].split())
+    assert "{{" not in msg
+    assert "Match block of the read-only user without the installer markers" in msg
+    assert "Nothing was changed on this node" in msg
+    assert "INSTALL.md" in msg
+    # The filter plugin sits next to the playbooks, where Ansible finds it.
+    assert (FILTER_PLUGINS / "ostack_sshd.py").is_file()
+
+
+def test_sshd_adopt_copy() -> None:
+    adopt = _sshd_task(ADOPT_NAME)
+    content = " ".join(_body(adopt)["content"].split())
+    assert content == f"{{{{ ostack_sshd_config_before.content | b64decode | {ADOPT_ARGS} }}}}"
+    assert {k: v for k, v in _body(adopt).items() if k != "content"} == {
+        "dest": SSHD_CONFIG,
+        "backup": True,
+        "validate": f"{SSHD_BIN} -t -f %s",
+    }
+    assert adopt["notify"] == "Reload sshd"
+    assert adopt["when"] == "ostack_sshd_plan.action == 'adopt'"
+    collect = _sshd_task("Collect the result of the sshd_config change")
+    body = {k: " ".join(v.split()) for k, v in _body(collect).items()}
+    assert body == {
+        "ostack_sshd_changed": "{{ ostack_sshd_adopt is changed or ostack_sshd_block is changed }}",
+        "ostack_sshd_backup": (
+            "{{ ostack_sshd_adopt.backup_file "
+            "| default(ostack_sshd_block.backup_file | default('')) }}"
+        ),
+    }
+    assert "when" not in collect
+
+
 def test_sshd_blockinfile_and_handler() -> None:
-    block = _sshd_task("Add the Match block at the end of sshd_config")
+    block = _sshd_task(BLOCK_NAME)
     assert _body(block) == {
         "path": SSHD_CONFIG,
         "block": BLOCK,
@@ -1497,7 +1573,7 @@ def test_sshd_blockinfile_and_handler() -> None:
         "validate": f"{SSHD_BIN} -t -f %s",
     }
     assert block["notify"] == "Reload sshd"
-    assert "when" not in block
+    assert block["when"] == "ostack_sshd_plan.action == 'blockinfile'"
     play = _node_play()
     assert play["handlers"] == [
         {
@@ -1506,7 +1582,7 @@ def test_sshd_blockinfile_and_handler() -> None:
         }
     ]
     notifying = [t for t in _tasks() if "notify" in t]
-    assert notifying == [block]
+    assert notifying == [_sshd_task(ADOPT_NAME), block]
     flush = _sshd_task("Reload sshd now")
     assert flush == {"name": "Reload sshd now", "ansible.builtin.meta": "flush_handlers"}
     v = _vars()
@@ -1566,6 +1642,7 @@ def _sshd_env(tmp_path: Path) -> Dict[str, str]:
             "ANSIBLE_LOCAL_TEMP": str(tmp_path / "tmp"),
             "ANSIBLE_REMOTE_TEMP": str(tmp_path / "tmp"),
             "ANSIBLE_NOCOLOR": "1",
+            "ANSIBLE_FILTER_PLUGINS": str(FILTER_PLUGINS),
         }
     )
     return env
@@ -1602,22 +1679,22 @@ def _sshd_run(tmp_path: Path, tasks: List[Dict[str, Any]], extra: Dict[str, Any]
 
 
 def _block_tasks() -> List[Dict[str, Any]]:
-    """Include check, blockinfile and the last-block check, without sshd."""
+    """sshd_config checks, adopt/blockinfile and the last-block check, without sshd."""
     tasks = []
-    for task in _sshd_tasks():
+    for task in _sshd_precheck_tasks() + _sshd_tasks():
         if _module(task) in (SSHD_T_MODULE, "ansible.builtin.meta"):
             continue
         if task["name"] == "Compare the global sshd settings of root before and after":
             break
         task = dict(task)
-        if _module(task) == "ansible.builtin.blockinfile":
+        if task["name"] in (ADOPT_NAME, BLOCK_NAME):
             # No sshd -t validation and no reload handler on the test host.
             body = dict(_body(task))
             del body["validate"]
             task[_module(task)] = body
             del task["notify"]
         tasks.append(task)
-    assert len(tasks) == 8
+    assert len(tasks) == 12
     return tasks
 
 
@@ -1701,6 +1778,110 @@ def test_sshd_block_not_last_and_unchanged_is_not_called_restored(tmp_path: Path
     ]
 
 
+def _manual_block(v: Dict[str, Any]) -> str:
+    """The block of INSTALL.md step 4 as appended by hand, without markers."""
+    return "\n".join(v["ostack_sshd_match_lines"]) + "\n"
+
+
+def _sshd_files(tmp_path: Path) -> List[str]:
+    return sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("sshd_config"))
+
+
+@pytest.mark.parametrize("tail", ("", "\n\n"))
+def test_sshd_manual_block_is_adopted(tmp_path: Path, tail: str) -> None:
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    original = SSHD_CONFIG_SAMPLE + "\n" + _manual_block(v) + tail
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    # --check --diff shows the adoption, changes nothing, and no task fails.
+    check = run("--check", "--diff")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert _changed(check.stdout) == 1, check.stdout
+    assert "+" + _marker(v, "BEGIN") in check.stdout, check.stdout
+    assert "+" + _marker(v, "END") in check.stdout, check.stdout
+    assert config.read_text(encoding="utf-8") == original
+    assert _sshd_files(tmp_path) == ["sshd_config"]
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _changed(first.stdout) == 1, first.stdout
+    adopted = SSHD_CONFIG_SAMPLE + "\n" + _rendered_block(v)
+    assert config.read_text(encoding="utf-8") == adopted
+    assert adopted.count("Match User ostack-ro") == 1
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith("sshd_config.")]
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original
+    # Idempotent: the marked block is now kept by blockinfile.
+    for args in ((), ("--check", "--diff")):
+        again = run(*args)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert _changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == adopted
+    assert len(_sshd_files(tmp_path)) == 2
+
+
+def _unadoptable_samples() -> List[str]:
+    v = _vars()
+    manual = _manual_block(v)
+    marked = _rendered_block(v)
+    return [
+        # Different lines.
+        SSHD_CONFIG_SAMPLE + manual.replace("    PermitUserRC no\n", ""),
+        SSHD_CONFIG_SAMPLE + manual + "    Banner none\n",
+        # Not the last block.
+        SSHD_CONFIG_SAMPLE + manual + "Match User backup\n    X11Forwarding no\n",
+        manual + SSHD_CONFIG_SAMPLE,
+        # Twice.
+        SSHD_CONFIG_SAMPLE + manual + manual,
+        # Marked and unmarked.
+        SSHD_CONFIG_SAMPLE + marked + manual,
+        SSHD_CONFIG_SAMPLE + manual.replace("Match", "Match User backup\nMatch", 1) + marked,
+    ]
+
+
+@pytest.mark.parametrize("index", range(len(_unadoptable_samples())))
+def test_sshd_unadoptable_block_stops_before_any_change(tmp_path: Path, index: int) -> None:
+    config = tmp_path / "sshd_config"
+    original = _unadoptable_samples()[index]
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    for args in (("--check", "--diff"), ()):
+        result = run(*args)
+        assert result.returncode != 0
+        assert "that the installer cannot adopt" in result.stdout, result.stdout
+        assert "Nothing was changed on this node" in result.stdout, result.stdout
+        assert ADOPT_NAME not in result.stdout
+        assert BLOCK_NAME not in result.stdout
+        assert _changed(result.stdout) == 0, result.stdout
+        assert config.read_text(encoding="utf-8") == original
+    assert _sshd_files(tmp_path) == ["sshd_config"]
+
+
+def test_sshd_last_block_check_counts_unmarked_blocks(tmp_path: Path) -> None:
+    # Defence in depth: the check after the change also refuses an unmarked
+    # block that would have slipped through (here injected after the plan).
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    original = SSHD_CONFIG_SAMPLE + _manual_block(v) + _rendered_block(v)
+    config.write_text(original, encoding="utf-8")
+    tasks = [
+        t
+        for t in _block_tasks()
+        if t["name"] not in (UNADOPTABLE_NAME, ADOPT_NAME, BLOCK_NAME)
+        and "Classify" not in t["name"]
+    ]
+    extra = {
+        "ostack_sshd_config": str(config),
+        "ostack_sshd_plan": {"action": "blockinfile"},
+        "ostack_sshd_adopt": {"changed": False, "skipped": True},
+        "ostack_sshd_block": {"changed": False},
+    }
+    result = _sshd_run(tmp_path, tasks, extra)()
+    assert result.returncode != 0
+    assert "another Match block names the read-only user" in result.stdout, result.stdout
+    assert config.read_text(encoding="utf-8") == original
+
+
 def _compare_tasks() -> List[Dict[str, Any]]:
     """Comparison and restore tasks; the systemd reload becomes a debug task."""
     names = (
@@ -1737,14 +1918,11 @@ def test_sshd_root_comparison_with_ansible(
     config.write_text("new\n", encoding="utf-8")
     saved = tmp_path / "sshd_config.backup"
     saved.write_text("old\n", encoding="utf-8")
-    block: Dict[str, Any] = {"changed": backup}
-    if backup:
-        block["backup_file"] = str(saved)
     extra = {
         "ostack_sshd_config": str(config),
         "ostack_sshd_root_before": {"stdout_lines": before},
         "ostack_sshd_root_after": {"stdout_lines": after},
-        "ostack_sshd_block": block,
+        "ostack_sshd_backup": str(saved) if backup else "",
     }
     result = _sshd_run(tmp_path, _compare_tasks(), extra)()
     assert (result.returncode != 0) is fails, result.stdout + result.stderr
@@ -1779,7 +1957,7 @@ def test_sshd_root_comparison_with_ansible(
 )
 def test_sshd_ro_check_with_ansible(tmp_path: Path, lines: List[str], ok: bool) -> None:
     task = _sshd_task(RO_CHECK_NAME)
-    extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_block": {"changed": False}}
+    extra = {"ostack_sshd_ro": {"stdout_lines": lines}, "ostack_sshd_changed": False}
     result = _sshd_run(tmp_path, [task], extra)()
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
 
