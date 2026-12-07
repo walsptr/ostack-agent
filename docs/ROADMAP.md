@@ -414,6 +414,106 @@ provider module (AST/import test, as for `launcher`).
   twice / marked + unmarked → stop, file unchanged; no block → append as
   today; marked block → unchanged), playbook values still equal INSTALL.md;
   INSTALL.md documents the adoption; syntax-check/ansible-lint as before.
+  **Done** (commit `821e0b1`, verified on 4 lab nodes).
+
+Remaining items (report: `docs/lab-tests/2026-12-07-rhosp17.1-round3.md`,
+section 6). TripleO director context: the default sudoers of `stack` is only
+`(root) NOPASSWD: ALL`, so `sudo -u ostack-agent` / `sudo -iu` need a password.
+- R3-8 (High): `create-reader-credential.sh --dedicated-user` fails when the
+  operator sourced the standard `overcloudrc` (`OS_CLOUD=overcloud` with
+  `openstack.connect(load_yaml_config=False)` → `ConfigException`); the
+  follow-up message "credential output is not valid JSON" is misleading.
+  Fix: build the admin connection from the `OS_*` auth variables without
+  consulting `OS_CLOUD` (or drop it from the helper's environment), and report
+  the first error only.
+  Acceptance: test with `OS_CLOUD=overcloud` + `OS_AUTH_URL`/`OS_USERNAME`/...
+  set and no clouds.yaml → the identity step authenticates from `OS_*`; an
+  identity failure prints one clear message and no "not valid JSON".
+- R3-6 (Medium): `create-reader-credential.sh` uses `sudo -n -u ostack-agent`
+  (writer, prerequisite check). Use `sudo -n runuser -u ostack-agent -- ...`
+  (root rule only) and update the messages.
+  Acceptance: tests assert the argv uses `runuser -u ostack-agent --`, no
+  `sudo -u`; the prerequisite error message names the new form.
+- R3-3 (Medium): `install.yml` ssh verification uses `become_user:
+  ostack-agent` from `stack`; make it work with the root-only rule (e.g.
+  `become_user: root` + `runuser -u ostack-agent -- ssh ...`, fixed argv).
+  Acceptance: test the verify task argv; `ostack_skip_ssh_verify` stays.
+- R3-1 (Medium, doc): README `sudo -iu ostack-agent` / `sudo -u ostack-agent
+  tee` → `sudo runuser -l ostack-agent` (TripleO note). Acceptance: doc test
+  that README has no `sudo -iu ostack-agent`.
+- R3-10 (Medium): when a command is denied the agent suggests widening the
+  permissions (allowlist `ssh`/`openstack`, `/permissions`). The system prompt
+  and skills must say: never suggest changing permissions or the allowlist;
+  offer the matching `ostack` command or ask the operator to run the command
+  themselves. Acceptance: prompt/skill text locked by tests.
+- R3-11 (Medium): project `reader`: `ostack info service`/`hypervisor` → 403,
+  `ostack info agent` → empty without a note. Print a clear "not allowed by
+  policy for this credential" / "empty: may be filtered by policy" line;
+  README documents the limit (system-scope reader or a policy override is the
+  cloud owner's choice); the agent never asks for admin credentials (see
+  M5.2 persona). Acceptance: tests for the 403 and empty-result messages.
+- R3-12 (Low): `runtime/claude-settings.json` `Glob(./**)` is ignored by
+  Claude CLI 2.1.337 ("use Read(./**)"); update the profile and its tests.
+- R3-9 (Low): the "`~/.claude/settings.json` exists" warning fires on a file
+  without permission rules (`{"theme":"auto"}` written by the CLI at login);
+  warn only when `permissions` has `allow`/`additionalDirectories` or the file
+  cannot be parsed. Acceptance: tests for both cases.
+- R3-2 (Low): `setup-runtime-user.sh` option to install the `[tui]` extra
+  (or document the step). Acceptance: test/doc.
+- R3-5 (Low): the adopted block keeps the old manual comment
+  `# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` above it;
+  adopt/uninstall should remove that exact comment line when it directly
+  precedes the block. Acceptance: filter tests.
+- R3-7 (Low): ACL task per `*.gz` file is slow (uninstall `--check` > 10 min
+  on a compute); use one `setfacl -R`-style task or a find-based batch with
+  check-mode support. Acceptance: tests of the task shape; idempotent.
+- R3-13 (Low): `ostack-agent ask` prints progress text ("Sedang menelusuri
+  ...") before the final answer; covered by M5.2 item 10.
+- R3-14 (Low): `ostack chat`/`ostack ask` print a deprecation note pointing to
+  `ostack-agent` (stderr). Acceptance: test.
+- R3-15 (Low, doc): INSTALL.md example group `Compute`; note that TripleO
+  inventories may name it `ComputeInstanceHA` (any role group works).
+- R3-4 follow-ups (Low, from review): stale read before the adopt copy,
+  `{{` in sshd_config not tested end to end, wildcard `Match User ostack-*`,
+  CRLF, long lines.
+
+## M5.2 — TUI polish & agent persona (from RHOSP 17.1 lab test 3, 2026-12-07)
+The lab TUI works but feels not interactive enough. Items (operator request):
+1. Launch banner (like Claude Code's): ASCII art "ostack-agent" as a constant
+   (no figlet dependency), below it version, `platform | cloud | provider |
+   model`, short tips (`/help`, Esc to cancel, Ctrl-D to quit). Compact
+   version for narrow terminals (< 80 columns). Honour `NO_COLOR`.
+2. Progress indicator while the agent works: spinner + elapsed time + current
+   phase from stream events ("berpikir…", "membaca skill openstack-rca",
+   "menjalankan: ostack logs nova-api --since 1h"). Answer text streamed token
+   by token.
+3. Markdown rendering (headings, bold, lists, tables, code blocks) of answers,
+   also while streaming.
+4. Compact tool-call block per command: "▸ ostack cp-health  2.1s  exit 0",
+   expandable to show the (redacted) output; denied/failed commands in a
+   different colour.
+5. Input: history (Up arrow), multi-line (Alt+Enter), slash-command
+   autocomplete (`/help /clear /export /model /exit`), placeholder with an
+   example question.
+6. Clear cancel: Esc/Ctrl-C shows "dibatalkan" and returns to the input;
+   Ctrl-D asks for confirmation.
+7. Status bar: last response time and token/usage when the provider sends it.
+8. Persona: provider `claude-code` uses the ostack-agent system prompt
+   (`--append-system-prompt`, present in Claude CLI 2.1.337 — checked in the
+   lab) and `openai-compat` uses the same prompt: identity "ostack-agent", a
+   read-only OpenStack operations assistant; offers only ostack capabilities
+   (info, cp-health, logs, trace, RCA); answers in the user's language; never
+   suggests using or requesting admin credentials nor widening permissions —
+   suggests the operator runs admin commands themselves (R3-10, R3-11).
+9. Line mode (without the `[tui]` extra) also gets a simple banner and spinner.
+10. Progress text never appears in the final output of `ask`; in `ask`,
+    progress goes to stderr only (R3-13).
+Acceptance: snapshot/pilot tests of the TUI (banner, spinner shown while
+waiting, cancel, markdown rendering); the banner never exceeds the terminal
+width; the persona prompt is locked by tests (does not mention code,
+schedules or admin credentials as an option); Python 3.9; the read-only rules
+and the `claude-code` fixed argv tests are kept (the new flag is a fixed
+argument, the prompt text is a constant).
 
 ## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md

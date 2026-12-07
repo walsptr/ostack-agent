@@ -1,5 +1,5 @@
 STATUS: IN PROGRESS
-TARGET: M5.1
+TARGET: M5.2
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -329,6 +329,8 @@ Follow-up M5 README 6 (reviewer LOW): langkah 3 setup `claude-code` belum menyeb
 **M5 selesai → STATUS: DONE (2026-12-03, planner).** Verifikasi terhadap ROADMAP M5: (1) pemisahan entry point — `agent_cli.py` punya `chat`/`ask`/`eval`, profil runtime men-deny `Bash(ostack-agent:*)`/`ostack chat`/`ostack ask` dan tidak lagi meng-allow `ostack-agent`; (2) inti agent — `agent/provider.py`, `loop.py`, `tools.py`, `skills.py`, `transcript.py`, `export.py`; (3) provider — `providers/openai_compat.py` (stdlib HTTP, SSE) dan `providers/claude_code.py` + `claude_runner.py` (stream-json, resume, preflight); (4) TUI — `tui/view.py`, `controller.py`, `claude_controller.py`, `app.py` (status bar, Ctrl-C batal turn), `run.py`, `/model` `/clear` `/export`, extra `[tui]` + fallback berbasis baris; (5) eval — `agent/evaluate.py` + `ostack-agent eval` dengan fixture `tests/fixtures/eval/no-valid-host/`; (6) README `## Agent application (ostack-agent)` dengan setup provider, egress data, model keamanan per provider. Test arah impor (`tests/test_agent_cli.py`, `test_agent_app.py`, `test_provider_openai_compat.py`) ada. Tidak ada pertanyaan terbuka di DECISIONS yang memblokir (sisa uji lab manual). Follow-up LOW/Info yang tercatat tetap terbuka untuk iterasi berikutnya bila TARGET dinaikkan (M6 kolla, M7 alert RCA).
 
 Follow-up M5.1 R3-4 (reviewer/tester, LOW/Info): adopsi menulis isi `sshd_config` dari pembacaan awal play (baca ulang/cek checksum tepat sebelum copy); kasus `{{`/`{%` di `sshd_config` belum diuji end-to-end lewat Ansible; pola wildcard `Match User ostack-*`/`Match all` sebelum blok tidak dihitung (sudah begitu sebelumnya, ditangkap cek `sshd -T` setelah reload); adopsi file CRLF menulis blok LF; baris komentar/`fail_msg` terlalu panjang.
+
+Uji lab ronde 3 (2026-12-07, manusia + agent interaktif): alur setup operator ujung ke ujung lulus di RHOSP 17.1 (user runtime, wrapper Ansible di 5 node, credential reader `--dedicated-user`, agent M5 `claude-code`: health check, RCA No valid host, guard O-1). Laporan `docs/lab-tests/2026-12-07-rhosp17.1-round3.md`. Isu R3-1..R3-16 masuk ROADMAP M5.1 (R3-4 sudah selesai); permintaan operator TUI/persona jadi milestone baru M5.2; TARGET dinaikkan ke M5.2. Urutan yang disarankan: R3-8, R3-6, R3-3, R3-1, R3-10/R3-11, lalu Low, lalu M5.2.
 
 ## Next task
 -
