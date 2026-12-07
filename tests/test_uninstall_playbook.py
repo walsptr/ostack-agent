@@ -51,11 +51,18 @@ HOME_WHEN = [
 ]
 # (module, register or None, name) of every node task, in order.
 UNMARKED_NAME = "Refuse a Match block of the read-only user without the installer markers"
+COMMENT_NAME = "Remove the old manual comment line above the Match block"
+STRIP_EXPR = (
+    "ostack_sshd_config_before.content | b64decode"
+    " | ostack_sshd_strip_legacy_comment(ostack_sshd_marker)"
+)
+LEGACY_COMMENT = "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)"
 SEQUENCE = (
     ("ansible.builtin.slurp", "ostack_sshd_config_before", "Read sshd_config"),
     ("ansible.builtin.assert", None, UNMARKED_NAME),
     ("ansible.builtin.file", None, "Remove the agent key file"),
     (SSHD_T, "ostack_sshd_root_before", "Read the global sshd settings of root before the change"),
+    ("ansible.builtin.copy", "ostack_sshd_comment", COMMENT_NAME),
     ("ansible.builtin.blockinfile", "ostack_sshd_block", "Remove the Match block from sshd_config"),
     ("ansible.builtin.set_fact", None, "Collect the result of the sshd_config change"),
     ("ansible.builtin.meta", None, "Reload sshd now"),
@@ -292,7 +299,32 @@ def test_blockinfile_and_handler() -> None:
     assert block["notify"] == "Reload sshd"
     assert "when" not in block
     assert _node_play()["handlers"] == inst._node_play()["handlers"]
-    assert [t for t in _tasks() if "notify" in t] == [block]
+    assert [t for t in _tasks() if "notify" in t] == [_task(COMMENT_NAME), block]
+
+
+def test_legacy_comment_task() -> None:
+    task = _task(COMMENT_NAME)
+    assert set(task) == {"name", "ansible.builtin.copy", "register", "notify", "when"}
+    body = dict(task["ansible.builtin.copy"])
+    assert " ".join(body.pop("content").split()) == "{{ " + STRIP_EXPR + " }}"
+    assert body == {
+        "dest": inst.SSHD_CONFIG,
+        "backup": True,
+        "validate": f"{inst.SSHD_BIN} -t -f %s",
+    }
+    assert task["register"] == "ostack_sshd_comment"
+    assert task["notify"] == "Reload sshd"
+    # Written only when the filter changes the text.
+    when = " ".join(task["when"].replace("( ", "(").replace(" )", ")").split())
+    assert when == f"({STRIP_EXPR}) != (ostack_sshd_config_before.content | b64decode)"
+    # After the refusal of unmarked blocks, the key file removal and the root
+    # settings read; right before the block removal (same backup and checks).
+    names = [t["name"] for t in _tasks()]
+    index = names.index(COMMENT_NAME)
+    assert names.index(UNMARKED_NAME) < names.index("Remove the agent key file") < index
+    assert names.index("Read the global sshd settings of root before the change") < index
+    assert names[index + 1] == "Remove the Match block from sshd_config"
+    assert names[index + 2] == "Collect the result of the sshd_config change"
 
 
 def test_root_change_stops_with_a_static_message() -> None:
@@ -366,8 +398,13 @@ def test_unmarked_block_check_comes_first() -> None:
     assert plan == f"{{{{ ostack_sshd_config_before.content | b64decode | {inst.SCAN_ARGS} }}}}"
     collect = _task("Collect the result of the sshd_config change")
     assert collect["ansible.builtin.set_fact"] == {
-        "ostack_sshd_changed": "{{ ostack_sshd_block is changed }}",
-        "ostack_sshd_backup": "{{ ostack_sshd_block.backup_file | default('') }}",
+        "ostack_sshd_changed": (
+            "{{ ostack_sshd_comment is changed or ostack_sshd_block is changed }}"
+        ),
+        "ostack_sshd_backup": (
+            "{{ ostack_sshd_comment.backup_file"
+            " | default(ostack_sshd_block.backup_file | default('')) }}"
+        ),
     }
 
 
@@ -559,6 +596,59 @@ def test_file_without_block_is_unchanged(tmp_path: Path) -> None:
         assert inst._changed(result.stdout) == 0, result.stdout
     assert config.read_text(encoding="utf-8") == original
     assert _backups(tmp_path) == []
+
+
+def _comment_and_removal_tasks() -> List[Dict[str, Any]]:
+    """Comment and block removal, without sshd -t validation and the reload handler."""
+    comment = dict(_task(COMMENT_NAME))
+    body = dict(comment["ansible.builtin.copy"])
+    del body["validate"]
+    comment["ansible.builtin.copy"] = body
+    del comment["notify"]
+    return [_task("Read sshd_config"), comment, _removal_task()]
+
+
+@pytest.mark.parametrize(
+    ("above", "removed"),
+    (
+        (LEGACY_COMMENT + "\n", True),
+        (LEGACY_COMMENT + "  \n", True),
+        ("", False),
+        (LEGACY_COMMENT + "\n\n", False),
+        ("# ostack-agent read-only wrapper\n", False),
+        ("#" + LEGACY_COMMENT + "\n", False),
+    ),
+)
+def test_legacy_comment_is_removed_with_the_block(
+    tmp_path: Path, above: str, removed: bool
+) -> None:
+    _require_ansible()
+    original = SAMPLE_HEAD + above + inst._rendered_block(inst._vars())
+    expected = SAMPLE_HEAD + ("" if removed else above)
+    config = tmp_path / "sshd_config"
+    config.write_text(original, encoding="utf-8")
+    run = inst._sshd_run(
+        tmp_path, _comment_and_removal_tasks(), {"ostack_sshd_config": str(config)}
+    )
+    check = run("--check", "--diff")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert inst._changed(check.stdout) == (2 if removed else 1), check.stdout
+    if removed:
+        assert "-" + LEGACY_COMMENT in check.stdout, check.stdout
+    assert config.read_text(encoding="utf-8") == original
+    assert _backups(tmp_path) == []
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert config.read_text(encoding="utf-8") == expected
+    # The oldest backup is the original file (the one a restore would use).
+    backups = _backups(tmp_path)
+    assert len(backups) == (2 if removed else 1)
+    assert original in [b.read_text(encoding="utf-8") for b in backups]
+    for args in ((), ("--check", "--diff")):
+        again = run(*args)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert inst._changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == expected
 
 
 def _compare_tasks() -> List[Dict[str, Any]]:

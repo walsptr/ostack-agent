@@ -1820,6 +1820,29 @@ def test_sshd_manual_block_is_adopted(tmp_path: Path, tail: str) -> None:
     assert len(_sshd_files(tmp_path)) == 2
 
 
+def test_sshd_manual_block_with_old_comment_is_adopted(tmp_path: Path) -> None:
+    # M5.1 R3-5: the old comment line right above the manual block goes too.
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    comment = "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)\n"
+    original = SSHD_CONFIG_SAMPLE + "\n" + comment + _manual_block(v)
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    check = run("--check", "--diff")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert "-" + comment.rstrip("\n") in check.stdout, check.stdout
+    assert config.read_text(encoding="utf-8") == original
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _changed(first.stdout) == 1, first.stdout
+    adopted = SSHD_CONFIG_SAMPLE + "\n" + _rendered_block(v)
+    assert config.read_text(encoding="utf-8") == adopted
+    again = run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == adopted
+
+
 def _unadoptable_samples() -> List[str]:
     v = _vars()
     manual = _manual_block(v)

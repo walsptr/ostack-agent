@@ -119,7 +119,13 @@ ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml no
 
 It removes the key file first (so the key never works without the forced
 command), then the `Match` block, the sudoers file and the wrapper, then the
-log ACL entries, the home and the `ostack-ro` user.
+log ACL entries, the home and the `ostack-ro` user. When the line right above
+the marked block is exactly the old comment line
+`# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` of a manual
+install, it goes before the block (task "Remove the old manual comment line
+above the Match block", with its own backup and `sshd -t` validation); other
+lines stay. Re-running `install.yml` on a node that was already adopted does
+not remove that line; `uninstall.yml` does.
 
 ### Nodes where the Match block was added by hand
 
@@ -137,9 +143,14 @@ in any case, for example `match user ostack-ro` or
   comment or blank line inside), and it is the last block of the file (only
   blank lines after it). The playbook replaces it with the marked block in
   one write, with a backup, `sshd -t` validation, the reload and the
-  `root` settings check as for a new block. `--check --diff` shows the two
-  marker lines being added (task "Replace the unmarked Match block by the
-  marked block"); a second real run reports 0 changed.
+  `root` settings check as for a new block. When the line right above the
+  block is exactly the old comment line
+  `# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` (only trailing
+  spaces may differ), that line is removed in the same write; any other line
+  (another comment, or this comment with a blank line before the block)
+  stays. `--check --diff` shows the two marker lines being added (task
+  "Replace the unmarked Match block by the marked block"); a second real run
+  reports 0 changed.
 - **Stop.** Any other case: the lines differ, it is not the last block,
   there is more than one, a marked block is there too, or the marker lines
   are broken (not exactly one `BEGIN` before one `END`). The play stops on

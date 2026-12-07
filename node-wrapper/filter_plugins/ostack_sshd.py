@@ -25,8 +25,20 @@ sshd_config and returns a small dict:
 
 ``ostack_sshd_adopt(content, match_lines, marker, user)`` returns the new
 text for the ``adopt`` case: every line before the unmarked block unchanged,
-then the marked block exactly as blockinfile writes it. It raises
-``ValueError`` for any other case, so it never rewrites a file it may not.
+then the marked block exactly as blockinfile writes it. The old comment line
+of the manual install (``LEGACY_COMMENT``) goes too when it is the line right
+above the block. It raises ``ValueError`` for any other case, so it never
+rewrites a file it may not.
+
+``ostack_sshd_strip_legacy_comment(content, marker)`` returns ``content``
+without the ``LEGACY_COMMENT`` line right above the ``BEGIN`` marker line of
+the marked block; in every other case (no such line, a blank line between,
+another comment, no or broken markers) ``content`` itself, byte for byte.
+
+``LEGACY_COMMENT`` is removed only when it is exactly that text (trailing
+spaces, tabs and "\\r" aside) on the line right above the block, and not
+when the line above it is ``LEGACY_COMMENT`` again (then both stay, so the
+filters are idempotent and an unusual file is left alone).
 """
 
 import re
@@ -41,6 +53,9 @@ _NAME_CHARS = "A-Za-z0-9_.$-"
 ACTION_BLOCKINFILE = "blockinfile"
 ACTION_ADOPT = "adopt"
 ACTION_STOP = "stop"
+
+# The comment line that operators added by hand above the manual Match block.
+LEGACY_COMMENT = "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)"
 
 
 def _lines(content: str) -> List[str]:
@@ -57,6 +72,17 @@ def _names_user(line: str, user: str) -> bool:
         return False
     token = rf"(?<![{_NAME_CHARS}]){re.escape(user)}(?![{_NAME_CHARS}])"
     return re.search(token, found.group(1), re.IGNORECASE) is not None
+
+
+def _is_legacy_comment(line: str) -> bool:
+    return line.rstrip(" \t\r") == LEGACY_COMMENT
+
+
+def _legacy_comment_above(lines: List[str], index: int) -> bool:
+    """True when the line right above ``lines[index]`` is the only LEGACY_COMMENT there."""
+    if index < 1 or not _is_legacy_comment(lines[index - 1]):
+        return False
+    return index < 2 or not _is_legacy_comment(lines[index - 2])
 
 
 def _marker_region(lines: List[str], marker: str) -> Tuple[bool, Optional[Tuple[int, int]]]:
@@ -121,13 +147,34 @@ def ostack_sshd_adopt(content: str, match_lines: List[str], marker: str, user: s
     plan = _plan(content, match_lines, marker, user)
     if plan["action"] != ACTION_ADOPT:
         raise ValueError("sshd_config has no Match block that can be adopted")
-    head = _lines(content)[: plan["start"]]
+    lines = _lines(content)
+    start = plan["start"]
+    if _legacy_comment_above(lines, start):
+        start -= 1
+    head = lines[:start]
     block = [
         marker.replace("{mark}", "BEGIN"),
         *match_lines,
         marker.replace("{mark}", "END"),
     ]
     return "\n".join(head + block) + "\n"
+
+
+def ostack_sshd_strip_legacy_comment(content: str, marker: str) -> str:
+    """``content`` without LEGACY_COMMENT right above the marked block (see the module doc)."""
+    if not isinstance(content, str) or not isinstance(marker, str):
+        raise TypeError("ostack_sshd_strip_legacy_comment expects text arguments")
+    if "{mark}" not in marker:
+        raise ValueError("ostack_sshd_strip_legacy_comment needs a marker with {mark}")
+    markers_ok, region = _marker_region(_lines(content), marker)
+    if not markers_ok or region is None:
+        return content
+    # Same indices as _lines(): only a final empty element differs.
+    lines = content.split("\n")
+    begin = region[0]
+    if not _legacy_comment_above(lines, begin):
+        return content
+    return "\n".join(lines[: begin - 1] + lines[begin:])
 
 
 class FilterModule:
@@ -137,4 +184,5 @@ class FilterModule:
         return {
             "ostack_sshd_scan": ostack_sshd_scan,
             "ostack_sshd_adopt": ostack_sshd_adopt,
+            "ostack_sshd_strip_legacy_comment": ostack_sshd_strip_legacy_comment,
         }

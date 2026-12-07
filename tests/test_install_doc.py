@@ -512,6 +512,18 @@ def test_prerequisites_and_limits() -> None:
     assert "numeric uid" in text
 
 
+def test_old_manual_comment_line_is_documented() -> None:
+    # M5.1 R3-5: adoption and uninstall remove the old comment line above the block.
+    comment = "`# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)`"
+    adopt = _flat(_ansible_part("### Nodes where the Match block was added by hand"))
+    assert f"exactly the old comment line {comment}" in adopt
+    assert "removed in the same write" in adopt
+    remove = _flat(_ansible_part("### Remove"))
+    assert f"exactly the old comment line {comment}" in remove
+    assert "Remove the old manual comment line above the Match block" in remove
+    assert "does not remove that line; `uninstall.yml` does" in remove
+
+
 def test_ansible_edpm_subsection() -> None:
     text = _flat(_ansible_part("### With Ansible on RHOSO 18 EDPM nodes"))
     assert text.startswith("### With Ansible on RHOSO 18 EDPM nodes **Not verified in a lab.**")

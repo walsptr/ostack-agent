@@ -1,4 +1,4 @@
-"""Unit tests for node-wrapper/filter_plugins/ostack_sshd.py (M5.1 R3-4).
+"""Unit tests for node-wrapper/filter_plugins/ostack_sshd.py (M5.1 R3-4, R3-5).
 
 The filters decide whether install.yml adds the marked Match block
 (blockinfile), adopts the manual block of INSTALL.md step 4 (adopt) or stops
@@ -53,6 +53,7 @@ MANUAL = "\n".join(LINES) + "\n"
 BEGIN = MARKER.replace("{mark}", "BEGIN")
 END = MARKER.replace("{mark}", "END")
 MARKED = "\n".join([BEGIN, *LINES, END]) + "\n"
+COMMENT = "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)"
 
 
 def _scan(content: str) -> Dict[str, Any]:
@@ -68,7 +69,9 @@ def test_filter_module_exports_both_filters() -> None:
     assert filters == {
         "ostack_sshd_scan": F.ostack_sshd_scan,
         "ostack_sshd_adopt": F.ostack_sshd_adopt,
+        "ostack_sshd_strip_legacy_comment": F.ostack_sshd_strip_legacy_comment,
     }
+    assert F.LEGACY_COMMENT == COMMENT
 
 
 def test_filter_has_no_ansible_or_process_imports() -> None:
@@ -258,3 +261,132 @@ def test_adopt_refuses_the_other_actions() -> None:
 def test_bad_arguments_raise(args: Any, error: type) -> None:
     with pytest.raises(error):
         F.ostack_sshd_scan(*args)
+
+
+# --- R3-5: the old manual comment line above the block ----------------------
+
+
+def _strip(content: str) -> str:
+    return F.ostack_sshd_strip_legacy_comment(content, MARKER)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    (COMMENT + "\n", COMMENT + "  \n", COMMENT + "\t\n", COMMENT + "\r\n", COMMENT + " \r\n"),
+)
+def test_adopt_removes_the_comment_right_above(comment: str) -> None:
+    content = HEAD + "\n" + comment + MANUAL
+    assert _scan(content) == _scan(HEAD + "\n" + MANUAL)
+    assert _adopt(content) == HEAD + "\n" + MARKED
+
+
+def test_adopt_removes_the_comment_of_a_file_with_only_the_block() -> None:
+    assert _adopt(COMMENT + "\n" + MANUAL) == MARKED
+
+
+@pytest.mark.parametrize(
+    "above",
+    (
+        # Separated by a blank line.
+        COMMENT + "\n\n",
+        COMMENT + "\n  \n",
+        # Other comments.
+        COMMENT.upper() + "\n",
+        "#" + COMMENT + "\n",
+        COMMENT + " (old)\n",
+        "# ostack-agent read-only wrapper\n",
+        "  " + COMMENT + "\n",
+        "# added by hand\n",
+        # Twice: both stay (idempotent, unusual file left alone).
+        COMMENT + "\n" + COMMENT + "\n",
+    ),
+)
+def test_adopt_keeps_other_lines_above(above: str) -> None:
+    content = HEAD + above + MANUAL
+    assert _adopt(content) == HEAD + above + MARKED
+
+
+def test_adopt_keeps_the_comment_elsewhere() -> None:
+    content = COMMENT + "\n" + HEAD + "\n" + MANUAL
+    assert _adopt(content) == COMMENT + "\n" + HEAD + "\n" + MARKED
+
+
+def test_adopt_without_comment_is_unchanged() -> None:
+    assert _adopt(HEAD + "\n" + MANUAL) == HEAD + "\n" + MARKED
+
+
+def test_scan_ignores_the_comment() -> None:
+    for content in (HEAD + COMMENT + "\n" + MARKED, HEAD + COMMENT + "\n"):
+        assert _scan(content) == {
+            "markers_ok": True,
+            "marked": 1 if BEGIN in content else 0,
+            "unmarked": 0,
+            "action": "blockinfile",
+        }
+    plan = _scan(HEAD + COMMENT + "\n" + MANUAL + MANUAL)
+    assert plan["action"] == "stop" and plan["unmarked"] == 2
+    with pytest.raises(ValueError):
+        _adopt(HEAD + COMMENT + "\n" + MANUAL + MANUAL)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    (
+        (HEAD + COMMENT + "\n" + MARKED, HEAD + MARKED),
+        (HEAD + COMMENT + " \r\n" + MARKED, HEAD + MARKED),
+        (COMMENT + "\n" + MARKED, MARKED),
+        # Lines after the block and CRLF elsewhere stay byte for byte.
+        (
+            "Port 22\r\n" + COMMENT + "\n" + MARKED + "Banner none",
+            "Port 22\r\n" + MARKED + "Banner none",
+        ),
+    ),
+)
+def test_strip_removes_the_comment_above_begin(content: str, expected: str) -> None:
+    assert _strip(content) == expected
+    assert _strip(expected) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    (
+        "",
+        HEAD,
+        HEAD + MARKED,
+        HEAD + COMMENT + "\n",
+        HEAD + COMMENT + "\n" + MANUAL,
+        HEAD + COMMENT + "\n\n" + MARKED,
+        HEAD + "#" + COMMENT + "\n" + MARKED,
+        HEAD + COMMENT.lower() + "\n" + MARKED,
+        HEAD + COMMENT + " extra\n" + MARKED,
+        HEAD + COMMENT + "\n" + COMMENT + "\n" + MARKED,
+        HEAD + MARKED + COMMENT + "\n",
+        COMMENT + "\n" + HEAD + MARKED,
+        # Broken markers: never touched.
+        HEAD + COMMENT + "\n" + BEGIN + "\n" + MANUAL,
+        HEAD + COMMENT + "\n" + MARKED + MARKED,
+        HEAD + COMMENT + "\n" + END + "\n" + BEGIN + "\n",
+    ),
+)
+def test_strip_keeps_other_text_identical(content: str) -> None:
+    assert _strip(content) == content
+
+
+def test_strip_is_idempotent() -> None:
+    content = HEAD + COMMENT + "\n" + MARKED
+    once = _strip(content)
+    assert once != content
+    assert _strip(once) == once
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    (
+        ((None, MARKER), TypeError),
+        ((HEAD, None), TypeError),
+        ((HEAD, "# no mark"), ValueError),
+    ),
+)
+def test_strip_bad_arguments_raise(args: Any, error: type) -> None:
+    with pytest.raises(error):
+        F.ostack_sshd_strip_legacy_comment(*args)

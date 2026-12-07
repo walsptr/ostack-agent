@@ -16,7 +16,8 @@
 # or broken markers are found. Then it revokes ssh access: it removes the
 # agent key file (before the Match block, so the key never works without the
 # forced command), then removes the sshd Match block that install.yml added (only the lines between
-# its markers; a backup is kept and the result is validated with "sshd -t"),
+# its markers, and the old manual comment line right above them; a backup is
+# kept and the result is validated with "sshd -t"),
 # reloads sshd, compares the global sshd settings of root before and after
 # (restore from the backup, reload and stop on any difference) and checks
 # that the read-only user no longer gets the forced command. Then it removes
@@ -127,6 +128,25 @@
       changed_when: false
       check_mode: false
 
+    # The comment line "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)"
+    # of the old manual install, when it is the line right above the marked
+    # block, goes in one write before the block itself (filter
+    # ostack_sshd_strip_legacy_comment; only when it changes the text).
+    - name: Remove the old manual comment line above the Match block
+      ansible.builtin.copy:
+        content: >-
+          {{ ostack_sshd_config_before.content | b64decode
+             | ostack_sshd_strip_legacy_comment(ostack_sshd_marker) }}
+        dest: "{{ ostack_sshd_config }}"
+        backup: true
+        validate: /usr/sbin/sshd -t -f %s
+      register: ostack_sshd_comment
+      notify: Reload sshd
+      when: >-
+        (ostack_sshd_config_before.content | b64decode
+         | ostack_sshd_strip_legacy_comment(ostack_sshd_marker))
+        != (ostack_sshd_config_before.content | b64decode)
+
     - name: Remove the Match block from sshd_config
       ansible.builtin.blockinfile:
         path: "{{ ostack_sshd_config }}"
@@ -139,8 +159,9 @@
 
     - name: Collect the result of the sshd_config change
       ansible.builtin.set_fact:
-        ostack_sshd_changed: "{{ ostack_sshd_block is changed }}"
-        ostack_sshd_backup: "{{ ostack_sshd_block.backup_file | default('') }}"
+        ostack_sshd_changed: "{{ ostack_sshd_comment is changed or ostack_sshd_block is changed }}"
+        ostack_sshd_backup: >-
+          {{ ostack_sshd_comment.backup_file | default(ostack_sshd_block.backup_file | default('')) }}
 
     - name: Reload sshd now
       ansible.builtin.meta: flush_handlers

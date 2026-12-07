@@ -437,13 +437,18 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   (root rule only) and update the messages.
   Acceptance: tests assert the argv uses `runuser -u ostack-agent --`, no
   `sudo -u`; the prerequisite error message names the new form.
+  **Done** (writer and prerequisite check use
+  `sudo -n /usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i ...`).
 - R3-3 (Medium): `install.yml` ssh verification uses `become_user:
   ostack-agent` from `stack`; make it work with the root-only rule (e.g.
   `become_user: root` + `runuser -u ostack-agent -- ssh ...`, fixed argv).
   Acceptance: test the verify task argv; `ostack_skip_ssh_verify` stays.
+  **Done** (verify task: become root, fixed argv
+  `/usr/sbin/runuser -u <agent> -- /usr/bin/env -i ... ssh ...`).
 - R3-1 (Medium, doc): README `sudo -iu ostack-agent` / `sudo -u ostack-agent
   tee` → `sudo runuser -l ostack-agent` (TripleO note). Acceptance: doc test
   that README has no `sudo -iu ostack-agent`.
+  **Done** (README uses `runuser`; no `sudo -iu`/`sudo -n -u ostack-agent`).
 - R3-17 (Medium) read coverage — `ostack os`. Do it after R3-8, R3-6, R3-3,
   R3-1. Changes the `ostack` CLI surface and adds `openstack` (OSC) as a
   runtime tool: write a DECISIONS entry and update AGENTS.md section 2 (CLI
@@ -553,6 +558,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   `# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` above it;
   adopt/uninstall should remove that exact comment line when it directly
   precedes the block. Acceptance: filter tests.
+  **Done** (`LEGACY_COMMENT` dropped by `ostack_sshd_adopt` and by the new
+  `ostack_sshd_strip_legacy_comment` task of `uninstall.yml`; an install
+  re-run on an already adopted node leaves it, see DECISIONS).
 - R3-7 (Low): ACL task per `*.gz` file is slow (uninstall `--check` > 10 min
   on a compute); use one `setfacl -R`-style task or a find-based batch with
   check-mode support. Acceptance: tests of the task shape; idempotent.
