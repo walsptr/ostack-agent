@@ -128,13 +128,19 @@ of the cloud owner section) and verified it in a lab. The GET-only rules in
 [`access-rules.example.yaml`](access-rules.example.yaml) then limit the
 credential, on those services, to the exact `GET` paths that `ostack` uses
 (servers, instance actions, hypervisors, compute services, quotas, network
-agents, ports, volumes); requests with another method or path are refused
+agents, ports, volumes, one image and one project by ID); requests with another method or path are refused
 by those services only. The file is plain JSON (valid YAML too), because
 `openstack application credential create --access-rules` reads JSON. Each
 rule's `service` must equal the `service_type` that keystonemiddleware uses
 on that API. The example uses `compute`, `network` and `volumev3`; for
 Cinder this may instead be `volume` or `block-storage` on your cloud, so
-adjust `volumev3` if volume commands are refused. Keystone
+adjust `volumev3` if volume commands are refused. The `image` rule (`GET
+/v2/images/*`, image names in the server detail view) is enforced only
+when Glance sets `service_type` too. The `identity` rules (`GET
+/v3/projects/*` plus the `/v3` version document, project names) are not
+lab-verified: whether Keystone applies access rules to its own API depends on
+the release. If either lookup is refused, the server detail view shows the
+image ID and `project_name: -`; nothing else breaks. Keystone
 `[access_rules_config]` must also accept the rules.
 
 Manual reference command for path (a) (the script does the same with
@@ -702,6 +708,7 @@ server-side layer. This is an open decision in `docs/DECISIONS.md`
       nova::keystone::authtoken::service_type: compute
       neutron::keystone::authtoken::service_type: network
       cinder::keystone::authtoken::service_type: volumev3
+      glance::api::authtoken::service_type: image
   ```
 
 - **(b) Policy override.** Override the write rules so that a token with
@@ -1212,7 +1219,7 @@ power_state: NOSTATE
 host: compute-0.example.com
 hypervisor_hostname: compute-0.example.com
 flavor: m1.small
-image: ef2ce75d-5018-4cb6-8239-a6acf1a8eed2
+image: rhel-9.4-guest (ef2ce75d-5018-4cb6-8239-a6acf1a8eed2)
 volumes: web-01-root (5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02)
 addresses: storage-net=192.0.2.115; tenant-net=192.0.2.15,198.51.100.25
 security_groups: default,web
@@ -1220,6 +1227,7 @@ fault: code=500 message=MessagingTimeout: Timed out waiting for a reply via rabb
 created: 2026-01-15T10:20:11Z
 updated: 2026-01-15T10:21:03Z
 project_id: 3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e
+project_name: web-team
 
 $ ostack info server web-01 --json
 {"id": "8e4ffc9c-...", "name": "web-01", "status": "ERROR", ...}
@@ -1229,18 +1237,27 @@ The list covers the current project. Only the fields shown are printed
 (`adminPass`, metadata and the fault traceback are never included).
 
 The detail view (`ostack info server <ID>` only, never the list) resolves
-names with read calls the facade already allows. `security_groups` lists
+names with allowlisted read calls of the read-only facade (the image and
+identity facades expose only `get_image` and `get_project`).
+`security_groups` lists
 the unique group names of the server record, sorted. `volumes` lists the
 attached volumes as `name (id)`: one `GET` volume per distinct ID, at most 20
 per command; volumes past that, volumes without a name and failed lookups
 show the ID only. `flavor` is the name from the server record
 (microversion 2.47 and later); when the record only has the flavor ID, one
-`GET` flavor gives `name (id)`. A failed lookup (not found, 403 from the
-policy, any API error) never fails the command and prints no error text:
-the field keeps the ID and the exit code stays 0. Looked-up names are
-cleaned like every other value (one line, redacted, cut at 100 characters).
-Image and project names are not resolved yet. IDs or
-names are rejected if they start with `-`, contain whitespace, control
+`GET` flavor gives `name (id)`. `image` works the same way: when the
+record only has the image ID, one `GET /v2/images/{id}` (Glance) gives
+`name (id)`; a server booted from volume shows `(boot from volume)` without
+a lookup. `project_id` always stays the raw ID (stable for `--json`); the
+project name goes to the separate `project_name` field right after it, from
+one `GET /v3/projects/{id}` (Keystone), and is `-` (`null` in `--json`)
+when the lookup fails or there is no project. At most one flavor, one
+image and one project lookup are made per command. A failed lookup (not
+found, 403 from the policy, any API error) never fails the command and
+prints no error text: the field keeps the ID and the exit code stays 0.
+Looked-up names are cleaned like every other value (one line, redacted, cut
+at 100 characters). IDs taken from the server record are checked like
+operator IDs before any lookup. IDs or names are rejected if they start with `-`, contain whitespace, control
 characters or any of `/ \ ? # %`, or are longer than 255 characters.
 
 ### `ostack info hypervisor` and `ostack info service`

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
 ACCESS_RULES = ROOT / "access-rules.example.yaml"
 SETUP_HEADING = "## Setup (RHOSP 17.1)"
-SERVICES = frozenset(("compute", "network", "volumev3"))
+SERVICES = frozenset(("compute", "network", "volumev3", "image", "identity"))
 RULE_KEYS = {"service", "method", "path"}
 # A trailing "/" is allowed only on a bare version document path (/v2.1/).
 PATH_RE = re.compile(r"^/[A-Za-z0-9._*-]+(?:/[A-Za-z0-9._*-]+)*$")
@@ -75,9 +75,14 @@ FACADE_CALLS: Dict[str, List[Tuple[str, str]]] = {
         ("volumev3", f"/v3/{P}/volumes"),
     ],
     "block_storage.get_quota_set": [("volumev3", f"/v3/{P}/os-quota-sets/{P}")],
+    "image.get_image": [("image", f"/v2/images/{U}")],
+    "identity.get_project": [("identity", f"/v3/projects/{P}")],
     # Version discovery of the versioned endpoints (see docs/DECISIONS.md).
     "discovery.compute": [("compute", "/v2.1"), ("compute", "/v2.1/")],
     "discovery.volumev3": [("volumev3", "/v3"), ("volumev3", "/v3/")],
+    # Glance is listed unversioned (GET / needs no token); Keystone may be
+    # listed with /v3, so its version document is allowed.
+    "discovery.identity": [("identity", "/v3"), ("identity", "/v3/")],
 }
 
 # Requests that must never be allowed: write actions, secret-bearing reads
@@ -94,12 +99,29 @@ DENIED_PATHS: List[Tuple[str, str]] = [
     ("network", f"/v2.0/ports/{U}/add_allowed_address_pairs"),
     ("volumev3", f"/v3/{P}/volumes/{U}/action"),
     ("identity", "/v3/users"),
+    ("identity", f"/v3/users/{U}"),
+    ("identity", f"/v3/users/{U}/application_credentials"),
+    ("identity", f"/v3/users/{U}/credentials/OS-EC2"),
+    ("identity", "/v3/credentials"),
+    ("identity", f"/v3/credentials/{U}"),
+    ("identity", "/v3/projects"),
+    ("identity", f"/v3/projects/{P}/users/{U}/roles"),
+    ("identity", "/v3/auth/tokens"),
+    ("identity", "/v3/role_assignments"),
+    ("image", "/v2/images"),
+    ("image", f"/v2/images/{U}/file"),
+    ("image", f"/v2/images/{U}/stage"),
+    ("image", f"/v2/images/{U}/members"),
+    ("image", f"/v2/images/{U}/actions/deactivate"),
+    ("image", "/v2/tasks"),
 ]
 
 FACADES = {
     "compute": client.ReadOnlyCompute,
     "network": client.ReadOnlyNetwork,
     "block_storage": client.ReadOnlyBlockStorage,
+    "image": client.ReadOnlyImage,
+    "identity": client.ReadOnlyIdentity,
 }
 
 

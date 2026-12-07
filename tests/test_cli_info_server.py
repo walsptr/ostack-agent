@@ -13,6 +13,8 @@ from tests.fake_cloud import FakeConnection
 runner = CliRunner()
 
 SHOW_ID = "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515"
+IMAGE_ID = "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2"
+PROJECT_ID = "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e"
 SECRETS = [
     "FakeFixtureAdminPass1",
     "FakeFixtureMetaPass2",
@@ -87,7 +89,9 @@ def test_show_text(conn: FakeConnection) -> None:
         "addresses: storage-net=192.0.2.115; tenant-net=192.0.2.15,198.51.100.25",
         "created: 2026-01-15T10:20:11Z",
         "updated: 2026-01-15T10:21:03Z",
+        f"image: rhel-9.4-guest ({IMAGE_ID})",
         "project_id: 3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+        "project_name: web-team",
     ]:
         assert line in out.splitlines()
     assert "fault: code=500 message=MessagingTimeout" in out
@@ -356,5 +360,158 @@ def test_list_makes_no_lookups(conn: FakeConnection) -> None:
         assert result.exit_code == 0, result.output
     assert conn.compute.calls == ["servers", "servers"]
     assert conn.block_storage.calls == []
+    assert conn.image.calls == [] and conn.identity.calls == []
     rows = json.loads(runner.invoke(app, ["info", "server", "--json"]).stdout)
     assert all(list(row) == list(cli.server_fields.LIST_COLUMNS) for row in rows)
+
+
+# --- image and project names (part 3b) ---------------------------------------
+
+
+def test_show_image_and_project_names_json(conn: FakeConnection) -> None:
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    keys = list(data)
+    assert keys.index("project_name") == keys.index("project_id") + 1
+    assert data["image"] == f"rhel-9.4-guest ({IMAGE_ID})"
+    # project_id stays the raw ID; the name is a separate field.
+    assert data["project_id"] == PROJECT_ID
+    assert data["project_name"] == "web-team"
+    assert conn.image.calls == ["get_image"] and conn.image.requested_ids == [IMAGE_ID]
+    assert conn.identity.calls == ["get_project"]
+    assert conn.identity.requested_ids == [PROJECT_ID]
+    assert conn.image.write_calls == [] and conn.identity.write_calls == []
+
+
+@pytest.mark.parametrize("image", [{"id": IMAGE_ID, "links": []}, IMAGE_ID])
+def test_image_id_only_is_looked_up_once(conn: FakeConnection, image: Any) -> None:
+    conn.compute._detail["image"] = image
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert f"image: rhel-9.4-guest ({IMAGE_ID})" in result.stdout.splitlines()
+    assert conn.image.calls == ["get_image"]
+
+
+def test_named_image_is_not_looked_up(conn: FakeConnection) -> None:
+    conn.compute._detail["image"] = {"id": IMAGE_ID, "name": "golden"}
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert "image: golden" in result.stdout.splitlines()
+    assert conn.image.calls == []
+
+
+@pytest.mark.parametrize("image", ["", None, {}, [], 7])
+def test_boot_from_volume_or_malformed_image_no_lookup(conn: FakeConnection, image: Any) -> None:
+    conn.compute._detail["image"] = image
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert conn.image.calls == []
+    if image in ("", None, {}, []):
+        assert "image: (boot from volume)" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("Policy does not allow get_image token=FakeFixtureImgTok1"),
+        sdk_exc.NotFoundException("No Image found"),
+        sdk_exc.HttpException("Service Unavailable"),
+    ],
+)
+def test_image_and_project_lookup_failure_keeps_id(conn: FakeConnection, error: Exception) -> None:
+    conn.image.get_error = error
+    conn.identity.get_error = error
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert f"image: {IMAGE_ID}" in lines
+    assert f"project_id: {PROJECT_ID}" in lines
+    assert "project_name: -" in lines
+    assert result.stderr == ""
+    for text in ("Policy", "Forbidden", "No Image", "Unavailable", "not found", "FakeFixture"):
+        assert text not in result.output
+    assert conn.image.calls == ["get_image"] and conn.identity.calls == ["get_project"]
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert data["image"] == IMAGE_ID and data["project_name"] is None
+
+
+def test_unknown_image_and_project_keep_id(conn: FakeConnection) -> None:
+    conn.compute._detail["image"] = {"id": "00000000-0000-4000-8000-0000000000aa"}
+    conn.compute._detail["tenant_id"] = "00000000000040008000000000000bbb"
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["image"] == "00000000-0000-4000-8000-0000000000aa"
+    assert data["project_id"] == "00000000000040008000000000000bbb"
+    assert data["project_name"] is None
+    assert result.stderr == ""
+
+
+def test_project_without_name_is_empty(conn: FakeConnection) -> None:
+    conn.identity._items[0]["name"] = ""
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert "project_name: -" in result.stdout.splitlines()
+
+
+def test_no_project_id_no_lookup(conn: FakeConnection) -> None:
+    del conn.compute._detail["tenant_id"]
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert "project_id: -" in result.stdout.splitlines()
+    assert "project_name: -" in result.stdout.splitlines()
+    assert conn.identity.calls == []
+
+
+def test_lookup_skips_invalid_image_and_project_ids(conn: FakeConnection) -> None:
+    conn.compute._detail["image"] = {"id": "../v2/images"}
+    conn.compute._detail["tenant_id"] = "a?b=c"
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["image"] == "../v2/images" and data["project_name"] is None
+    assert conn.image.calls == [] and conn.identity.calls == []
+
+
+def test_non_string_project_id_no_lookup(conn: FakeConnection) -> None:
+    conn.compute._detail["tenant_id"] = 12345
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert conn.identity.calls == []
+
+
+@pytest.mark.parametrize("facade", ["image", "identity"])
+def test_read_only_violation_in_image_or_project_lookup_propagates(
+    conn: FakeConnection, facade: str
+) -> None:
+    getattr(conn, facade).get_error = cli.ReadOnlyViolation(f"{facade}: denied")
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "denied" in result.stderr
+
+
+def test_image_and_project_names_are_sanitized(conn: FakeConnection) -> None:
+    conn.image._items[0]["name"] = "img\nproject_name: fake password=FakeFixtureImgPw7\x1b[31m"
+    conn.identity._items[0]["name"] = "team\r\nstatus: ACTIVE token=FakeFixtureProjTok6"
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(cli.server_fields.DETAIL_FIELDS)
+    assert "FakeFixtureImgPw7" not in result.output
+    assert "FakeFixtureProjTok6" not in result.output
+    assert "\x1b" not in result.output
+    image_line = [line for line in lines if line.startswith("image: ")][0]
+    assert image_line.startswith("image: img project_name: fake password=")
+    assert image_line.endswith(f"({IMAGE_ID})")
+    project_line = [line for line in lines if line.startswith("project_name: ")][0]
+    assert project_line.startswith("project_name: team status: ACTIVE token=")
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert "\n" not in data["image"] and "\n" not in data["project_name"]
+    assert "FakeFixture" not in json.dumps(data)
+
+
+def test_long_project_name_is_cut(conn: FakeConnection) -> None:
+    conn.identity._items[0]["name"] = "p" * 500
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert 0 < len(data["project_name"]) <= cli.name_lookup.MAX_NAME_LEN

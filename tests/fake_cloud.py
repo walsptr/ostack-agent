@@ -442,6 +442,76 @@ class FakeBlockStorage:
         return self._write("delete_quota_set")
 
 
+class _FakeSingleGet:
+    """Shared base of the image and identity fakes: one get by ID, write traps."""
+
+    kind = ""
+    _WRITES: tuple = ()
+
+    def __init__(self, items: List[Dict[str, Any]]) -> None:
+        self._items = items
+        # Optional error raised by the get method.
+        self.get_error: Optional[Exception] = None
+        self.calls: List[str] = []
+        self.requested_ids: List[str] = []
+        self.write_calls: List[str] = []
+
+    def _get(self, call: str, item_id: str) -> Dict[str, Any]:
+        self.calls.append(call)
+        self.requested_ids.append(item_id)
+        if self.get_error is not None:
+            raise self.get_error
+        for item in self._items:
+            if item["id"] == item_id:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException(f"No {self.kind} found for " + item_id)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in type(self)._WRITES:
+            return lambda *a, **k: self.write_calls.append(name)
+        raise AttributeError(name)
+
+
+class FakeImage(_FakeSingleGet):
+    """Mimics the image proxy."""
+
+    kind = "Image"
+    _WRITES = (
+        "delete_image",
+        "upload_image",
+        "create_image",
+        "update_image",
+        "download_image",
+        "deactivate_image",
+        "add_tag",
+        "images",
+        "find_image",
+    )
+
+    def get_image(self, image: str) -> Dict[str, Any]:
+        return self._get("get_image", image)
+
+
+class FakeIdentity(_FakeSingleGet):
+    """Mimics the identity proxy."""
+
+    kind = "Project"
+    _WRITES = (
+        "update_project",
+        "delete_project",
+        "create_project",
+        "users",
+        "get_user",
+        "credentials",
+        "application_credentials",
+        "projects",
+        "find_project",
+    )
+
+    def get_project(self, project: str) -> Dict[str, Any]:
+        return self._get("get_project", project)
+
+
 class FakeConnection:
     def __init__(self) -> None:
         self.compute = FakeCompute(
@@ -458,6 +528,8 @@ class FakeConnection:
             load_fixture("ports_list.json"),
         )
         self.block_storage = FakeBlockStorage(load_fixture("volumes_list.json"))
+        self.image = FakeImage(load_fixture("images_list.json"))
+        self.identity = FakeIdentity(load_fixture("projects_list.json"))
         self.session = object()
         # Project the (fake) token is scoped to.
         self.current_project_id: Any = "0123456789abcdef0123456789abcdef"

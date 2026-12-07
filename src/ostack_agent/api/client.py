@@ -25,6 +25,8 @@ __all__ = [
     "ReadOnlyBlockStorage",
     "ReadOnlyCloud",
     "ReadOnlyCompute",
+    "ReadOnlyIdentity",
+    "ReadOnlyImage",
     "ReadOnlyNetwork",
     "ReadOnlyViolation",
     "default_connection_factory",
@@ -338,9 +340,57 @@ class ReadOnlyBlockStorage:
             raise _api_error(exc) from None
 
 
+class ReadOnlyImage:
+    """Allowlisted read method of the image (Glance) proxy: one image by ID."""
+
+    __slots__ = ("_proxy",)
+
+    def __init__(self, proxy: Any) -> None:
+        object.__setattr__(self, "_proxy", proxy)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("image", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("image: facade is immutable")
+
+    def get_image(self, image_id: str) -> Dict[str, Any]:
+        """Show one image by ID (``GET /v2/images/{id}``); raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_image(image_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("image not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+
+class ReadOnlyIdentity:
+    """Allowlisted read method of the identity (Keystone) proxy: one project by ID."""
+
+    __slots__ = ("_proxy",)
+
+    def __init__(self, proxy: Any) -> None:
+        object.__setattr__(self, "_proxy", proxy)
+
+    def __getattr__(self, name: str) -> NoReturn:
+        _deny("identity", name)
+
+    def __setattr__(self, name: str, value: Any) -> NoReturn:
+        raise ReadOnlyViolation("identity: facade is immutable")
+
+    def get_project(self, project_id: str) -> Dict[str, Any]:
+        """Show one project by ID (``GET /v3/projects/{id}``); raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_project(project_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("project not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+
 class ReadOnlyCloud:
-    """Read-only entry point exposing the ``compute``, ``network`` and
-    ``block_storage`` facades.
+    """Read-only entry point exposing the ``compute``, ``network``,
+    ``block_storage``, ``image`` and ``identity`` facades.
 
     One connection is opened lazily on first use and shared by all facades.
     The factory and the connection live in name-mangled slots, so the usual
@@ -348,7 +398,15 @@ class ReadOnlyCloud:
     only ID strings (:meth:`current_project_id`) leave the facade.
     """
 
-    __slots__ = ("__factory", "__conn", "_compute", "_network", "_block_storage")
+    __slots__ = (
+        "__factory",
+        "__conn",
+        "_compute",
+        "_network",
+        "_block_storage",
+        "_image",
+        "_identity",
+    )
 
     def __init__(self, connection_factory: ConnectionFactory) -> None:
         object.__setattr__(self, "_ReadOnlyCloud__factory", connection_factory)
@@ -356,6 +414,8 @@ class ReadOnlyCloud:
         object.__setattr__(self, "_compute", None)
         object.__setattr__(self, "_network", None)
         object.__setattr__(self, "_block_storage", None)
+        object.__setattr__(self, "_image", None)
+        object.__setattr__(self, "_identity", None)
 
     def __getattr__(self, name: str) -> NoReturn:
         _deny("cloud", name)
@@ -406,6 +466,20 @@ class ReadOnlyCloud:
             proxy = self.__connect().block_storage
             object.__setattr__(self, "_block_storage", ReadOnlyBlockStorage(proxy))
         return self._block_storage
+
+    @property
+    def image(self) -> ReadOnlyImage:
+        if self._image is None:
+            proxy = self.__connect().image
+            object.__setattr__(self, "_image", ReadOnlyImage(proxy))
+        return self._image
+
+    @property
+    def identity(self) -> ReadOnlyIdentity:
+        if self._identity is None:
+            proxy = self.__connect().identity
+            object.__setattr__(self, "_identity", ReadOnlyIdentity(proxy))
+        return self._identity
 
 
 def require_cloud(cfg: Config) -> str:

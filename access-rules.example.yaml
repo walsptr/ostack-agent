@@ -21,5 +21,9 @@
   {"service": "volumev3", "method": "GET", "path": "/v3/"},
   {"service": "volumev3", "method": "GET", "path": "/v3/*/volumes"},
   {"service": "volumev3", "method": "GET", "path": "/v3/*/volumes/*"},
-  {"service": "volumev3", "method": "GET", "path": "/v3/*/os-quota-sets/*"}
+  {"service": "volumev3", "method": "GET", "path": "/v3/*/os-quota-sets/*"},
+  {"service": "image", "method": "GET", "path": "/v2/images/*"},
+  {"service": "identity", "method": "GET", "path": "/v3"},
+  {"service": "identity", "method": "GET", "path": "/v3/"},
+  {"service": "identity", "method": "GET", "path": "/v3/projects/*"}
 ]

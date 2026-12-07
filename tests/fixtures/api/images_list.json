@@ -1,0 +1,16 @@
+[
+  {
+    "id": "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2",
+    "name": "rhel-9.4-guest",
+    "status": "active",
+    "visibility": "public",
+    "owner": "0123456789abcdef0123456789abcdef"
+  },
+  {
+    "id": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+    "name": "cirros-0.6",
+    "status": "active",
+    "visibility": "public",
+    "owner": "0123456789abcdef0123456789abcdef"
+  }
+]

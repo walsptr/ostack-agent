@@ -6,6 +6,7 @@ from ostack_agent.api.servers import (
     DETAIL_FIELDS,
     LIST_COLUMNS,
     flavor_lookup_id,
+    image_lookup_id,
     server_detail,
     server_summary,
     with_names,
@@ -92,7 +93,9 @@ def test_detail_field_order() -> None:
         "created",
         "updated",
         "project_id",
+        "project_name",
     )
+    assert "project_name" not in LIST_COLUMNS
     assert "volumes" not in LIST_COLUMNS and "security_groups" not in LIST_COLUMNS
 
 
@@ -130,6 +133,15 @@ def test_detail_without_volumes_or_security_groups() -> None:
         ({}, None),
         (None, None),
         ("", None),
+        # Malformed values never become a lookup.
+        ([], None),
+        (["f1"], None),
+        (42, None),
+        (4.2, None),
+        (True, None),
+        ({"id": 42}, None),
+        ({"id": ["f1"]}, None),
+        ({"id": ""}, None),
     ],
 )
 def test_flavor_lookup_id(flavor: Any, expected: Optional[str]) -> None:
@@ -151,3 +163,60 @@ def test_with_names() -> None:
 def test_with_names_keeps_named_flavor() -> None:
     detail = server_detail({"id": "x", "flavor": {"original_name": "f1"}})
     assert with_names(detail, {}, {})["flavor"] == "f1"
+
+
+@pytest.mark.parametrize(
+    "image, expected",
+    [
+        ({"id": "i1", "links": []}, "i1"),
+        ({"id": "i1", "name": None}, "i1"),
+        ("i1", "i1"),
+        ({"id": "i1", "name": "cirros"}, None),
+        # Boot from volume: Nova sends "".
+        ("", None),
+        (None, None),
+        ({}, None),
+        ([], None),
+        (["i1"], None),
+        (7, None),
+        ({"id": 7}, None),
+        ({"id": {"id": "i1"}}, None),
+    ],
+)
+def test_image_lookup_id(image: Any, expected: Optional[str]) -> None:
+    assert image_lookup_id({"image": image}) == expected
+
+
+def test_image_lookup_id_missing_key() -> None:
+    assert image_lookup_id({}) is None and flavor_lookup_id({}) is None
+
+
+def test_detail_project_name_is_empty_without_lookup() -> None:
+    detail = server_detail(load_fixture("server_show.json"))
+    assert detail["project_id"] == "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e"
+    assert detail["project_name"] is None
+    # A record field with that name is never taken over.
+    assert server_detail({"id": "x", "project_name": "spoofed"})["project_name"] is None
+
+
+def test_with_names_image_and_project() -> None:
+    detail = server_detail({"id": "x", "image": {"id": "i1"}, "tenant_id": "p1"})
+    out = with_names(detail, {}, {}, image_names={"i1": "cirros"}, project_name="web-team")
+    assert out["image"] == "cirros (i1)"
+    assert out["project_id"] == "p1"
+    assert out["project_name"] == "web-team"
+    assert tuple(out) == DETAIL_FIELDS
+    assert detail["image"] == "i1" and detail["project_name"] is None
+
+
+def test_with_names_unresolved_image_and_project() -> None:
+    detail = server_detail({"id": "x", "image": "i1", "tenant_id": "p1"})
+    out = with_names(detail, {}, {}, image_names={"other": "x"}, project_name=None)
+    assert out["image"] == "i1" and out["project_name"] is None
+    assert with_names(detail, {}, {})["image"] == "i1"
+
+
+def test_with_names_boot_from_volume_untouched() -> None:
+    detail = server_detail({"id": "x", "image": ""})
+    out = with_names(detail, {}, {}, image_names={"(boot from volume)": "evil"})
+    assert out["image"] == "(boot from volume)"

@@ -313,15 +313,21 @@ def _is_lookup_id(value: str) -> bool:
 def _server_names(
     cloud: ReadOnlyCloud, record: Mapping[str, Any], detail: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Insert flavor and attached volume names (detail view only).
+    """Insert flavor, image, attached volume and project names (detail view only).
 
-    Failed lookups keep the ID; ``ReadOnlyViolation`` propagates.
+    At most one flavor, one image and one project lookup. Failed lookups keep
+    the ID (``project_name`` stays empty); ``ReadOnlyViolation`` propagates.
     """
     flavor_names: Dict[str, str] = {}
     flavor_id = server_fields.flavor_lookup_id(record)
     if flavor_id is not None:
-        flavors = name_lookup.NameResolver(cloud.compute.get_flavor, accept=_is_lookup_id)
+        flavors = name_lookup.NameResolver(cloud.compute.get_flavor, limit=1, accept=_is_lookup_id)
         flavor_names = flavors.names([flavor_id])
+    image_names: Dict[str, str] = {}
+    image_id = server_fields.image_lookup_id(record)
+    if image_id is not None:
+        images = name_lookup.NameResolver(cloud.image.get_image, limit=1, accept=_is_lookup_id)
+        image_names = images.names([image_id])
     volume_names: Dict[str, str] = {}
     if detail.get("volumes"):
         volumes = name_lookup.NameResolver(
@@ -330,7 +336,16 @@ def _server_names(
             accept=_is_lookup_id,
         )
         volume_names = volumes.names(detail["volumes"])
-    return server_fields.with_names(detail, flavor_names, volume_names)
+    project_name: Optional[str] = None
+    project_id = detail.get("project_id")
+    if isinstance(project_id, str) and project_id:
+        projects = name_lookup.NameResolver(
+            cloud.identity.get_project, limit=1, accept=_is_lookup_id
+        )
+        project_name = projects.name(project_id)
+    return server_fields.with_names(
+        detail, flavor_names, volume_names, image_names=image_names, project_name=project_name
+    )
 
 
 def _info_hypervisor(hypervisor_id: Optional[str], json_out: bool) -> None:

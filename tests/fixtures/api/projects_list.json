@@ -1,0 +1,14 @@
+[
+  {
+    "id": "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e",
+    "name": "web-team",
+    "domain_id": "default",
+    "enabled": true
+  },
+  {
+    "id": "0123456789abcdef0123456789abcdef",
+    "name": "ops-reader",
+    "domain_id": "default",
+    "enabled": true
+  }
+]

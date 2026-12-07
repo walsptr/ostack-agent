@@ -12,6 +12,8 @@ from ostack_agent.api.client import (
     ReadOnlyBlockStorage,
     ReadOnlyCloud,
     ReadOnlyCompute,
+    ReadOnlyIdentity,
+    ReadOnlyImage,
     ReadOnlyNetwork,
     default_connection_factory,
     require_cloud,
@@ -64,7 +66,8 @@ def test_compute_write_methods_rejected(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["session", "put", "post", "delete", "patch", "identity", "volume", "_factory2"]
+    "name",
+    ["session", "put", "post", "delete", "patch", "key_manager", "volume", "_factory2"],
 )
 def test_cloud_non_allowlisted_attributes_rejected(name: str) -> None:
     cloud, _ = _cloud()
@@ -113,6 +116,8 @@ def test_no_generic_passthrough_public_surface() -> None:
         "compute",
         "network",
         "block_storage",
+        "image",
+        "identity",
         "current_project_id",
     }
 
@@ -804,3 +809,146 @@ def test_flavor_read_errors_wrapped_and_redacted(call: Any, error: Exception) ->
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
     assert str(info.value).startswith(type(error).__name__)
+
+
+# --- image and identity -----------------------------------------------------
+
+IMAGE_ID = "ef2ce75d-5018-4cb6-8239-a6acf1a8eed2"
+OWNER_PROJECT_ID = "3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e"
+
+IMAGE_DENIED = [
+    "delete_image",
+    "upload_image",
+    "create_image",
+    "update_image",
+    "download_image",
+    "deactivate_image",
+    "add_tag",
+    "images",
+    "find_image",
+    "session",
+    "_proxy2",
+]
+
+IDENTITY_DENIED = [
+    "update_project",
+    "delete_project",
+    "create_project",
+    "users",
+    "get_user",
+    "credentials",
+    "application_credentials",
+    "projects",
+    "find_project",
+    "session",
+    "_proxy2",
+]
+
+
+@pytest.mark.parametrize("name", IMAGE_DENIED)
+def test_image_non_allowlisted_attributes_rejected(name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation) as info:
+        getattr(cloud.image, name)
+    assert name not in str(info.value)
+    assert conn.image.write_calls == [] and conn.image.calls == []
+
+
+@pytest.mark.parametrize("name", IDENTITY_DENIED)
+def test_identity_non_allowlisted_attributes_rejected(name: str) -> None:
+    cloud, conn = _cloud()
+    with pytest.raises(ReadOnlyViolation) as info:
+        getattr(cloud.identity, name)
+    assert name not in str(info.value)
+    assert conn.identity.write_calls == [] and conn.identity.calls == []
+
+
+def test_image_and_identity_public_surface() -> None:
+    assert {n for n in dir(ReadOnlyImage) if not n.startswith("_")} == {"get_image"}
+    assert {n for n in dir(ReadOnlyIdentity) if not n.startswith("_")} == {"get_project"}
+    assert ReadOnlyImage.__slots__ == ("_proxy",)
+    assert ReadOnlyIdentity.__slots__ == ("_proxy",)
+
+
+def test_image_and_identity_facades_are_immutable() -> None:
+    cloud, conn = _cloud()
+    for facade, proxy in (("image", conn.image), ("identity", conn.identity)):
+        with pytest.raises(ReadOnlyViolation):
+            setattr(cloud, facade, proxy)
+        with pytest.raises(ReadOnlyViolation):
+            getattr(cloud, facade)._proxy = proxy
+        with pytest.raises(ReadOnlyViolation):
+            getattr(cloud, facade).get_name = lambda: None
+
+
+def test_image_and_identity_share_the_lazy_connection() -> None:
+    calls: List[int] = []
+
+    def factory() -> Any:
+        calls.append(1)
+        return FakeConnection()
+
+    cloud = ReadOnlyCloud(factory)
+    assert calls == []
+    cloud.image.get_image(IMAGE_ID)
+    cloud.identity.get_project(OWNER_PROJECT_ID)
+    cloud.compute.servers()
+    assert calls == [1]
+    assert cloud.image is cloud.image and cloud.identity is cloud.identity
+
+
+def test_image_and_identity_reads_return_dicts() -> None:
+    cloud, conn = _cloud()
+    assert cloud.image.get_image(IMAGE_ID)["name"] == "rhel-9.4-guest"
+    assert cloud.identity.get_project(OWNER_PROJECT_ID)["name"] == "web-team"
+    assert conn.image.calls == ["get_image"] and conn.image.requested_ids == [IMAGE_ID]
+    assert conn.identity.calls == ["get_project"]
+    assert conn.identity.requested_ids == [OWNER_PROJECT_ID]
+    assert conn.image.write_calls == [] and conn.identity.write_calls == []
+    assert conn.compute.calls == [] and conn.block_storage.calls == []
+
+
+def test_image_and_identity_not_found_messages() -> None:
+    cloud, _ = _cloud()
+    with pytest.raises(NotFound) as info:
+        cloud.image.get_image("00000000-0000-0000-0000-00000000dead")
+    assert str(info.value) == "image not found"
+    with pytest.raises(NotFound) as info:
+        cloud.identity.get_project("00000000000000000000000000000dead")
+    assert str(info.value) == "project not found"
+
+
+@pytest.mark.parametrize(
+    "facade,call",
+    [
+        ("image", lambda c: c.image.get_image(IMAGE_ID)),
+        ("identity", lambda c: c.identity.get_project(OWNER_PROJECT_ID)),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("policy denied token=FakeFixtureSecret9"),
+        sdk_exc.HttpException("failed https://admin:FakeFixtureSecret9@keystone.example.com/v3"),
+        ksa_exc.Unauthorized("password=FakeFixtureSecret9 rejected"),
+    ],
+)
+def test_image_and_identity_errors_wrapped_and_redacted(
+    facade: str, call: Any, error: Exception
+) -> None:
+    cloud, conn = _cloud()
+    getattr(conn, facade).get_error = error
+    with pytest.raises(ApiError) as info:
+        call(cloud)
+    assert not isinstance(info.value, NotFound)
+    assert "FakeFixtureSecret9" not in str(info.value)
+    assert str(info.value).startswith(type(error).__name__)
+
+
+@pytest.mark.parametrize("facade", ["image", "identity"])
+def test_image_and_identity_factory_errors_wrapped(facade: str) -> None:
+    def factory() -> Any:
+        raise sdk_exc.ConfigException("cloud not found in clouds.yaml")
+
+    with pytest.raises(ApiError):
+        getattr(ReadOnlyCloud(factory), facade)

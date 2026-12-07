@@ -7,14 +7,18 @@ anything else in the record (``adminPass``, metadata, user_data) never
 reaches the output.
 
 The detail view also lists the attached volume IDs and the security group
-names. Flavor and volume names are looked up by the caller (``ostack info
-server <ID>`` only) and inserted with the pure :func:`with_names`.
+names. Flavor, image, volume and project names are looked up by the caller
+(``ostack info server <ID>`` only) and inserted with the pure
+:func:`with_names`; ``project_id`` stays the raw ID and the project name goes
+to the separate ``project_name`` field.
 """
 
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ostack_agent.api.names import label
 from ostack_agent.output import one_line
+
+BOOT_FROM_VOLUME = "(boot from volume)"
 
 LIST_COLUMNS = ("id", "name", "status", "host", "flavor", "created")
 
@@ -36,6 +40,7 @@ DETAIL_FIELDS = (
     "created",
     "updated",
     "project_id",
+    "project_name",
 )
 
 # Output field -> source keys, first present non-empty value wins.
@@ -57,6 +62,8 @@ _SOURCES: Dict[str, Tuple[str, ...]] = {
     "created": ("created", "created_at"),
     "updated": ("updated", "updated_at"),
     "project_id": ("tenant_id", "project_id"),
+    # Never in a Nova record; filled by with_names() from a Keystone lookup.
+    "project_name": (),
 }
 
 # nova.compute.power_state
@@ -93,7 +100,7 @@ def _ref_name(value: Any) -> Optional[str]:
 def _image(value: Any) -> Optional[str]:
     name = _ref_name(value)
     # Nova returns image "" for boot-from-volume servers.
-    return name if name else "(boot from volume)"
+    return name if name else BOOT_FROM_VOLUME
 
 
 def _power_state(value: Any) -> Any:
@@ -168,20 +175,34 @@ def _field(record: Mapping[str, Any], name: str) -> Any:
     return value
 
 
+def _id_only(value: Any) -> Optional[str]:
+    """The ID of a ``{"id": X}`` reference or a bare string ID; ``None`` when
+    the reference already has a name, is empty or is not a mapping/string."""
+    if isinstance(value, Mapping):
+        if value.get("original_name") or value.get("name"):
+            return None
+        value = value.get("id")
+    if not isinstance(value, str) or not value:
+        return None
+    return value
+
+
 def flavor_lookup_id(record: Mapping[str, Any]) -> Optional[str]:
     """Flavor ID to look up, or ``None`` when the record already names it.
 
     Microversion >= 2.47 embeds the flavor (``original_name``); older ones
     give only ``{"id": X}`` (or a bare ID), which needs one lookup.
     """
-    value = record.get("flavor")
-    if isinstance(value, Mapping):
-        if value.get("original_name") or value.get("name"):
-            return None
-        value = value.get("id")
-    if value in (None, ""):
-        return None
-    return str(value)
+    return _id_only(record.get("flavor"))
+
+
+def image_lookup_id(record: Mapping[str, Any]) -> Optional[str]:
+    """Image ID to look up, or ``None`` (named image, boot from volume).
+
+    Nova gives ``{"id": X, "links": [...]}`` (sometimes a bare ID) and ``""``
+    for a server booted from volume.
+    """
+    return _id_only(record.get("image"))
 
 
 def server_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
@@ -198,15 +219,28 @@ def with_names(
     detail: Mapping[str, Any],
     flavor_names: Mapping[str, str],
     volume_names: Mapping[str, str],
+    image_names: Optional[Mapping[str, str]] = None,
+    project_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """A copy of ``detail`` with ``name (id)`` for the resolved IDs.
 
-    ``flavor_names`` holds only the ID from :func:`flavor_lookup_id`;
-    unresolved IDs stay plain IDs.
+    ``flavor_names`` and ``image_names`` hold only the ID from
+    :func:`flavor_lookup_id` / :func:`image_lookup_id`; unresolved IDs stay
+    plain IDs. ``project_name`` (already cleaned) fills ``project_name``;
+    ``project_id`` is left as the raw ID.
     """
     out = dict(detail)
     flavor = out.get("flavor")
     if isinstance(flavor, str) and flavor in flavor_names:
         out["flavor"] = label(flavor_names[flavor], flavor)
+    image = out.get("image")
+    if (
+        image_names
+        and isinstance(image, str)
+        and image != BOOT_FROM_VOLUME
+        and image in image_names
+    ):
+        out["image"] = label(image_names[image], image)
     out["volumes"] = [label(volume_names.get(v), v) for v in out.get("volumes") or []]
+    out["project_name"] = project_name or None
     return out
