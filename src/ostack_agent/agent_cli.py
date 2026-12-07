@@ -172,8 +172,8 @@ def _chat(allow_user: Optional[str]) -> None:
     cfg = agent_app.claude_code_config()
     if cfg is not None:
         raise typer.Exit(code=run_guarded(lambda: _chat_claude_code(cfg, allow_user)))
-    # Exactly `ostack chat` (no duplicated preflight).
-    cli.chat(allow_user=allow_user)
+    # Exactly `ostack chat` (no duplicated preflight, no deprecation note).
+    cli.run_chat(allow_user=allow_user)
 
 
 @app.command("chat")
@@ -221,7 +221,7 @@ def ask(
             )
         )
         raise typer.Exit(code=code)
-    cli.ask(question=question, json_out=json_out, allow_user=allow_user)
+    cli.run_ask(question=question, json_out=json_out, allow_user=allow_user)
 
 
 EvalNamesArg = typer.Argument(

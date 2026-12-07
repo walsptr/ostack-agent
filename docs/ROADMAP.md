@@ -568,6 +568,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   ...") before the final answer; covered by M5.2 item 10.
 - R3-14 (Low): `ostack chat`/`ostack ask` print a deprecation note pointing to
   `ostack-agent` (stderr). Acceptance: test.
+  **Done** (one fixed stderr line from the `ostack` typer commands only,
+  after the nesting guard; `ostack-agent` falls back to `cli.run_chat` /
+  `cli.run_ask`, which print no note).
 - R3-15 (Low, doc): INSTALL.md example group `Compute`; note that TripleO
   inventories may name it `ComputeInstanceHA` (any role group works).
 - R3-4 follow-ups (Low, from review): stale read before the adopt copy,

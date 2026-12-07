@@ -41,7 +41,7 @@ from tests.test_agent_app import (
     _write_config,
     make_env,
 )
-from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder
+from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, after_note
 from tests.test_cli_launcher import _preflight as _claude_preflight
 
 runner = CliRunner()
@@ -109,7 +109,7 @@ def test_openai_compat_routes_to_run_chat(env, monkeypatch, args):
         raise AssertionError("launcher must not run")
 
     monkeypatch.setattr(agent_app, "run_chat", fake_run_chat)
-    monkeypatch.setattr(cli, "chat", never)
+    monkeypatch.setattr(cli, "run_chat", never)
     monkeypatch.setattr(cli, "launcher_exec", never)
     monkeypatch.setattr(os, "execvp", never)
     monkeypatch.setattr(os, "execve", never)
@@ -179,7 +179,7 @@ def test_launcher_path_without_openai_compat(
     assert agent_res.exit_code == tool_res.exit_code == 0, agent_res.output
     assert len(rec.calls) == 2 and rec.calls[0] == rec.calls[1]
     assert rec.calls[0]["argv"][:2] == [CLAUDE, "--settings"]
-    assert agent_res.stderr == tool_res.stderr
+    assert agent_res.stderr == after_note(tool_res.stderr)
 
 
 @pytest.mark.parametrize("args", [[], ["chat"]])
@@ -187,18 +187,18 @@ def test_invalid_config_falls_back_to_ostack_chat_error(claude_deploy, monkeypat
     _write_config(claude_deploy, "agent:\n  provider: nope\n")
     monkeypatch.setattr(agent_app, "run_chat", lambda *a, **kw: pytest.fail("no agent loop"))
     calls: List[Any] = []
-    real_chat = cli.chat
+    real_chat = cli.run_chat
 
     def spy(allow_user=None):
         calls.append(allow_user)
         real_chat(allow_user=allow_user)
 
-    monkeypatch.setattr(cli, "chat", spy)
+    monkeypatch.setattr(cli, "run_chat", spy)
     agent_res = runner.invoke(agent_cli.app, args)
-    tool_res = runner.invoke(cli.app, ["chat"])
     assert calls == [None]
+    tool_res = runner.invoke(cli.app, ["chat"])
     assert agent_res.exit_code == tool_res.exit_code == 1
-    assert agent_res.stderr == tool_res.stderr != ""
+    assert agent_res.stderr == after_note(tool_res.stderr) != ""
 
 
 def test_ostack_chat_never_runs_agent_loop(claude_deploy, monkeypatch):

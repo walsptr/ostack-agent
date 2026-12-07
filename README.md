@@ -544,7 +544,7 @@ ostack-agent
 
 `ostack-agent` without arguments is the same as `ostack-agent chat` and as
 `ostack chat` (same preflight checks, same `claude` command); `ostack chat`
-keeps working. With `agent: provider: openai-compat` in `config.yaml`,
+keeps working but is deprecated (one note on stderr). With `agent: provider: openai-compat` in `config.yaml`,
 `ostack-agent` and `ostack-agent chat` run the in-process agent instead (see
 [`ostack-agent chat` with `openai-compat`](#ostack-agent-chat-with-openai-compat)).
 How to choose a provider, what data leaves the host and the security model
@@ -1142,7 +1142,8 @@ Two commands are installed:
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
   profile allows `ostack` without a prompt, never `ostack-agent`). It also
-  keeps `ostack chat` and `ostack ask`.
+  keeps `ostack chat` and `ostack ask`, which are deprecated: use
+  `ostack-agent chat` / `ostack-agent ask` instead.
 
 Inside an agent session (`OSTACK_AGENT_SESSION` or `CLAUDECODE` in the
 environment) `ostack chat`, `ostack ask` and `ostack-agent` refuse to start
@@ -1174,8 +1175,8 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
-| `ostack chat [--allow-user NAME]` | start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
-| `ostack ask [--json] [--allow-user NAME] QUESTION` | ask the agent one question (`claude -p`); the question goes on stdin only |
+| `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
+| `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
 ### `ostack detect`
 
@@ -1904,6 +1905,12 @@ runs that replica is not compared with the ssh node name. Any other leftover
 range) keeps the verdict `DEGRADED`.
 
 ### `ostack chat` and `ostack ask`
+
+Deprecated: use `ostack-agent chat` and `ostack-agent ask`. Both still work
+unchanged, but first print one note on stderr (never on stdout), for
+example `ostack chat: note: deprecated, use 'ostack-agent chat'`;
+`ostack-agent` never prints it, also not when it falls back to these
+commands.
 
 Operator launcher for the runtime agent. `ostack-agent` (no arguments),
 `ostack-agent chat` and `ostack-agent ask` run exactly these commands

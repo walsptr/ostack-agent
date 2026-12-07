@@ -147,7 +147,7 @@ def test_cli_routes_claude_code_ask_to_new_path(env, monkeypatch):
 
     monkeypatch.setattr(agent_app, "run_ask_claude_code", fake)
     monkeypatch.setattr(agent_app, "run_ask", lambda *a, **kw: pytest.fail("no agent loop"))
-    monkeypatch.setattr(cli, "ask", lambda **kw: pytest.fail("no ostack ask"))
+    monkeypatch.setattr(cli, "run_ask", lambda **kw: pytest.fail("no ostack ask"))
     result = runner.invoke(agent_cli.app, ["ask", "--json", "--allow-user", "stack", QUESTION])
     assert result.exit_code == 0, result.output
     assert calls == [
@@ -171,7 +171,7 @@ def test_no_agent_or_invalid_config_uses_ostack_ask(env, monkeypatch, agent):
     _write_config(env, agent)
     calls: List[Dict[str, Any]] = []
     monkeypatch.setattr(agent_app, "run_ask_claude_code", lambda *a, **kw: pytest.fail("no"))
-    monkeypatch.setattr(cli, "ask", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(cli, "run_ask", lambda **kw: calls.append(kw))
     result = runner.invoke(agent_cli.app, ["ask", QUESTION])
     assert result.exit_code == 0
     assert calls == [{"question": QUESTION, "json_out": False, "allow_user": None}]
@@ -182,7 +182,7 @@ def test_chat_with_claude_code_is_the_claude_code_chat(env, monkeypatch):
     calls: List[Dict[str, Any]] = []
     monkeypatch.setattr(agent_app, "run_ask_claude_code", lambda *a, **kw: pytest.fail("no"))
     monkeypatch.setattr(agent_app, "run_chat", lambda *a, **kw: pytest.fail("no agent chat"))
-    monkeypatch.setattr(cli, "chat", lambda **kw: pytest.fail("no ostack chat"))
+    monkeypatch.setattr(cli, "run_chat", lambda **kw: pytest.fail("no ostack chat"))
     monkeypatch.setattr(agent_app, "run_chat_claude_code", lambda cfg, **kw: calls.append(kw) or 0)
     assert runner.invoke(agent_cli.app, ["chat"]).exit_code == 0
     assert runner.invoke(agent_cli.app, []).exit_code == 0

@@ -372,8 +372,8 @@ def test_other_paths_keep_their_handlers(
     probe = Probe()
     monkeypatch.setattr(agent_app, "run_ask", probe)
     monkeypatch.setattr(agent_app, "run_chat", probe)
-    monkeypatch.setattr(cli, "ask", probe)
-    monkeypatch.setattr(cli, "chat", probe)
+    monkeypatch.setattr(cli, "run_ask", probe)
+    monkeypatch.setattr(cli, "run_chat", probe)
     monkeypatch.setattr(agent_cli, "stdio_isatty", lambda: False)
     if tui:
         _tui(monkeypatch, probe)

@@ -335,7 +335,7 @@ def test_help_lists_eval():
 
 def test_no_agent_section(env, monkeypatch):
     _config(env, agent="")
-    monkeypatch.setattr(cli, "ask", lambda **_k: pytest.fail("fell back to ostack ask"))
+    monkeypatch.setattr(cli, "run_ask", lambda **_k: pytest.fail("fell back to ostack ask"))
     factory = Factory(_provider())
     code, out, err = _eval(factory=factory)
     assert code == 1

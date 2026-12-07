@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import __version__, agent_app, agent_cli, cli
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
-from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, _preflight
+from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, _preflight, after_note
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "src" / "ostack_agent"
@@ -83,7 +84,7 @@ def test_chat_identical_to_ostack_chat(deploy, monkeypatch, agent_args, ostack_a
     assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL)]
     assert call["cwd"] == str(deploy)
     assert "OS_PASSWORD" not in call["env"]
-    assert agent.stderr == tool.stderr
+    assert agent.stderr == after_note(tool.stderr)
     assert "not-a-real-secret" not in agent.output
 
 
@@ -93,7 +94,7 @@ def test_no_args_runs_preflight_failure_like_ostack_chat(deploy, monkeypatch):
     tool, tool_calls = _launch(monkeypatch, cli.app, ["chat"])
     assert agent.exit_code == tool.exit_code == 1
     assert agent_calls == tool_calls == []
-    assert agent.stderr == tool.stderr != ""
+    assert agent.stderr == after_note(tool.stderr) != ""
 
 
 QUESTION = "why is vm1 in ERROR?"
@@ -123,7 +124,7 @@ def test_ask_identical_to_ostack_ask(deploy, monkeypatch, args):
     assert question not in call["argv"]
     assert "--dangerously-skip-permissions" not in call["argv"]
     assert call["cwd"] == str(deploy)
-    assert agent.stderr == tool.stderr
+    assert agent.stderr == after_note(tool.stderr)
 
 
 @pytest.mark.parametrize("returncode, expected", [(0, 0), (1, 1), (3, 3), (-9, 137)])
@@ -156,7 +157,7 @@ def test_ask_invalid_question_exits_2_like_ostack(deploy, monkeypatch, args):
 def test_chat_reuses_cli_function_and_ask_dispatches():
     commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
     # chat and ask choose between the agent loop (openai-compat) and
-    # cli.chat / cli.ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
+    # cli.run_chat / cli.run_ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
     # eval: tests/test_agent_eval_cli.py.
     assert commands == {
         "chat": agent_cli.chat,
@@ -184,7 +185,7 @@ def test_chat_routes_claude_code_to_claude_chat(deploy, monkeypatch, args, allow
 
     monkeypatch.setattr(agent_app, "run_chat_claude_code", fake)
     monkeypatch.setattr(agent_app, "run_chat", _fail_hard)
-    monkeypatch.setattr(cli, "chat", _fail_hard)
+    monkeypatch.setattr(cli, "run_chat", _fail_hard)
     result = runner.invoke(agent_cli.app, args)
     assert result.exit_code == 3, result.output
     assert calls == [("claude-code", {"allow_user": allow_user})]
@@ -200,7 +201,7 @@ def test_chat_routes_openai_compat_to_agent_chat(deploy, monkeypatch, args, allo
         agent_app, "run_chat", lambda cfg, **kw: calls.append(cfg.agent.provider) or 0
     )
     monkeypatch.setattr(agent_app, "run_chat_claude_code", _fail_hard)
-    monkeypatch.setattr(cli, "chat", _fail_hard)
+    monkeypatch.setattr(cli, "run_chat", _fail_hard)
     result = runner.invoke(agent_cli.app, args)
     assert result.exit_code == 0, result.output
     assert calls == ["openai-compat"]
@@ -213,7 +214,7 @@ def test_chat_without_valid_agent_is_ostack_chat(deploy, monkeypatch, agent, arg
     calls = []
     monkeypatch.setattr(agent_app, "run_chat", _fail_hard)
     monkeypatch.setattr(agent_app, "run_chat_claude_code", _fail_hard)
-    monkeypatch.setattr(cli, "chat", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(cli, "run_chat", lambda **kw: calls.append(kw))
     result = runner.invoke(agent_cli.app, args)
     assert result.exit_code == 0, result.output
     assert calls == [{"allow_user": allow_user}]
@@ -301,16 +302,124 @@ def test_tool_subcommands_rejected(monkeypatch, args):
 
 
 # --------------------------------------------------------------------------
-# 5. `ostack chat` / `ostack ask` unchanged, no deprecation notice
+# 5. `ostack chat` / `ostack ask` still work but print a deprecation note;
+#    `ostack-agent` (including its fallback to them) never does
 # --------------------------------------------------------------------------
+
+NOTES = {"chat": cli.CHAT_DEPRECATION_NOTE, "ask": cli.ASK_DEPRECATION_NOTE}
+
+
+def test_deprecation_note_text_is_fixed():
+    assert cli.CHAT_DEPRECATION_NOTE == "ostack chat: note: deprecated, use 'ostack-agent chat'"
+    assert cli.ASK_DEPRECATION_NOTE == "ostack ask: note: deprecated, use 'ostack-agent ask'"
+    for note in NOTES.values():
+        assert "\n" not in note and "\x1b" not in note
+        assert note.isascii() and note.isprintable()
+
+
+@pytest.mark.parametrize("args", [["chat"], ["ask", QUESTION], ["ask", "--json", QUESTION]])
+def test_ostack_launcher_prints_one_note_on_stderr(deploy, monkeypatch, args):
+    monkeypatch.delenv("OS_PASSWORD")
+    _preflight(monkeypatch)
+    result, calls = _launch(monkeypatch, cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert result.stderr == NOTES[args[0]] + "\n"
+    assert "deprecat" not in result.stdout.lower()
+    assert QUESTION not in result.stderr
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_ostack_ask_stdout_is_claude_output_only(deploy, monkeypatch, json_out):
+    monkeypatch.delenv("OS_PASSWORD")
+    _preflight(monkeypatch)
+    claude_out = '{"result": "ok"}\n' if json_out else "vm1 is in ERROR because ...\n"
+
+    def run_hook(argv, input, cwd, env):  # noqa: A002 - mirrors subprocess.run
+        sys.stdout.write(claude_out)
+        return 0
+
+    monkeypatch.setattr(cli, "launcher_run", run_hook)
+    args = ["ask", "--json", QUESTION] if json_out else ["ask", QUESTION]
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == claude_out
+    assert result.stderr == cli.ASK_DEPRECATION_NOTE + "\n"
+
+
+@pytest.mark.parametrize("marker", ["OSTACK_AGENT_SESSION", "CLAUDECODE"])
+@pytest.mark.parametrize("args", [["chat"], ["ask", QUESTION]])
+def test_nesting_guard_before_note(monkeypatch, marker, args):
+    monkeypatch.setenv(marker, "1")
+    monkeypatch.setattr(cli, "load_config", _fail_hard)
+    for hook in ("launcher_exec", "launcher_run", "launcher_preflight"):
+        monkeypatch.setattr(cli, hook, _fail_hard)
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 1, result.output
+    assert "deprecat" not in result.output.lower()
+    assert result.stderr.startswith("ostack: ") and result.stderr.count("\n") == 1
+
+
+@pytest.mark.parametrize("question", ["", "   ", "x" * (cli.MAX_QUESTION_LEN + 1)])
+def test_note_before_question_validation(deploy, hooks_fail, question):
+    result = runner.invoke(cli.app, ["ask", question])
+    assert result.exit_code == 2
+    first, rest = result.stderr.split("\n", 1)
+    assert first == cli.ASK_DEPRECATION_NOTE
+    assert rest.startswith("ostack ask: question is")
 
 
 @pytest.mark.parametrize("args", [["chat"], ["ask", QUESTION]])
-def test_ostack_launcher_has_no_deprecation_notice(deploy, monkeypatch, args):
+def test_note_before_config_read(deploy, hooks_fail, args):
+    (deploy.parent / "config.yaml").write_text("platform: [\n", encoding="utf-8")
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 1
+    first, rest = result.stderr.split("\n", 1)
+    assert first == NOTES[args[0]]
+    assert rest.startswith("ostack: ")
+
+
+@pytest.fixture
+def hooks_fail(monkeypatch):
+    for hook in ("launcher_exec", "launcher_run"):
+        monkeypatch.setattr(cli, hook, _fail_hard)
+
+
+@pytest.mark.parametrize("args", [[], ["chat"], ["ask", QUESTION], ["ask", "--json", QUESTION]])
+def test_ostack_agent_fallback_prints_no_note(deploy, monkeypatch, args):
+    _write_agent(deploy, "")  # no `agent:` section: the ostack chat/ask fallback
     _preflight(monkeypatch)
-    result, calls = _launch(monkeypatch, cli.app, args)
-    assert result.exit_code == 0
+    result, calls = _launch(monkeypatch, agent_cli.app, args)
+    assert result.exit_code == 0, result.output
     assert len(calls) == 1
+    assert "deprecat" not in result.output.lower()
+
+
+@pytest.mark.parametrize("agent", ["", "agent:\n  provider: nope\n"])
+@pytest.mark.parametrize("args", [[], ["chat"], ["ask", QUESTION], ["ask", ""]])
+def test_ostack_agent_fallback_failures_print_no_note(deploy, monkeypatch, args, agent):
+    _write_agent(deploy, agent)
+    _preflight(monkeypatch, euid=0, name="root")
+    result, calls = _launch(monkeypatch, agent_cli.app, args)
+    assert result.exit_code in (1, 2)
+    assert calls == []
+    assert "deprecat" not in result.output.lower()
+
+
+def test_ostack_help_marks_chat_and_ask_deprecated():
+    flat = " ".join(runner.invoke(cli.app, ["--help"]).stdout.split())
+    assert "Deprecated: use ostack-agent chat." in flat
+    assert "Deprecated: use ostack-agent ask." in flat
+    for name in ("chat", "ask"):
+        result = runner.invoke(cli.app, [name, "--help"])
+        assert result.exit_code == 0
+        assert f"Deprecated: use ostack-agent {name}." in " ".join(result.stdout.split())
+
+
+@pytest.mark.parametrize("args", [["--help"], ["chat", "--help"], ["ask", "--help"]])
+def test_ostack_agent_help_not_deprecated(args):
+    result = runner.invoke(agent_cli.app, args)
+    assert result.exit_code == 0
     assert "deprecat" not in result.output.lower()
 
 

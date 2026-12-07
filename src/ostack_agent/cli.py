@@ -1601,15 +1601,22 @@ def _question_bytes(question: str) -> bytes:
     raise typer.Exit(code=USAGE_EXIT)
 
 
-@app.command()
-def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
-    """Start an interactive agent session (claude with the read-only profile).
+#: One fixed stderr line printed by ``ostack chat`` / ``ostack ask`` only
+#: (never by the ``ostack-agent`` fallback, which calls :func:`run_chat` /
+#: :func:`run_ask` directly). It never contains the question, a path, a user
+#: name or an environment value.
+CHAT_DEPRECATION_NOTE = "ostack chat: note: deprecated, use 'ostack-agent chat'"
+ASK_DEPRECATION_NOTE = "ostack ask: note: deprecated, use 'ostack-agent ask'"
+
+
+def run_chat(allow_user: Optional[str]) -> None:
+    """Start the interactive claude session (shared by ``ostack chat`` and ``ostack-agent``).
 
     Preflight checks first (user, deploy root, profile hash, no
     settings.local.json, project settings.json only as a profile copy,
     claude on PATH). OpenStack secret variables are not passed on. Then
-    claude replaces this process with a fixed argv, in the deploy root. No
-    other options are passed. Refused inside an agent session.
+    claude replaces this process with a fixed argv, in the deploy root.
+    Refused inside an agent session. Prints no deprecation note.
     """
     refuse_nested_session("ostack")
     pre = _launch_preflight(allow_user)
@@ -1621,19 +1628,12 @@ def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
         _fail(f"cannot start claude: {type(exc).__name__}")
 
 
-@app.command()
-def ask(
-    question: str = typer.Argument(
-        ..., help="The question; sent to claude on stdin only (use -- before a leading '-')."
-    ),
-    json_out: bool = typer.Option(False, "--json", help="claude JSON output."),
-    allow_user: Optional[str] = AllowUserOpt,
-) -> None:
-    """Ask the agent one question (claude -p with the read-only profile).
+def run_ask(question: str, json_out: bool, allow_user: Optional[str]) -> None:
+    """Run ``claude -p`` once (shared by ``ostack ask`` and ``ostack-agent ask``).
 
     The question is sent on stdin, never as an argument; claude's output is
     printed unchanged and its exit code is returned. Refused inside an
-    agent session.
+    agent session. Prints no deprecation note.
     """
     refuse_nested_session("ostack")
     data = _question_bytes(question)
@@ -1648,3 +1648,36 @@ def ask(
     if code < 0:
         code = 128 - code
     raise typer.Exit(code=code)
+
+
+@app.command()
+def chat(allow_user: Optional[str] = AllowUserOpt) -> None:
+    """Deprecated: use ostack-agent chat. Start an interactive agent session.
+
+    Claude with the read-only profile, after the preflight checks. Prints
+    one deprecation note on stderr, then behaves exactly as before. Refused
+    inside an agent session.
+    """
+    refuse_nested_session("ostack")
+    typer.echo(CHAT_DEPRECATION_NOTE, err=True, color=False)
+    run_chat(allow_user)
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(
+        ..., help="The question; sent to claude on stdin only (use -- before a leading '-')."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="claude JSON output."),
+    allow_user: Optional[str] = AllowUserOpt,
+) -> None:
+    """Deprecated: use ostack-agent ask. Ask the agent one question.
+
+    claude -p with the read-only profile; the question is sent on stdin
+    only, claude's output is printed unchanged and its exit code is
+    returned. Prints one deprecation note on stderr first. Refused inside
+    an agent session.
+    """
+    refuse_nested_session("ostack")
+    typer.echo(ASK_DEPRECATION_NOTE, err=True, color=False)
+    run_ask(question, json_out, allow_user)

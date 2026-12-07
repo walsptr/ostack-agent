@@ -104,6 +104,15 @@ def _venv_path_prefix():
     return launcher.default_venv_bin() + os.pathsep
 
 
+NOTE_LINES = (cli.CHAT_DEPRECATION_NOTE + "\n", cli.ASK_DEPRECATION_NOTE + "\n")
+
+
+def after_note(stderr):
+    """stderr of ``ostack chat``/``ask`` without its leading deprecation note."""
+    assert stderr.startswith(NOTE_LINES), stderr
+    return stderr.split("\n", 1)[1]
+
+
 # --------------------------------------------------------------------------
 # help
 # --------------------------------------------------------------------------
@@ -161,7 +170,7 @@ def test_chat_execs_claude_with_fixed_argv(deploy, hooks, monkeypatch):
     assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL)]
     assert call["cwd"] == str(deploy)
     assert call["env"]["PATH"].startswith(_venv_path_prefix())
-    assert result.stderr == ""
+    assert result.stderr == cli.CHAT_DEPRECATION_NOTE + "\n"
 
 
 def test_chat_exec_oserror_exits_1(deploy, monkeypatch):
@@ -406,7 +415,7 @@ def test_user_settings_absent_no_warning(deploy, hooks, monkeypatch, args):
     _preflight(monkeypatch)
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    assert result.stderr == ""
+    assert after_note(result.stderr) == ""
 
 
 @pytest.mark.parametrize("args", COMMANDS)
@@ -426,7 +435,7 @@ def test_project_settings_identical_copy_launches(deploy, hooks, monkeypatch, ar
 def _assert_refused(result, hooks, text):
     assert result.exit_code == 1, result.output
     assert text in result.stderr
-    assert result.stderr.startswith("ostack: ")
+    assert after_note(result.stderr).startswith("ostack: ")
     assert hooks.calls == []
 
 

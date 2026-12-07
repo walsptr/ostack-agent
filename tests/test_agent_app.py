@@ -37,7 +37,7 @@ from ostack_agent.agent.provider import (
 from ostack_agent.config import Config, load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from tests.test_agent_cli import _imported_modules
-from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder
+from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, after_note
 from tests.test_cli_launcher import _preflight as _claude_preflight
 from tests.test_provider_openai_compat import FakeServer, Reply
 
@@ -749,7 +749,7 @@ def test_launcher_path_without_openai_compat(claude_deploy, monkeypatch, agent, 
         expected += ["--output-format", "json"]
     assert rec.calls[0]["argv"] == expected
     assert rec.calls[0]["input"] == QUESTION.encode()
-    assert agent_res.stderr == tool_res.stderr
+    assert agent_res.stderr == after_note(tool_res.stderr)
 
 
 def test_invalid_config_falls_back_to_ostack_ask_error(claude_deploy, monkeypatch):
@@ -762,7 +762,7 @@ def test_invalid_config_falls_back_to_ostack_ask_error(claude_deploy, monkeypatc
     agent_res = runner.invoke(agent_cli.app, ["ask", QUESTION])
     tool_res = runner.invoke(cli.app, ["ask", QUESTION])
     assert agent_res.exit_code == tool_res.exit_code == 1
-    assert agent_res.stderr == tool_res.stderr != ""
+    assert agent_res.stderr == after_note(tool_res.stderr) != ""
 
 
 def test_ostack_ask_ignores_openai_compat(claude_deploy, monkeypatch):

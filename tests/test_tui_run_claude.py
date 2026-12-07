@@ -518,7 +518,7 @@ def routed(env, monkeypatch) -> Dict[str, List[Any]]:  # noqa: F811
     monkeypatch.setattr(tui_run, "run_tui", _never)
     monkeypatch.setattr(agent_app, "run_chat_claude_code", fake_chat)
     monkeypatch.setattr(agent_app, "run_chat", _never)
-    monkeypatch.setattr(cli, "chat", _never)
+    monkeypatch.setattr(cli, "run_chat", _never)
     return calls
 
 

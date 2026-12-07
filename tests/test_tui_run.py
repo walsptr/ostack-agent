@@ -541,7 +541,7 @@ def routed(env: Dict[str, Any], monkeypatch) -> Dict[str, List[Any]]:
     monkeypatch.setattr(tui_run, "run_tui", fake_tui)
     monkeypatch.setattr(agent_app, "run_chat", fake_chat)
     monkeypatch.setattr(agent_app, "run_chat_claude_code", _never)
-    monkeypatch.setattr(cli, "chat", _never)
+    monkeypatch.setattr(cli, "run_chat", _never)
     return calls
 
 
@@ -635,7 +635,7 @@ def test_no_agent_section_is_ostack_chat_on_terminal(env: Dict[str, Any], monkey
     monkeypatch.setattr(agent_cli, "stdio_isatty", lambda: True)
     monkeypatch.setattr(tui_run, "run_tui", _never)
     monkeypatch.setattr(agent_app, "run_chat", _never)
-    monkeypatch.setattr(cli, "chat", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(cli, "run_chat", lambda **kw: calls.append(kw))
     result = runner.invoke(agent_cli.app, [])
     assert result.exit_code == 0 and calls == [{"allow_user": None}]
 
