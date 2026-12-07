@@ -11,6 +11,7 @@ import ast
 import dataclasses
 import functools
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -809,6 +810,33 @@ def test_system_prompt_content():
         assert skill in SYSTEM_PROMPT
         assert (SKILLS_DIR / skill / "SKILL.md").is_file()
     assert "refuse" in lowered and "do not guess" in lowered and "evidence" in lowered
+    assert "ostack-agent" not in SYSTEM_PROMPT
+
+
+def test_system_prompt_never_suggests_widening_permissions():
+    # R3-10: one numbered rule for refused/denied commands.
+    section = SYSTEM_PROMPT.split("\nRules:\n", 1)[1]
+    rules = re.findall(r"^\d+\. (.*?)(?=^\d+\. |\Z)", section, re.MULTILINE | re.DOTALL)
+    matching = [" ".join(r.split()).lower() for r in rules if "never suggest" in r.lower()]
+    assert len(matching) == 1
+    rule = matching[0]
+    for phrase in (
+        "refused",
+        "denied",
+        "403",
+        "never suggest",
+        "permissions",
+        "allowlist",
+        "settings",
+        "/permissions",
+        "sudoers",
+        "policy",
+        "admin credentials",
+        "matching ostack command",
+        "run the command themselves",
+        "paste the output",
+    ):
+        assert phrase in rule, phrase
     assert "ostack-agent" not in SYSTEM_PROMPT
 
 

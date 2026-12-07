@@ -50,10 +50,9 @@ ostack info service
 ostack info agent
 ```
 
-Note the affected resources (server, host, volume, port, project), the
-first and last time the problem was seen (UTC) and how many users or
-resources are hit. If many API calls fail at once, run the
-`check-control-plane` skill first:
+Note the affected resources (server, host, volume, port, project), the first
+and last time the problem was seen (UTC) and how many users or resources are
+hit. If many API calls fail at once, run the `check-control-plane` skill first:
 
 ```bash
 ostack cp-health
@@ -110,11 +109,14 @@ ostack os server group show <id>
 ostack os volume service list
 ```
 
-Prefer the `info`, `events` and `logs` commands; `ostack os` (only `list`
-and `show`) adds placement, server group, aggregate and volume service
-status. A `403: policy denies ...` line is a gap (Unknown), not evidence;
-never suggest admin credentials or permission changes. Mark each hypothesis
-`confirmed`, `ruled out` or `not proven` by the exact deciding line(s):
+Prefer the `info`, `events` and `logs` commands; `ostack os` (only `list` and
+`show`) adds placement, server group, aggregate and volume service status. A
+`403: policy denies ...` line is a gap (Unknown), not evidence. If a command
+is refused or denied (permission, policy, 403), never suggest changing
+permissions, policy, the allowlist or settings, nor admin credentials; offer
+the matching `ostack` command, or ask the operator to run the command
+themselves and paste the output. Mark each hypothesis `confirmed`,
+`ruled out` or `not proven` by the exact deciding line(s):
 
 - Every claim cites an `ostack` output line, quoted as printed.
 - A hypothesis without a supporting line stays `not proven`, never `confirmed`.
@@ -137,7 +139,7 @@ never suggest admin credentials or permission changes. Mark each hypothesis
 
 ## 5. Conclusion
 
-Write the answer with the template in
+Write a short answer (it is read during an incident) with the template in
 [report-template.md](report-template.md), keeping its headings in order.
 
 - Root cause: one or two sentences, only from `confirmed` hypotheses. If
@@ -146,5 +148,3 @@ Write the answer with the template in
 - Unknowns: list every gap from step 4.
 - Operator actions: concrete next steps for the operator, each marked as
   fix, mitigation or further check. The agent performs none of them.
-
-Keep the report short: it is read during an incident.

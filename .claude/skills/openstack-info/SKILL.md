@@ -35,6 +35,10 @@ summarizing their output. This agent is strictly read-only.
   enable/disable a service, restart a container, ...). Say that this agent
   is read-only and that the operator must do it themselves. You may still
   show the current state with `ostack` to help them decide.
+- If a command is refused or denied (permission, policy, 403), never suggest
+  changing permissions, policy, the allowlist or settings, nor admin
+  credentials; offer the matching `ostack` command, or ask the operator to run
+  the command themselves and paste the output.
 
 ## Question to command
 

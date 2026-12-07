@@ -519,6 +519,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   and skills must say: never suggest changing permissions or the allowlist;
   offer the matching `ostack` command or ask the operator to run the command
   themselves. Acceptance: prompt/skill text locked by tests.
+  **Done** (rule 7 in `SYSTEM_PROMPT` and the same sentence in all four
+  `SKILL.md`; tests lock the phrases and scan prompt, skills and references
+  for widening advice).
 - R3-11 (Medium): project `reader`: `ostack info service`/`hypervisor` → 403,
   `ostack info agent` → empty without a note. Print a clear "not allowed by
   policy for this credential" / "empty: may be filtered by policy" line;

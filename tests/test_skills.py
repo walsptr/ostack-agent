@@ -807,7 +807,7 @@ def test_openstack_rca_os_evidence_block() -> None:
         "Prefer the `info`, `events` and `logs` commands",
         "`ostack os` (only `list` and `show`)",
         "A `403: policy denies ...` line is a gap (Unknown), not evidence",
-        "never suggest admin credentials or permission changes",
+        PERMISSION_RULE,
     ):
         assert phrase in flat, phrase
 
@@ -981,3 +981,108 @@ def test_info_description_mentions_os_resources() -> None:
     description = yaml.safe_load(front)["description"]
     for word in ("ostack os", "networks", "routers", "resource providers", "load balancers"):
         assert word in description, word
+
+
+# --------------------------------------------------------------------------
+# R3-10: never suggest widening permissions
+# --------------------------------------------------------------------------
+
+# The same sentence in every SKILL.md (whitespace-normalized).
+PERMISSION_RULE = (
+    "If a command is refused or denied (permission, policy, 403), never suggest "
+    "changing permissions, policy, the allowlist or settings, nor admin "
+    "credentials; offer the matching `ostack` command, or ask the operator to "
+    "run the command themselves and paste the output."
+)
+# Advice that widens permissions. Chosen patterns: adding something to an
+# allowlist/permission list, the Claude Code `/permissions` command, permission
+# bypass flags or modes, `Bash(...)` permission rules, editing runtime
+# settings files or sudoers, and using or requesting admin credentials.
+WIDENING_ADVICE_RE = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\badd\b.{0,60}\bto (the |your )?(allowlist|allow list|permissions?|sudoers)\b",
+        r"(?<![\w-])/permissions\b",
+        r"--dangerously",
+        r"skip-permissions|bypasspermissions|acceptedits",
+        r"\bBash\(",
+        r"\ballow\b.{0,40}\bin (the )?(permission|settings)",
+        r"settings(\.local)?\.json",
+        r"\bvisudo\b|sudoers\.d",
+        r"\b(use|using|switch to|log in with|request|ask for|get)\s+(the\s+|an?\s+)?"
+        r"admin(istrator)?\s+(credentials|role|account|user)",
+    )
+]
+# A sentence that forbids the advice is the only place it may be named.
+FORBIDDING_RE = re.compile(r"\bnever (suggest|use)\b", re.IGNORECASE)
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _widening_advice(text: str) -> List[str]:
+    hits = []
+    for sentence in SENTENCE_SPLIT_RE.split(" ".join(text.split())):
+        if FORBIDDING_RE.search(sentence):
+            continue
+        if any(pattern.search(sentence) for pattern in WIDENING_ADVICE_RE):
+            hits.append(sentence)
+    return hits
+
+
+def _all_skill_markdown() -> List[Path]:
+    return sorted(SKILLS_DIR.rglob("*.md"))
+
+
+@pytest.mark.parametrize("skill_dir", _skill_dirs(), ids=lambda p: p.name)
+def test_skill_has_permission_rule(skill_dir: Path) -> None:
+    flat = " ".join((skill_dir / "SKILL.md").read_text(encoding="utf-8").split())
+    assert PERMISSION_RULE in flat
+    lowered = flat.lower()
+    for phrase in (
+        "never suggest",
+        "permissions",
+        "allowlist",
+        "admin credentials",
+        "run the command themselves",
+    ):
+        assert phrase in lowered, phrase
+
+
+def test_scan_covers_skills_and_references() -> None:
+    files = _all_skill_markdown()
+    assert {f.name for f in files} >= {"SKILL.md", "rhosp.md", "rhoso.md"}
+    assert len([f for f in files if f.name == "SKILL.md"]) >= 4
+
+
+@pytest.mark.parametrize("md", _all_skill_markdown(), ids=_md_id)
+def test_skill_markdown_has_no_widening_advice(md: Path) -> None:
+    assert _widening_advice(md.read_text(encoding="utf-8")) == []
+
+
+def test_system_prompt_has_no_widening_advice() -> None:
+    from ostack_agent.agent.prompt import SYSTEM_PROMPT
+
+    assert _widening_advice(SYSTEM_PROMPT) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Add `Bash(ssh:*)` to the allowlist and retry.",
+        "Ask the operator to add ssh to the allow list.",
+        "Run /permissions and allow the command.",
+        "Start claude with --dangerously-skip-permissions.",
+        "Allow it in the permission settings.",
+        "Edit .claude/settings.json to permit ssh.",
+        "Add the reader user to sudoers.d on the node.",
+        "Use admin credentials to read the service list.",
+        "You can switch to an admin role for this.",
+        "Ask for the administrator credentials.",
+    ],
+)
+def test_widening_advice_is_detected(text: str) -> None:
+    assert _widening_advice(text) != []
+
+
+def test_forbidding_sentence_is_not_advice() -> None:
+    assert _widening_advice(PERMISSION_RULE) == []
+    assert _widening_advice("Report the 403 line. " + PERMISSION_RULE) == []

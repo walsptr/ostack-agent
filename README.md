@@ -2352,12 +2352,18 @@ they name only `ostack` commands, never a provider-specific tool.
 
 Skills only ever call `ostack` commands (never `openstack`, ssh, `oc`, `pcs`,
 `podman` or a shell pipeline) and refuse change requests: the operator
-performs any change. `tests/test_skills.py` enforces this: frontmatter
+performs any change. When a command is refused or denied (permission,
+policy, 403), the skills and the `openai-compat` system prompt never suggest
+widening permissions (allowlist, settings, `/permissions`, sudoers, policy)
+or admin credentials; they offer the matching `ostack` command or ask the
+operator to run the command themselves and paste the output.
+`tests/test_skills.py` enforces this: frontmatter
 (`name` equals the directory, `description` says when to use it), at most 150
 lines, every command in code blocks and inline code (also in extra files such
 as `references/*.md`) validated against the real CLI (subcommands, `info`
-resources, `logs` services, `node` checks, options), and no real IP addresses
-or secrets.
+resources, `logs` services, `node` checks, options), no real IP addresses
+or secrets, the same permission rule in every `SKILL.md`, and no advice that
+widens permissions in the skills, references or system prompt.
 
 A worked example: [docs/scenarios/no-valid-host.md](docs/scenarios/no-valid-host.md)
 walks `openstack-rca` end to end for an instance in ERROR with "No valid

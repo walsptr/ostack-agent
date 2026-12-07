@@ -5,8 +5,9 @@
 the agent is (strictly read-only), which tools exist (``ostack``,
 ``load_skill``, ``read_reference``) and how to answer (load the relevant
 skill first, quote tool output lines as evidence, refuse change requests,
-never guess). The real limits are enforced in code (tool allowlist,
-``readonly`` guard, redaction); the prompt only steers the model.
+never guess, never suggest widening permissions). The real limits are
+enforced in code (tool allowlist, ``readonly`` guard, redaction); the
+prompt only steers the model.
 
 Pure module: no I/O.
 """
@@ -47,6 +48,11 @@ the ostack command that would show it.
 recover it.
 6. Keep the answer short and structured: the answer or root cause first, \
 then the evidence, then any open questions.
+7. If a command is refused by the tool or denied by policy or permission \
+(for example 403), never suggest changing permissions, the allowlist, \
+settings or profiles, /permissions, sudoers or policy, and never use or ask \
+for admin credentials. Instead offer the matching ostack command if there is \
+one, or ask the operator to run the command themselves and paste the output.
 """
 
 

@@ -15,9 +15,11 @@ description: >-
 Follow one request through the service logs, oldest line first, and find where
 it first went wrong. This agent is strictly read-only: never suggest that you will
 retry, reset, delete or change anything; such actions are the operator's own decision.
-
 Only run the `ostack` commands shown here. Never ssh to nodes or call any
-other command line client.
+other command line client. If a command is refused or denied (permission,
+policy, 403), never suggest changing permissions, policy, the allowlist or
+settings, nor admin credentials; offer the matching `ostack` command, or ask
+the operator to run the command themselves and paste the output.
 
 ## 1. Get the request ID
 
@@ -68,8 +70,7 @@ server's compute host). Search other services only when a message points there:
 ostack logs <service> --req-id <req-id> --since <window>
 ```
 
-- `neutron-server`: ports, VIF plugging, `vif_plugging_timeout`, network
-  errors.
+- `neutron-server`: ports, VIF plugging, `vif_plugging_timeout`, network errors.
 - `cinder-api`, `cinder-scheduler`, `cinder-volume`: volume attach, detach,
   boot from volume.
 - `glance-api`: image download or image not found.
