@@ -117,9 +117,10 @@ the commands listed (read-only). `<window>` covers the incident time.
 | `No valid host` (server in ERROR after boot, resize or migrate) | project quota exceeded (usually 403 `Quota exceeded` at nova-api; rule it out first) | `ostack info quota <project-id>`, `ostack logs nova-api --since <window>` |
 | | compute service down or disabled, EDPM node not deployed | `ostack info service`, `ostack info hypervisor`, `ostack cp-health` |
 | | compute host out of disk or memory | `ostack node <edpm-node> df`, `ostack node <edpm-node> free`, `ostack logs nova-compute --since <window>` |
-| | placement has no candidates (inventory, allocation ratio, traits) | `ostack logs placement-api --since <window>` |
+| | placement has no candidates (inventory, allocation ratio, traits) | `ostack logs placement-api --since <window>`, `ostack os resource provider usage show <id>` (used), `ostack os resource provider inventory list <id>` (total, reserved, allocation ratio), `ostack os resource provider trait list <id>` (traits the flavor requires) |
+| | server group policy (anti-affinity or affinity) cannot be satisfied | `ostack os server group show <id>` (policy and members; IDs from `ostack os server group list --long`), `ostack logs nova-scheduler --since <window>` |
 | | scheduler filters removed every host | `ostack logs nova-scheduler --since <window>`, `ostack logs nova-conductor --since <window>` |
-| | flavor extra specs no host can satisfy | `ostack info flavor <flavor-id>` |
+| | flavor extra specs no host can satisfy | `ostack info flavor <flavor-id>`, `ostack os aggregate show <id>` (hosts and metadata; IDs from `ostack os aggregate list`) |
 | `VirtualInterfaceCreateException` or `vif_plugging_timeout` | network agent or OVN controller down | `ostack info agent` |
 | | port not bound (`binding_failed` or `unbound`) | `ostack info port <port-id>`, `ostack logs neutron-server --since <window>` |
 | | compute side (spawn, VIF plugging) | `ostack logs nova-compute --req-id <req-id> --since <window>`; libvirt and OVN controller logs are Unknown |
@@ -127,6 +128,7 @@ the commands listed (read-only). `<window>` covers the incident time.
 | `DBConnectionError`, `OperationalError` | Galera not ready | `ostack cp-health` (control plane `condition:` lines) |
 | Volume attach or detach failed | volume state or attachment wrong | `ostack info volume <volume-id>` |
 | | cinder API or scheduler error | `ostack logs cinder-api --since <window>`, `ostack logs cinder-scheduler --since <window>` |
+| | cinder backend down or disabled | `ostack os volume service list` (`cinder-volume` state and status only; a service status is no substitute for its logs, so a backend error stays Unknown) |
 | | backend or compute side connection error | `ostack logs nova-compute --req-id <req-id> --since <window>`; `cinder-volume` logs are Unknown |
 | Node set not deployed (`deployed: no`) | EDPM deployment failed or still running | `ostack cp-health` (node set `condition:` lines), `ostack info service`, `ostack info hypervisor` |
 | Compute service down (`ostack info service`) | EDPM node down, rebooted or out of disk | `ostack node <edpm-node> uptime`, `ostack node <edpm-node> df`, `ostack logs nova-compute --node <edpm-node> --since <window>` |
@@ -141,6 +143,11 @@ the commands listed (read-only). `<window>` covers the incident time.
 - Follow the request path: `nova-api` -> `nova-conductor` ->
   `nova-scheduler` -> `placement-api` -> `nova-compute` (EDPM nodes) ->
   `neutron-server` / `cinder-api` / `glance-api`.
+- The placement resource provider UUID of a compute node is its hypervisor
+  ID from `ostack info hypervisor` (Nova microversion 2.53 or later); or
+  find it by name with `ostack os resource provider list`.
+- `ostack os` runs only `list` and `show`. A `403: policy denies ...` line
+  is a gap (Unknown), not evidence; never suggest admin credentials.
 - nova-api `OPTIONS /` and `GET /` lines can carry a stale request ID, as on
   RHOSP; they are never evidence.
 - When the evidence stops at the compute host, search `nova-compute` there

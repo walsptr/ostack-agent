@@ -15,7 +15,14 @@ import pytest
 from ostack_agent import cli, rhoso_status
 from ostack_agent.platform import rhoso
 from ostack_agent.rhoso_pods import LOG_SOURCES, MAX_LOG_PODS
-from tests.test_skills import H2_RE, MAX_SKILL_LINES, SKILLS_DIR, code_errors, extract_code
+from tests.test_skills import (
+    H2_RE,
+    MAX_REFERENCE_LINES,
+    MAX_SKILL_LINES,
+    SKILLS_DIR,
+    code_errors,
+    extract_code,
+)
 
 RCA_DIR = SKILLS_DIR / "openstack-rca"
 RHOSO_REF = RCA_DIR / "references" / "rhoso.md"
@@ -47,7 +54,7 @@ def _section(text: str, heading: str) -> str:
 
 def test_reference_exists_short_and_linted() -> None:
     text = _text(RHOSO_REF)
-    assert len(text.splitlines()) <= MAX_SKILL_LINES
+    assert len(text.splitlines()) <= MAX_REFERENCE_LINES
     assert code_errors(text) == []
 
 

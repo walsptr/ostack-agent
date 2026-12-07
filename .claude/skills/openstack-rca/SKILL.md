@@ -84,11 +84,11 @@ start with some margin (at most `30d`).
 ## 3. Hypotheses
 
 List 1-4 candidate causes. Use the failure pattern table in
-`references/rhosp.md` (or `references/rhoso.md`) to map the first error message to candidates (for
-example `No valid host`: project quota exceeded (usually rejected at
-nova-api with 403 `Quota exceeded`, not NoValidHost; rule it out first),
-compute service down or disabled,
-placement, scheduler filters). Prefer the candidate that explains the
+`references/rhosp.md` (or `references/rhoso.md`) to map the first error
+message to candidates (for example `No valid host`: project quota exceeded
+(usually rejected at nova-api with 403 `Quota exceeded`, not NoValidHost;
+rule it out first), compute service down or disabled, placement, server
+group policy, scheduler filters). Prefer the candidate that explains the
 first error, not a later side effect.
 
 ## 4. Evidence
@@ -104,14 +104,20 @@ ostack cp-health
 ostack node <node> df
 ostack node <node> free
 ostack node <node> uptime
+ostack os resource provider usage show <id>
+ostack os resource provider inventory list <id>
+ostack os server group show <id>
+ostack os volume service list
 ```
 
-Mark each hypothesis `confirmed`, `ruled out` or `not proven`, with the
-exact output line(s) that decide it. Rules for evidence:
+Prefer the `info`, `events` and `logs` commands; `ostack os` (only `list`
+and `show`) adds placement, server group, aggregate and volume service
+status. A `403: policy denies ...` line is a gap (Unknown), not evidence;
+never suggest admin credentials or permission changes. Mark each hypothesis
+`confirmed`, `ruled out` or `not proven` by the exact deciding line(s):
 
 - Every claim cites an `ostack` output line, quoted as printed.
-- A hypothesis without a supporting line stays `not proven`, never
-  `confirmed`.
+- A hypothesis without a supporting line stays `not proven`, never `confirmed`.
 - An empty result (`(no matching log lines)`) is not proof of absence:
   wrong window, rotated log, other node, other request ID. With `--req-id`
   always pass `--since`; "in the last 1h" means older logs were not searched.
@@ -121,10 +127,9 @@ exact output line(s) that decide it. Rules for evidence:
   evidence. With an incomplete inventory (fewer controllers than pacemaker
   nodes in `ostack cp-health`), "no matching lines" is Unknown, never
   `ruled out`; list the missing controllers under Unknowns.
-- Stale request IDs: nova-api can log an earlier (stale) request ID on a
-  later version discovery line (`OPTIONS /`, `GET /`), so `--req-id` can
-  return unrelated lines. Ignore `OPTIONS /` and `GET /` lines that do not
-  match the action or time of the request; never cite them as evidence.
+- Stale request IDs: nova-api version discovery lines (`OPTIONS /`,
+  `GET /`) can carry an earlier request ID. Ignore those that do not match
+  the action or time of the request; never cite them as evidence.
 - Gaps are unknowns, not evidence: `error: <node>: ...` (node not
   searched), `... N earlier lines omitted`, `[withheld: ...]`, `(+N more)`,
   `output truncated`, `overall: UNKNOWN`. A `***` is a redacted secret;

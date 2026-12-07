@@ -69,9 +69,10 @@ the commands listed (read-only).
 | --- | --- | --- |
 | `No valid host` (server in ERROR after boot, resize or migrate) | project quota exceeded (usually rejected at nova-api with 403 `Quota exceeded`, not NoValidHost; rule it out first) | `ostack info quota <project-id>`, `ostack logs nova-api --since <window>` |
 | | compute service down or disabled | `ostack info service`, `ostack info hypervisor` |
-| | placement has no candidates (inventory, allocation ratio, traits) | `ostack logs placement-api --since <window>` |
+| | placement has no candidates (inventory, allocation ratio, traits) | `ostack logs placement-api --since <window>`, `ostack os resource provider usage show <id>` (used), `ostack os resource provider inventory list <id>` (total, reserved, allocation ratio), `ostack os resource provider trait list <id>` (traits the flavor requires) |
+| | server group policy (anti-affinity or affinity) cannot be satisfied | `ostack os server group show <id>` (policy and members; IDs from `ostack os server group list --long`), `ostack logs nova-scheduler --since <window>` |
 | | scheduler filters removed every host | `ostack logs nova-scheduler --since <window>`, `ostack logs nova-conductor --since <window>` |
-| | flavor extra specs no host can satisfy (`trait:*=required`, `aggregate_instance_extra_specs:*`, `resources:*`, `hw:*`) | `ostack info flavor <flavor-id>` (flavor from `ostack info server <id>`) |
+| | flavor extra specs no host can satisfy (`trait:*=required`, `aggregate_instance_extra_specs:*`, `resources:*`, `hw:*`) | `ostack info flavor <flavor-id>` (flavor from `ostack info server <id>`), `ostack os aggregate show <id>` (hosts and metadata; IDs from `ostack os aggregate list`) |
 | `VirtualInterfaceCreateException` or `Timeout waiting for ... network-vif-plugged` (`vif_plugging_timeout`) | network agent or OVN controller down | `ostack info agent` |
 | | spawn timed out waiting for network-vif-plugged | `ostack logs nova-compute --since <window> --node <node>` |
 | | port not bound (`binding_vif_type` is `binding_failed` or `unbound`) | `ostack info port <port-id>` |
@@ -81,7 +82,7 @@ the commands listed (read-only).
 | `DBConnectionError`, `OperationalError`, `Lost connection to MySQL server` | galera unhealthy or not synced | `ostack cp-health` (`galera-bundle`) |
 | | disk full on a controller | `ostack node <node> df` |
 | Volume attach or detach failed, volume stuck in `attaching` or `error` | volume state or attachment wrong | `ostack info volume <volume-id>` |
-| | cinder backend or scheduler error | `ostack logs cinder-volume --since <window>`, `ostack logs cinder-scheduler --since <window>`, `ostack logs cinder-api --since <window>` |
+| | cinder backend or scheduler error | `ostack logs cinder-volume --since <window>`, `ostack logs cinder-scheduler --since <window>`, `ostack logs cinder-api --since <window>`, `ostack os volume service list` (a `cinder-volume` backend `down` or `disabled`) |
 | | compute side connection error | `ostack logs nova-compute --since <window> --node <node>` |
 | Node full (`No space left on device`, services restarting) | filesystem full | `ostack node <node> df` |
 | | memory pressure or recent reboot | `ostack node <node> free`, `ostack node <node> uptime` |
@@ -98,6 +99,11 @@ the commands listed (read-only).
 - `No valid host` is logged by `nova-conductor`; the reason is usually in
   `nova-scheduler` (filters) or `placement-api` (no candidates) lines at the
   same time.
+- The placement resource provider UUID of a compute node is its hypervisor
+  ID from `ostack info hypervisor` (Nova microversion 2.53 or later); or
+  find it by name with `ostack os resource provider list`.
+- `ostack os` runs only `list` and `show`. A `403: policy denies ...` line
+  is a gap (Unknown), not evidence; never suggest admin credentials.
 - Downstream services may log their own request IDs; an empty
   `--req-id` search there is not proof the request never arrived.
 - nova-api `OPTIONS /` and `GET /` (version discovery) lines can carry a

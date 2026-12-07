@@ -612,6 +612,8 @@ def test_trace_request_id_has_logs_and_events_commands() -> None:
 
 RCA_DIR = SKILLS_DIR / "openstack-rca"
 RCA_REFERENCE = RCA_DIR / "references" / "rhosp.md"
+RCA_RHOSO_REFERENCE = RCA_DIR / "references" / "rhoso.md"
+RCA_REFERENCES = (RCA_REFERENCE, RCA_RHOSO_REFERENCE)
 MAX_REFERENCE_LINES = 200
 RCA_STEPS = ("Symptoms", "Timeline", "Hypotheses", "Evidence", "Conclusion")
 REPORT_HEADINGS = (
@@ -676,8 +678,9 @@ def test_openstack_rca_report_template() -> None:
     assert "(report-template.md)" in _rca_text()
 
 
-def test_openstack_rca_reference_length() -> None:
-    lines = RCA_REFERENCE.read_text(encoding="utf-8").splitlines()
+@pytest.mark.parametrize("reference", RCA_REFERENCES, ids=lambda p: p.name)
+def test_openstack_rca_reference_length(reference: Path) -> None:
+    lines = reference.read_text(encoding="utf-8").splitlines()
     assert len(lines) <= MAX_REFERENCE_LINES
 
 
@@ -699,16 +702,44 @@ RCA_FAILURE_PATTERNS = (
     ("DBConnectionError", ("ostack cp-health", "galera-bundle")),
     ("Volume attach", ("ostack info volume", "cinder-volume")),
     ("Node full", ("ostack node <node> df",)),
+    (
+        "No valid host",
+        (
+            "ostack os resource provider usage show <id>",
+            "ostack os resource provider inventory list <id>",
+            "ostack os resource provider trait list <id>",
+            "ostack os server group show <id>",
+            "ostack os aggregate show <id>",
+        ),
+    ),
+    ("Volume attach", ("ostack os volume service list",)),
 )
+RCA_RHOSO_OS_PATTERNS = (
+    (
+        "No valid host",
+        (
+            "ostack os resource provider usage show <id>",
+            "ostack os resource provider inventory list <id>",
+            "ostack os server group show <id>",
+            "ostack os aggregate show <id>",
+        ),
+    ),
+    ("Volume attach", ("ostack os volume service list",)),
+)
+RCA_PATTERN_CASES = [(RCA_REFERENCE, p, c) for p, c in RCA_FAILURE_PATTERNS] + [
+    (RCA_RHOSO_REFERENCE, p, c) for p, c in RCA_RHOSO_OS_PATTERNS
+]
 
 
 @pytest.mark.parametrize(
-    "pattern, commands",
-    RCA_FAILURE_PATTERNS,
-    ids=[f"rca-{pattern}-{i}" for i, (pattern, _) in enumerate(RCA_FAILURE_PATTERNS)],
+    "reference, pattern, commands",
+    RCA_PATTERN_CASES,
+    ids=[f"rca-{ref.stem}-{pattern}-{i}" for i, (ref, pattern, _) in enumerate(RCA_PATTERN_CASES)],
 )
-def test_openstack_rca_reference_failure_patterns(pattern: str, commands: Tuple[str, ...]) -> None:
-    text = RCA_REFERENCE.read_text(encoding="utf-8")
+def test_openstack_rca_reference_failure_patterns(
+    reference: Path, pattern: str, commands: Tuple[str, ...]
+) -> None:
+    text = reference.read_text(encoding="utf-8")
     section = text.split("## Failure patterns", 1)[1].split("\n## ", 1)[0]
     rows: List[str] = []
     for line in section.splitlines():
@@ -720,6 +751,65 @@ def test_openstack_rca_reference_failure_patterns(pattern: str, commands: Tuple[
     assert matching, pattern
     for command in commands:
         assert any(command in row for row in matching), (pattern, command)
+
+
+def test_openstack_rca_rhoso_volume_service_is_not_a_log() -> None:
+    text = " ".join(RCA_RHOSO_REFERENCE.read_text(encoding="utf-8").split())
+    row = [r for r in text.split(" | | ") if "ostack os volume service list" in r]
+    assert row
+    assert "no substitute for its logs" in row[0]
+    assert "stays Unknown" in row[0]
+
+
+@pytest.mark.parametrize("reference", RCA_REFERENCES, ids=lambda p: p.name)
+def test_openstack_rca_reference_placement_hint(reference: Path) -> None:
+    hints = " ".join(reference.read_text(encoding="utf-8").split("## Hints", 1)[1].split())
+    assert "hypervisor ID from `ostack info hypervisor` (Nova microversion 2.53" in hints
+    assert "`ostack os resource provider list`" in hints
+
+
+def _rca_os_spans() -> List[str]:
+    spans: List[str] = []
+    for md in sorted(RCA_DIR.rglob("*.md")):
+        blocks, _, inline = extract_code(md.read_text(encoding="utf-8"))
+        for code in [line.strip() for line in blocks] + inline:
+            if code.split()[:2] == ["ostack", "os"] and code != "ostack os":
+                spans.append(code)
+    return spans
+
+
+def test_openstack_rca_os_commands_are_allowed_pairs() -> None:
+    spans = _rca_os_spans()
+    assert len(spans) >= 10
+    for span in spans:
+        assert validate_ostack_command(span) is None, span
+        command = os_command_words(span)
+        assert command is not None, span
+        assert command in readonly.OPENSTACK_ALLOWED, span
+        assert command[-1] in ("list", "show"), span
+        assert not any(osc._is_format_option(arg) for arg in span.split()), span
+
+
+def test_openstack_rca_os_evidence_block() -> None:
+    body = _split_frontmatter(_rca_text())[1]
+    step = body.split("## 4. Evidence", 1)[1].split("\n## ", 1)[0]
+    blocks, _, _ = extract_code(step)
+    commands = {line.strip() for line in blocks}
+    for command in (
+        "ostack os resource provider usage show <id>",
+        "ostack os resource provider inventory list <id>",
+        "ostack os server group show <id>",
+        "ostack os volume service list",
+    ):
+        assert command in commands, command
+    flat = " ".join(step.split())
+    for phrase in (
+        "Prefer the `info`, `events` and `logs` commands",
+        "`ostack os` (only `list` and `show`)",
+        "A `403: policy denies ...` line is a gap (Unknown), not evidence",
+        "never suggest admin credentials or permission changes",
+    ):
+        assert phrase in flat, phrase
 
 
 def test_readme_lists_openstack_rca() -> None:
@@ -864,7 +954,7 @@ def test_info_os_commands_all_pass_the_lint() -> None:
         "names are already resolved",
         "`ostack os --help` lists every allowed command",
         "Only `list` and `show`\nare allowed",
-        "quotes, wildcards (`*`, `?`), `(`, `!`\n  and other shell metacharacters are rejected",
+        "do not use quotes, wildcards (`*`,\n  `?`), `(`, `!` or other shell metacharacters",
         "`403: policy denies this for the reader role ...`",
         "report the line as is",
         "Never suggest admin credentials",
@@ -874,6 +964,12 @@ def test_info_os_commands_all_pass_the_lint() -> None:
 def test_info_os_guidance(phrase: str) -> None:
     section = INFO_SKILL.read_text(encoding="utf-8").split(OS_SECTION_HEADING, 1)[1]
     assert phrase in section.split("\n## ", 1)[0]
+
+
+def test_info_os_guidance_does_not_claim_rejection() -> None:
+    section = INFO_SKILL.read_text(encoding="utf-8").split(OS_SECTION_HEADING, 1)[1]
+    flat = " ".join(section.split("\n## ", 1)[0].split())
+    assert "metacharacters are rejected" not in flat
 
 
 def test_info_os_403_matches_runner_message() -> None:

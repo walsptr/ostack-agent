@@ -82,8 +82,8 @@ are allowed (some resources have only one). `--long` adds list columns,
 | Load balancer | Load balancers, listeners, pools, members, health monitors | `ostack os loadbalancer list`, `ostack os loadbalancer listener list`, `ostack os loadbalancer pool list`, `ostack os loadbalancer member list <pool-id>`, `ostack os loadbalancer healthmonitor list` |
 | Orchestration | Heat stacks, their resources and events | `ostack os stack list`, `ostack os stack resource list <stack>`, `ostack os stack event list <stack>` |
 
-- Filter values must be plain words: quotes, wildcards (`*`, `?`), `(`, `!`
-  and other shell metacharacters are rejected. Filter by an exact value, or
+- Filter values must be plain words: do not use quotes, wildcards (`*`,
+  `?`), `(`, `!` or other shell metacharacters. Filter by an exact value, or
   list and read the output.
 - `403: policy denies this for the reader role ...` means the reader role may
   not read it: report the line as is. Never suggest admin credentials, and
