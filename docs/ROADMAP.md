@@ -441,6 +441,60 @@ section 6). TripleO director context: the default sudoers of `stack` is only
 - R3-1 (Medium, doc): README `sudo -iu ostack-agent` / `sudo -u ostack-agent
   tee` → `sudo runuser -l ostack-agent` (TripleO note). Acceptance: doc test
   that README has no `sudo -iu ostack-agent`.
+- R3-17 (Medium) read coverage — `ostack os`. Do it after R3-8, R3-6, R3-3,
+  R3-1. Changes the `ostack` CLI surface and adds `openstack` (OSC) as a
+  runtime tool: write a DECISIONS entry and update AGENTS.md section 2 (CLI
+  surface) in the same task. OSC is not a core dependency today (minimal deps:
+  openstacksdk, pyyaml, typer): install it as an optional extra (e.g.
+  `[osc]`) in the venv, run the `openstack` next to the venv's Python, and
+  fail with one clear line when it is missing. This is not a generic "run
+  any command" feature: only the allowlisted (resource, action) pairs below.
+  1. Guard: extend `readonly.check_openstack_argv` / `OPENSTACK_ALLOWED` to an
+     explicit allowlist of (resource, action) pairs, actions only
+     `list`/`show` (plus `event list|show`, `resource list` where named):
+     server, server event, server group, flavor, image, keypair, network,
+     subnet, port, router, floating ip, security group, security group rule,
+     network agent, availability zone, volume, volume type, volume snapshot,
+     volume backup, volume service, compute service, hypervisor, aggregate,
+     host, project, quota (show), limits (show), resource provider, resource
+     provider inventory/usage/trait (osc-placement, if installed), trait,
+     loadbalancer/listener/pool/member/healthmonitor (if octavia), stack
+     list, stack resource list, stack event list.
+     ALWAYS denied (tests): console url, console log (may hold secrets;
+     revisit later), server password, server ssh, stack
+     show/environment/template/output, configuration show, credential(s),
+     ec2 credentials, application credential, secret / secret container
+     (barbican), token, object save/show, container save; any write verb
+     anywhere; options that change auth/endpoint or write output to a file
+     (existing guard rules).
+  2. `ostack os <resource...> <list|show> [args] [--json] [--long]`: runs
+     `openstack` as an argv list (no shell, `-f json`, `OS_CLOUD` from
+     config, timeout 60 s, minimal env); the argv is checked by the guard
+     before running; output → `redact_obj` → compact text (show: `key:
+     value`, ≤ 80 lines; list: table ≤ 40 rows + "N more"), long values
+     clipped; `--json` returns redacted JSON. 403/404 → one clear line (e.g.
+     "403: policy denies this for the reader role — ask an operator with
+     admin to run it"), never a suggestion to use admin credentials.
+     `ostack os --help` lists every allowed (resource, action) pair from the
+     same table.
+  3. `ostack info` detail views resolve names next to IDs (flavor, image,
+     project, networks in addresses, security groups, attached volumes) with
+     one cached lookup per kind; a lookup failure → ID only, never an error.
+  4. Runtime/provider: `os` added to the openai-compat tool allowlist; the
+     runtime profile is unchanged (`Bash(ostack:*)` already covers it;
+     `Bash(openstack:*)` stays denied).
+  5. Skills: `openstack-info` gets a table "question → `ostack os ...`";
+     `openstack-rca` and `references/rhosp.md`/`rhoso.md` use `ostack os`
+     where it gives evidence (e.g. `ostack os port show`, `ostack os resource
+     provider usage show`, `ostack os volume show`).
+  6. Tests: every allowed pair builds the exact argv; every denied item and
+     write verbs rejected; redaction on fixture JSON with planted secrets;
+     table/list truncation; 403 message; name resolution with a fake cloud;
+     sync test between the guard table, the `--help` text and the skill
+     table. Lab check next round: run each allowed pair once with the reader
+     credential, record 200/403.
+  Split into several loop tasks (guard → command → name resolution →
+  provider/skills).
 - R3-10 (Medium): when a command is denied the agent suggests widening the
   permissions (allowlist `ssh`/`openstack`, `/permissions`). The system prompt
   and skills must say: never suggest changing permissions or the allowlist;
@@ -508,6 +562,9 @@ The lab TUI works but feels not interactive enough. Items (operator request):
 9. Line mode (without the `[tui]` extra) also gets a simple banner and spinner.
 10. Progress text never appears in the final output of `ask`; in `ask`,
     progress goes to stderr only (R3-13).
+11. TUI tool block for `ostack os` (M5.1 R3-17): the header shows resource +
+    name/ID + status (e.g. "▸ ostack os server show web-01  ACTIVE  0.8s"),
+    body = redacted output, collapsible.
 Acceptance: snapshot/pilot tests of the TUI (banner, spinner shown while
 waiting, cancel, markdown rendering); the banner never exceeds the terminal
 width; the persona prompt is locked by tests (does not mention code,

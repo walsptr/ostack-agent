@@ -330,7 +330,7 @@ Follow-up M5 README 6 (reviewer LOW): langkah 3 setup `claude-code` belum menyeb
 
 Follow-up M5.1 R3-4 (reviewer/tester, LOW/Info): adopsi menulis isi `sshd_config` dari pembacaan awal play (baca ulang/cek checksum tepat sebelum copy); kasus `{{`/`{%` di `sshd_config` belum diuji end-to-end lewat Ansible; pola wildcard `Match User ostack-*`/`Match all` sebelum blok tidak dihitung (sudah begitu sebelumnya, ditangkap cek `sshd -T` setelah reload); adopsi file CRLF menulis blok LF; baris komentar/`fail_msg` terlalu panjang.
 
-Uji lab ronde 3 (2026-12-07, manusia + agent interaktif): alur setup operator ujung ke ujung lulus di RHOSP 17.1 (user runtime, wrapper Ansible di 5 node, credential reader `--dedicated-user`, agent M5 `claude-code`: health check, RCA No valid host, guard O-1). Laporan `docs/lab-tests/2026-12-07-rhosp17.1-round3.md`. Isu R3-1..R3-16 masuk ROADMAP M5.1 (R3-4 sudah selesai); permintaan operator TUI/persona jadi milestone baru M5.2; TARGET dinaikkan ke M5.2. Urutan yang disarankan: R3-8, R3-6, R3-3, R3-1, R3-10/R3-11, lalu Low, lalu M5.2.
+Uji lab ronde 3 (2026-12-07, manusia + agent interaktif): alur setup operator ujung ke ujung lulus di RHOSP 17.1 (user runtime, wrapper Ansible di 5 node, credential reader `--dedicated-user`, agent M5 `claude-code`: health check, RCA No valid host, guard O-1). Laporan `docs/lab-tests/2026-12-07-rhosp17.1-round3.md`. Isu R3-1..R3-16 masuk ROADMAP M5.1 (R3-4 sudah selesai); permintaan operator TUI/persona jadi milestone baru M5.2; TARGET dinaikkan ke M5.2. Urutan yang disarankan: R3-8, R3-6, R3-3, R3-1, R3-17 (`ostack os`, dipecah beberapa task), R3-10/R3-11, lalu Low, lalu M5.2 (termasuk butir 11 blok tool `ostack os`).
 
 ## Next task
 -
