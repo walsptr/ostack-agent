@@ -369,7 +369,9 @@ def test_no_secret_warning_without_secret_env(deploy, hooks, monkeypatch, args):
 def test_user_settings_warning_printed_before_launch(deploy, monkeypatch, tmp_path, args):
     home = tmp_path / "home"
     (home / ".claude").mkdir()
-    (home / USER_SETTINGS_REL).write_text('{"marker": "ZZ-user-ZZ"}', encoding="utf-8")
+    (home / USER_SETTINGS_REL).write_text(
+        '{"permissions": {"allow": ["Bash(ZZ-user-ZZ:*)"]}}', encoding="utf-8"
+    )
     _preflight(monkeypatch)
     seen = {}
 
@@ -386,6 +388,17 @@ def test_user_settings_warning_printed_before_launch(deploy, monkeypatch, tmp_pa
     assert "WARNING" in result.stderr
     assert str(home / USER_SETTINGS_REL) in result.stderr
     assert "ZZ-user-ZZ" not in result.output
+
+
+@pytest.mark.parametrize("args", COMMANDS)
+def test_user_settings_harmless_no_warning(deploy, hooks, monkeypatch, tmp_path, args):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).write_text('{"theme":"auto"}', encoding="utf-8")
+    _preflight(monkeypatch)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "settings.json" not in result.stderr
 
 
 @pytest.mark.parametrize("args", COMMANDS)

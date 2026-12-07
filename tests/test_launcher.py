@@ -356,10 +356,123 @@ def test_user_settings_absent_no_warning(deploy, home):
     assert run(deploy, environ=_env_with_home(home)).warnings == ()
 
 
-def test_user_settings_present_warns_without_content(deploy, home):
-    (home / ".claude").mkdir()
+RISKY_ALLOW = '{"permissions": {"allow": ["Bash(ssh:*)"]}}'
+WARNING_TAIL = (
+    "exists; Claude Code merges it with the runtime profile and "
+    "its allow rules can widen the permissions; keep no allow rules there"
+)
+
+
+def _write_user_settings(home, content):
+    (home / ".claude").mkdir(exist_ok=True)
+    path = home / USER_SETTINGS_REL
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _expected_warning(home):
+    return f"WARNING: {home / USER_SETTINGS_REL} {WARNING_TAIL}"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"theme":"auto"}',
+        "{}",
+        '{"permissions":{}}',
+        '{"permissions":{"allow":[],"additionalDirectories":[]}}',
+        '{"permissions":{"deny":["Bash(rm:*)"]}}',
+        '{"permissions":{"defaultMode":"default"}}',
+        '{"permissions":{"disableBypassPermissionsMode":"disable"}}',
+        '{"permissions":{"ask":["Bash(ostack:*)"],"deny":[]}}',
+        '{"$schema":"https://json.schemastore.org/claude-code-settings.json","theme":"dark"}',
+        '{"theme":"dark","permissions":{"allow":[],"deny":[],"ask":[]}}',
+        ' \n{"theme": "auto"}\n',
+    ],
+)
+def test_user_settings_harmless_no_warning(deploy, home, content):
+    _write_user_settings(home, content)
+    assert run(deploy, environ=_env_with_home(home)).warnings == ()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        RISKY_ALLOW,
+        '{"permissions":{"allow":"Bash"}}',
+        '{"permissions":{"allow":{}}}',
+        '{"permissions":{"allow":null}}',
+        '{"permissions":{"additionalDirectories":["/"]}}',
+        '{"permissions":{"additionalDirectories":"/"}}',
+        '{"permissions":{"defaultMode":"bypassPermissions"}}',
+        '{"permissions":{"defaultMode":"acceptEdits"}}',
+        '{"permissions":{"defaultMode":null}}',
+        '{"permissions":{"defaultMode":"Default"}}',
+        '{"permissions":[]}',
+        '{"permissions":null}',
+        '{"permissions":"allow"}',
+        '{"hooks":{}}',
+        '{"hooks":{"PreToolUse":[]}}',
+        '{"apiKeyHelper":"/bin/true"}',
+        '{"env":{}}',
+        '{"env":{"PATH":"/tmp"}}',
+        '{"theme":"auto","permissions":{"deny":[]},"env":null}',
+        '{"permissions":{"disableBypassPermissionsMode":"enable"}}',
+        '{"permissions":{"disableBypassPermissionsMode":true}}',
+        '{"permissions":{"unknownSubkey":[]}}',
+        '{"permissions":{"allowedTools":["Bash"]}}',
+        '{"statusLine":{"type":"command","command":"/bin/true"}}',
+        '{"enabledPlugins":{"x@y":true}}',
+        '{"extraKnownMarketplaces":{}}',
+        '{"enableAllProjectMcpServers":true}',
+        '{"enabledMcpjsonServers":["x"]}',
+        '{"otelHeadersHelper":"/bin/true"}',
+        '{"awsAuthRefresh":"/bin/true"}',
+        '{"awsCredentialExport":"/bin/true"}',
+        '{"model":"x"}',
+        '{"theme":"auto","someUnknownKey":1}',
+        # duplicate keys: parsers could disagree on which value wins
+        '{"permissions":{"allow":["Bash"]},"permissions":{}}',
+        '{"permissions":{"allow":["Bash"],"allow":[]}}',
+    ],
+)
+def test_user_settings_risky_warns(deploy, home, content):
+    _write_user_settings(home, content)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"{",
+        b"not json",
+        b"[]",
+        b"null",
+        b'"text"',
+        b"42",
+        b'{"theme":"auto"} {}',
+        b'\xff\xfe{"theme":"auto"}',
+        b'{"theme":"\xe9"}',
+        b'\xef\xbb\xbf{"theme":"auto"}',
+        b"[" * 50000,
+    ],
+)
+def test_user_settings_unparsable_warns(deploy, home, content):
+    _write_user_settings(home, content)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_user_settings_risky_warning_has_no_content(deploy, home):
     marker = "ZZ-user-marker-ZZ"
-    (home / USER_SETTINGS_REL).write_text('{"x": "' + marker + '"}', encoding="utf-8")
+    _write_user_settings(
+        home,
+        '{"permissions":{"allow":["Bash(' + marker + ':*)"],"defaultMode":"' + marker + '"},'
+        '"env":{"' + marker + '":"' + marker + '"},"apiKeyHelper":"' + marker + '"}',
+    )
     pre = run(deploy, environ=_env_with_home(home))
     assert len(pre.warnings) == 1
     warning = pre.warnings[0]
@@ -368,15 +481,179 @@ def test_user_settings_present_warns_without_content(deploy, home):
     assert marker not in warning
 
 
+def test_user_settings_unparsable_warning_has_no_content(deploy, home):
+    marker = "ZZ-user-marker-ZZ"
+    _write_user_settings(home, '{"' + marker + '": ')
+    (warning,) = run(deploy, environ=_env_with_home(home)).warnings
+    assert marker not in warning
+
+
+def test_user_settings_size_cap_boundary(deploy, home):
+    cap = launcher.MAX_USER_SETTINGS_BYTES
+    assert cap == 64 * 1024
+    prefix, suffix = '{"theme":"', '"}'
+    filler = "a" * (cap - len(prefix) - len(suffix))
+    _write_user_settings(home, prefix + filler + suffix)
+    assert (home / USER_SETTINGS_REL).stat().st_size == cap
+    assert run(deploy, environ=_env_with_home(home)).warnings == ()
+    _write_user_settings(home, prefix + filler + "a" + suffix)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_user_settings_injected_reader_oversize_result_warns(deploy, home):
+    _write_user_settings(home, "{}")
+    data = b'{"theme":"' + b"a" * launcher.MAX_USER_SETTINGS_BYTES + b'"}'
+    pre = run(deploy, environ=_env_with_home(home), read_user_settings=lambda path: data)
+    assert pre.warnings == (_expected_warning(home),)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [PermissionError("denied"), OSError("io"), LaunchError("file is too large: x")],
+)
+def test_user_settings_read_error_warns(deploy, home, exc):
+    _write_user_settings(home, "{}")
+
+    def reader(path):
+        raise exc
+
+    pre = run(deploy, environ=_env_with_home(home), read_user_settings=reader)
+    assert pre.warnings == (_expected_warning(home),)
+
+
+def test_user_settings_reader_gets_the_path(deploy, home):
+    _write_user_settings(home, "{}")
+    seen = []
+
+    def reader(path):
+        seen.append(path)
+        return b'{"theme":"auto"}'
+
+    assert run(deploy, environ=_env_with_home(home), read_user_settings=reader).warnings == ()
+    assert seen == [str(home / USER_SETTINGS_REL)]
+
+
+def test_user_settings_absent_reader_not_called(deploy, home):
+    def reader(path):
+        raise AssertionError("must not read a missing file")
+
+    assert run(deploy, environ=_env_with_home(home), read_user_settings=reader).warnings == ()
+
+
+def test_user_settings_lstat_error_warns(deploy, home):
+    user_path = str(home / USER_SETTINGS_REL)
+
+    def lstat_fn(path):
+        if path == user_path:
+            raise PermissionError("denied")
+        return os.lstat(path)
+
+    pre = run(deploy, environ=_env_with_home(home), lstat_fn=lstat_fn)
+    assert pre.warnings == (_expected_warning(home),)
+
+
 def test_user_settings_broken_symlink_warns(deploy, home):
     (home / ".claude").mkdir()
     (home / USER_SETTINGS_REL).symlink_to(home / "nope")
-    assert len(run(deploy, environ=_env_with_home(home)).warnings) == 1
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_user_settings_symlink_to_harmless_file_warns_without_reading(deploy, home):
+    target = home / "harmless.json"
+    target.write_text('{"theme":"auto"}', encoding="utf-8")
+    (home / ".claude").mkdir()
+    (home / USER_SETTINGS_REL).symlink_to(target)
+
+    def reader(path):
+        raise AssertionError("must not read through a symlink")
+
+    pre = run(deploy, environ=_env_with_home(home), read_user_settings=reader)
+    assert pre.warnings == (_expected_warning(home),)
+
+
+def test_user_settings_directory_warns(deploy, home):
+    (home / USER_SETTINGS_REL).mkdir(parents=True)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_read_user_settings_does_not_follow_symlink(tmp_path):
+    target = tmp_path / "target.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        launcher._read_user_settings(str(link))
+    assert launcher._read_user_settings(str(target)) == b"{}"
+
+
+def test_read_user_settings_size_cap(tmp_path):
+    path = tmp_path / "big.json"
+    path.write_bytes(b"a" * (launcher.MAX_USER_SETTINGS_BYTES + 1))
+    with pytest.raises(LaunchError, match="too large"):
+        launcher._read_user_settings(str(path))
+    path.write_bytes(b"a" * launcher.MAX_USER_SETTINGS_BYTES)
+    assert len(launcher._read_user_settings(str(path))) == launcher.MAX_USER_SETTINGS_BYTES
+
+
+def test_read_user_settings_fifo_does_not_block(tmp_path):
+    # Simulates a FIFO swapped in after lstat: the open must not wait for a
+    # writer (O_NONBLOCK) and the non-regular file is then rejected.
+    import signal
+
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+
+    def timeout(signum, frame):
+        raise AssertionError("open of a FIFO blocked")
+
+    old = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(5)
+    try:
+        with pytest.raises(LaunchError, match="not a regular file"):
+            launcher._read_user_settings(str(fifo))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_user_settings_fifo_warns(deploy, home):
+    (home / ".claude").mkdir()
+    os.mkfifo(home / USER_SETTINGS_REL)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_read_user_settings_rejects_non_regular(tmp_path):
+    with pytest.raises((OSError, LaunchError)):
+        launcher._read_user_settings(str(tmp_path))
+
+
+def test_preflight_default_reader_is_capped_nofollow_reader():
+    default = inspect.signature(preflight).parameters["read_user_settings"].default
+    assert default is launcher._read_user_settings
+
+
+def test_agent_preflight_does_not_read_user_settings():
+    params = inspect.signature(launcher.agent_preflight).parameters
+    assert "read_user_settings" not in params
+    assert "lstat_fn" not in params
+    source = inspect.getsource(launcher.agent_preflight)
+    assert "_user_settings_warning" not in source
+    assert "USER_SETTINGS_REL" not in source
+
+
+def test_user_settings_harmless_keeps_project_checks(deploy, home):
+    _write_user_settings(home, '{"theme":"auto"}')
+    (deploy / LOCAL_SETTINGS_REL).write_text("{}", encoding="utf-8")
+    with pytest.raises(LaunchError, match="settings.local.json"):
+        run(deploy, environ=_env_with_home(home))
+    (deploy / LOCAL_SETTINGS_REL).unlink()
+    (deploy / PROJECT_SETTINGS_REL).write_text('{"theme":"auto"}', encoding="utf-8")
+    with pytest.raises(LaunchError, match="not an exact copy"):
+        run(deploy, environ=_env_with_home(home))
 
 
 def test_user_settings_warning_after_allow_user_warning(deploy, home):
-    (home / ".claude").mkdir()
-    (home / USER_SETTINGS_REL).write_text("{}", encoding="utf-8")
+    _write_user_settings(home, RISKY_ALLOW)
     pre = run(deploy, allow_user="stack", name="stack", environ=_env_with_home(home))
     assert len(pre.warnings) == 2
     assert "allow_user" in pre.warnings[0]
@@ -384,8 +661,7 @@ def test_user_settings_warning_after_allow_user_warning(deploy, home):
 
 
 def test_user_settings_uses_passwd_home_when_home_unset(deploy, home):
-    (home / ".claude").mkdir()
-    (home / USER_SETTINGS_REL).write_text("{}", encoding="utf-8")
+    _write_user_settings(home, RISKY_ALLOW)
     seen = []
 
     def home_dir(uid):
@@ -601,6 +877,7 @@ def test_default_venv_bin_does_not_resolve_symlinks(tmp_path, monkeypatch):
 
 STDLIB_ALLOWED = {
     "hashlib",
+    "json",
     "os",
     "pwd",
     "shutil",

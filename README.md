@@ -573,7 +573,17 @@ ostack ask "is the control plane healthy?"
 ```
 
 `ostack chat` and `ostack ask` print a warning on stderr (and still start)
-when `~/.claude/settings.json` of `ostack-agent` exists, and they never pass
+when `~/.claude/settings.json` of `ostack-agent` could widen the permissions
+or cannot be checked. The check is an allowlist: the file is harmless only
+when it is a UTF-8 JSON object of at most 64 KiB (a regular file, not a
+symlink, no repeated keys) whose top-level keys are only `$schema`, `theme`
+and `permissions`, and whose `permissions` holds only `deny`, `ask`, an
+empty `allow` or `additionalDirectories` list, `defaultMode: "default"` or
+`disableBypassPermissionsMode: "disable"`; any other key (for example
+`hooks`, `env`, `statusLine`, `enabledPlugins`, `model`) gives the warning.
+A file such as `{"theme":"auto"}`, written by the CLI at login, gives no
+warning. The warning names only the
+path, never the file content. They never pass
 `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
 `OS_APPLICATION_CREDENTIAL_SECRET` or `OS_CLIENT_SECRET` to Claude Code
 (the warning names the variable, never its value); `ostack` reads the
@@ -1088,7 +1098,8 @@ to the model endpoint.**
   allow again what the profile does not. The preflight refuses a
   `.claude/settings.local.json` (and a `.claude/settings.json` that is not
   an exact copy of the profile) in the deploy root, but only warns about a
-  user-level `~/.claude/settings.json`; keep no allow rules there (see
+  user-level `~/.claude/settings.json` that could widen the permissions or
+  cannot be parsed; keep no allow rules there (see
   [step 7](#7-run-the-agent)).
 - Every `ostack` command still goes through the `readonly` guard, and ssh
   to the nodes reaches only the node wrapper.
@@ -1907,7 +1918,8 @@ or not byte-identical to this version (sha256), a
 symlink or not byte-identical to the profile (an exact copy is allowed), or
 no `claude` on `PATH` (the venv `bin` is put first on `PATH`). An invalid
 `config.yaml` also exits 1. A `~/.claude/settings.json` of the running user
-only prints a warning on stderr. `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
+that could widen the permissions (or cannot be checked) only prints a
+warning on stderr. `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
 `OS_APPLICATION_CREDENTIAL_SECRET` and `OS_CLIENT_SECRET` are removed from
 the environment of `claude`, with one stderr warning that names them (never
 their values); `OS_CLOUD` and all other variables are passed on, and

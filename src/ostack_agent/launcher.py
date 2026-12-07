@@ -19,7 +19,10 @@ Security properties:
   there unless it is a regular file (not a symlink) byte-identical to the
   profile (the documented "copy the profile" alternative);
 - a user-level ``~/.claude/settings.json`` only produces a warning (it is
-  merged by Claude Code and could allow again what the profile does not);
+  merged by Claude Code and could allow again what the profile does not),
+  and only when it could widen the permissions (:func:`user_settings_risky`)
+  or cannot be checked; it is read without following a symlink, capped at
+  :data:`MAX_USER_SETTINGS_BYTES`, and its content is never printed;
 - OpenStack secrets in the environment (:data:`SECRET_ENV_VARS`) are never
   passed to ``claude``; ``ostack`` reads the credential from clouds.yaml;
 - every launched session carries :data:`SESSION_ENV_MARKER` in its
@@ -40,6 +43,7 @@ injectable so the checks can be tested without a real ``claude``.
 """
 
 import hashlib
+import json
 import os
 import pwd
 import shutil
@@ -62,6 +66,19 @@ CLAUDE_BIN = "claude"
 REFUSED_USERS = ("root", "stack")
 # The profile is a small JSON file; refuse to hash anything much larger.
 MAX_PROFILE_BYTES = 1024 * 1024
+# ~/.claude/settings.json larger than this only produces the warning.
+MAX_USER_SETTINGS_BYTES = 64 * 1024
+# Allowlist of inert top-level user settings keys; any other key (hooks,
+# apiKeyHelper, env, statusLine, plugins, MCP servers, unknown keys, ...)
+# produces the warning.
+HARMLESS_USER_SETTINGS_KEYS = ("$schema", "theme", "permissions")
+# permissions.* subkeys that can only narrow the permissions (values not
+# inspected); any subkey not here or in the checks below produces the warning.
+HARMLESS_PERMISSION_KEYS = ("deny", "ask")
+# permissions.* subkeys accepted only as an empty list.
+EMPTY_PERMISSION_LISTS = ("allow", "additionalDirectories")
+# permissions.* subkeys accepted only with this exact value.
+FIXED_PERMISSION_VALUES = (("defaultMode", "default"), ("disableBypassPermissionsMode", "disable"))
 # OpenStack secret variables removed from the environment of ``claude``.
 # Only their names are ever reported, never their values.
 SECRET_ENV_VARS = (
@@ -167,7 +184,18 @@ def _username(uid: int) -> str:
 
 def _read_profile(path: str) -> bytes:
     """Read a settings file without following a symlink, capped in size."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    return _read_capped(path, MAX_PROFILE_BYTES)
+
+
+def _read_user_settings(path: str) -> bytes:
+    """Read ``~/.claude/settings.json`` without following a symlink (64 KiB cap)."""
+    return _read_capped(path, MAX_USER_SETTINGS_BYTES)
+
+
+def _read_capped(path: str, limit: int) -> bytes:
+    # O_NONBLOCK: a FIFO swapped in after lstat must not block the open;
+    # fstat below then rejects it. No effect on regular files.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -179,7 +207,7 @@ def _read_profile(path: str) -> bytes:
             if not chunk:
                 break
             size += len(chunk)
-            if size > MAX_PROFILE_BYTES:
+            if size > limit:
                 raise LaunchError(f"file is too large: {path}")
             chunks.append(chunk)
         return b"".join(chunks)
@@ -239,21 +267,91 @@ def _check_project_settings(
         raise LaunchError(refusal)
 
 
-def _user_settings_warning(home: str, lstat_fn: Callable[[str], os.stat_result]) -> Optional[str]:
-    """Warning text when the user-level settings file exists (or cannot be checked)."""
+class _DuplicateKey(ValueError):
+    """A JSON object repeats a key (the parsers could disagree on its value)."""
+
+
+def _object_no_duplicates(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    result: Dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKey("duplicate key")
+        result[key] = value
+    return result
+
+
+def user_settings_risky(data: bytes) -> bool:
+    """True when user settings bytes could widen the runtime permissions.
+
+    Allowlist, fail-safe: only a UTF-8 JSON object without duplicate keys
+    whose top-level keys are all in :data:`HARMLESS_USER_SETTINGS_KEYS` is
+    harmless, and then only when ``permissions`` (if present) is an object
+    whose subkeys are in :data:`HARMLESS_PERMISSION_KEYS`, are an empty list
+    for :data:`EMPTY_PERMISSION_LISTS`, or have the exact value of
+    :data:`FIXED_PERMISSION_VALUES`. Everything else is risky.
+    """
+    try:
+        root = json.loads(data.decode("utf-8"), object_pairs_hook=_object_no_duplicates)
+    except (ValueError, RecursionError):
+        return True
+    if not isinstance(root, dict):
+        return True
+    if any(key not in HARMLESS_USER_SETTINGS_KEYS for key in root):
+        return True
+    if "permissions" not in root:
+        return False
+    permissions = root["permissions"]
+    if not isinstance(permissions, dict):
+        return True
+    fixed = dict(FIXED_PERMISSION_VALUES)
+    for key, value in permissions.items():
+        if key in HARMLESS_PERMISSION_KEYS:
+            continue
+        if key in EMPTY_PERMISSION_LISTS:
+            if value != []:
+                return True
+            continue
+        if key in fixed:
+            if not isinstance(value, str) or value != fixed[key]:
+                return True
+            continue
+        return True
+    return False
+
+
+def _user_settings_warning(
+    home: str,
+    lstat_fn: Callable[[str], os.stat_result],
+    read_settings: Callable[[str], bytes],
+) -> Optional[str]:
+    """Warning text when the user-level settings could widen the permissions.
+
+    Also warns when the file cannot be checked: ``lstat`` or read fails, it
+    is a symlink or not a regular file, it is too large, or it does not
+    parse. Only the path is ever printed, never the content.
+    """
     if not home or not os.path.isabs(home):
         return None
     path = os.path.join(home, USER_SETTINGS_REL)
-    try:
-        lstat_fn(path)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        pass
-    return (
+    warning = (
         f"WARNING: {path} exists; Claude Code merges it with the runtime profile and "
         "its allow rules can widen the permissions; keep no allow rules there"
     )
+    try:
+        mode = lstat_fn(path).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return warning
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        return warning
+    try:
+        data = read_settings(path)
+    except (OSError, LaunchError):
+        return warning
+    if len(data) > MAX_USER_SETTINGS_BYTES or user_settings_risky(data):
+        return warning
+    return None
 
 
 def _is_dir(stat_fn: Callable[[str], os.stat_result], path: str) -> bool:
@@ -317,6 +415,7 @@ def preflight(
     lstat_fn: Callable[[str], os.stat_result] = os.lstat,
     read_profile: Callable[[str], bytes] = _read_profile,
     home_dir: Callable[[int], str] = _home_dir,
+    read_user_settings: Callable[[str], bytes] = _read_user_settings,
 ) -> Preflight:
     """Run every check before starting ``claude``; raise :class:`LaunchError`.
 
@@ -324,7 +423,8 @@ def preflight(
     :data:`DEFAULT_DEPLOY_ROOT`). ``claude`` is looked up on the ``PATH``
     that :func:`launch_env` builds from ``environ`` and ``venv_bin``; the
     user settings file is looked up below ``HOME`` from ``environ`` (or the
-    passwd home directory when ``HOME`` is unset).
+    passwd home directory when ``HOME`` is unset) and read with
+    ``read_user_settings``.
     """
     if environ is None:
         environ = os.environ
@@ -369,7 +469,7 @@ def preflight(
     _check_project_settings(os.path.join(root, PROJECT_SETTINGS_REL), lstat_fn, read_profile)
 
     home = environ.get("HOME") or home_dir(euid)
-    settings_warning = _user_settings_warning(home, lstat_fn)
+    settings_warning = _user_settings_warning(home, lstat_fn, read_user_settings)
     if settings_warning:
         warnings.append(settings_warning)
 

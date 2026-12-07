@@ -514,6 +514,8 @@ section 6). TripleO director context: the default sudoers of `stack` is only
      and the skip option.
   Split into several loop tasks (guard → command → name resolution →
   provider/skills).
+  **Done** (parts 1, 1b, 2a–2c, 3a–3c, 4, 5a, 5b and 7; item 8 with 2a;
+  lab check of each pair is left for the next lab round).
 - R3-10 (Medium): when a command is denied the agent suggests widening the
   permissions (allowlist `ssh`/`openstack`, `/permissions`). The system prompt
   and skills must say: never suggest changing permissions or the allowlist;
@@ -528,6 +530,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   README documents the limit (system-scope reader or a policy override is the
   cloud owner's choice); the agent never asks for admin credentials (see
   M5.2 persona). Acceptance: tests for the 403 and empty-result messages.
+  **Done** (`Forbidden`/`FORBIDDEN_MESSAGE` in `api/client.py` for
+  `ostack info`/`events`, no policy name or token, no widening advice; the
+  empty-result note already existed as `agent_fields.EMPTY_NOTE`).
 - R3-12 (Low): `runtime/claude-settings.json` `Glob(./**)` is ignored by
   Claude CLI 2.1.337 ("use Read(./**)"); update the profile and its tests.
   **Done** (Glob rule dropped, `Grep(./**)` kept until the next lab round).
@@ -535,6 +540,12 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   without permission rules (`{"theme":"auto"}` written by the CLI at login);
   warn only when `permissions` has `allow`/`additionalDirectories` or the file
   cannot be parsed. Acceptance: tests for both cases.
+  **Done** (allowlist: top-level only `$schema`/`theme`/`permissions`;
+  `permissions` only `deny`/`ask`, empty `allow`/`additionalDirectories`,
+  `defaultMode: "default"`, `disableBypassPermissionsMode: "disable"`;
+  anything else, duplicate keys, symlink/non-regular file, > 64 KiB or a
+  read error warns; read with `O_NOFOLLOW|O_NONBLOCK`; content never
+  printed).
 - R3-2 (Low): `setup-runtime-user.sh` does not install the `[tui]` extra.
   Covered by R3-17 item 7 (extras `[osc]` + `[tui]` by default, skip option).
   **Done** (with R3-17 item 7).
