@@ -197,9 +197,12 @@ Prerequisites (checked before anything is created):
 - The OS user `ostack-agent`, its `~/.config/openstack` directory (a real
   directory, not a symlink) and its virtualenv `~/venv` from step 1 must
   exist (else exit 1).
-- `stack` must be able to run commands as `ostack-agent` with
-  `sudo -n -u ostack-agent` without a password prompt; the secret is written
-  through that rule.
+- `stack` must be able to run `sudo -n runuser -u ostack-agent` without a
+  password prompt (the script calls `sudo -n /usr/sbin/runuser -u
+  ostack-agent -- ...`). That needs only a root sudo rule, which the TripleO
+  default sudoers for `stack` (`(root) NOPASSWD: ALL`) already gives; no rule
+  to run as `ostack-agent` is needed. The secret is written through that
+  call.
 - `openstack`, `sudo`, `getent`, `id` and `date` are taken from `PATH`
   (absolute entries only); `openstack` and `sudo` (and `python3` with
   `--dedicated-user`) must not be in a file or directory that group or other
@@ -218,7 +221,7 @@ What it does and prints:
   `GET` and `path`; anything else is refused (exit 2) before any `openstack`
   call. The rules only take effect under the conditions of path (a).
 - The secret is never shown: the output of the create call goes straight
-  into a fixed writer that runs as `ostack-agent` (via `sudo -n -u
+  into a fixed writer that runs as `ostack-agent` (via `sudo -n runuser -u
   ostack-agent`) and stores it only in
   `~ostack-agent/.config/openstack/clouds.yaml` with mode `600` (atomic
   replace; a symlinked or foreign-owned file is refused). Only the

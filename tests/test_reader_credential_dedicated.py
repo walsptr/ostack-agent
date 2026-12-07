@@ -31,6 +31,7 @@ from tests.test_reader_credential_script import (
     Env,
     _assert_no_secret_leak,
     _assert_revoke_output,
+    _assert_runuser_form,
     _clouds_doc,
     _split_heredoc,
     _write_exec,
@@ -918,6 +919,19 @@ def test_revoke_dedicated_deletes_and_removes_entry(denv, args):
     assert doc == {"clouds": {"other": OTHER_CLOUD}}
     assert stat.S_IMODE(denv.clouds.stat().st_mode) == 0o600
     assert sorted(os.listdir(denv.cfg)) == ["clouds.yaml"]
+
+
+def test_dedicated_sudo_calls_use_runuser(denv):
+    result = denv.run("--dedicated-user", PROJECT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    _assert_runuser_form(denv.calls("sudo"), str(denv.home))
+
+
+def test_revoke_dedicated_sudo_calls_use_runuser(denv):
+    _seed_revoke(denv)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    _assert_runuser_form(denv.calls("sudo"), str(denv.home))
 
 
 def test_revoke_dedicated_argv_and_writer(denv):

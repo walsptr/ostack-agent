@@ -218,7 +218,9 @@ SCRIPT_PHRASES = (
     "It refuses to run as root or as `ostack-agent` (exit 2)",
     "`~/.config/openstack` directory",
     "virtualenv `~/venv` from step 1",
-    "`sudo -n -u ostack-agent` without a password prompt",
+    "`sudo -n runuser -u ostack-agent` without a password prompt",
+    "TripleO default sudoers for `stack` (`(root) NOPASSWD: ALL`)",
+    "(via `sudo -n runuser -u ostack-agent`)",
     "`OS_AUTH_URL` must be set (`source ~/overcloudrc`, else exit 2)",
     # fixed name, no silent replace
     "The credential name is fixed: `ostack-agent-reader`, reserved for this script",

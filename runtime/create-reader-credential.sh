@@ -31,8 +31,10 @@
 #   - runs "openstack application credential create ostack-agent-reader
 #     --role reader --expiration <now + N days>" (N: 1..30, default 2) and
 #     pipes its JSON output straight into a fixed Python writer that runs as
-#     ostack-agent (sudo -n -u ostack-agent). The writer replaces only the
-#     overcloud-reader entry of ~ostack-agent/.config/openstack/clouds.yaml
+#     ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent; a root-only
+#     sudo rule such as the TripleO default for stack is enough). The writer
+#     replaces only the overcloud-reader entry of
+#     ~ostack-agent/.config/openstack/clouds.yaml
 #     (mode 600, atomic replace, symlinks refused); other entries are kept.
 #     The secret is never stored in a shell variable, argv, env or file of
 #     the operator, and never printed.
@@ -879,11 +881,11 @@ readonly AGENT_PYTHON="$AGENT_HOME/venv/bin/python"
 
 # --- (d) prerequisites, checked as the agent user ----------------------------
 as_agent() {
-    "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$@"
+    "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$@"
 }
 
 if ! as_agent /usr/bin/test -d "$OS_CONFIG_DIR" || as_agent /usr/bin/test -L "$OS_CONFIG_DIR"; then
-    fail 1 "$OS_CONFIG_DIR is missing, a symlink, or sudo -n -u $AGENT_USER is not allowed; run runtime/setup-runtime-user.sh first"
+    fail 1 "$OS_CONFIG_DIR is missing, a symlink, or 'sudo -n /usr/sbin/runuser -u $AGENT_USER' is not allowed; run runtime/setup-runtime-user.sh first"
 fi
 if ! as_agent /usr/bin/test -x "$AGENT_PYTHON"; then
     fail 1 "$AGENT_PYTHON is missing; run runtime/setup-runtime-user.sh first"
@@ -980,11 +982,11 @@ set +e
 trap on_signal INT TERM HUP
 if [ -n "$DEDICATED_PROJECT" ]; then
     "$PYTHON3" -I -c "$IDENTITY" create "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME" "$CRED_DESCRIPTION" "$EXPIRES" "$RULES_JSON" \
-        | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
+        | "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
     STATUSES=("${PIPESTATUS[@]}")
 else
     "$OPENSTACK" application credential create "$CRED_NAME" --role reader --expiration "$EXPIRES" --description "$CRED_DESCRIPTION" "${RULES_ARGS[@]}" -f json -c id -c secret \
-        | "$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
+        | "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
     STATUSES=("${PIPESTATUS[@]}")
 fi
 set -e

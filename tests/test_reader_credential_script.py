@@ -26,7 +26,7 @@ SCRIPT = ROOT / "runtime" / "create-reader-credential.sh"
 BASH = shutil.which("bash") or "/bin/bash"
 AUTH_URL = "https://keystone.example.com:13000"
 CRED_ID = "0123456789abcdef0123456789abcdef"
-SUDO_PREFIX = ["-n", "-u", "ostack-agent", "--", "/usr/bin/env", "-i"]
+SUDO_PREFIX = ["-n", "/usr/sbin/runuser", "-u", "ostack-agent", "--", "/usr/bin/env", "-i"]
 
 pytestmark = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="must run as non-root"
@@ -79,10 +79,10 @@ else:
 """,
     "sudo": f"""
 log({{"cmd": "sudo", "argv": sys.argv[1:], "env": dict(os.environ)}})
-if sys.argv[1:7] != {SUDO_PREFIX!r} or flag("sudo_deny"):
+if sys.argv[1:8] != {SUDO_PREFIX!r} or flag("sudo_deny"):
     sys.stderr.write("sudo: a password is required\\n")
     sys.exit(1)
-os.execv("/usr/bin/env", sys.argv[5:])
+os.execv("/usr/bin/env", sys.argv[6:])
 """,
     "getent": """
 log({"cmd": "getent", "argv": sys.argv[1:]})
@@ -427,7 +427,45 @@ def test_sudo_denied_exit_1(env):
     env.set("sudo_deny")
     result = env.run()
     _assert_refused(env, result, 1)
-    assert "sudo -n" in result.stderr
+    assert "'sudo -n /usr/sbin/runuser -u ostack-agent' is not allowed" in result.stderr
+    assert "sudo -n -u" not in result.stderr
+    assert not any(argv[:2] == ["application", "credential"] for argv in env.calls("openstack"))
+
+
+def _assert_runuser_form(calls, home):
+    """Every sudo argv is the fixed root-only runuser form (R3-6)."""
+    assert calls
+    fixed = [
+        "-n",
+        "/usr/sbin/runuser",
+        "-u",
+        "ostack-agent",
+        "--",
+        "/usr/bin/env",
+        "-i",
+        f"HOME={home}",
+        "PATH=/usr/bin:/bin",
+    ]
+    for argv in calls:
+        assert argv[: len(fixed)] == fixed, argv
+        # sudo itself never gets -u (the "sudo -n -u ostack-agent" form needs a
+        # runas rule that the TripleO default sudoers for stack does not have).
+        assert "-u" not in argv[: argv.index("/usr/sbin/runuser")], argv
+
+
+@pytest.mark.parametrize(
+    "args,names",
+    [
+        ((), "other-credential"),
+        (("--access-rules", str(ROOT / "access-rules.example.yaml")), "other-credential"),
+        (("--revoke",), "ostack-agent-reader"),
+    ],
+)
+def test_every_sudo_call_uses_runuser(env, args, names):
+    env.set("names", names)
+    result = env.run(*args)
+    assert result.returncode == 0, result.stderr
+    _assert_runuser_form(env.calls("sudo"), str(env.home))
 
 
 @pytest.mark.parametrize(
@@ -1363,7 +1401,8 @@ def test_create_piped_directly_to_sudo():
     assert re.match(
         r'^"\$PYTHON3" -I -c "\$IDENTITY" create "\$DEDICATED_PROJECT" "\$AGENT_USER" '
         r'"\$CRED_NAME" "\$CRED_DESCRIPTION" "\$EXPIRES" "\$RULES_JSON" '
-        r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
+        r'\| "\$SUDO" -n /usr/sbin/runuser -u "\$AGENT_USER" -- '
+        r'/usr/bin/env -i HOME="\$AGENT_HOME" '
         r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '
         r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
         dedicated[0],
@@ -1379,7 +1418,8 @@ def test_create_piped_directly_to_sudo():
         r'^"\$OPENSTACK" application credential create "\$CRED_NAME" --role reader '
         r'--expiration "\$EXPIRES" --description "\$CRED_DESCRIPTION" "\$\{RULES_ARGS\[@\]\}" '
         r"-f json -c id -c secret "
-        r'\| "\$SUDO" -n -u "\$AGENT_USER" -- /usr/bin/env -i HOME="\$AGENT_HOME" '
+        r'\| "\$SUDO" -n /usr/sbin/runuser -u "\$AGENT_USER" -- '
+        r'/usr/bin/env -i HOME="\$AGENT_HOME" '
         r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '
         r'"\$AUTH_URL" "\$REGION" "\$INTERFACE"$',
         line,
@@ -1442,8 +1482,20 @@ def test_redirects_only_dev_null_or_stderr():
     assert len(_bad_redirects(probes)) == 5
 
 
+def test_no_sudo_runas_form():
+    assert '-n -u "$AGENT_USER"' not in RAW
+    for pattern in (r"\bsudo\s+-u\b", r"\bsudo\s+-iu\b", r"\bsudo\s+-n\s+-u\b"):
+        assert not re.search(pattern, RAW), pattern
+    assert RAW.count('"$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- ') == 3
+    # runuser is an absolute constant, never resolved from the operator PATH.
+    assert "resolve runuser" not in RAW
+
+
 def test_sudo_argv_fixed_form():
-    fixed = '"$SUDO" -n -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin '
+    fixed = (
+        '"$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- '
+        '/usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin '
+    )
     count = 0
     for line in LOGICAL:
         for match in re.finditer(r'"\$SUDO"', line):
