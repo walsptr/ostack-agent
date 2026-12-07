@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import pytest
 import yaml
 
-from ostack_agent import cli, cphealth
+from ostack_agent import cli, cphealth, osc, readonly
 from ostack_agent.platform import rhosp
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / ".claude" / "skills"
@@ -108,8 +108,56 @@ _OPTIONS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
 }
 
 
+# ``ostack os``: placeholders are filled with this safe dummy value before the
+# argv goes through the real read-only guard (no copy of its tables here).
+OS_DUMMY_VALUE = "dummy-value"
+# Quotes are refused by the agent tool argv check; ``ostack os`` filter values
+# must be plain words.
+OS_QUOTES = ("'", '"')
+OS_HELP_COMMAND = ("ostack", "os", "--help")
+
+
 def _is_placeholder(token: str) -> bool:
     return bool(PLACEHOLDER_RE.match(token))
+
+
+def os_guard_argv(tokens: List[str]) -> List[str]:
+    """Argv that ``ostack os`` hands to the guard for ``ostack os <tokens>``.
+
+    Placeholders become a dummy value and ``--json`` is dropped exactly as
+    ``ostack os`` drops it; every other token (``--long`` included) is kept.
+    """
+    filled = [PLACEHOLDER_ANY_RE.sub(OS_DUMMY_VALUE, token) for token in tokens]
+    return [token for token in filled if token != cli.OS_JSON_FLAG]
+
+
+def _validate_os(line: str, tokens: List[str]) -> Optional[str]:
+    if tuple(tokens) == OS_HELP_COMMAND:
+        return None
+    if any(quote in line for quote in OS_QUOTES):
+        return "quotes in an os command"
+    args = os_guard_argv(tokens[2:])
+    if not args:
+        return "os needs a resource and an action"
+    try:
+        readonly.check_openstack_argv(args)
+    except readonly.ReadOnlyViolation as exc:
+        return f"rejected by the openstack guard: {exc}"
+    if any(osc._is_format_option(arg) for arg in args):
+        return "format options are refused by ostack os"
+    return None
+
+
+def os_command_words(line: str) -> Optional[Tuple[str, ...]]:
+    """The allowed (resource words + action) an ``ostack os`` line runs, or None."""
+    tokens = line.split()
+    if tokens[:2] != ["ostack", "os"] or validate_ostack_command(line) is not None:
+        return None
+    args = os_guard_argv(tokens[2:])
+    for command in sorted(readonly.OPENSTACK_ALLOWED, key=len, reverse=True):
+        if tuple(args[: len(command)]) == command:
+            return command
+    return None
 
 
 def validate_ostack_command(line: str) -> Optional[str]:
@@ -122,6 +170,8 @@ def validate_ostack_command(line: str) -> Optional[str]:
         return "not an ostack command"
     if len(tokens) < 2:
         return "missing subcommand"
+    if tokens[1] == "os":
+        return _validate_os(line, tokens)
     if tokens[1] == "events":
         if len(tokens) < 3 or tokens[2] != "server":
             return "unknown events subcommand"
@@ -283,8 +333,8 @@ def code_errors(text: str) -> List[str]:
         if problem:
             errors.append(f"block line {stripped!r}: {problem}")
     for span in inline:
-        if span.strip() == "ostack":
-            continue  # the tool name in prose, not a command
+        if span.strip() in ("ostack", "ostack os"):
+            continue  # the tool (or its os command) named in prose, not a command
         word = _command_word(span)
         if word == "ostack":
             problem = validate_ostack_command(span)
@@ -364,7 +414,7 @@ def test_skills_use_real_cli_values() -> None:
             words = code.split()
             if len(words) >= 2 and words[0] == "ostack":
                 seen.add(words[1])
-    assert seen <= {"detect", "info", "events", "logs", "cp-health", "node"}
+    assert seen <= {"detect", "info", "events", "logs", "cp-health", "node", "os"}
     assert {"info", "events", "cp-health"} <= seen
 
 
@@ -676,3 +726,162 @@ def test_readme_lists_openstack_rca() -> None:
     readme = SKILLS_DIR.parent.parent / "README.md"
     lines = readme.read_text(encoding="utf-8").splitlines()
     assert any(line.startswith("| `openstack-rca` |") for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# ostack os: lint through the real guard, openstack-info table in sync
+# ---------------------------------------------------------------------------
+
+INFO_SKILL = SKILLS_DIR / "openstack-info" / "SKILL.md"
+OS_SECTION_HEADING = "## Other read commands (`ostack os`)"
+OS_AREAS = (
+    "Compute",
+    "Network",
+    "Block storage",
+    "Placement",
+    "Identity / quota",
+    "Load balancer",
+    "Orchestration",
+)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ostack os port show <id>",
+        "ostack os resource provider usage show <id>",
+        "ostack os volume list --long",
+        "ostack os server list --json",
+        "ostack os server event show <id> <req-id>",
+        "ostack os limits show --absolute",
+        "ostack os --help",
+    ],
+)
+def test_validator_accepts_os(line: str) -> None:
+    assert validate_ostack_command(line) is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ostack os server delete <id>",
+        "ostack os console log show <id>",
+        "ostack os credential list",
+        "ostack os server",
+        "ostack os",
+        "ostack os server list --os-cloud x",
+        "ostack os server list --debug",
+        "ostack os server create x",
+        "ostack os token issue",
+        "ostack os server list -f json",
+        "ostack os server list --format json",
+        "ostack os server list --name 'web*'",
+        'ostack os server list --name "web"',
+        "ostack os server list --name web*",
+        "ostack os --json",
+        "ostack os server list --help",
+        "ostack os list server",
+    ],
+)
+def test_validator_rejects_os(line: str) -> None:
+    assert validate_ostack_command(line) is not None
+
+
+def test_os_guard_argv_drops_only_json_and_fills_placeholders() -> None:
+    tokens = ["volume", "show", "<id>", "--json", "--long"]
+    assert os_guard_argv(tokens) == ["volume", "show", OS_DUMMY_VALUE, "--long"]
+
+
+def test_os_lint_uses_the_real_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: List[List[str]] = []
+
+    def fake_guard(argv: List[str]) -> None:
+        seen.append(list(argv))
+        raise readonly.ReadOnlyViolation("refused")
+
+    monkeypatch.setattr(readonly, "check_openstack_argv", fake_guard)
+    assert validate_ostack_command("ostack os port show <id> --json") is not None
+    assert seen == [["port", "show", OS_DUMMY_VALUE]]
+
+
+def _info_os_commands() -> List[str]:
+    _, _, inline = extract_code(INFO_SKILL.read_text(encoding="utf-8"))
+    # The bare "ostack os" span is the command named in prose.
+    return [span for span in inline if span.split()[:2] == ["ostack", "os"] and span != "ostack os"]
+
+
+def _info_os_table_rows() -> List[str]:
+    text = INFO_SKILL.read_text(encoding="utf-8")
+    assert OS_SECTION_HEADING in text
+    section = text.split(OS_SECTION_HEADING, 1)[1].split("\n## ", 1)[0]
+    return [line for line in section.splitlines() if line.startswith("| ")]
+
+
+def test_info_os_table_grouped_by_area() -> None:
+    areas = [row.split("|")[1].strip() for row in _info_os_table_rows()[2:]]
+    for area in OS_AREAS:
+        assert area in areas, area
+    assert set(areas) == set(OS_AREAS)
+
+
+def test_info_os_table_covers_every_guard_resource() -> None:
+    commands = [os_command_words(span) for span in _info_os_commands()]
+    commands = [c for c in commands if c is not None]
+    resources = {" ".join(command[:-1]) for command in commands}
+    assert resources == {resource for resource, _ in readonly.OPENSTACK_COMMANDS}
+    for command in commands:
+        assert command in readonly.OPENSTACK_ALLOWED, command
+
+
+def test_info_os_commands_listed_in_real_help() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(cli.app, ["os", "--help"])
+    assert result.exit_code == 0
+    help_lines = {line.strip() for line in result.output.splitlines()}
+    table_commands = 0
+    for span in _info_os_commands():
+        if tuple(span.split()) == OS_HELP_COMMAND:
+            continue
+        command = os_command_words(span)
+        assert command is not None, span
+        assert " ".join(command) in help_lines, span
+        table_commands += 1
+    assert table_commands >= len(readonly.OPENSTACK_COMMANDS)
+
+
+def test_info_os_commands_all_pass_the_lint() -> None:
+    spans = _info_os_commands()
+    assert "ostack os --help" in spans
+    for span in spans:
+        assert validate_ostack_command(span) is None, span
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Prefer the `info` and `events` commands above when they cover the question",
+        "names are already resolved",
+        "`ostack os --help` lists every allowed command",
+        "Only `list` and `show`\nare allowed",
+        "quotes, wildcards (`*`, `?`), `(`, `!`\n  and other shell metacharacters are rejected",
+        "`403: policy denies this for the reader role ...`",
+        "report the line as is",
+        "Never suggest admin credentials",
+        "never suggest changing permissions, policies or the allowlist",
+    ],
+)
+def test_info_os_guidance(phrase: str) -> None:
+    section = INFO_SKILL.read_text(encoding="utf-8").split(OS_SECTION_HEADING, 1)[1]
+    assert phrase in section.split("\n## ", 1)[0]
+
+
+def test_info_os_403_matches_runner_message() -> None:
+    assert osc.FORBIDDEN_MESSAGE.startswith("403: policy denies this for the reader role")
+
+
+def test_info_description_mentions_os_resources() -> None:
+    front, _ = _split_frontmatter(INFO_SKILL.read_text(encoding="utf-8"))
+    description = yaml.safe_load(front)["description"]
+    for word in ("ostack os", "networks", "routers", "resource providers", "load balancers"):
+        assert word in description, word

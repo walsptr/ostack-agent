@@ -5,8 +5,10 @@ description: >-
   first) with the ostack CLI. Use when the operator asks about the status or
   details of servers, hypervisors, compute services, network agents, ports,
   volumes, flavors (extra specs) or quotas, about the action history of a
-  server and its request IDs, or which platform this is. Not for incident
-  RCA or control plane health.
+  server and its request IDs, or which platform this is, and for other
+  list/show reads through ostack os (networks, subnets, routers, floating IPs,
+  security groups, images, volume snapshots, placement resource providers,
+  load balancers, Heat stacks). Not for incident RCA or control plane health.
 ---
 
 # openstack-info
@@ -58,6 +60,34 @@ does not show:
 ostack info server <id> --json
 ostack events server <id> --json
 ```
+
+## Other read commands (`ostack os`)
+
+Prefer the `info` and `events` commands above when they cover the question:
+their output is shorter and names are already resolved. Otherwise run one `ostack os`
+command; `ostack os --help` lists every allowed command. Only `list` and `show`
+are allowed (some resources have only one). `--long` adds list columns,
+`--json` prints the raw JSON.
+
+| Area | Question | Command |
+| --- | --- | --- |
+| Compute | Raw server fields, action events, server groups | `ostack os server show <id>`, `ostack os server event list <id>`, `ostack os server group list` |
+| Compute | Flavors, images, keypairs, availability zones | `ostack os flavor show <id>`, `ostack os image list`, `ostack os keypair list`, `ostack os availability zone list` |
+| Compute | Services, hypervisors, aggregates, hosts | `ostack os compute service list`, `ostack os hypervisor show <id>`, `ostack os aggregate list`, `ostack os host list` |
+| Network | Networks, subnets, ports, routers, floating IPs | `ostack os network list`, `ostack os subnet show <id>`, `ostack os port show <id>`, `ostack os router list`, `ostack os floating ip list` |
+| Network | Security groups and rules, network agents | `ostack os security group show <id>`, `ostack os security group rule list <id>`, `ostack os network agent list` |
+| Block storage | Volumes, types, snapshots, backups, services | `ostack os volume list --long`, `ostack os volume type list`, `ostack os volume snapshot list`, `ostack os volume backup list`, `ostack os volume service list` |
+| Placement | Resource providers, inventory, usage, traits | `ostack os resource provider list`, `ostack os resource provider inventory list <id>`, `ostack os resource provider usage show <id>`, `ostack os resource provider trait list <id>`, `ostack os trait list` |
+| Identity / quota | Projects, raw quota, absolute limits | `ostack os project list`, `ostack os quota show <project-id>`, `ostack os limits show --absolute` |
+| Load balancer | Load balancers, listeners, pools, members, health monitors | `ostack os loadbalancer list`, `ostack os loadbalancer listener list`, `ostack os loadbalancer pool list`, `ostack os loadbalancer member list <pool-id>`, `ostack os loadbalancer healthmonitor list` |
+| Orchestration | Heat stacks, their resources and events | `ostack os stack list`, `ostack os stack resource list <stack>`, `ostack os stack event list <stack>` |
+
+- Filter values must be plain words: quotes, wildcards (`*`, `?`), `(`, `!`
+  and other shell metacharacters are rejected. Filter by an exact value, or
+  list and read the output.
+- `403: policy denies this for the reader role ...` means the reader role may
+  not read it: report the line as is. Never suggest admin credentials, and
+  never suggest changing permissions, policies or the allowlist.
 
 ## Typical flows
 

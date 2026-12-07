@@ -2335,7 +2335,7 @@ they name only `ostack` commands, never a provider-specific tool.
 
 | Skill | Use |
 | --- | --- |
-| `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform |
+| `openstack-info` | information questions: servers, hypervisors, compute services, network agents, ports, volumes, quotas, server action history with request IDs, platform; other list/show reads (networks, routers, images, placement, load balancers, stacks, ...) through `ostack os` |
 | `check-control-plane` | control plane health: runs `ostack cp-health`, explains the `OK` / `DEGRADED` / `UNKNOWN` verdict and the key lines, then read-only follow-up checks |
 | `trace-request-id` | follows one `req-<uuid>` (given by the operator or taken from `ostack events server`) through the service logs with `ostack logs --req-id` and answers with a UTC timeline and the first failure point |
 | `openstack-rca` | incident root cause analysis: `ostack detect`, then Symptoms, Timeline, Hypotheses, Evidence, Conclusion with only `ostack` commands; every claim quotes an `ostack` output line, unknowns are listed, and the answer follows `report-template.md`. Platform notes (node roles, log services, key pacemaker bundles, failure pattern table) in `references/rhosp.md` (RHOSP) and `references/rhoso.md` (RHOSO) |
