@@ -493,6 +493,19 @@ section 6). TripleO director context: the default sudoers of `stack` is only
      sync test between the guard table, the `--help` text and the skill
      table. Lab check next round: run each allowed pair once with the reader
      credential, record 200/403.
+  7. Install: `runtime/setup-runtime-user.sh` installs the `[osc]` and
+     `[tui]` extras by default (also closes R3-2), with an option to skip
+     them (e.g. `--no-extras`); README says so.
+  8. Optional config `openstack_cli: /usr/bin/openstack` as a fallback when
+     pip cannot reach the package index: absolute path only, validated
+     (regular file, executable, not a symlink to a writable location — same
+     checks as the claude launcher), the value is never echoed in errors;
+     default = the `openstack` next to the venv's Python. The binary is
+     resolved once and run by absolute path, like the claude launcher.
+     Acceptance: tests for default resolution, valid/relative/missing/
+     non-executable `openstack_cli`, error text without the value, and the
+     absolute path in the built argv; setup script tests for default extras
+     and the skip option.
   Split into several loop tasks (guard → command → name resolution →
   provider/skills).
 - R3-10 (Medium): when a command is denied the agent suggests widening the
@@ -512,8 +525,8 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   without permission rules (`{"theme":"auto"}` written by the CLI at login);
   warn only when `permissions` has `allow`/`additionalDirectories` or the file
   cannot be parsed. Acceptance: tests for both cases.
-- R3-2 (Low): `setup-runtime-user.sh` option to install the `[tui]` extra
-  (or document the step). Acceptance: test/doc.
+- R3-2 (Low): `setup-runtime-user.sh` does not install the `[tui]` extra.
+  Covered by R3-17 item 7 (extras `[osc]` + `[tui]` by default, skip option).
 - R3-5 (Low): the adopted block keeps the old manual comment
   `# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` above it;
   adopt/uninstall should remove that exact comment line when it directly
