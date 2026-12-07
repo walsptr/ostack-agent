@@ -1,8 +1,10 @@
 """Tests for runtime/setup-runtime-user.sh (dedicated runtime OS user).
 
 The script needs root and changes the host, so most tests inspect its text
-(comments stripped). Execution tests only cover the paths that stop before
-any change: unknown argument and non-root.
+(comments stripped). Execution tests of the whole script only cover the
+paths that stop before any change (usage errors, --help, non-root). The venv
+step runs the script's own functions with a fake ``runuser`` that records
+every argv, so the pip command line is locked without root or host changes.
 """
 
 import os
@@ -253,9 +255,14 @@ def test_existence_checked_before_deploy_venv_and_key():
 
 def test_failed_venv_setup_removed_and_fails():
     venv = _index('if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||')
-    assert CODE[venv + 1].startswith('! as_agent "$VENV_DIR/bin/pip" install ')
+    assert CODE[venv + 1] == (
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then'
+    )
     assert CODE[venv + 2] == 'as_agent rm -rf -- "$VENV_DIR"'
-    assert CODE[venv + 3].startswith("fail 1 ")
+    assert CODE[venv + 3] == 'if [ "$INSTALL_EXTRAS" -eq 1 ]; then'
+    assert CODE[venv + 4].startswith("fail 1 ")
+    assert CODE[venv + 7] == "fi"
+    assert CODE[venv + 8].startswith("fail 1 ")
     assert _lines_with(r"\brm\b") == ['as_agent rm -rf -- "$VENV_DIR"']
 
 
@@ -384,3 +391,199 @@ def test_final_check_overcloudrc_as_agent():
 def test_no_ip_addresses_or_hostnames():
     assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", TEXT)
     assert not re.search(r"\b[a-z0-9-]+\.(com|net|org|local|lan|corp)\b", TEXT)
+
+
+# 9. venv and the optional extras (fake runuser, no root, no host change)
+
+AGENT_ENV = [
+    "-u",
+    "ostack-agent",
+    "--",
+    "/usr/bin/env",
+    "-i",
+    "HOME=/home/ostack-agent",
+    "PATH=/usr/bin",
+    "LC_ALL=C",
+]
+VENV_PIP = "/home/ostack-agent/venv/bin/pip"
+DEPLOY = "/home/ostack-agent/ostack-agent"
+PIP_DEFAULT = [VENV_PIP, "install", "--quiet", "--no-input", DEPLOY + "[osc,tui]"]
+PIP_NO_EXTRAS = [VENV_PIP, "install", "--quiet", "--no-input", DEPLOY]
+VENV_CREATE = ["/usr/bin/python3", "-m", "venv", "/home/ostack-agent/venv"]
+RM_VENV = ["rm", "-rf", "--", "/home/ostack-agent/venv"]
+MANUAL_HINT = f"/home/ostack-agent/venv/bin/pip install '{DEPLOY}[osc,tui]'"
+
+# Fake runuser: records its argv (fields split by \x1f, one call per line)
+# and answers like the host would. Every other script line is the real one.
+FAKE_RUNUSER = r"""
+runuser() {
+    printf '%s\037' "$@" >>"$FAKE_LOG"
+    printf '\n' >>"$FAKE_LOG"
+    shift 8
+    case "$1" in
+        test) [ "$FAKE_VENV_EXISTS" = 1 ] ;;
+        /usr/bin/python3) return 0 ;;
+        */bin/pip) return "$FAKE_PIP_RC" ;;
+        *) return 0 ;;
+    esac
+}
+"""
+
+
+def _raw_function(name):
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"{name}() {{")
+    end = lines.index("}", start)
+    return "\n".join(lines[start : end + 1])
+
+
+def _venv_probe():
+    raw = SCRIPT.read_text(encoding="utf-8")
+    constants = re.findall(r"^readonly [A-Z_]+=[^(\n]*$", raw, flags=re.MULTILINE)
+    functions = [
+        _raw_function(name)
+        for name in ("say", "fail", "usage", "as_agent", "agent_exists", "parse_args", "setup_venv")
+    ]
+    return "\n".join(
+        ["set -euo pipefail", *constants, *functions, FAKE_RUNUSER, 'parse_args "$@"', "setup_venv"]
+    )
+
+
+def _run_venv(args, tmp_path, venv_exists=False, pip_rc=0):
+    log = tmp_path / "runuser.log"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "FAKE_VENV_EXISTS": "1" if venv_exists else "0",
+        "FAKE_PIP_RC": str(pip_rc),
+    }
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-c", _venv_probe(), "probe", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=env,
+        cwd=str(tmp_path),
+    )
+    calls = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            argv = line.split("\x1f")[:-1]
+            assert argv[:8] == AGENT_ENV, argv
+            calls.append(argv[8:])
+    return result, calls
+
+
+def _pip_calls(calls):
+    return [c for c in calls if c and c[0] == VENV_PIP]
+
+
+def test_default_installs_both_extras_in_one_pip_command(tmp_path):
+    result, calls = _run_venv([], tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert _pip_calls(calls) == [PIP_DEFAULT]
+    assert calls.index(VENV_CREATE) < calls.index(PIP_DEFAULT)
+    assert RM_VENV not in calls
+    assert "[osc,tui] extras installed" in result.stdout
+    assert result.stderr == ""
+
+
+def test_no_extras_installs_package_alone(tmp_path):
+    result, calls = _run_venv(["--no-extras"], tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert _pip_calls(calls) == [PIP_NO_EXTRAS]
+    assert "extras skipped (--no-extras)" in result.stdout
+    assert f"as ostack-agent: {MANUAL_HINT}" in result.stdout
+
+
+def test_pip_failure_removes_venv_and_suggests_no_extras(tmp_path):
+    result, calls = _run_venv([], tmp_path, pip_rc=1)
+    assert result.returncode == 1
+    assert calls[-2:] == [PIP_DEFAULT, RM_VENV]
+    assert "partial venv removed" in result.stderr
+    assert "Rerun with --no-extras" in result.stderr
+    assert "openstack_cli in config.yaml" in result.stderr
+    assert "venv created" not in result.stdout
+
+
+def test_pip_failure_with_no_extras_removes_venv(tmp_path):
+    result, calls = _run_venv(["--no-extras"], tmp_path, pip_rc=1)
+    assert result.returncode == 1
+    assert calls[-2:] == [PIP_NO_EXTRAS, RM_VENV]
+    assert "partial venv removed, rerun to retry" in result.stderr
+    assert "--no-extras" not in result.stderr
+
+
+@pytest.mark.parametrize("args", [[], ["--no-extras"]])
+def test_existing_venv_skipped_without_pip(tmp_path, args):
+    result, calls = _run_venv(args, tmp_path, venv_exists=True)
+    assert result.returncode == 0, result.stderr
+    assert calls == [["test", "-e", "/home/ostack-agent/venv"]]
+    lines = result.stdout.splitlines()
+    assert lines == [
+        "venv /home/ostack-agent/venv exists; skipped (not modified)",
+        f"to add the extras, as ostack-agent: {MANUAL_HINT}",
+    ]
+
+
+def test_pip_extras_constant_and_target():
+    assert "readonly PIP_EXTRAS='[osc,tui]'" in CODE
+    assert 'readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"' in CODE
+    assert 'readonly PIP_TARGET="$DEPLOY_DIR"' in CODE
+    assert len(_lines_with(r'pip" install')) == 1
+
+
+def test_header_documents_extras_and_option():
+    header = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    text = " ".join(" ".join(header).replace("#", " ").split())
+    for phrase in ("[osc]", "[tui]", "--no-extras", "existing venv is never changed"):
+        assert phrase in text, phrase
+
+
+def test_root_check_after_argument_parsing():
+    assert _index('parse_args "$@"') < _index('if [ "$(id -u)" -ne 0 ]; then')
+
+
+def test_help_mentions_no_extras(tmp_path):
+    result = _run(["--help"], tmp_path)
+    assert result.returncode == 0
+    assert "usage: setup-runtime-user.sh [--no-extras] [-h|--help]" in result.stdout
+    assert "--no-extras  install the package without the [osc,tui] extras" in result.stdout
+    assert result.stderr == ""
+
+
+def test_help_after_no_extras_exits_0(tmp_path):
+    result = _run(["--no-extras", "--help"], tmp_path)
+    assert result.returncode == 0
+    assert "usage:" in result.stdout
+
+
+def test_no_extras_twice_rejected(tmp_path):
+    result = _run(["--no-extras", "--no-extras"], tmp_path)
+    assert result.returncode == 2
+    assert result.stderr == "setup-runtime-user: --no-extras given more than once\n"
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_unknown_argument_after_no_extras_not_echoed(tmp_path):
+    marker = "MARKER-2b81e4"
+    result = _run(["--no-extras", marker], tmp_path)
+    assert result.returncode == 2
+    assert marker not in result.stdout + result.stderr
+    assert "unknown argument" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+@NOT_ROOT
+def test_no_extras_non_root_exits_2_without_changes(tmp_path):
+    result = _run(["--no-extras"], tmp_path)
+    assert result.returncode == 2
+    assert "must be run as root" in result.stderr
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []

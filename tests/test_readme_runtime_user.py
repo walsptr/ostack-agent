@@ -111,6 +111,31 @@ def test_step1_documents_runtime_user(phrase: str) -> None:
     assert _normalized(phrase) in _normalized(step1)
 
 
+EXTRAS_PHRASES = (
+    "The optional extras `[osc]` (python-openstackclient, the `openstack` CLI"
+    " behind the guarded `os` reads) and `[tui]` (prompt_toolkit, full-screen chat)"
+    " are installed by default",
+    "by default as `.[osc,tui]`",
+    "sudo runtime/setup-runtime-user.sh --no-extras",
+    "partial venv is removed and the script exits 1 with a hint to rerun with `--no-extras`",
+    "An existing `~/venv` is never modified",
+    "`openstack_cli`",
+)
+
+
+@pytest.mark.parametrize("phrase", EXTRAS_PHRASES)
+def test_step1_documents_default_extras_and_no_extras(phrase: str) -> None:
+    step1 = _subsection("### 1. Install")
+    assert _normalized(phrase) in _normalized(step1)
+
+
+def test_readme_extras_match_script() -> None:
+    constants = _script_constants()
+    assert constants["PIP_EXTRAS"] == "'[osc,tui]'"
+    script = SCRIPT.read_text(encoding="utf-8")
+    assert "--no-extras)" in script
+
+
 @pytest.mark.parametrize(
     "phrase",
     ["for example `stack` on the director", "Install as an unprivileged user"],

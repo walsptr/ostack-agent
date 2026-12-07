@@ -11,6 +11,10 @@
 #   - home 0700, ~/.ssh and ~/.config/openstack 0700
 #   - deploy copy of this repo in ~/ostack-agent (code, skills, runtime
 #     profile, examples only) and a venv in ~/venv with the package installed
+#     together with its optional extras [osc] (python-openstackclient, used
+#     by "ostack os") and [tui] (prompt_toolkit, full-screen chat) in one pip
+#     command; --no-extras installs the package alone (e.g. when the package
+#     index has no python-openstackclient). An existing venv is never changed.
 #   - ~/.config/openstack/clouds.yaml: must be a regular file owned by the
 #     user (else exit 1, ownership is never changed); mode set to 600; the
 #     script never creates, reads or prints its content (the operator puts the
@@ -25,6 +29,9 @@
 # with a clean environment), so root never writes through paths that user
 # controls. The only root writes are useradd and the ownership/mode of the
 # home directory itself.
+#
+# Options: -h|--help prints usage; --no-extras skips the [osc,tui] extras
+# (at most once). Any other argument is a usage error (value never echoed).
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
@@ -42,6 +49,8 @@ readonly OS_CONFIG_DIR="$AGENT_HOME/.config/openstack"
 readonly CLOUDS_FILE="$OS_CONFIG_DIR/clouds.yaml"
 readonly SSH_KEY="$SSH_DIR/id_ed25519_ostack_ro"
 readonly PYTHON=/usr/bin/python3
+# Optional extras installed by default (fixed order), skipped with --no-extras.
+readonly PIP_EXTRAS='[osc,tui]'
 # The only public key output accepted for printing.
 readonly PUBKEY_RE='^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [A-Za-z0-9_.@-]+)?$'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
@@ -74,8 +83,11 @@ fail() {
 }
 
 usage() {
-    say "usage: setup-runtime-user.sh [-h|--help]"
+    say "usage: setup-runtime-user.sh [--no-extras] [-h|--help]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
+    say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
+    say "  --no-extras  install the package without the [osc,tui] extras"
+    say "  -h, --help   show this help and exit"
 }
 
 # Run a fixed command as the agent user with a clean environment.
@@ -89,18 +101,61 @@ agent_exists() {
     as_agent test -e "$1" || as_agent test -L "$1"
 }
 
-if [ "$#" -gt 0 ]; then
-    case "$1" in
-        -h | --help)
-            usage
-            exit 0
-            ;;
-        *)
-            # Never echo the value back.
-            fail 2 "unknown argument (see --help)"
-            ;;
-    esac
-fi
+# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras) and PIP_TARGET.
+parse_args() {
+    INSTALL_EXTRAS=1
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --no-extras)
+                [ "$INSTALL_EXTRAS" -eq 1 ] || fail 2 "--no-extras given more than once"
+                INSTALL_EXTRAS=0
+                ;;
+            *)
+                # Never echo the value back.
+                fail 2 "unknown argument (see --help)"
+                ;;
+        esac
+        shift
+    done
+    readonly INSTALL_EXTRAS
+    if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+        readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"
+    else
+        readonly PIP_TARGET="$DEPLOY_DIR"
+    fi
+}
+
+# Create the venv and install the deploy copy into it, as the agent user.
+# An existing venv is left alone (upgrades are a separate step).
+setup_venv() {
+    if agent_exists "$VENV_DIR"; then
+        say "venv $VENV_DIR exists; skipped (not modified)"
+        say "to add the extras, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
+        return 0
+    fi
+    if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||
+        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then
+        as_agent rm -rf -- "$VENV_DIR"
+        if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+            fail 1 "venv setup or pip install failed; partial venv removed." \
+                "Rerun with --no-extras to skip the [osc,tui] extras (ostack os can then" \
+                "use openstack_cli in config.yaml)"
+        fi
+        fail 1 "venv setup or pip install failed; partial venv removed, rerun to retry"
+    fi
+    if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+        say "venv created in $VENV_DIR with ostack-agent and the [osc,tui] extras installed"
+    else
+        say "venv created in $VENV_DIR with ostack-agent installed; extras skipped (--no-extras)"
+        say "to add them later, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
+    fi
+}
+
+parse_args "$@"
 
 if [ "$(id -u)" -ne 0 ]; then
     fail 2 "must be run as root; nothing was changed"
@@ -170,16 +225,7 @@ else
     say "deploy copy created in $DEPLOY_DIR"
 fi
 
-if agent_exists "$VENV_DIR"; then
-    say "venv $VENV_DIR exists; skipped"
-else
-    if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||
-        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$DEPLOY_DIR"; then
-        as_agent rm -rf -- "$VENV_DIR"
-        fail 1 "venv setup or pip install failed; partial venv removed, rerun to retry"
-    fi
-    say "venv created in $VENV_DIR with ostack-agent installed"
-fi
+setup_venv
 
 if as_agent test -L "$CLOUDS_FILE"; then
     fail 1 "$CLOUDS_FILE is a symlink; replace it with a regular file"

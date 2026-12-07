@@ -499,6 +499,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   7. Install: `runtime/setup-runtime-user.sh` installs the `[osc]` and
      `[tui]` extras by default (also closes R3-2), with an option to skip
      them (e.g. `--no-extras`); README says so.
+     **Done** (one pip command `"$DEPLOY_DIR[osc,tui]"`; `--no-extras`
+     installs the package alone; an existing venv is skipped with a manual
+     pip hint; pip failure suggests `--no-extras` / `openstack_cli`).
   8. Optional config `openstack_cli: /usr/bin/openstack` as a fallback when
      pip cannot reach the package index: absolute path only, validated
      (regular file, executable, not a symlink to a writable location — same
@@ -530,6 +533,7 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   cannot be parsed. Acceptance: tests for both cases.
 - R3-2 (Low): `setup-runtime-user.sh` does not install the `[tui]` extra.
   Covered by R3-17 item 7 (extras `[osc]` + `[tui]` by default, skip option).
+  **Done** (with R3-17 item 7).
 - R3-5 (Low): the adopted block keeps the old manual comment
   `# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)` above it;
   adopt/uninstall should remove that exact comment line when it directly

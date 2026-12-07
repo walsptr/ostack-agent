@@ -60,8 +60,18 @@ What the script does:
 - Deploy copy `~/ostack-agent`: only the code, skills, runtime profile and
   examples (no tests, docs, `.git` or development settings).
 - Virtualenv `~/venv` (Python 3.9, RHEL 9 `python3 -m venv`) with the deploy
-  copy installed by `pip install .`, which provides the commands
+  copy installed by `pip install .` (by default as `.[osc,tui]`, see below), which provides the commands
   `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index.
+  The optional extras `[osc]` (python-openstackclient, the `openstack` CLI
+  behind the guarded `os` reads) and `[tui]` (prompt_toolkit, full-screen chat) are installed by default in
+  the same pip command. Run `sudo runtime/setup-runtime-user.sh --no-extras`
+  to install the package without them (for example when the package index
+  has no python-openstackclient; the `os` reads can then use `openstack_cli`
+  in `config.yaml`, see [`openstack_cli` and the `[osc]`
+  extra](#openstack_cli-and-the-osc-extra)). If pip fails, the partial venv
+  is removed and the script exits 1 with a hint to rerun with `--no-extras`.
+  An existing `~/venv` is never modified; the script prints the manual pip
+  command to add the extras as `ostack-agent`.
 - Dedicated ssh key `~/.ssh/id_ed25519_ostack_ro`; only its public key is
   printed, for the `ostack-ro` user on the nodes (step 5).
 - `~/.config/openstack/clouds.yaml`: the script never creates, reads or
