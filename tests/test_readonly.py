@@ -144,6 +144,190 @@ def test_openstack_every_allowed_command_is_list_or_show() -> None:
         assert not set(command) & readonly.OPENSTACK_FORBIDDEN_VERBS
 
 
+# --- (resource, action) table (R3-17 part 1) ---
+
+ROADMAP_COMMANDS = (
+    ("server", ("list", "show")),
+    ("server event", ("list", "show")),
+    ("server group", ("list", "show")),
+    ("flavor", ("list", "show")),
+    ("image", ("list", "show")),
+    ("keypair", ("list", "show")),
+    ("network", ("list", "show")),
+    ("subnet", ("list", "show")),
+    ("port", ("list", "show")),
+    ("router", ("list", "show")),
+    ("floating ip", ("list", "show")),
+    ("security group", ("list", "show")),
+    ("security group rule", ("list", "show")),
+    ("network agent", ("list", "show")),
+    ("availability zone", ("list",)),
+    ("volume", ("list", "show")),
+    ("volume type", ("list", "show")),
+    ("volume snapshot", ("list", "show")),
+    ("volume backup", ("list", "show")),
+    ("volume service", ("list",)),
+    ("compute service", ("list",)),
+    ("hypervisor", ("list", "show")),
+    ("aggregate", ("list", "show")),
+    ("host", ("list", "show")),
+    ("project", ("list", "show")),
+    ("quota", ("show",)),
+    ("limits", ("show",)),
+    ("resource provider", ("list", "show")),
+    ("resource provider inventory", ("list", "show")),
+    ("resource provider usage", ("show",)),
+    ("resource provider trait", ("list",)),
+    ("trait", ("list",)),
+    ("loadbalancer", ("list", "show")),
+    ("loadbalancer listener", ("list", "show")),
+    ("loadbalancer pool", ("list", "show")),
+    ("loadbalancer member", ("list", "show")),
+    ("loadbalancer healthmonitor", ("list", "show")),
+    ("stack", ("list",)),
+    ("stack resource", ("list",)),
+    ("stack event", ("list",)),
+)
+
+TABLE_PAIRS = [
+    (resource, action) for resource, actions in readonly.OPENSTACK_COMMANDS for action in actions
+]
+TABLE_RESOURCES = [resource for resource, _ in readonly.OPENSTACK_COMMANDS]
+
+
+def test_openstack_table_is_exactly_the_roadmap_list() -> None:
+    assert readonly.OPENSTACK_COMMANDS == ROADMAP_COMMANDS
+
+
+def test_openstack_table_is_ordered_tuple_without_duplicates() -> None:
+    assert isinstance(readonly.OPENSTACK_COMMANDS, tuple)
+    assert len(set(TABLE_RESOURCES)) == len(TABLE_RESOURCES)
+    for resource, actions in readonly.OPENSTACK_COMMANDS:
+        assert isinstance(actions, tuple) and actions
+        assert set(actions) <= {"list", "show"}
+        assert len(set(actions)) == len(actions)
+        assert resource == " ".join(resource.split())
+
+
+def test_openstack_allowed_is_derived_from_table() -> None:
+    derived = {tuple(r.split()) + (a,) for r, a in TABLE_PAIRS}
+    assert readonly.OPENSTACK_ALLOWED == frozenset(derived)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [[], [SID], ["--long"], ["-f", "json"], [SID, "-f", "json", "-c", "id"]],
+    ids=["bare", "id", "long", "format-json", "id-format-column"],
+)
+@pytest.mark.parametrize("pair", TABLE_PAIRS, ids=lambda p: f"{p[0]} {p[1]}")
+def test_openstack_every_table_pair_allowed(pair, extra) -> None:  # type: ignore[no-untyped-def]
+    resource, action = pair
+    check_openstack_argv([*resource.split(), action, *extra])
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"console url show {SID}",
+        f"console log show {SID}",
+        f"server password show {SID}",
+        f"server ssh {SID}",
+        "stack show s1",
+        "stack environment show s1",
+        "stack template show s1",
+        "stack output list s1",
+        "stack output show s1 out",
+        "configuration show",
+        "credential list",
+        "credential show c1",
+        "ec2 credentials list",
+        "application credential list",
+        "application credential show ac1",
+        "secret list",
+        "secret show s1",
+        "secret container list",
+        "token issue",
+        "object save c1 o1",
+        "object show c1 o1",
+        "container save c1",
+        "quota list",
+        "stack resource show s1 r1",
+        "stack event show s1 r1 e1",
+        # pairs removed from the old allowlist
+        f"server migration list {SID}",
+        "server migration show x y",
+        "endpoint list",
+        "endpoint show e1",
+        "service list",
+        "service show s1",
+        "catalog list",
+        "catalog show compute",
+        # action outside the table for list-only / show-only resources
+        "compute service show c1",
+        "volume service show v1",
+        "availability zone show az1",
+        "trait show t1",
+        "resource provider trait show r1",
+        "resource provider usage list",
+        "limits list",
+        "stack resource show s1",
+    ],
+)
+def test_openstack_explicitly_denied_commands(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize("verb", sorted(readonly.OPENSTACK_FORBIDDEN_VERBS))
+@pytest.mark.parametrize("resource", TABLE_RESOURCES)
+def test_openstack_forbidden_verb_on_every_table_resource(resource: str, verb: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv([*resource.split(), verb, SID])
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv([*resource.split(), verb.upper()])
+
+
+def test_openstack_longer_resource_not_shadowed_by_prefix() -> None:
+    check_openstack_argv(["resource", "provider", "usage", "show", SID])
+    check_openstack_argv(["resource", "provider", "inventory", "show", SID, "VCPU"])
+    check_openstack_argv(["resource", "provider", "trait", "list", SID])
+    check_openstack_argv(["stack", "resource", "list", "s1"])
+    for argv in (
+        ["resource", "provider", "usage", "list"],
+        ["resource", "provider", "trait", "show", SID],
+        ["stack", "event", "show", "s1", "r1", "e1"],
+    ):
+        with pytest.raises(ReadOnlyViolation):
+            check_openstack_argv(argv)
+
+
+def test_openstack_match_order_is_longest_first_and_deterministic() -> None:
+    order = readonly._OPENSTACK_MATCH_ORDER
+    assert set(order) == set(readonly.OPENSTACK_ALLOWED)
+    assert len(order) == len(readonly.OPENSTACK_ALLOWED)
+    lengths = [len(c) for c in order]
+    assert lengths == sorted(lengths, reverse=True)
+    assert list(order) == sorted(order, key=lambda c: (-len(c), c))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["resource", "provider", "usage", "list", "s3cr3t-Pa55w0rd"],
+        ["s3cr3t-Pa55w0rd", "show"],
+        ["server", "s3cr3t-Pa55w0rd", "list"],
+        ["stack", "show", "s3cr3t-Pa55w0rd"],
+        ["quota", "list", "--project=s3cr3t-Pa55w0rd"],
+        ["--os-password=s3cr3t-Pa55w0rd", "server", "list"],
+    ],
+)
+def test_openstack_unknown_tokens_not_echoed(argv: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_openstack_argv(argv)
+    assert "s3cr3t" not in str(exc.value)
+    assert "Pa55w0rd" not in str(exc.value)
+
+
 def test_violation_message_does_not_leak_secret() -> None:
     with pytest.raises(ReadOnlyViolation) as exc:
         check_openstack_argv(["--os-password=hunter2", "server", "list"])

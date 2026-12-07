@@ -24,44 +24,70 @@ class ReadOnlyViolation(Exception):
 # openstack CLI
 # --------------------------------------------------------------------------
 
-_READ_VERBS = ("list", "show")
+_LIST_SHOW: Tuple[str, ...] = ("list", "show")
+_LIST: Tuple[str, ...] = ("list",)
+_SHOW: Tuple[str, ...] = ("show",)
 
+# The single source of truth for allowed ``openstack`` commands: ordered
+# (resource, actions) pairs. A resource may contain spaces ("floating ip");
+# actions are only ``list``/``show``. ``OPENSTACK_ALLOWED`` is derived from
+# this table; ``ostack os --help`` and the skill sync test read it too.
+OPENSTACK_COMMANDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("server", _LIST_SHOW),
+    ("server event", _LIST_SHOW),
+    ("server group", _LIST_SHOW),
+    ("flavor", _LIST_SHOW),
+    ("image", _LIST_SHOW),
+    ("keypair", _LIST_SHOW),
+    ("network", _LIST_SHOW),
+    ("subnet", _LIST_SHOW),
+    ("port", _LIST_SHOW),
+    ("router", _LIST_SHOW),
+    ("floating ip", _LIST_SHOW),
+    ("security group", _LIST_SHOW),
+    ("security group rule", _LIST_SHOW),
+    ("network agent", _LIST_SHOW),
+    ("availability zone", _LIST),
+    ("volume", _LIST_SHOW),
+    ("volume type", _LIST_SHOW),
+    ("volume snapshot", _LIST_SHOW),
+    ("volume backup", _LIST_SHOW),
+    ("volume service", _LIST),
+    ("compute service", _LIST),
+    ("hypervisor", _LIST_SHOW),
+    ("aggregate", _LIST_SHOW),
+    ("host", _LIST_SHOW),
+    ("project", _LIST_SHOW),
+    ("quota", _SHOW),
+    ("limits", _SHOW),
+    ("resource provider", _LIST_SHOW),
+    ("resource provider inventory", _LIST_SHOW),
+    ("resource provider usage", _SHOW),
+    ("resource provider trait", _LIST),
+    ("trait", _LIST),
+    ("loadbalancer", _LIST_SHOW),
+    ("loadbalancer listener", _LIST_SHOW),
+    ("loadbalancer pool", _LIST_SHOW),
+    ("loadbalancer member", _LIST_SHOW),
+    ("loadbalancer healthmonitor", _LIST_SHOW),
+    ("stack", _LIST),
+    ("stack resource", _LIST),
+    ("stack event", _LIST),
+)
 
-def _cmds(resource: str, verbs: Sequence[str] = _READ_VERBS) -> List[Tuple[str, ...]]:
-    return [tuple(resource.split()) + (verb,) for verb in verbs]
-
-
-# Exact command word sequences that may be run (without the leading "openstack").
+# Exact command word sequences that may be run (without the leading
+# "openstack"), derived from OPENSTACK_COMMANDS.
 OPENSTACK_ALLOWED: FrozenSet[Tuple[str, ...]] = frozenset(
-    _cmds("server")
-    + _cmds("server event")
-    + _cmds("server migration")
-    + _cmds("server group")
-    + _cmds("hypervisor")
-    + _cmds("compute service", ("list",))
-    + _cmds("aggregate")
-    + _cmds("flavor")
-    + _cmds("image")
-    + _cmds("keypair")
-    + _cmds("availability zone", ("list",))
-    + _cmds("network")
-    + _cmds("network agent")
-    + _cmds("subnet")
-    + _cmds("port")
-    + _cmds("router")
-    + _cmds("floating ip")
-    + _cmds("security group")
-    + _cmds("security group rule")
-    + _cmds("volume")
-    + _cmds("volume snapshot")
-    + _cmds("volume type")
-    + _cmds("volume service", ("list",))
-    + _cmds("quota")
-    + _cmds("project")
-    + _cmds("endpoint")
-    + _cmds("service")
-    + _cmds("catalog")
-    + _cmds("loadbalancer")
+    tuple(resource.split()) + (action,)
+    for resource, actions in OPENSTACK_COMMANDS
+    for action in actions
+)
+
+# Longest command first, so a longer resource ("resource provider usage")
+# is never shadowed by a shorter prefix; ties broken lexically so the order
+# never depends on set iteration.
+_OPENSTACK_MATCH_ORDER: Tuple[Tuple[str, ...], ...] = tuple(
+    sorted(OPENSTACK_ALLOWED, key=lambda command: (-len(command), command))
 )
 
 # Verbs that change state; rejected wherever they appear as a positional word.
@@ -105,9 +131,18 @@ OPENSTACK_FORBIDDEN_VERBS: FrozenSet[str] = frozenset(
     }
 )
 
-# Resource words that are never allowed (secrets / tokens / remote consoles).
+# Words that are never allowed as any positional word (secrets, tokens,
+# remote consoles, server passwords, barbican secrets, configuration dumps).
 OPENSTACK_FORBIDDEN_RESOURCES: FrozenSet[str] = frozenset(
-    {"token", "credential", "credentials", "console"}
+    {
+        "token",
+        "credential",
+        "credentials",
+        "console",
+        "secret",
+        "password",
+        "configuration",
+    }
 )
 
 # Options that carry secrets or private material, redirect authentication or
@@ -169,10 +204,11 @@ def _is_forbidden_openstack_option(arg: str) -> bool:
 def check_openstack_argv(argv: Sequence[str]) -> None:
     """Allow only read-only ``openstack`` invocations (argv without "openstack").
 
-    The leading positional words must exactly match an allowlisted command
-    ending in ``list`` or ``show``. Global options must use the ``--opt=value``
-    form before the command; otherwise the option value is taken as a command
-    word and the call is denied (safe default).
+    The leading positional words must exactly match a command derived from
+    :data:`OPENSTACK_COMMANDS` (resource words + ``list``/``show``). Global
+    options must use the ``--opt=value`` form before the command; otherwise
+    the option value is taken as a command word and the call is denied (safe
+    default).
     """
     tokens = _as_tokens(argv, "openstack")
     for arg in tokens:
@@ -188,7 +224,7 @@ def check_openstack_argv(argv: Sequence[str]) -> None:
         if word in OPENSTACK_FORBIDDEN_VERBS:
             raise ReadOnlyViolation(f"openstack verb '{word}' is not read-only")
 
-    for command in OPENSTACK_ALLOWED:
+    for command in _OPENSTACK_MATCH_ORDER:
         if tuple(positional[: len(command)]) == command:
             return
     raise ReadOnlyViolation("openstack command is not in the read-only allowlist")

@@ -2356,11 +2356,15 @@ agent:
 `ostack_agent.readonly` is the single enforcement point for the read-only
 rule. It is default-deny and has no bypass switch:
 
-- `check_openstack_argv(argv)` allows only allowlisted `openstack` commands
-  ending in `list` or `show` (e.g. `server show`, `server event list`,
-  `compute service list`). Write verbs, `token issue`, credentials, consoles,
-  `--private-key` and secret-bearing options such as `--os-password` are
-  rejected. Global options must use the `--opt=value` form.
+- `check_openstack_argv(argv)` allows only the `openstack` (resource, action)
+  pairs in the ordered table `readonly.OPENSTACK_COMMANDS`, actions `list` or
+  `show` only (e.g. `server show`, `server event list`, `compute service
+  list`, `resource provider usage show`; `quota`/`limits` show only, `stack`,
+  `stack resource` and `stack event` list only). Write verbs, `token issue`,
+  credentials, consoles, `server password`, barbican secrets, `configuration
+  show`, `stack show/environment/template/output`, `--private-key` and
+  secret-bearing options such as `--os-password` are rejected. Global options
+  must use the `--opt=value` form.
 - `check_oc_argv(argv)` allows only `get`, `describe`, `logs`, `api-resources`
   and `version` as the first token. `exec`, `rsh`, `debug`, `apply`, ... and
   any read of secrets (`get secret`, `secret/x`, `pods,secrets`, `--raw`, `-f`)
