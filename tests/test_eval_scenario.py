@@ -342,6 +342,21 @@ def test_replay_returns_recording_for_exact_argv(no_cli: None) -> None:
     assert runner.dropped == 0
 
 
+def test_os_recording_accepted_and_replayed(no_cli: None) -> None:
+    data = _base()
+    data["recordings"].append(
+        {"argv": ["os", "port", "show", "p-1"], "exit_code": 0, "output": "id: p-1"}
+    )
+    assert tools.validate_argv(["os", "port", "show", "p-1"]) is None
+    sc = parse_scenario(_text(data))
+    assert sc.recordings[-1] == Recording(("os", "port", "show", "p-1"), 0, "id: p-1")
+    runner = ReplayRunner(sc)
+    assert runner(["os", "port", "show", "p-1"]) == ToolResult(0, "id: p-1")
+    # Tool argv checks still apply to os recordings.
+    data["recordings"][-1]["argv"] = ["os", "port", "show", "p;1"]
+    assert _error(_text(data)).args == (ERR_ARGV,)
+
+
 def test_replay_keeps_recorded_exit_code(no_cli: None) -> None:
     data = _base()
     data["recordings"][1]["exit_code"] = 1

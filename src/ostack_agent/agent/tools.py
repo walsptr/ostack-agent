@@ -3,7 +3,8 @@
 :func:`run_ostack` runs one read-only ``ostack`` command (the same click
 command as the ``ostack`` console script, :data:`ostack_agent.cli.app`)
 inside the current process and returns its exit code and output. There is
-no shell and no child process: argv goes straight to the click parser.
+no shell and the tool itself starts no child process: argv goes straight to
+the click parser.
 
 Security properties:
 
@@ -16,7 +17,11 @@ Security properties:
   refused even though no shell is involved (defense in depth). A refusal
   returns exit code 2 with a fixed message that never echoes the argv.
 - the read-only guarantees of the commands themselves (``readonly`` guard,
-  argument validation, output limits) still apply unchanged.
+  argument validation, output limits) still apply unchanged. ``os`` runs
+  the ``openstack`` CLI as a child process only through
+  :func:`ostack_agent.osc.run_openstack` (guard first, fixed environment,
+  timeout), exactly like ``ostack os``; the argv checks above apply to it
+  too.
 - stdin is empty while the command runs; stdout and stderr are captured.
 - the process never exits: ``SystemExit`` (click usage errors, ``typer.Exit``)
   becomes the exit code the ``ostack`` CLI would return; any other exception
@@ -48,8 +53,18 @@ from ostack_agent.readonly import ReadOnlyViolation
 from ostack_agent.redact import redact_text
 
 # The only ``ostack`` subcommands the agent may run (the read-only tools the
-# skills use). ``chat``/``ask`` start an agent and are never allowed.
-ALLOWED_SUBCOMMANDS: Tuple[str, ...] = ("detect", "info", "events", "logs", "cp-health", "node")
+# skills use). ``os`` is the guarded openstack CLI: its (resource, action)
+# pairs and options are checked by the ``readonly`` guard inside the command.
+# ``chat``/``ask`` start an agent and are never allowed.
+ALLOWED_SUBCOMMANDS: Tuple[str, ...] = (
+    "detect",
+    "info",
+    "events",
+    "logs",
+    "cp-health",
+    "node",
+    "os",
+)
 # Tokens refused at any argv position (no nested agent session).
 FORBIDDEN_TOKENS = frozenset(("chat", "ask"))
 MAX_ARGS = 16

@@ -24,7 +24,9 @@ Tools:
 - ostack: run one read-only ostack command. argv is the argument list \
 without the program name, for example ["detect"], ["info", "server", "<id>"], \
 ["events", "server", "<id>"], ["logs", "nova-compute", "--req-id", "req-<uuid>"], \
-["cp-health"] or ["node", "<node>", "<check>"].
+["cp-health"], ["node", "<node>", "<check>"] or ["os", "port", "show", "<id>"] \
+(a guarded read-only openstack list/show command; ["os", "--help"] lists the \
+allowed ones).
 - load_skill: load the instructions of one skill by name.
 - read_reference: read one markdown reference file of a skill.
 These are the only tools. There is no shell and no other command.

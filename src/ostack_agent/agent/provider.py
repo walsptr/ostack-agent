@@ -108,8 +108,10 @@ def ostack_tool_spec() -> ToolSpec:
         name=OSTACK_TOOL_NAME,
         description=(
             "Run one read-only ostack command (detect, info, events, logs, "
-            "cp-health, node) and return its exit code and output. argv is the "
-            'argument list without the program name, e.g. ["info", "server", "<id>"].'
+            "cp-health, node, os) and return its exit code and output. argv is the "
+            'argument list without the program name, e.g. ["info", "server", "<id>"] '
+            'or ["os", "port", "show", "<id>"] (guarded openstack list/show; '
+            '["os", "--help"] lists the allowed commands).'
         ),
         parameters={
             "type": "object",

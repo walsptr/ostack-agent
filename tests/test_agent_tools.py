@@ -14,9 +14,12 @@ from typing import Any, List
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
-from ostack_agent import cli
+from ostack_agent import agent_cli, cli
 from ostack_agent.agent import tools
+from ostack_agent.agent.prompt import SYSTEM_PROMPT
+from ostack_agent.agent.provider import ostack_tool_spec
 from ostack_agent.agent.tools import (
     ALLOWED_SUBCOMMANDS,
     MAX_ARG_LEN,
@@ -25,8 +28,11 @@ from ostack_agent.agent.tools import (
     MAX_OUTPUT_LINES,
     TRUNCATED_MARKER,
     ToolResult,
+    cap_output,
     run_ostack,
 )
+from ostack_agent.cli import os_commands_help
+from ostack_agent.osc import FORBIDDEN_MESSAGE, NOT_FOUND_MESSAGE, RunResult
 from ostack_agent.readonly import ReadOnlyViolation
 from tests.fake_cloud import FakeConnection
 from tests.test_agent_cli import _imported_modules
@@ -106,7 +112,10 @@ def _fake_app(monkeypatch: pytest.MonkeyPatch, body: Any) -> None:
 
 
 def test_public_constants() -> None:
-    assert ALLOWED_SUBCOMMANDS == ("detect", "info", "events", "logs", "cp-health", "node")
+    assert ALLOWED_SUBCOMMANDS == ("detect", "info", "events", "logs", "cp-health", "node", "os")
+    assert tools.REFUSED_SUBCOMMAND.endswith(
+        "one of: detect, info, events, logs, cp-health, node, os"
+    )
     assert (MAX_ARGS, MAX_ARG_LEN, MAX_OUTPUT_LINES, MAX_OUTPUT_CHARS) == (16, 256, 200, 16000)
 
 
@@ -597,3 +606,181 @@ def test_agent_imports_only_allowed_modules() -> None:
                 "ostack_agent",
             ), (path.name, name)
             assert "agent_cli" not in name, (path.name, name)
+
+
+# --------------------------------------------------------------------------
+# 5. ``os``: the guarded openstack CLI through the tool (fake runner only)
+# --------------------------------------------------------------------------
+
+OSC_BIN = "/opt/osc-venv/bin/openstack"
+OSC_SECRETS = ("FakeAgentOscPw1", "FakeAgentOscRabbit2", "FakeAgentOscTok3")
+
+
+class FakeOsc:
+    """Recording openstack runner/resolver installed as cli.osc_runner/osc_resolve."""
+
+    def __init__(self, result: RunResult) -> None:
+        self.result = result
+        self.calls: List[List[str]] = []
+
+    def runner(self, argv: List[str], env: Any) -> RunResult:
+        self.calls.append(list(argv))
+        return self.result
+
+    def resolve(self, cfg: Any) -> str:
+        return OSC_BIN
+
+
+def _osc(
+    config: Path, monkeypatch: pytest.MonkeyPatch, data: Any = None, result: Any = None
+) -> FakeOsc:
+    config.write_text("platform: rhosp\ncloud: lab-reader\n", encoding="utf-8")
+    if result is None:
+        result = RunResult(0, json.dumps(data if data is not None else []).encode("utf-8"), b"")
+    fake = FakeOsc(result)
+    monkeypatch.setattr(cli, "osc_runner", fake.runner)
+    monkeypatch.setattr(cli, "osc_resolve", fake.resolve)
+    return fake
+
+
+def _cli_os(argv: List[str]) -> Any:
+    return CliRunner().invoke(cli.app, argv)
+
+
+def test_os_server_list_text_redacted(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        {
+            "ID": SHOW_ID,
+            "Name": "web-01",
+            "Status": "ACTIVE",
+            "password": OSC_SECRETS[0],
+            "transport_url": f"rabbit://guest:{OSC_SECRETS[1]}@rabbit.example.invalid:5672/",
+            "token": OSC_SECRETS[2],
+        }
+    ]
+    fake = _osc(config, monkeypatch, rows)
+    result = run_ostack(["os", "server", "list"])
+    assert result.exit_code == 0, result.output
+    assert fake.calls == [[OSC_BIN, "server", "list", "-f", "json"]]
+    assert SHOW_ID in result.output and "web-01" in result.output
+    for secret in OSC_SECRETS:
+        assert secret not in result.output
+    assert "Traceback" not in result.output
+
+
+def test_os_json_output_redacted(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _osc(config, monkeypatch, {"id": SHOW_ID, "password": OSC_SECRETS[0]})
+    result = run_ostack(["os", "server", "show", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["id"] == SHOW_ID
+    assert OSC_SECRETS[0] not in result.output
+
+
+GUARD_REFUSED_OS = [
+    ["os", "server", "delete", "x"],
+    ["os", "console", "log", "show", "x"],
+    ["os", "credential", "list"],
+    ["os", "server", "list", "--os-cloud", "x"],
+    ["os", "server", "set", "--name", "y", "x"],
+    ["os", "server", "list", "-f", "table"],
+]
+
+
+@pytest.mark.parametrize("argv", GUARD_REFUSED_OS)
+def test_os_guard_refusal_never_runs_openstack(
+    argv: List[str], config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _osc(config, monkeypatch)
+    result = run_ostack(argv)
+    assert result.exit_code != 0
+    assert fake.calls == []
+    # The same single line as the `ostack os` CLI, nothing more.
+    expected = _cli_os(argv)
+    assert expected.exit_code == result.exit_code
+    assert result.output == expected.stderr.strip()
+    assert result.output.startswith("ostack: ")
+    assert len(result.output.splitlines()) == 1
+    lowered = result.output.lower()
+    for bad in ("traceback", "admin credential", "clouds.yaml"):
+        assert bad not in lowered
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        (["os", "server", "list", ";"], tools.REFUSED_METACHAR),
+        (["os", "server", "show", "a|b"], tools.REFUSED_METACHAR),
+        (["os", "server", "show", "$x"], tools.REFUSED_METACHAR),
+        (["os", "server", "list", "*"], tools.REFUSED_METACHAR),
+        (["os", "server", "show", "'x'"], tools.REFUSED_METACHAR),
+        (["os", "server", "show", '"x"'], tools.REFUSED_METACHAR),
+        (["os", "server", "show", "a\nb"], tools.REFUSED_CONTROL),
+        (["os", "server", "show", "a\u200bb"], tools.REFUSED_CONTROL),
+        (["os", "chat"], tools.REFUSED_AGENT),
+        (["os", "server", "show", "ask"], tools.REFUSED_AGENT),
+        (["os", "server", "list"] + ["--long"] * (MAX_ARGS - 2), tools.REFUSED_COUNT),
+    ],
+)
+def test_os_argv_validation_still_applies(
+    argv: List[str], message: str, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _osc(config, monkeypatch)
+    result = run_ostack(argv)
+    assert result == ToolResult(exit_code=2, output=message)
+    assert fake.calls == []
+
+
+def test_os_help_exit_0_and_capped(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _osc(config, monkeypatch)
+    result = run_ostack(["os", "--help"])
+    assert result.exit_code == 0
+    assert result.output == cap_output(os_commands_help())
+    assert len(result.output.splitlines()) <= MAX_OUTPUT_LINES
+    assert len(result.output) <= MAX_OUTPUT_CHARS
+    assert result.output.startswith("Usage: ostack os")
+    assert fake.calls == []
+
+
+def test_os_no_args_prints_help_capped(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Same exit code as the `ostack os` CLI without arguments (usage, 2).
+    fake = _osc(config, monkeypatch)
+    result = run_ostack(["os"])
+    assert result.exit_code == _cli_os(["os"]).exit_code == 2
+    assert result.output == cap_output(os_commands_help())
+    assert len(result.output.splitlines()) <= MAX_OUTPUT_LINES
+    assert len(result.output) <= MAX_OUTPUT_CHARS
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "stderr, message",
+    [
+        (b"ERROR: Policy doesn't allow os_compute_api:servers:show (HTTP 403)", FORBIDDEN_MESSAGE),
+        (b"No server with a name or ID of 'web-99' exists.", NOT_FOUND_MESSAGE),
+    ],
+)
+def test_os_api_errors_one_line_like_cli(
+    stderr: bytes, message: str, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _osc(config, monkeypatch, result=RunResult(1, b"", stderr))
+    argv = ["os", "server", "show", "web-99"]
+    result = run_ostack(argv)
+    assert result == ToolResult(exit_code=1, output=f"ostack: {message}")
+    assert result.output == _cli_os(argv).stderr.strip()
+    lowered = result.output.lower()
+    assert "admin credential" not in lowered and "clouds.yaml" not in lowered
+
+
+def test_os_listed_in_tool_spec_prompt_and_agent_help() -> None:
+    description = ostack_tool_spec().description
+    listed = re.search(r"read-only ostack command \(([^)]*)\)", description)
+    assert listed, description
+    assert tuple(x.strip() for x in listed.group(1).split(",")) == ALLOWED_SUBCOMMANDS
+    assert '["os", "port", "show", "<id>"]' in description
+    assert '["os", "port", "show", "<id>"]' in SYSTEM_PROMPT
+    assert "openstack" in SYSTEM_PROMPT
+    help_text = agent_cli.app.info.help or ""
+    match = re.search(r"read-only commands \(([^)]*)\)", help_text)
+    assert match, help_text
+    assert tuple(x.strip() for x in match.group(1).split(",")) == ALLOWED_SUBCOMMANDS

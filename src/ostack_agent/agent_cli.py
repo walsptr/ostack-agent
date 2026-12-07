@@ -2,7 +2,7 @@
 
 ``ostack-agent`` starts the operator agent; the read-only commands that the
 skills call (``detect``, ``info``, ``events``, ``logs``, ``cp-health``,
-``node``) live only in ``ostack`` (:mod:`ostack_agent.cli`). Without a
+``node``, ``os``) live only in ``ostack`` (:mod:`ostack_agent.cli`). Without a
 subcommand it is the same as ``chat``. ``chat`` and ``ask`` run the
 in-process agent loop (:mod:`ostack_agent.agent_app`: a line-based session
 or one turn) when ``config.yaml`` has ``agent: provider: openai-compat``.
@@ -56,7 +56,7 @@ app = typer.Typer(
         "OStack Agent: start the read-only OpenStack operations agent. "
         "Without a command it starts an interactive session (same as 'chat'); "
         "'eval' scores the agent on recorded fixture scenarios. "
-        "The read-only commands (detect, info, events, logs, cp-health, node) "
+        "The read-only commands (detect, info, events, logs, cp-health, node, os) "
         "are in 'ostack'."
     ),
     invoke_without_command=True,

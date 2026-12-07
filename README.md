@@ -1047,11 +1047,14 @@ to the model endpoint.**
   `read_reference`. There is no shell, no file write and no network tool.
 - The `ostack` tool is an in-process allowlist (`agent/tools.py`), not a
   subprocess: it runs only these subcommands: `detect`, `info`, `events`,
-  `logs`, `cp-health`, `node`. `chat` and `ask` are refused at any position,
+  `logs`, `cp-health`, `node`, `os`. `chat` and `ask` are refused at any position,
   and shell metacharacters and control characters are refused although no
   shell is involved. Every command then goes through the same `readonly`
   guard, argument checks and redaction as the CLI, and ssh to the nodes
-  reaches only the node wrapper.
+  reaches only the node wrapper. `os` (for example
+  `["os", "port", "show", "<id>"]`) starts the `openstack` CLI only after the
+  guard accepted the (resource, action) pair and the options, with the same
+  fixed environment, 60 second timeout and 403/404 messages as `ostack os`.
 - `load_skill` and `read_reference` read only `.md` files below
   `<deploy_root>/.claude/skills`; symlinks are refused below the skills
   root (checked component by component before opening), and the content is

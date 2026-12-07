@@ -281,6 +281,8 @@ def _fail_hard(*args, **kwargs):
         ["logs", "nova-api", "--since", "1h"],
         ["cp-health"],
         ["node", "ctl0", "uptime"],
+        ["os", "server", "list"],
+        ["os", "--help"],
         ["shell"],
         ["exec", "id"],
     ],
