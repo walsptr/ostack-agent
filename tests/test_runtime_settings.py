@@ -248,11 +248,11 @@ def test_readme_run_primary_step_is_ostack_agent() -> None:
     section = _run_section()
     blocks = _code_blocks(section)
     first = blocks[0].splitlines()
-    assert first[0] == "sudo -iu ostack-agent"
+    assert first == ["sudo runuser -l ostack-agent", "source ~/venv/bin/activate", "ostack-agent"]
     assert first[-1] == "ostack-agent"
     assert not any("claude" in line for line in first)
     claude_line = section.index("\nclaude --settings runtime/claude-settings.json\n")
-    assert section.index("\nsudo -iu ostack-agent\n") < claude_line
+    assert section.index("\nsudo runuser -l ostack-agent\n") < claude_line
     assert section.index("\nostack-agent\n") < claude_line
 
 

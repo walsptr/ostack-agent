@@ -311,6 +311,6 @@ def test_step3_script_first_then_manual_reference() -> None:
     script = step3.index("With the script of step 2 this step is already done")
     manual = step3.index("Manual steps (reference)")
     assert script < manual
-    assert "sudo -u ostack-agent tee" in step3[manual:]
+    assert "sudo runuser -u ostack-agent -- tee" in step3[manual:]
     assert "chmod 600 ~/.config/openstack/clouds.yaml" in step3[manual:]
     assert "`OS_CACERT` is not written" in step3[:manual]

@@ -84,7 +84,12 @@ No root and no system packages are needed to run the agent: only this
 one-time setup runs with sudo. In the rest of this setup, `~` on the agent
 host means the home of `ostack-agent` (`/home/ostack-agent`), and every step
 on the agent host runs as that user (an admin opens a shell with
-`sudo -iu ostack-agent`).
+`sudo runuser -l ostack-agent`).
+
+TripleO note: on the director the default sudoers rule for `stack` only
+allows `(root)`, so `sudo -u`/`sudo -iu` to `ostack-agent` asks for a
+password. That is why this README uses `sudo runuser` (sudo to root, then
+`runuser` to `ostack-agent`); do not add a sudoers rule for it.
 
 ### 2. Reader application credential (operator, human step)
 
@@ -372,7 +377,7 @@ manual commands of step 2: put the credential in
 `ostack-agent` (`/home/ostack-agent/.config/openstack/clouds.yaml`). The file
 must be owned by `ostack-agent` and readable by its owner only
 (`chmod 600`). Always write it as `ostack-agent`, for example with
-`sudo -u ostack-agent tee /home/ostack-agent/.config/openstack/clouds.yaml`.
+`sudo runuser -u ostack-agent -- tee /home/ostack-agent/.config/openstack/clouds.yaml`.
 Do not create it as root and then `chown` it: a root `chown` on a path inside
 a home the agent user controls follows symlinks. `setup-runtime-user.sh`
 never changes ownership; a rerun only checks the owner and sets mode `600`:
@@ -461,7 +466,7 @@ rm -f "$keyfile"
 ### 6. Verify
 
 Run every check in this step **as `ostack-agent`**: an admin opens a shell
-with `sudo -iu ostack-agent`, then runs `. ~/venv/bin/activate` and
+with `sudo runuser -l ostack-agent`, then runs `. ~/venv/bin/activate` and
 `cd ~/ostack-agent`. These must work; run them in order, each one checks
 one more layer:
 
@@ -516,7 +521,7 @@ Start the agent with `ostack-agent` as the user `ostack-agent`, with the
 virtualenv `~/venv` active so `ostack` is on `PATH`:
 
 ```sh
-sudo -iu ostack-agent
+sudo runuser -l ostack-agent
 source ~/venv/bin/activate
 ostack-agent
 ```

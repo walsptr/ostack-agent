@@ -132,7 +132,7 @@ STEP3_PHRASES = (
     "`/home/ostack-agent/.config/openstack/clouds.yaml`",
     "owned by `ostack-agent`",
     "`chmod 600`",
-    "sudo -u ostack-agent tee /home/ostack-agent/.config/openstack/clouds.yaml",
+    "sudo runuser -u ostack-agent -- tee /home/ostack-agent/.config/openstack/clouds.yaml",
     "Do not create it as root and then `chown` it",
     "never changes ownership",
 )
@@ -154,7 +154,62 @@ def _verify() -> str:
 def test_verify_runs_as_agent_user() -> None:
     flat = _normalized(_verify())
     assert "as `ostack-agent`" in flat
-    assert "`sudo -iu ostack-agent`" in flat
+    assert "`sudo runuser -l ostack-agent`" in flat
+
+
+# The TripleO default sudoers rule for `stack` only allows `(root)`, so any
+# `sudo -u`/`sudo -iu` to the agent user asks for a password (lab round 3).
+OLD_SUDO_AS_AGENT_RE = re.compile(r"sudo\s+(?:-n\s+)?-i?u\s+ostack-agent\b")
+
+
+def test_readme_has_no_sudo_as_agent_user() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert not OLD_SUDO_AS_AGENT_RE.search(text), OLD_SUDO_AS_AGENT_RE.search(text)
+    # The admin's sudo list check of step 6 is a different form and stays.
+    assert "sudo -l -U ostack-agent" in text
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["sudo -iu ostack-agent", "sudo -u ostack-agent tee x", "sudo -n -u ostack-agent id"],
+)
+def test_old_sudo_pattern_matches_old_forms(bad: str) -> None:
+    assert OLD_SUDO_AS_AGENT_RE.search(bad)
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        "sudo -l -U ostack-agent",
+        "sudo runuser -l ostack-agent",
+        "sudo -n runuser -u ostack-agent -- id",
+    ],
+)
+def test_old_sudo_pattern_ignores_allowed_forms(good: str) -> None:
+    assert not OLD_SUDO_AS_AGENT_RE.search(good)
+
+
+def test_step1_opens_agent_shell_with_runuser() -> None:
+    step1 = _normalized(_subsection("### 1. Install"))
+    assert "an admin opens a shell with `sudo runuser -l ostack-agent`" in step1
+
+
+TRIPLEO_NOTE_PHRASES = (
+    "TripleO note: on the director the default sudoers rule for `stack` only allows `(root)`",
+    "so `sudo -u`/`sudo -iu` to `ostack-agent` asks for a password",
+    "this README uses `sudo runuser`",
+    "do not add a sudoers rule for it",
+)
+
+
+@pytest.mark.parametrize("phrase", TRIPLEO_NOTE_PHRASES)
+def test_step1_tripleo_sudoers_note(phrase: str) -> None:
+    assert phrase in _normalized(_subsection("### 1. Install"))
+
+
+def test_tripleo_sudoers_note_appears_once() -> None:
+    text = _normalized(README.read_text(encoding="utf-8"))
+    assert text.count("TripleO note: on the director the default sudoers rule") == 1
 
 
 @pytest.mark.parametrize(
