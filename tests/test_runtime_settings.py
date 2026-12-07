@@ -18,7 +18,13 @@ PROJECT_SETTINGS = ROOT / ".claude" / "settings.json"
 README = ROOT / "README.md"
 RUN_HEADING = "### 7. Run the agent"
 
-EXPECTED_ALLOW = frozenset(("Bash(ostack:*)", "Read(./**)", "Grep(./**)", "Glob(./**)"))
+# R3-12: Claude CLI ignores `Glob(...)` allow rules ("use Read(./**)");
+# `Read(./**)` already covers Glob, so the profile has no Glob rule.
+EXPECTED_ALLOW = frozenset(("Bash(ostack:*)", "Read(./**)", "Grep(./**)"))
+# Files that must not mention the dropped rule (lab notes and the
+# PROGRESS/ROADMAP/DECISIONS history are exempt).
+GLOB_RULE = "Glob(./**)"
+GLOB_SCAN_DIRS = ("src", "runtime", "tests")
 SECRET_PATHS = (
     "~/.config/openstack/**",
     # RHOSO: kubeconfig of the ostack-agent user (docs/rhoso-rbac.md).
@@ -123,6 +129,28 @@ def test_no_generic_shell_allow(rule: str) -> None:
 @pytest.mark.parametrize("rule", UNSCOPED_FILE_ALLOWS)
 def test_no_unscoped_file_allow(rule: str) -> None:
     assert rule not in _profile()["permissions"]["allow"]
+
+
+def test_no_glob_allow() -> None:
+    for rule in _profile()["permissions"]["allow"]:
+        assert not rule.startswith("Glob"), rule
+
+
+def test_dropped_glob_rule_not_referenced() -> None:
+    files = [README] + [
+        path
+        for name in GLOB_SCAN_DIRS
+        for path in sorted((ROOT / name).rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+    offenders = [
+        str(path.relative_to(ROOT))
+        for path in files
+        # This file names the rule only to forbid it.
+        if path != Path(__file__).resolve()
+        and GLOB_RULE in path.read_text(encoding="utf-8", errors="replace")
+    ]
+    assert offenders == []
 
 
 def test_file_tool_allows_scoped_to_start_directory() -> None:

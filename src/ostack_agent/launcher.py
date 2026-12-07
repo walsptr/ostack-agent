@@ -55,7 +55,7 @@ PROJECT_SETTINGS_REL = ".claude/settings.json"
 USER_SETTINGS_REL = ".claude/settings.json"  # relative to the user's home
 # sha256 of runtime/claude-settings.json in this repository version.
 # tests/test_launcher.py asserts it matches; update both together.
-PROFILE_SHA256 = "1e16d7fb804f32df9ff27d32faddcccca22e26a6d65d6330b2480d61ed455190"
+PROFILE_SHA256 = "783990e05c0c187770e1616124fed14f568f64cf6b3497a59ba8010f1f0f035e"
 DEFAULT_DEPLOY_ROOT = "~/ostack-agent"
 CLAUDE_BIN = "claude"
 # Users that may never start the agent. root is refused by euid as well.

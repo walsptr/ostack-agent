@@ -3,8 +3,7 @@
     "allow": [
       "Bash(ostack:*)",
       "Read(./**)",
-      "Grep(./**)",
-      "Glob(./**)"
+      "Grep(./**)"
     ],
     "deny": [
       "Bash(ostack chat:*)",

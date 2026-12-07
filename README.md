@@ -590,8 +590,9 @@ top of that boundary, not a replacement for it.
 The operator session always runs with the runtime permission profile
 `runtime/claude-settings.json`. It allows `ostack` commands without a
 prompt and the `Read`, `Grep` and `Glob` tools inside the
-directory the session starts from (`Read(./**)` and so on, that is the
-deploy copy). It denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`,
+directory the session starts from (`Read(./**)` and `Grep(./**)`, that is
+the deploy copy; Claude Code ignores a separate `Glob` rule, `Read(./**)`
+covers `Glob`). It denies `openstack`, `oc`, `ssh`, `scp`, `curl`, `wget`,
 `podman` and `sudo`, the `Edit`, `Write` and `NotebookEdit` tools,
 `WebFetch` and `WebSearch`. A session cannot start a nested agent session,
 in two layers: the profile denies `ostack chat`, `ostack ask` and

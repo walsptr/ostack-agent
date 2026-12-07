@@ -530,6 +530,7 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   M5.2 persona). Acceptance: tests for the 403 and empty-result messages.
 - R3-12 (Low): `runtime/claude-settings.json` `Glob(./**)` is ignored by
   Claude CLI 2.1.337 ("use Read(./**)"); update the profile and its tests.
+  **Done** (Glob rule dropped, `Grep(./**)` kept until the next lab round).
 - R3-9 (Low): the "`~/.claude/settings.json` exists" warning fires on a file
   without permission rules (`{"theme":"auto"}` written by the CLI at login);
   warn only when `permissions` has `allow`/`additionalDirectories` or the file
