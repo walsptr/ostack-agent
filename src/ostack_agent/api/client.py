@@ -21,6 +21,8 @@ from ostack_agent.redact import redact_text
 __all__ = [
     "ApiError",
     "CloudNotConfigured",
+    "FORBIDDEN_MESSAGE",
+    "Forbidden",
     "NotFound",
     "ReadOnlyBlockStorage",
     "ReadOnlyCloud",
@@ -38,6 +40,14 @@ ConnectionFactory = Callable[[], Any]
 
 _MAX_ERROR_LEN = 200
 
+# Fixed text for an HTTP 403: the exception detail (policy rule names, request
+# IDs, tokens) is never shown, and the text does not suggest widening the
+# credential or the policy.
+FORBIDDEN_MESSAGE = (
+    "403: not allowed by policy for this credential (reader role); "
+    "ask an operator with admin rights to run it"
+)
+
 
 class ApiError(Exception):
     """An OpenStack API call failed. The message is short and redacted."""
@@ -45,6 +55,13 @@ class ApiError(Exception):
 
 class NotFound(ApiError):
     """The requested resource does not exist (or is not visible)."""
+
+
+class Forbidden(ApiError):
+    """The API refused the call (HTTP 403); ``str()`` is :data:`FORBIDDEN_MESSAGE`."""
+
+    def __init__(self) -> None:
+        super().__init__(FORBIDDEN_MESSAGE)
 
 
 class CloudNotConfigured(ApiError):
@@ -58,7 +75,19 @@ def _deny(owner: str, name: str) -> NoReturn:
     raise ReadOnlyViolation(f"{owner}: attribute not on the read-only allowlist")
 
 
+def _is_forbidden(exc: Exception) -> bool:
+    if isinstance(exc, (sdk_exc.ForbiddenException, ksa_exc.Forbidden)):
+        return True
+    for attr in ("status_code", "http_status"):
+        status = getattr(exc, attr, None)
+        if isinstance(status, int) and not isinstance(status, bool) and status == 403:
+            return True
+    return False
+
+
 def _api_error(exc: Exception) -> ApiError:
+    if _is_forbidden(exc):
+        return Forbidden()
     detail = " ".join(str(exc).split())
     detail = redact_text(detail)[:_MAX_ERROR_LEN]
     message = type(exc).__name__ + (f": {detail}" if detail else "")

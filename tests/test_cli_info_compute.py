@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 from ostack_agent import cli
 from ostack_agent.api import hypervisors as hv
 from ostack_agent.api import services as svc
+from ostack_agent.api.client import FORBIDDEN_MESSAGE
 from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
 from tests.fake_cloud import FakeConnection
@@ -194,8 +195,8 @@ def test_forbidden_is_short_and_redacted(conn: FakeConnection, args: List[str]) 
     assert result.exit_code == ERROR_EXIT
     assert result.stdout == ""
     assert "FakeFixtureTok5" not in result.output
-    assert result.stderr.startswith("ostack: ForbiddenException")
-    assert len(result.stderr.splitlines()) == 1
+    assert result.stderr == f"ostack: {FORBIDDEN_MESSAGE}\n"
+    assert "os-hypervisors" not in result.output
 
 
 @pytest.mark.parametrize("found", [{"name": "x"}, {"id": "", "name": "x"}, {"id": None}])

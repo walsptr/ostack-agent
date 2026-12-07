@@ -10,7 +10,7 @@ from ostack_agent import cli
 from ostack_agent.api import flavors as fl
 from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
-from tests.fake_cloud import FakeConnection
+from tests.fake_cloud import FakeConnection, expected_error_prefix
 
 runner = CliRunner()
 
@@ -198,12 +198,12 @@ def test_flavor_extra_specs_error_does_not_fail(conn: FakeConnection, error: Exc
     assert result.exit_code == 0, result.output
     lines = result.stdout.splitlines()
     assert lines[0] == f"id: {SMALL_ID}"
-    assert lines[-1].startswith(f"extra_specs: (unavailable: {type(error).__name__}")
+    assert lines[-1].startswith(f"extra_specs: (unavailable: {expected_error_prefix(error)}")
     assert len(lines) == len(fl.DETAIL_FIELDS) + 1
     assert "FakeFixtureTok4" not in result.output
     data = json.loads(_invoke(["info", "flavor", "m1.small", "--json"]).stdout)
     assert data["extra_specs"] is None
-    assert data["extra_specs_error"].startswith(type(error).__name__)
+    assert data["extra_specs_error"].startswith(expected_error_prefix(error))
     assert "FakeFixtureTok4" not in data["extra_specs_error"]
     assert len(data["extra_specs_error"]) <= fl.MAX_EXTRA_SPEC_VALUE_LEN
     _clean(result, conn)
@@ -278,5 +278,5 @@ def test_errors_are_short_and_redacted(
     assert result.exit_code == ERROR_EXIT
     assert result.stdout == ""
     assert "FakeFixtureTok5" not in result.output
-    assert result.stderr.startswith(f"ostack: {type(error).__name__}")
+    assert result.stderr.startswith(f"ostack: {expected_error_prefix(error)}")
     assert len(result.stderr.splitlines()) == 1

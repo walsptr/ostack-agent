@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import cli
 from ostack_agent.api import quotas as qt
+from ostack_agent.api.client import FORBIDDEN_MESSAGE
 from ostack_agent.cli import ERROR_EXIT, INFO_RESOURCES, app
 from ostack_agent.output import DEFAULT_MAX_LINES
 from tests.fake_cloud import FakeConnection
@@ -193,6 +194,8 @@ def test_one_service_failing_degrades(conn: FakeConnection, failing: str, error:
     assert unavailable[0].split() == [label, qt.UNAVAILABLE, "-", "-", "-"]
     if isinstance(error, sdk_exc.NotFoundException):
         assert errors[0] == f"{label}: {label} quota not found"
+    elif isinstance(error, sdk_exc.ForbiddenException):
+        assert errors[0] == f"{label}: {FORBIDDEN_MESSAGE}"
     else:
         assert errors[0].startswith(f"{label}: {type(error).__name__}")
     message = errors[0][len(label) + 2 :]
@@ -213,19 +216,19 @@ def test_one_service_failing_json(conn: FakeConnection) -> None:
     failed = [row for row in rows if row["service"] == "network"]
     assert len(failed) == 1
     assert failed[0]["resource"] == qt.UNAVAILABLE
-    assert failed[0]["error"].startswith("ForbiddenException")
+    assert failed[0]["error"] == FORBIDDEN_MESSAGE
     assert set(failed[0]) == set(qt.COLUMNS) | {"error"}
     assert all("error" not in row for row in rows if row["service"] != "network")
 
 
 def test_long_error_is_one_line_and_capped(conn: FakeConnection) -> None:
-    conn.compute.error = sdk_exc.ForbiddenException("denied\n" + "y" * 1000)
+    conn.compute.error = ksa_exc.InternalServerError("denied\n" + "y" * 1000)
     result = _invoke(["info", "quota"])
     assert result.exit_code == 0
     lines = result.stdout.splitlines()
     row = [x for x in lines if qt.UNAVAILABLE in x][0]
     assert row.split() == ["compute", qt.UNAVAILABLE, "-", "-", "-"]
-    assert lines[-1].startswith("compute: ForbiddenException: denied y")
+    assert lines[-1].startswith("compute: InternalServerError: denied y")
     assert len(lines[-1]) <= len("compute: ") + qt.MAX_ERROR_LEN
     assert sum(1 for x in lines if "denied" in x) == 1
 
@@ -249,7 +252,7 @@ def test_two_services_failing_print_two_error_lines(conn: FakeConnection) -> Non
     assert result.exit_code == 0
     lines = result.stdout.splitlines()
     assert lines[-2:] == [
-        "compute: ForbiddenException: denied",
+        f"compute: {FORBIDDEN_MESSAGE}",
         "volume: EndpointNotFound: no endpoint",
     ]
     assert len([x for x in lines if qt.UNAVAILABLE in x]) == 2

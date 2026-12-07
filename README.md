@@ -1283,8 +1283,19 @@ nova-conductor, ...): the first place to look for "No valid host" errors.
 Same `cloud` requirement and ID rules as `ostack info server`. Both APIs are
 admin-only under the default Nova policy, so the reader application
 credential usually needs a reader role with system scope (or the
-deployment's admin-read role); otherwise the command prints one short
-redacted line such as `ostack: ForbiddenException: ...` and exits with code 1.
+deployment's admin-read role); otherwise the command prints one line and
+exits with code 1:
+
+```console
+$ ostack info hypervisor
+ostack: 403: not allowed by policy for this credential (reader role); ask an operator with admin rights to run it
+```
+
+Every `ostack info` and `ostack events` command prints this same fixed line
+on an HTTP 403 (the policy name and API detail are never shown; `ostack info
+quota` shows it on the error line of the refused service). Whether a reader
+may see these APIs is the cloud owner's choice: a system-scoped reader role
+or a policy override (see the policy note in the setup section).
 
 ```console
 $ ostack info hypervisor

@@ -6,8 +6,10 @@ from openstack import exceptions as sdk_exc
 
 from ostack_agent.api import client
 from ostack_agent.api.client import (
+    FORBIDDEN_MESSAGE,
     ApiError,
     CloudNotConfigured,
+    Forbidden,
     NotFound,
     ReadOnlyBlockStorage,
     ReadOnlyCloud,
@@ -21,7 +23,7 @@ from ostack_agent.api.client import (
 )
 from ostack_agent.config import Config
 from ostack_agent.readonly import ReadOnlyViolation
-from tests.fake_cloud import FakeConnection
+from tests.fake_cloud import FakeConnection, expected_error_prefix
 
 SHOW_ID = "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515"
 
@@ -289,7 +291,8 @@ def test_compute_read_errors_wrapped_and_redacted(call: Any) -> None:
         call(cloud.compute)
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
-    assert str(info.value).startswith("ForbiddenException")
+    assert isinstance(info.value, Forbidden)
+    assert str(info.value) == FORBIDDEN_MESSAGE
 
 
 def test_to_dict_silences_sdk_deprecated_field_warnings() -> None:
@@ -428,7 +431,7 @@ def test_network_read_errors_wrapped_and_redacted(call: Any, error: Exception) -
         call(cloud.network)
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
-    assert str(info.value).startswith(type(error).__name__)
+    assert str(info.value).startswith(expected_error_prefix(error))
 
 
 def test_network_factory_errors_wrapped() -> None:
@@ -555,7 +558,7 @@ def test_block_storage_read_errors_wrapped_and_redacted(call: Any, error: Except
         call(cloud.block_storage)
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
-    assert str(info.value).startswith(type(error).__name__)
+    assert str(info.value).startswith(expected_error_prefix(error))
 
 
 def test_block_storage_factory_errors_wrapped() -> None:
@@ -665,7 +668,7 @@ def test_quota_errors_wrapped_and_redacted(facade: str, call: Any, error: Except
         call(getattr(cloud, facade))
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret8" not in str(info.value)
-    assert str(info.value).startswith(type(error).__name__)
+    assert str(info.value).startswith(expected_error_prefix(error))
 
 
 @pytest.mark.parametrize(
@@ -808,7 +811,7 @@ def test_flavor_read_errors_wrapped_and_redacted(call: Any, error: Exception) ->
         call(cloud.compute)
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
-    assert str(info.value).startswith(type(error).__name__)
+    assert str(info.value).startswith(expected_error_prefix(error))
 
 
 # --- image and identity -----------------------------------------------------
@@ -942,7 +945,7 @@ def test_image_and_identity_errors_wrapped_and_redacted(
         call(cloud)
     assert not isinstance(info.value, NotFound)
     assert "FakeFixtureSecret9" not in str(info.value)
-    assert str(info.value).startswith(type(error).__name__)
+    assert str(info.value).startswith(expected_error_prefix(error))
 
 
 @pytest.mark.parametrize("facade", ["image", "identity"])

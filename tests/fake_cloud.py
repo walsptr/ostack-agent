@@ -10,6 +10,16 @@ from openstack import exceptions as sdk_exc
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "api")
 
 
+def expected_error_prefix(error: Exception) -> str:
+    """What an :class:`ApiError` built from ``error`` starts with: the fixed
+    403 message for forbidden errors, else the exception type name."""
+    from ostack_agent.api.client import FORBIDDEN_MESSAGE
+
+    if isinstance(error, sdk_exc.ForbiddenException):
+        return FORBIDDEN_MESSAGE
+    return type(error).__name__
+
+
 def load_fixture(name: str, directory: str = FIXTURES) -> Any:
     """Load a JSON fixture from ``directory`` (default: tests/fixtures/api)."""
     with open(os.path.join(directory, name), encoding="utf-8") as handle:

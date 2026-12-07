@@ -10,7 +10,7 @@ from ostack_agent import cli
 from ostack_agent.api import volumes as vl
 from ostack_agent.cli import ERROR_EXIT, app
 from ostack_agent.output import DEFAULT_MAX_LINES
-from tests.fake_cloud import FakeConnection
+from tests.fake_cloud import FakeConnection, expected_error_prefix
 
 runner = CliRunner()
 
@@ -222,7 +222,7 @@ def test_errors_are_short_and_redacted(
     assert result.exit_code == ERROR_EXIT
     assert result.stdout == ""
     assert "FakeFixtureTok5" not in result.output
-    assert result.stderr.startswith(f"ostack: {type(error).__name__}")
+    assert result.stderr.startswith(f"ostack: {expected_error_prefix(error)}")
     assert len(result.stderr.splitlines()) == 1
 
 
