@@ -1,0 +1,412 @@
+"""Tests for `ostack os` (R3-17 part 2c): fake runner/resolver, no real openstack."""
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+from typer.testing import CliRunner
+
+from ostack_agent import cli
+from ostack_agent.cli import (
+    ERROR_EXIT,
+    OS_MAX_RECORD_LINES,
+    OS_MAX_ROWS,
+    OS_UNEXPECTED_OUTPUT,
+    USAGE_EXIT,
+    app,
+    os_commands_help,
+)
+from ostack_agent.osc import (
+    FORBIDDEN_MESSAGE,
+    FORMAT_OPTION_MESSAGE,
+    NO_CLOUD_MESSAGE,
+    NOT_FOUND_MESSAGE,
+    TIMEOUT_MESSAGE,
+    UNAVAILABLE_MESSAGE,
+    OscUnavailable,
+    RunResult,
+)
+from ostack_agent.output import MAX_CELL_LEN, MAX_VALUE_LEN
+from ostack_agent.readonly import OPENSTACK_COMMANDS
+
+runner = CliRunner()
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "osc"
+BIN = "/opt/osc-venv/bin/openstack"
+SID = "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b"
+CONFIG = "platform: rhosp\ncloud: lab-reader\nregion: regionOne\n"
+SECRETS = (
+    "FakeOscAdminPass1",
+    "FakeOscPropPass2",
+    "FakeOscRabbitPw3",
+    "FakeOscToken4",
+    "FakeOscFaultTok5",
+    "FakeOscKeyMaterial6",
+)
+
+
+class Fake:
+    """Recording runner/resolver installed as cli.osc_runner / cli.osc_resolve."""
+
+    def __init__(self, result: Optional[RunResult] = None, exc: Optional[BaseException] = None):
+        self.result = result or RunResult(0, b"[]", b"")
+        self.exc = exc
+        self.calls: List[Tuple[List[str], Dict[str, str]]] = []
+
+    def runner(self, argv: List[str], env: Dict[str, str]) -> RunResult:
+        self.calls.append((list(argv), dict(env)))
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+    def resolve(self, cfg: Any) -> str:
+        return BIN
+
+
+def _setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: Any = None,
+    *,
+    config: str = CONFIG,
+    result: Optional[RunResult] = None,
+    exc: Optional[BaseException] = None,
+) -> Fake:
+    path = tmp_path / "config.yaml"
+    path.write_text(config, encoding="utf-8")
+    monkeypatch.setenv("OSTACK_CONFIG", str(path))
+    if result is None and stdout is not None:
+        raw = stdout if isinstance(stdout, bytes) else json.dumps(stdout).encode("utf-8")
+        result = RunResult(0, raw, b"")
+    fake = Fake(result, exc)
+    monkeypatch.setattr(cli, "osc_runner", fake.runner)
+    monkeypatch.setattr(cli, "osc_resolve", fake.resolve)
+    return fake
+
+
+def _invoke(*args: str) -> Any:
+    return runner.invoke(app, ["os", *args])
+
+
+def _single_stderr_line(result: Any) -> str:
+    lines = result.stderr.splitlines()
+    assert len(lines) == 1, result.stderr
+    assert "Traceback" not in result.output
+    return lines[0]
+
+
+# --------------------------------------------------------------------------
+# argv passed to openstack
+# --------------------------------------------------------------------------
+
+
+def test_show_argv_exact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _setup(tmp_path, monkeypatch, {"id": SID, "name": "web-01"})
+    result = _invoke("server", "show", "web-01")
+    assert result.exit_code == 0, result.output
+    assert len(fake.calls) == 1
+    argv, env = fake.calls[0]
+    assert argv == [BIN, "server", "show", "web-01", "-f", "json"]
+    assert env["OS_CLOUD"] == "lab-reader"
+    assert env["OS_REGION_NAME"] == "regionOne"
+
+
+def test_json_consumed_long_passed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _setup(tmp_path, monkeypatch, [{"ID": SID}])
+    result = _invoke("server", "list", "--long", "--json")
+    assert result.exit_code == 0, result.output
+    assert fake.calls[0][0] == [BIN, "server", "list", "--long", "-f", "json"]
+    assert json.loads(result.stdout) == [{"ID": SID}]
+
+
+def test_json_anywhere_is_consumed_and_order_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, [])
+    result = _invoke("--json", "port", "list", "--server", SID, "--json")
+    assert result.exit_code == 0, result.output
+    assert fake.calls[0][0] == [BIN, "port", "list", "--server", SID, "-f", "json"]
+    assert "--json" not in fake.calls[0][0]
+
+
+# --------------------------------------------------------------------------
+# Text rendering
+# --------------------------------------------------------------------------
+
+
+def test_show_renders_all_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, {"id": SID, "status": "ACTIVE", "locked": False, "name": None})
+    result = _invoke("server", "show", SID)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        f"id: {SID}",
+        "status: ACTIVE",
+        "locked: false",
+        "name: -",
+    ]
+
+
+def test_show_capped_at_80_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record = {f"k{i:03d}": i for i in range(100)}
+    _setup(tmp_path, monkeypatch, record)
+    lines = _invoke("server", "show", SID).stdout.splitlines()
+    assert len(lines) == OS_MAX_RECORD_LINES == 80
+    assert lines[0] == "k000: 0"
+    assert lines[-1] == f"... {100 - (OS_MAX_RECORD_LINES - 1)} more"
+
+
+def test_show_exactly_80_lines_not_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, {f"k{i:03d}": i for i in range(80)})
+    lines = _invoke("server", "show", SID).stdout.splitlines()
+    assert len(lines) == 80
+    assert lines[-1] == "k079: 79"
+
+
+def test_list_renders_table_columns_from_first_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        {"ID": "a1", "Name": "web-01", "Status": "ACTIVE"},
+        {"ID": "b2", "Name": "db-01", "Extra": "ignored"},
+    ]
+    _setup(tmp_path, monkeypatch, rows)
+    result = _invoke("server", "list")
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert lines[0].split() == ["ID", "Name", "Status"]
+    assert lines[1].split() == ["a1", "web-01", "ACTIVE"]
+    assert lines[2].split() == ["b2", "db-01", "-"]
+    assert "ignored" not in result.stdout
+
+
+def test_list_capped_at_40_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, [{"ID": f"id-{i:03d}"} for i in range(100)])
+    lines = _invoke("server", "list").stdout.splitlines()
+    assert lines[0] == "ID"
+    assert len(lines) == OS_MAX_ROWS + 1 == 41
+    assert lines[1] == "id-000"
+    assert lines[-1] == f"... {100 - (OS_MAX_ROWS - 1)} more"
+
+
+def test_list_exactly_40_rows_not_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, [{"ID": f"id-{i:03d}"} for i in range(40)])
+    lines = _invoke("server", "list").stdout.splitlines()
+    assert len(lines) == 41
+    assert lines[-1] == "id-039"
+
+
+def test_long_values_truncated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    long = "x" * 1000
+    _setup(tmp_path, monkeypatch, [{"ID": long}])
+    row = _invoke("server", "list").stdout.splitlines()[1]
+    assert len(row) == MAX_CELL_LEN
+    assert row.endswith("...")
+    _setup(tmp_path, monkeypatch, {"description": long})
+    line = _invoke("server", "show", SID).stdout.splitlines()[0]
+    assert len(line) == len("description: ") + MAX_VALUE_LEN
+
+
+def test_keys_cannot_inject_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, {"a\nfake: line": "v\nw", "b\x1b[31m": 1})
+    lines = _invoke("server", "show", SID).stdout.splitlines()
+    assert lines == ["a fake: line: v w", "b [31m: 1"]
+
+
+@pytest.mark.parametrize("data", [[], {}])
+def test_empty_result_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: Any) -> None:
+    _setup(tmp_path, monkeypatch, data)
+    result = _invoke("server", "list")
+    assert result.exit_code == 0
+    assert result.stdout.strip() == "(none)"
+
+
+@pytest.mark.parametrize("data", [["a", "b"], [{"ID": "x"}, 1], [[1]], [{}]])
+def test_unexpected_shape_is_static_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: Any
+) -> None:
+    _setup(tmp_path, monkeypatch, data)
+    result = _invoke("server", "list")
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert _single_stderr_line(result) == f"ostack: {OS_UNEXPECTED_OUTPUT}"
+
+
+def test_unexpected_shape_still_ok_with_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, monkeypatch, ["a", "b"])
+    result = _invoke("server", "list", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == ["a", "b"]
+
+
+# --------------------------------------------------------------------------
+# Redaction
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_secrets_never_printed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: List[str]
+) -> None:
+    raw = (FIXTURES / "server_show_secrets.json").read_bytes()
+    _setup(tmp_path, monkeypatch, raw)
+    result = _invoke("server", "show", SID, *extra)
+    assert result.exit_code == 0, result.output
+    for secret in SECRETS:
+        assert secret not in result.output
+    assert "vm-demo-1" in result.stdout
+    if extra:
+        assert json.loads(result.stdout)["status"] == "ACTIVE"
+
+
+def test_list_secrets_never_printed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"ID": "a1", "password": "FakeOscPropPass2", "Note": "token=FakeOscToken4"}]
+    _setup(tmp_path, monkeypatch, rows)
+    for extra in ([], ["--json"]):
+        result = _invoke("server", "list", *extra)
+        assert result.exit_code == 0, result.output
+        assert "FakeOscPropPass2" not in result.output
+        assert "FakeOscToken4" not in result.output
+
+
+# --------------------------------------------------------------------------
+# Rejections and errors
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["server", "delete", "x"],
+        ["console", "log", "show", SID],
+        ["server", "ssh", SID],
+        ["stack", "show", "x"],
+        ["credential", "list"],
+        ["secret", "list"],
+        ["token", "issue"],
+        ["--os-cloud", "x", "server", "list"],
+        ["server", "list", "--os-cloud=x"],
+        ["--debug", "server", "list"],
+        ["server", "list", "--", "x"],
+        ["server", "list", "-f", "yaml"],
+        ["server", "list", "--format=table"],
+        ["server", "create", "evil-INPUT-zz9"],
+    ],
+)
+def test_rejected_without_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, [])
+    result = _invoke(*args)
+    assert result.exit_code == ERROR_EXIT
+    assert fake.calls == []
+    assert result.stdout == ""
+    line = _single_stderr_line(result)
+    assert line.startswith("ostack: ")
+    assert "evil-INPUT-zz9" not in line
+    assert "yaml" not in line and "table" not in line
+    if "-f" in args or "--format=table" in args:
+        assert line == f"ostack: {FORMAT_OPTION_MESSAGE}"
+
+
+@pytest.mark.parametrize(
+    "stderr, message",
+    [
+        (b"ERROR: Policy doesn't allow os_compute_api:servers:show (HTTP 403)", FORBIDDEN_MESSAGE),
+        (b"No server with a name or ID of 'web-99' exists.", NOT_FOUND_MESSAGE),
+    ],
+)
+def test_api_errors_are_static(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: bytes, message: str
+) -> None:
+    _setup(tmp_path, monkeypatch, result=RunResult(1, b"", stderr))
+    result = _invoke("server", "show", "web-99")
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert _single_stderr_line(result) == f"ostack: {message}"
+
+
+@pytest.mark.parametrize(
+    "exc, message",
+    [(TimeoutError("t"), TIMEOUT_MESSAGE), (OscUnavailable(), UNAVAILABLE_MESSAGE)],
+)
+def test_run_failures_are_static(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: BaseException, message: str
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, exc=exc)
+    if isinstance(exc, OscUnavailable):
+
+        def unavailable(cfg: Any) -> str:
+            raise OscUnavailable()
+
+        monkeypatch.setattr(cli, "osc_resolve", unavailable)
+    result = _invoke("server", "list")
+    assert result.exit_code == ERROR_EXIT
+    assert _single_stderr_line(result) == f"ostack: {message}"
+    if isinstance(exc, OscUnavailable):
+        assert fake.calls == []
+
+
+def test_missing_cloud_is_static(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _setup(tmp_path, monkeypatch, [], config="platform: rhosp\n")
+    result = _invoke("server", "list")
+    assert result.exit_code == ERROR_EXIT
+    assert fake.calls == []
+    assert _single_stderr_line(result) == f"ostack: {NO_CLOUD_MESSAGE}"
+
+
+# --------------------------------------------------------------------------
+# Help from the guard table
+# --------------------------------------------------------------------------
+
+
+def _help_pairs(text: str) -> List[str]:
+    lines = text.splitlines()
+    start = lines.index("Allowed commands (RESOURCE ACTION):") + 1
+    pairs = []
+    for line in lines[start:]:
+        if not line.strip():
+            break
+        assert line.startswith("  ")
+        pairs.append(line.strip())
+    return pairs
+
+
+def test_help_lists_every_pair_exactly_once() -> None:
+    expected = [
+        f"{resource} {action}" for resource, actions in OPENSTACK_COMMANDS for action in actions
+    ]
+    pairs = _help_pairs(os_commands_help())
+    assert pairs == expected
+    assert len(set(pairs)) == len(pairs)
+
+
+@pytest.mark.parametrize(
+    "args", [["--help"], ["-h"], ["server", "list", "--help"], ["server", "show", "x", "-h"]]
+)
+def test_help_flag_not_passed_to_openstack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, [])
+    result = _invoke(*args)
+    assert result.exit_code == 0
+    assert fake.calls == []
+    assert result.stdout.strip() == os_commands_help()
+
+
+def test_no_args_prints_help_with_usage_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, [])
+    result = _invoke()
+    assert result.exit_code == USAGE_EXIT
+    assert fake.calls == []
+    assert _help_pairs(result.stdout) == _help_pairs(os_commands_help())
+
+
+def test_os_listed_in_top_level_help() -> None:
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    assert " os " in result.stdout

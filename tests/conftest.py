@@ -11,6 +11,10 @@ The ``ostack chat`` / ``ostack ask`` launch hooks are replaced by ones that
 fail hard, so no test can ever start a real ``claude``; tests that need a
 launch install recording fakes.
 
+The ``ostack os`` runner and binary resolver are replaced by ones that fail
+hard, so no test can ever run a real ``openstack``; tests of ``ostack os``
+install recording fakes.
+
 The nesting-guard variables (``OSTACK_AGENT_SESSION``, ``CLAUDECODE``) are
 removed from every test's environment, so the suite behaves the same when it
 runs inside Claude Code; tests of the guard set them explicitly.
@@ -50,3 +54,13 @@ def _no_claude_launch(monkeypatch: pytest.MonkeyPatch) -> None:
 def _outside_agent_session(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in launcher.NESTED_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+def _no_real_openstack(*args, **kwargs):  # type: ignore[no-untyped-def]
+    pytest.fail("a test tried to run the real openstack CLI", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_openstack_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "osc_runner", _no_real_openstack)
+    monkeypatch.setattr(cli, "osc_resolve", _no_real_openstack)

@@ -68,6 +68,8 @@ tool modules must never import `agent_cli`, `agent_app`, `agent/`,
 - `ostack logs <service> [--req-id ID] [--since 1h] [--node N]`
 - `ostack cp-health`
 - `ostack node <node> <whitelisted-check>`
+- `ostack os <resource> <list|show> [args] [--json] [--long]` (guarded
+  `openstack` CLI; pairs from `readonly.OPENSTACK_COMMANDS`, see `ostack os --help`)
 
 Normalized log line: `timestamp(ISO8601 UTC) | node | service | level | message`.
 All commands: compact text by default, `--json` optional. Keep output short —

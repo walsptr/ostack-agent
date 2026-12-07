@@ -1,7 +1,7 @@
 """Locate and run the ``openstack`` binary (python-openstackclient) read-only.
 
 :func:`resolve_openstack` finds the binary; :func:`run_openstack` runs one
-guarded read command with it (``ostack os`` in a later task calls it).
+guarded read command with it (``ostack os`` calls it).
 
 Resolution, done once per call and never through ``PATH``/``shutil.which``:
 
@@ -131,6 +131,8 @@ MAX_ERROR_LEN = 200
 
 CHILD_PATH = "/usr/bin:/bin"
 CHILD_LANG = "C.UTF-8"
+# Working directory of the child; see run_subprocess.
+CHILD_CWD = "/"
 # Proxy settings copied from the parent environment when present. Plain
 # http_proxy is not copied: API endpoints are expected to use TLS.
 PROXY_ENV = ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
@@ -176,7 +178,13 @@ Runner = Callable[[List[str], Dict[str, str]], RunResult]
 
 
 def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
-    """Default runner: argv list, no shell, no stdin, fixed timeout.
+    """Default runner: argv list, no shell, no stdin, fixed timeout, cwd ``/``.
+
+    The working directory is pinned to ``/``: openstacksdk reads
+    ``./clouds.yaml`` and ``./secure.yaml`` from the current directory before
+    the user's config, so an operator's (or a planted) file in whatever
+    directory ``ostack`` was started from must never choose the cloud or its
+    credentials.
 
     A timeout is raised as :class:`TimeoutError`; ``FileNotFoundError`` and
     other ``OSError`` propagate (turned into static lines by the caller).
@@ -193,6 +201,7 @@ def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
             timeout=OSC_TIMEOUT,
             check=False,
             env=env,
+            cwd=CHILD_CWD,
         )
     except subprocess.TimeoutExpired:
         raise TimeoutError("openstack timed out") from None

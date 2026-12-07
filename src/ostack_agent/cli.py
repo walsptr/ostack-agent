@@ -24,8 +24,9 @@ from typing import (
 )
 
 import typer
+from typer.core import TyperCommand
 
-from ostack_agent import __version__, launcher
+from ostack_agent import __version__, launcher, osc
 from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
@@ -70,7 +71,7 @@ from ostack_agent.platform.base import (
     PlatformAdapter,
     PlatformError,
 )
-from ostack_agent.readonly import ReadOnlyViolation
+from ostack_agent.readonly import OPENSTACK_COMMANDS, ReadOnlyViolation
 from ostack_agent.redact import redact_text
 from ostack_agent.rhoso_pods import LOG_SOURCES
 from ostack_agent.rhoso_status import CONTROLPLANE_KIND, NODESET_KIND, CrReport, CrStatus
@@ -1320,6 +1321,119 @@ def _node_text(result: CheckResult) -> str:
 
 def _node_json(result: CheckResult) -> Dict[str, Any]:
     return {"node": result.node, "check": result.check, "lines": list(result.lines)}
+
+
+# ---------------------------------------------------------------------------
+# ostack os (guarded read-only openstack CLI)
+# ---------------------------------------------------------------------------
+
+# Dependency injection points for `ostack os`: the runner and the binary
+# resolver handed to osc.run_openstack. Tests replace them (tests/conftest.py
+# installs a runner that fails hard, so no test runs a real openstack);
+# nothing else should.
+osc_runner: osc.Runner = osc.run_subprocess
+osc_resolve: Callable[[Config], str] = osc.resolve_openstack
+
+# `ostack os` text output: at most OS_MAX_RECORD_LINES `key: value` lines
+# for a show result (including the "... N more" marker), at most OS_MAX_ROWS
+# lines below the table header for a list result (including the marker).
+OS_MAX_RECORD_LINES = 80
+OS_MAX_ROWS = 40
+# Longest key or column name shown in `ostack os` text output.
+OS_MAX_KEY_LEN = 60
+OS_JSON_FLAG = "--json"
+OS_HELP_FLAGS = ("--help", "-h")
+OS_UNEXPECTED_OUTPUT = "unexpected openstack output"
+_OS_RAW_ARGS = "ostack_os_raw_args"
+
+
+class _RawArgsCommand(TyperCommand):
+    """Keeps the argv of ``ostack os`` exactly as typed.
+
+    Click would drop a ``--`` and parse ``--help`` itself; here the raw
+    tokens are stored for the command (the guard decides about them) and the
+    parser sees nothing.
+    """
+
+    def parse_args(self, ctx: typer.Context, args: List[str]) -> List[str]:
+        ctx.meta[_OS_RAW_ARGS] = list(args)
+        return super().parse_args(ctx, [])
+
+
+def os_commands_help() -> str:
+    """Help of ``ostack os``; the command list comes from OPENSTACK_COMMANDS."""
+    lines = [
+        "Usage: ostack os RESOURCE ACTION [ARGS]... [--json] [--long]",
+        "",
+        "Run one read-only openstack (python-openstackclient) command with the",
+        "reader cloud from config.yaml (cloud, region). The command is checked by",
+        "the read-only guard; output is always fetched as JSON and redacted.",
+        "--json prints that JSON; otherwise a show result is printed as",
+        f"key: value lines (at most {OS_MAX_RECORD_LINES}) and a list result as a table",
+        f"(at most {OS_MAX_ROWS} rows). Global options (--os-*, --debug, ...) and",
+        "-f/--format are refused. Needs the [osc] extra or openstack_cli in config.yaml.",
+        "",
+        "Allowed commands (RESOURCE ACTION):",
+    ]
+    for resource, actions in OPENSTACK_COMMANDS:
+        lines.extend(f"  {resource} {action}" for action in actions)
+    lines.extend(
+        [
+            "",
+            "A 403 means the reader role may not read this; it is not retried.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _os_key(key: Any) -> str:
+    return truncate(one_line(str(key)), OS_MAX_KEY_LEN) or EMPTY
+
+
+def _os_text(data: Any) -> str:
+    """Compact text of an ``openstack -f json`` result; ValueError if unexpected."""
+    if isinstance(data, Mapping):
+        if not data:
+            return "(none)"
+        record = {_os_key(key): value for key, value in data.items()}
+        return render_record(record, list(record), max_lines=OS_MAX_RECORD_LINES)
+    if isinstance(data, list):
+        if not data:
+            return "(none)"
+        if not all(isinstance(item, Mapping) for item in data):
+            raise ValueError(OS_UNEXPECTED_OUTPUT)
+        rows = [{_os_key(key): value for key, value in item.items()} for item in data]
+        columns = list(rows[0])
+        if not columns:
+            raise ValueError(OS_UNEXPECTED_OUTPUT)
+        return render_list(rows, columns, max_lines=OS_MAX_ROWS + 1)
+    raise ValueError(OS_UNEXPECTED_OUTPUT)
+
+
+@app.command(
+    "os",
+    cls=_RawArgsCommand,
+    add_help_option=False,
+    context_settings={"help_option_names": []},
+)
+def os_command(ctx: typer.Context) -> None:
+    """Run one guarded read-only openstack list/show command (see `ostack os --help`)."""
+    raw: List[str] = list(ctx.meta.get(_OS_RAW_ARGS, []))
+    if not raw:
+        typer.echo(os_commands_help(), color=False)
+        raise typer.Exit(code=USAGE_EXIT)
+    if any(arg in OS_HELP_FLAGS for arg in raw):
+        _emit(os_commands_help())
+        raise typer.Exit()
+    json_out = OS_JSON_FLAG in raw
+    args = [arg for arg in raw if arg != OS_JSON_FLAG]
+    try:
+        cfg = load_config()
+        data = osc.run_openstack(cfg, args, runner=osc_runner, resolve=osc_resolve)
+        text = render_json(data) if json_out else _os_text(data)
+    except (ConfigError, ReadOnlyViolation, osc.OscError, ValueError) as exc:
+        _fail(str(exc))
+    _emit(text)
 
 
 # ---------------------------------------------------------------------------

@@ -295,9 +295,12 @@ def test_default_runner_subprocess_arguments(monkeypatch: pytest.MonkeyPatch) ->
     assert seen["shell"] is False
     assert seen["stdin"] is subprocess.DEVNULL
     assert seen["capture_output"] is True
-    assert seen["timeout"] == 60
+    assert seen["timeout"] == 60 == osc.OSC_TIMEOUT
     assert seen["check"] is False
     assert seen["env"]["OS_CLOUD"] == "lab-reader"
+    assert seen["env"] == child_env(CFG)
+    # Pinned so ./clouds.yaml or ./secure.yaml of the caller's cwd is never read.
+    assert seen["cwd"] == "/"
 
 
 def test_default_runner_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

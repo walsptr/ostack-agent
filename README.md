@@ -1138,6 +1138,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
+| `ostack os <resource> <list\|show> [args] [--json] [--long]` | one guarded read-only `openstack` CLI command (needs the `[osc]` extra); allowed pairs in `ostack os --help` |
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
@@ -1628,6 +1629,65 @@ returned nothing. Exit code is 0 on success and 1 when the check fails:
 `request rejected by node wrapper` (wrapper exit 2), `ssh failed: <reason>`
 (ssh exit 255), `check failed (exit N)` (any other non-zero exit), or ssh
 timeout / not found.
+
+### `ostack os`
+
+Runs one read-only `openstack` (python-openstackclient) command with the
+reader cloud from `config.yaml` (`cloud`, optional `region`). It needs the
+`openstack` binary: install the `[osc]` extra (`pip install
+'ostack-agent[osc]'`) or set the optional `openstack_cli` key, see
+[`openstack_cli` and the `[osc]` extra](#openstack_cli-and-the-osc-extra).
+
+```
+ostack os <resource> <list|show> [args] [--json] [--long]
+```
+
+Only the `<resource> <action>` pairs of the read-only guard table are
+accepted (`server list`, `server show`, `hypervisor list`, `volume show`,
+`resource provider usage show`, `stack event list`, ...). `ostack os --help`
+prints the complete list, generated from the same table the guard uses;
+`ostack os` without arguments prints it too and exits 2. The command words
+must come first; per-command options and arguments follow
+(`ostack os server list --long --all-projects`,
+`ostack os port list --server <id>`).
+
+Refused before anything runs (exit 1, one line on stderr, the rejected
+token is not echoed): any verb that changes state (`create`, `delete`,
+`set`, `migrate`, ...), secrets, tokens and consoles (`token issue`,
+`credential list`, `secret list`, `console log show`, `server ssh`),
+pairs not in the table (`stack show`), every global option (`--os-*`,
+`--debug`, `-v`, `--insecure`, ...), `--` and
+`-f`/`--format` (the output format is fixed). `--json` and `--help`/`-h`
+belong to `ostack` and are never passed to `openstack`; `--long` is
+passed through.
+
+The command runs with an allowlisted environment (`OS_CLOUD` from
+`config.yaml`, nothing inherited such as `OS_PASSWORD`), working directory
+`/` (a `clouds.yaml` or `secure.yaml` in the current directory is never
+read), a 60 s timeout and `-f json`. The JSON is redacted. Text output: a
+`show` result as `key: value` lines (all keys, at most 80 lines), a `list`
+result as a table whose columns are the keys of the first item (at most 40
+rows), `(none)` when empty; long values are cut. Any other shape prints
+`unexpected openstack output` and exits 1. `--json` prints the redacted
+JSON.
+
+```console
+$ ostack os server list
+ID                                    Name       Status  Networks                 Image   Flavor
+3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b  vm-demo-1  ACTIVE  private=192.0.2.15       cirros  m1.small
+
+$ ostack os flavor show m1.small --json
+{"id": "...", "name": "m1.small", "ram": 2048, "vcpus": 1, ...}
+```
+
+Errors print one line and exit 1. A `403` from the API prints
+`403: policy denies this for the reader role — ask an operator with admin to run it`:
+some reads (for example `hypervisor list`, `host list`, `resource provider
+list` on default policies) need more than the reader role, and the agent
+does not retry them with other credentials. A missing resource prints
+`404: not found — check the name or ID (list the resource first)`; a
+config without `cloud` prints
+`openstack: set cloud (the reader cloud name) in config.yaml`.
 
 ### `ostack cp-health`
 
@@ -2298,11 +2358,11 @@ secret, token, key or credential is rejected. Authentication goes through
 names or addresses that could be read as ssh options (leading `-`, `user@`,
 spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
-Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` and `logs` only `platform`).
+Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota`, `ostack events server` and `ostack os` (`cloud`; `ostack os` also `region` and `openstack_cli`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` and `logs` only `platform`).
 
 ### `openstack_cli` and the `[osc]` extra
 
-Some read tools need the `openstack` CLI (python-openstackclient). It is not
+`ostack os` needs the `openstack` CLI (python-openstackclient). It is not
 a core dependency; install it with the optional extra, into the same venv as
 `ostack`:
 
