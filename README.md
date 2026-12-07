@@ -2300,6 +2300,32 @@ spaces, shell characters) are rejected. Error messages never echo config
 values or secret-looking keys (file paths may appear).
 Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota` and `ostack events server` (`cloud`), by `ostack detect` (`platform`) and by `ostack logs` (also `log_timezone`), `ostack node` and `ostack cp-health` (`platform`, `ssh_user`, `nodes`; RHOSO `cp-health` and `logs` only `platform`).
 
+### `openstack_cli` and the `[osc]` extra
+
+Some read tools need the `openstack` CLI (python-openstackclient). It is not
+a core dependency; install it with the optional extra, into the same venv as
+`ostack`:
+
+```
+pip install 'ostack-agent[osc]'    # adds python-openstackclient
+```
+
+By default the binary is `<venv bin>/openstack`, next to `ostack` (the
+directory of the running Python). It is never looked up on `PATH`. To use
+another installation, set the optional top-level key:
+
+```yaml
+openstack_cli: /opt/osc-venv/bin/openstack
+```
+
+`openstack_cli` must be an absolute path (no `~`, no relative path, no control
+characters, at most 4096 characters). The file must be a regular file the
+agent user can execute; when it is a symlink, the directory of its final
+target must not be writable by group, other or the agent user. If the binary
+is missing or fails a check, the tools report one fixed line without the path:
+`openstack CLI not available: install the [osc] extra (pip install
+'ostack-agent[osc]') or set openstack_cli in config.yaml`.
+
 ### `agent:` (LLM provider of `ostack-agent`)
 
 Optional section for the agent application; the `ostack` tool CLI ignores it.
@@ -2371,7 +2397,10 @@ rule. It is default-deny and has no bypass switch:
   (down to one letter, e.g. `--i` or `--l`):
   every `--os-*` option (including `--os-cloud`; the cloud comes from the
   config), `--insecure`, `-v`/`-vv`/`--verbose`, `--debug`, `--log-file`,
-  `--help`/`-h`, `--version` and `--timing`.
+  `--help`/`-h`, `--version` and `--timing`. A `-v`/`-q`/`-h` cluster with
+  `=` (`-q=v`, `-qq=h`) is rejected as well; `-q` and `-qq` alone pass.
+  `image list --private` is rejected on purpose: `--private` is an
+  abbreviation of `--private-key` (`image list` without it works).
 - `check_oc_argv(argv)` allows only `get`, `describe`, `logs`, `api-resources`
   and `version` as the first token. `exec`, `rsh`, `debug`, `apply`, ... and
   any read of secrets (`get secret`, `secret/x`, `pods,secrets`, `--raw`, `-f`)

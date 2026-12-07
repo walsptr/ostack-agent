@@ -296,6 +296,58 @@ def test_openstack_global_option_message_is_static(argv: List[str]) -> None:
     assert "os-cloud" not in message
 
 
+# R3-17 part 2a: "=" inside a -v/-q/-h cluster could smuggle -v/-h.
+SHORT_EQUALS_SMUGGLE = ["-q=v", "-q=vv", "-q=h", "-qq=v", "-q=qv", "-qv=x", "-q=", "-=v"]
+
+
+@pytest.mark.parametrize("flag", SHORT_EQUALS_SMUGGLE)
+def test_openstack_short_flag_cluster_with_equals_rejected_after_command(flag: str) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_openstack_argv(["server", "list", flag])
+    assert str(exc.value) == "openstack option is not allowed in read-only mode"
+
+
+@pytest.mark.parametrize("flag", SHORT_EQUALS_SMUGGLE)
+def test_openstack_short_flag_cluster_with_equals_rejected_before_command(flag: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv([flag, "server", "list"])
+
+
+@pytest.mark.parametrize("flag", ["-q=s3cr3t-Pa55w0rd", "-qv=s3cr3t-Pa55w0rd"])
+def test_openstack_short_flag_equals_message_is_static(flag: str) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_openstack_argv(["server", "list", flag])
+    assert "s3cr3t" not in str(exc.value)
+    assert flag not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "server list -q",
+        "server list -qq",
+        f"server show -f json {SID}",
+        f"server show -fjson {SID}",
+        "server list -c ID",
+        "server list -f=json",
+        "server list -c=ID",
+    ],
+)
+def test_openstack_short_options_without_smuggle_still_allowed(cmd: str) -> None:
+    check_openstack_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize("cmd", ["image list --private", "image list --pri"])
+def test_openstack_private_prefix_of_private_key_rejected_on_purpose(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(_argv(cmd))
+
+
+def test_openstack_forbidden_options_comment_within_line_limit() -> None:
+    source = inspect.getsource(readonly)
+    assert all(len(line) <= 100 for line in source.splitlines())
+
+
 def test_openstack_empty_rejected() -> None:
     with pytest.raises(ReadOnlyViolation):
         check_openstack_argv([])

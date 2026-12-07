@@ -26,6 +26,11 @@ dev = [
 tui = [
     "prompt_toolkit>=3.0,<4",
 ]
+# `openstack` binary (python-openstackclient) for the read-only `ostack os`
+# command; pip picks a release whose Requires-Python matches (3.9 on RHEL 9).
+osc = [
+    "python-openstackclient>=6.0",
+]
 
 [project.scripts]
 ostack-agent = "ostack_agent.agent_cli:app"

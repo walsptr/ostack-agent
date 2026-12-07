@@ -754,3 +754,64 @@ def test_unknown_top_key_still_rejected_with_deploy_root():
 def test_example_mentions_deploy_root():
     text = EXAMPLE.read_text(encoding="utf-8")
     assert "# deploy_root: ~/ostack-agent" in text
+
+
+# --------------------------------------------------------------------------
+# openstack_cli (R3-17 part 2a)
+# --------------------------------------------------------------------------
+
+
+def test_openstack_cli_default_none():
+    assert parse_config(yaml.safe_load(GOOD)).openstack_cli is None
+    assert parse_config({"openstack_cli": None}).openstack_cli is None
+    assert Config().openstack_cli is None
+
+
+def test_openstack_cli_absolute_kept():
+    cfg = parse_config({"openstack_cli": "/opt/osc-venv/bin/openstack"})
+    assert cfg.openstack_cli == "/opt/osc-venv/bin/openstack"
+
+
+def test_openstack_cli_not_treated_as_secret_key():
+    assert not config_mod._SECRET_KEY_RE.search("openstack_cli")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "relative/s3cr3t/openstack",
+        "s3cr3t",
+        "~/s3cr3t/openstack",
+        "./s3cr3t",
+        "",
+        "/opt/s3cr3t\x00x",
+        "/opt/s3cr3t\nx",
+        "/opt/s3cr3t\x1bx",
+        "/opt/s3cr3t\x7fx",
+        "/opt/s3cr3t\x85x",
+        "/" + "s3cr3t" * 1000,
+        123,
+        True,
+        ["/opt/s3cr3t"],
+        {"a": "/opt/s3cr3t"},
+    ],
+)
+def test_openstack_cli_invalid_rejected_without_echo(value):
+    with pytest.raises(ConfigError) as info:
+        parse_config({"openstack_cli": value})
+    message = str(info.value)
+    assert "openstack_cli" in message
+    assert "s3cr3t" not in message
+    assert "123" not in message
+
+
+def test_openstack_cli_length_cap():
+    ok = "/" + "a" * (config_mod.OPENSTACK_CLI_MAX - 1)
+    assert parse_config({"openstack_cli": ok}).openstack_cli == ok
+    with pytest.raises(ConfigError):
+        parse_config({"openstack_cli": ok + "a"})
+
+
+def test_openstack_cli_from_file(isolated):
+    p = write(isolated / "c.yaml", "openstack_cli: /srv/osc/bin/openstack\n")
+    assert load_config(str(p)).openstack_cli == "/srv/osc/bin/openstack"

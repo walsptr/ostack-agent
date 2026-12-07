@@ -153,10 +153,14 @@ OPENSTACK_FORBIDDEN_RESOURCES: FrozenSet[str] = frozenset(
 # too. argparse accepts unambiguous abbreviations, so every prefix of these
 # names (``--`` plus at least one character, e.g. ``--i``, ``--l``,
 # ``--verb``) is rejected as well; longer names starting with them (for
-# example ``--os-endpoint-type``) are rejected too. They carry secrets or private material, redirect
-# authentication or API calls, disable TLS verification, write/dump request
-# data (which can include tokens) or print help/version/timing output instead
-# of the read.
+# example ``--os-endpoint-type``) are rejected too. They carry secrets or
+# private material, redirect authentication or API calls, disable TLS
+# verification, write/dump request data (which can include tokens) or print
+# help/version/timing output instead of the read.
+#
+# Deliberate over-rejection: ``--private`` and ``--pri`` are prefixes of
+# ``--private-key``, so ``image list --private`` is rejected too. There is
+# no exception for it (``image list`` without the filter still works).
 OPENSTACK_FORBIDDEN_OPTIONS: Tuple[str, ...] = (
     "--os-password",
     "--os-token",
@@ -181,7 +185,9 @@ _OPENSTACK_FORBIDDEN_OPTION_PREFIX = "--os"
 
 # OSC global short flags that take no value and may be clustered ("-vv",
 # "-qv"): ``-v`` (verbose, repeatable), ``-q`` (quiet), ``-h`` (help).
-# ``-v`` and ``-h`` are rejected; ``-q`` is harmless.
+# ``-v`` and ``-h`` are rejected; ``-q`` is harmless. A ``=`` inside such a
+# cluster ("-q=v", "-qq=h") is rejected as well: argparse may read the text
+# after it as more clustered flags, so it could smuggle ``-v``/``-h``.
 _OPENSTACK_SHORT_FLAGS = frozenset("vqh")
 _OPENSTACK_FORBIDDEN_SHORT_FLAGS = frozenset("vh")
 
@@ -212,7 +218,10 @@ def _is_forbidden_openstack_short_option(arg: str) -> bool:
     # Walk a cluster of value-less global flags ("-vv", "-qv", "-qh"); the
     # first other character starts a per-command option with its value
     # ("-fjson", "-cid") or is a negative number, so the walk stops there.
+    # A "=" reached while walking the cluster ("-q=v", "-=v") fails closed.
     for char in arg[1:]:
+        if char == "=":
+            return True
         if char not in _OPENSTACK_SHORT_FLAGS:
             return False
         if char in _OPENSTACK_FORBIDDEN_SHORT_FLAGS:
@@ -254,6 +263,9 @@ def check_openstack_argv(argv: Sequence[str]) -> None:
     ``--verbose``/``-v``/``-vv``, ``--debug``, ``--log-file``, ``--help``/``-h``,
     ``--version``, ``--timing``, ``--private-key`` and every abbreviation of
     them, down to one letter (``--i``, ``--l``, ``--d``, ``--t``, ``--h``).
+    A short-flag cluster of ``-v``/``-q``/``-h`` followed by ``=`` (``-q=v``,
+    ``-qq=h``) is rejected too. ``image list --private`` is rejected on
+    purpose: ``--private`` is an abbreviation of ``--private-key``.
     Write verbs and secret-bearing words are rejected as any positional word.
     Error messages are static and never echo option names or values.
     """

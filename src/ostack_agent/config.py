@@ -33,7 +33,17 @@ ENV_VAR = "OSTACK_CONFIG"
 PLATFORMS = ("auto", "rhosp", "rhoso", "kolla")
 
 _TOP_KEYS = frozenset(
-    {"platform", "cloud", "region", "ssh_user", "log_timezone", "nodes", "deploy_root", "agent"}
+    {
+        "platform",
+        "cloud",
+        "region",
+        "ssh_user",
+        "log_timezone",
+        "nodes",
+        "deploy_root",
+        "agent",
+        "openstack_cli",
+    }
 )
 _NODE_KEYS = frozenset({"name", "address", "roles", "log_timezone"})
 DEFAULT_LOG_TIMEZONE = "UTC"
@@ -46,6 +56,8 @@ _SAFE_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 _MAX_DEPTH = 20
 # NUL, C0/C1 control characters and DEL.
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# openstack_cli: absolute path of the openstack binary (osc.py checks the file).
+OPENSTACK_CLI_MAX = 4096
 
 # --- agent: section --------------------------------------------------------
 # Kept in sync with the caps of the agent loop (agent/loop.py) by a test;
@@ -123,6 +135,9 @@ class Config:
     deploy_root: Optional[str] = None
     # Optional `agent:` section (LLM provider for ostack-agent); None if absent.
     agent: Optional["AgentConfig"] = None
+    # Absolute path of the `openstack` binary; None means <venv bin>/openstack
+    # (see osc.resolve_openstack).
+    openstack_cli: Optional[str] = None
 
     def node_timezone(self, node: Node) -> str:
         """Effective ``log_timezone`` of ``node`` (node value wins)."""
@@ -229,6 +244,22 @@ def _deploy_root(value: Any, where: str) -> str:
     if not os.path.isabs(expanded) or _CONTROL_RE.search(expanded):
         raise error
     return expanded
+
+
+def _openstack_cli(value: Any, where: str) -> str:
+    """Absolute path (no ``~``) without control characters; never echoed."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > OPENSTACK_CLI_MAX
+        or _CONTROL_RE.search(value)
+        or not value.startswith("/")
+    ):
+        raise ConfigError(
+            f"{where}: must be an absolute path (starting with /) of at most "
+            f"{OPENSTACK_CLI_MAX} chars without control characters"
+        )
+    return value
 
 
 def _is_ip(value: str) -> bool:
@@ -483,6 +514,11 @@ def parse_config(data: Any, source: str = "config") -> Config:
             else _deploy_root(data["deploy_root"], source + ": deploy_root")
         ),
         agent=_agent(data.get("agent"), source + ": agent"),
+        openstack_cli=(
+            None
+            if data.get("openstack_cli") is None
+            else _openstack_cli(data["openstack_cli"], source + ": openstack_cli")
+        ),
     )
 
 

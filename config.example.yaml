@@ -34,6 +34,13 @@ log_timezone: UTC
 # Default: ~/ostack-agent
 # deploy_root: ~/ostack-agent
 
+# Absolute path of the `openstack` binary (python-openstackclient) used by the
+# read tools. Default: the `openstack` next to `ostack` in the same venv,
+# installed with: pip install 'ostack-agent[osc]'. No ~, no relative path;
+# the file must be executable, a symlink target must not sit in a directory
+# writable by group, other or the agent user.
+# openstack_cli: /opt/osc-venv/bin/openstack
+
 # LLM provider of the ostack-agent application (optional; fictitious values).
 # provider: openai-compat (needs base_url and model) or claude-code (model
 # optional, no base_url / api_key_env). base_url must be https://, http:// is
