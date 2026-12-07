@@ -41,7 +41,6 @@ OPENSTACK_ALLOWED = [
     f"volume show {SID}",
     "quota show",
     "availability zone list",
-    "--os-cloud=lab server list",
     "keypair show mykey",
 ]
 
@@ -119,6 +118,7 @@ OPENSTACK_DENIED = [
     "server -- delete x",
     "server show -- x",
     "--os-cloud lab server list",
+    "--os-cloud=lab server list",
 ]
 
 
@@ -126,6 +126,174 @@ OPENSTACK_DENIED = [
 def test_openstack_write_or_unknown_rejected(cmd: str) -> None:
     with pytest.raises(ReadOnlyViolation):
         check_openstack_argv(_argv(cmd))
+
+
+# --- command first, global options default-deny (R3-17 part 1b) ---
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # value of a space-separated global option smuggles a command word
+        "--os-cloud server event list",
+        "--os-cloud=lab server list",
+        "--os-region-name x server list",
+        "-f json server list",
+        "server -f json event list",
+        "server --long list",
+        "--insecure server list",
+        "-q server list",
+        "--long server list",
+        f"{SID} server list",
+        "resource -f json provider list",
+        "resource provider --long usage show x",
+    ],
+)
+def test_openstack_command_must_be_first_without_insertions(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(_argv(cmd))
+
+
+GLOBAL_OPTIONS_DENIED = [
+    # every --os* long option, any case, with or without =value
+    ["--os-cloud", "x"],
+    ["--os-cloud=x"],
+    ["--OS-CLOUD=x"],
+    ["--Os-Cloud", "x"],
+    ["--os-region-name", "x"],
+    ["--os-region-name=x"],
+    ["--os-cacert", "ca.pem"],
+    ["--os-cert=c.pem"],
+    ["--os-key", "k.pem"],
+    ["--os-interface", "internal"],
+    ["--os-project-id=p1"],
+    ["--os-beta-command"],
+    ["--os-compute-api-version", "2.79"],
+    ["--os-auth-type=none"],
+    ["--os-access-token-endpoint=https://keystone.example.test"],
+    ["--os"],
+    ["--os="],
+    ["--osfoo"],
+    # TLS verification off
+    ["--insecure"],
+    ["--INSECURE"],
+    ["--insec"],
+    ["--insecure=true"],
+    # verbosity
+    ["--verbose"],
+    ["--verb"],
+    ["--VERBOSE"],
+    ["-v"],
+    ["-vv"],
+    ["-vvv"],
+    ["-qv"],
+    ["-vq"],
+    # existing denials stay
+    ["--debug"],
+    ["--deb"],
+    ["--log-file", "osc.log"],
+    ["--log-file=osc.log"],
+    ["--private-key"],
+    ["--os-password", "x"],
+    # help / version / timing (default-deny, see DECISIONS)
+    ["--help"],
+    ["-h"],
+    ["-qh"],
+    ["--version"],
+    ["--vers"],
+    ["--timing"],
+    # one-letter abbreviations accepted by the real cliff parser
+    ["--i"],
+    ["--I"],
+    ["--i=true"],
+    ["--in"],
+    ["--d"],
+    ["--D"],
+    ["--l", "osc.log"],
+    ["--L=osc.log"],
+    ["--t"],
+    ["--T"],
+    ["--h"],
+    ["--H"],
+    ["--v"],
+    ["--p"],
+]
+
+
+@pytest.mark.parametrize("opt", GLOBAL_OPTIONS_DENIED, ids=lambda o: " ".join(o))
+def test_openstack_global_options_denied_before_command(opt: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv([*opt, "server", "list"])
+
+
+@pytest.mark.parametrize("opt", GLOBAL_OPTIONS_DENIED, ids=lambda o: " ".join(o))
+def test_openstack_global_options_denied_after_command(opt: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(["server", "list", *opt])
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(["server", "show", SID, "-f", "json", *opt])
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "server list --os-cloud x",
+        "server list -vv",
+        "server list --insec",
+        "server list --os-region-name=x",
+        "server list --Insecure",
+        f"server show {SID} --verbose",
+        "hypervisor list --long -v",
+        "server list --i",
+        "server list --l x",
+        "server list --d",
+        "server list --t",
+        "server list --h",
+        "--i server list",
+        "--l x server list",
+    ],
+)
+def test_openstack_global_options_denied_after_command_examples(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation):
+        check_openstack_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "server list -q",
+        "server list -f value -c ID",
+        "server list -fjson",
+        "server list -cID",
+        "server list --limit -1",
+        "server list --host compute-0.example.test",
+        "server list --deleted",
+        f"port list --device-owner network:dhcp --network {SID}",
+        "image list --property os_type=linux",
+    ],
+)
+def test_openstack_per_command_options_after_command_allowed(cmd: str) -> None:
+    check_openstack_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--os-cloud=s3cr3t-Pa55w0rd", "server", "list"],
+        ["server", "list", "--os-cloud=s3cr3t-Pa55w0rd"],
+        ["-vv", "s3cr3t-Pa55w0rd"],
+        ["server", "list", "-vv", "s3cr3t-Pa55w0rd"],
+        ["--os-s3cr3t-Pa55w0rd", "server", "list"],
+        ["s3cr3t-Pa55w0rd", "server", "list"],
+    ],
+)
+def test_openstack_global_option_message_is_static(argv: List[str]) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_openstack_argv(argv)
+    message = str(exc.value)
+    assert "s3cr3t" not in message
+    assert "Pa55w0rd" not in message
+    assert "os-cloud" not in message
 
 
 def test_openstack_empty_rejected() -> None:

@@ -2363,8 +2363,15 @@ rule. It is default-deny and has no bypass switch:
   `stack resource` and `stack event` list only). Write verbs, `token issue`,
   credentials, consoles, `server password`, barbican secrets, `configuration
   show`, `stack show/environment/template/output`, `--private-key` and
-  secret-bearing options such as `--os-password` are rejected. Global options
-  must use the `--opt=value` form.
+  secret-bearing options such as `--os-password` are rejected. The command
+  words must be the first tokens, with no option before or between them
+  (`server show -f json ID` is allowed, `-f json server show ID` and
+  `server -f json show ID` are not). Global options are always rejected, in
+  any position and in any case, also as `--opt=value` or an abbreviation
+  (down to one letter, e.g. `--i` or `--l`):
+  every `--os-*` option (including `--os-cloud`; the cloud comes from the
+  config), `--insecure`, `-v`/`-vv`/`--verbose`, `--debug`, `--log-file`,
+  `--help`/`-h`, `--version` and `--timing`.
 - `check_oc_argv(argv)` allows only `get`, `describe`, `logs`, `api-resources`
   and `version` as the first token. `exec`, `rsh`, `debug`, `apply`, ... and
   any read of secrets (`get secret`, `secret/x`, `pods,secrets`, `--raw`, `-f`)

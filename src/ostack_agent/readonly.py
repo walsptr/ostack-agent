@@ -145,24 +145,45 @@ OPENSTACK_FORBIDDEN_RESOURCES: FrozenSet[str] = frozenset(
     }
 )
 
-# Options that carry secrets or private material, redirect authentication or
-# API calls to another endpoint, or write/dump request data (which can include
-# tokens). argparse accepts unambiguous abbreviations, so prefixes of these
-# names are rejected as well; longer names starting with them (for example
-# --os-endpoint-type) are rejected too.
+# Global options are default-deny: the cloud, region, TLS and API settings
+# come from the config (part 2 pins the cloud), never from user/LLM argv.
+# cliff parses global options anywhere in argv, so they are rejected in every
+# position. Every long option whose name starts with ``--os`` is rejected
+# (see ``_OPENSTACK_FORBIDDEN_OPTION_PREFIX``); the names below are rejected
+# too. argparse accepts unambiguous abbreviations, so every prefix of these
+# names (``--`` plus at least one character, e.g. ``--i``, ``--l``,
+# ``--verb``) is rejected as well; longer names starting with them (for
+# example ``--os-endpoint-type``) are rejected too. They carry secrets or private material, redirect
+# authentication or API calls, disable TLS verification, write/dump request
+# data (which can include tokens) or print help/version/timing output instead
+# of the read.
 OPENSTACK_FORBIDDEN_OPTIONS: Tuple[str, ...] = (
     "--os-password",
     "--os-token",
     "--os-auth-token",
     "--os-application-credential-secret",
     "--os-client-secret",
-    "--private-key",
+    "--os-cloud",
     "--os-auth-url",
     "--os-endpoint",
     "--os-url",
+    "--private-key",
+    "--insecure",
+    "--verbose",
     "--log-file",
     "--debug",
+    "--help",
+    "--version",
+    "--timing",
 )
+
+_OPENSTACK_FORBIDDEN_OPTION_PREFIX = "--os"
+
+# OSC global short flags that take no value and may be clustered ("-vv",
+# "-qv"): ``-v`` (verbose, repeatable), ``-q`` (quiet), ``-h`` (help).
+# ``-v`` and ``-h`` are rejected; ``-q`` is harmless.
+_OPENSTACK_SHORT_FLAGS = frozenset("vqh")
+_OPENSTACK_FORBIDDEN_SHORT_FLAGS = frozenset("vh")
 
 
 def _as_tokens(argv: Sequence[str], tool: str) -> List[str]:
@@ -187,16 +208,32 @@ def _option_name(arg: str) -> str:
     return arg.split("=", 1)[0].lower()
 
 
+def _is_forbidden_openstack_short_option(arg: str) -> bool:
+    # Walk a cluster of value-less global flags ("-vv", "-qv", "-qh"); the
+    # first other character starts a per-command option with its value
+    # ("-fjson", "-cid") or is a negative number, so the walk stops there.
+    for char in arg[1:]:
+        if char not in _OPENSTACK_SHORT_FLAGS:
+            return False
+        if char in _OPENSTACK_FORBIDDEN_SHORT_FLAGS:
+            return True
+    return False
+
+
 def _is_forbidden_openstack_option(arg: str) -> bool:
-    if not arg.startswith("--"):
+    if not arg.startswith("-") or arg == "-":
         return False
+    if not arg.startswith("--"):
+        return _is_forbidden_openstack_short_option(arg)
     name = _option_name(arg)
+    if name.startswith(_OPENSTACK_FORBIDDEN_OPTION_PREFIX):
+        return True
     for opt in OPENSTACK_FORBIDDEN_OPTIONS:
         if name.startswith(opt):
             return True
-        # Abbreviation, e.g. "--os-pass" for "--os-password". "--os-"/"--os" alone
-        # are ambiguous and useless, so rejecting them too is harmless.
-        if len(name) >= 4 and opt.startswith(name):
+        # Abbreviation: argparse accepts any unambiguous prefix, even one
+        # letter ("--i" is --insecure, "--l" is --log-file).
+        if len(name) >= 3 and opt.startswith(name):
             return True
     return False
 
@@ -204,28 +241,35 @@ def _is_forbidden_openstack_option(arg: str) -> bool:
 def check_openstack_argv(argv: Sequence[str]) -> None:
     """Allow only read-only ``openstack`` invocations (argv without "openstack").
 
-    The leading positional words must exactly match a command derived from
-    :data:`OPENSTACK_COMMANDS` (resource words + ``list``/``show``). Global
-    options must use the ``--opt=value`` form before the command; otherwise
-    the option value is taken as a command word and the call is denied (safe
-    default).
+    The command words must be the FIRST tokens of argv, in order and without
+    anything in between: ``argv[:len(command)] == command`` for a command
+    derived from :data:`OPENSTACK_COMMANDS` (resource words +
+    ``list``/``show``), longest command first. No option may come before or
+    between the command words. Per-command options and arguments after the
+    command are allowed (``server show -f json -c status ID``).
+
+    Global options are default-deny in every position (cliff parses them
+    anywhere in argv), case-insensitive, also in the ``--opt=value`` form:
+    every ``--os*`` option (the cloud is pinned from the config), ``--insecure``,
+    ``--verbose``/``-v``/``-vv``, ``--debug``, ``--log-file``, ``--help``/``-h``,
+    ``--version``, ``--timing``, ``--private-key`` and every abbreviation of
+    them, down to one letter (``--i``, ``--l``, ``--d``, ``--t``, ``--h``).
+    Write verbs and secret-bearing words are rejected as any positional word.
+    Error messages are static and never echo option names or values.
     """
     tokens = _as_tokens(argv, "openstack")
     for arg in tokens:
         if _is_forbidden_openstack_option(arg):
             raise ReadOnlyViolation("openstack option is not allowed in read-only mode")
 
-    positional = [t for t in tokens if not t.startswith("-")]
-    lowered = [t.lower() for t in positional]
-
-    for word in lowered:
+    for word in (t.lower() for t in tokens if not t.startswith("-")):
         if word in OPENSTACK_FORBIDDEN_RESOURCES:
             raise ReadOnlyViolation(f"openstack '{word}' commands are not allowed")
         if word in OPENSTACK_FORBIDDEN_VERBS:
             raise ReadOnlyViolation(f"openstack verb '{word}' is not read-only")
 
     for command in _OPENSTACK_MATCH_ORDER:
-        if tuple(positional[: len(command)]) == command:
+        if tuple(tokens[: len(command)]) == command:
             return
     raise ReadOnlyViolation("openstack command is not in the read-only allowlist")
 
