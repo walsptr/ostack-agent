@@ -1964,10 +1964,16 @@ def test_sshd_ro_check_with_ansible(tmp_path: Path, lines: List[str], ok: bool) 
 
 # --- 5e. install.yml part 3b: ssh version check, input play -----------------
 
+RUNUSER_BIN = "/usr/sbin/runuser"
+ENV_BIN = "/usr/bin/env"
+AGENT_PATH = "PATH=/usr/bin:/bin"
+# The folded (">-") argv of install.yml, joined with single spaces.
 SSH_ARGV = (
-    "{{ ['/usr/bin/ssh'] + ostack_ssh_options"
+    "{{ ['/usr/sbin/runuser', '-u', ostack_agent_user, '--', '/usr/bin/env', '-i',"
+    " 'HOME=' ~ ostack_agent_home, 'PATH=/usr/bin:/bin', '/usr/bin/ssh'] + ostack_ssh_options"
     " + ['-l', ostack_ro_user, '--', ostack_node_addr, 'version'] }}"
 )
+SETUP_RUNTIME_USER = ROOT / "runtime" / "setup-runtime-user.sh"
 NODE_ADDR = "{{ ansible_host | default(inventory_hostname) }}"
 VERIFY_WHEN = [NOT_CHECK_MODE, "not ostack_skip_ssh_verify"]
 SSH_TASK_KEYS = frozenset(
@@ -1991,7 +1997,7 @@ REMINDER = "ssh ostack-ro@<node> version"
 
 
 def _is_ssh_version(task: Dict[str, Any]) -> bool:
-    """Only the fixed "/usr/bin/ssh <agent options> -l ostack-ro -- <node> version"."""
+    """Only "runuser -u <agent> -- env -i HOME PATH /usr/bin/ssh ... <node> version" as root."""
     body = task.get(SSHD_T_MODULE)
     return (
         isinstance(body, dict)
@@ -2001,7 +2007,7 @@ def _is_ssh_version(task: Dict[str, Any]) -> bool:
         and task.get("register") == "ostack_wrapper_version"
         and task.get("delegate_to") == "localhost"
         and task.get("become") is True
-        and task.get("become_user") == "{{ ostack_agent_user }}"
+        and task.get("become_user") == "root"
         and task.get("changed_when") is False
         and task.get("failed_when") is False
         and task.get("when") == VERIFY_WHEN
@@ -2015,7 +2021,7 @@ def _ssh_task(**changes: Any) -> Dict[str, Any]:
         "register": "ostack_wrapper_version",
         "delegate_to": "localhost",
         "become": True,
-        "become_user": "{{ ostack_agent_user }}",
+        "become_user": "root",
         "changed_when": False,
         "failed_when": False,
         "when": list(VERIFY_WHEN),
@@ -2029,13 +2035,36 @@ def _ssh_task(**changes: Any) -> Dict[str, Any]:
 
 
 def _expected_argv(v: Dict[str, Any], addr: str) -> List[str]:
-    # Python equivalent of SSH_ARGV, built like rhosp.ssh_argv.
-    return [SSH_BIN, *v["ostack_ssh_options"], "-l", v["ostack_ro_user"], "--", addr, "version"]
+    # Python equivalent of SSH_ARGV; the part from ssh on is built like rhosp.ssh_argv.
+    return [
+        RUNUSER_BIN,
+        "-u",
+        v["ostack_agent_user"],
+        "--",
+        ENV_BIN,
+        "-i",
+        "HOME=" + v["ostack_agent_home"],
+        AGENT_PATH,
+        SSH_BIN,
+        *v["ostack_ssh_options"],
+        "-l",
+        v["ostack_ro_user"],
+        "--",
+        addr,
+        "version",
+    ]
 
 
 def test_ssh_check_vars() -> None:
     v = _vars()
     assert v["ostack_agent_user"] == "ostack-agent"
+    # The home is the one setup-runtime-user.sh creates for the agent user.
+    setup = SETUP_RUNTIME_USER.read_text(encoding="utf-8")
+    user = re.search(r"^readonly AGENT_USER=(\S+)$", setup, re.MULTILINE)
+    home = re.search(r"^readonly AGENT_HOME=(\S+)$", setup, re.MULTILINE)
+    assert user is not None and user.group(1) == v["ostack_agent_user"]
+    assert home is not None and home.group(1) == v["ostack_agent_home"]
+    assert v["ostack_agent_home"] == "/home/ostack-agent"
     assert v["ostack_ssh_options"] == list(rhosp.SSH_OPTIONS)
     assert v["ostack_skip_ssh_verify"] is False
     wrapper = WRAPPER.read_text(encoding="utf-8")
@@ -2050,7 +2079,18 @@ def test_ssh_check_vars() -> None:
     node = rhosp.Node(name="node-0", address="192.0.2.21")
     agent = rhosp.ssh_argv(node, v["ostack_ro_user"], "cp pacemaker")
     assert agent[-1] == "cp pacemaker"
-    assert _expected_argv(v, "192.0.2.21")[1:-1] == agent[1:-1]
+    expected = _expected_argv(v, "192.0.2.21")
+    assert expected[: expected.index(SSH_BIN)] == [
+        RUNUSER_BIN,
+        "-u",
+        "ostack-agent",
+        "--",
+        ENV_BIN,
+        "-i",
+        "HOME=/home/ostack-agent",
+        AGENT_PATH,
+    ]
+    assert expected[expected.index(SSH_BIN) + 1 : -1] == agent[1:-1]
 
 
 @pytest.mark.parametrize(
@@ -2152,12 +2192,21 @@ def test_ssh_version_is_the_only_ssh_command_and_uses_no_key_file() -> None:
     # /usr/bin/ssh is a literal in the playbook, never a variable.
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     assert code.count(SSH_BIN) == 1
-    assert SSH_ARGV.startswith("{{ ['" + SSH_BIN + "'] + ")
+    assert code.count(RUNUSER_BIN) == 1 and code.count(ENV_BIN) == 1
+    assert SSH_ARGV.startswith("{{ ['" + RUNUSER_BIN + "', '-u', ostack_agent_user, '--', ")
+    assert "'" + SSH_BIN + "'] + ostack_ssh_options" in SSH_ARGV
     assert "ssh_bin" not in text
-    for word in ("IdentityFile", "id_ed25519", "id_rsa", "'-i'", '"-i"', "private", ".ssh/"):
+    # No sudo to the agent user (R3-3): become goes to root only.
+    for word in ("sudo -u", "sudo -iu", "sudo -n -u"):
         assert word not in text, word
+    # The only "-i" is the one of "env -i" (no ssh identity file).
+    env_i = "'" + ENV_BIN + "', '-i'"
+    assert text.count(env_i) == 1
+    no_env_i = text.replace(env_i, "")
+    for word in ("IdentityFile", "id_ed25519", "id_rsa", "'-i'", '"-i"', "private", ".ssh/"):
+        assert word not in no_env_i, word
     for task in _all_tasks():
-        assert task.get("become_user") in (None, "{{ ostack_agent_user }}")
+        assert task.get("become_user") in (None, "root"), task
     v = _vars()
     assert "-i" not in v["ostack_ssh_options"]
     assert not any("identity" in o.lower() for o in v["ostack_ssh_options"])
@@ -2174,7 +2223,54 @@ def test_ssh_version_is_the_only_ssh_command_and_uses_no_key_file() -> None:
         _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV, "chdir": "/"}}),
         _ssh_task(delegate_to=None),
         _ssh_task(become=None),
-        _ssh_task(become_user="root"),
+        _ssh_task(become=False),
+        _ssh_task(become_user=None),
+        _ssh_task(become_user="{{ ostack_agent_user }}"),
+        _ssh_task(become_user="ostack-agent"),
+        _ssh_task(
+            **{
+                SSHD_T_MODULE: {
+                    "argv": SSH_ARGV.replace("ostack_agent_user, '--', ", "ostack_agent_user, ")
+                }
+            }
+        ),
+        _ssh_task(
+            **{
+                SSHD_T_MODULE: {
+                    "argv": SSH_ARGV.replace("['/usr/sbin/runuser', '-u'", "['/usr/bin/sudo', '-u'")
+                }
+            }
+        ),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/bin/env', '-i', ", "")}}),
+        _ssh_task(
+            **{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/bin/env', '-i'", "'/usr/bin/env'")}}
+        ),
+        _ssh_task(
+            **{
+                SSHD_T_MODULE: {
+                    "argv": SSH_ARGV.replace("'HOME=' ~ ostack_agent_home", "'HOME=/root'")
+                }
+            }
+        ),
+        _ssh_task(
+            **{
+                SSHD_T_MODULE: {
+                    "argv": SSH_ARGV.replace("'PATH=/usr/bin:/bin'", "'PATH=/tmp:/usr/bin'")
+                }
+            }
+        ),
+        _ssh_task(
+            **{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/sbin/runuser'", "'runuser'")}}
+        ),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/bin/ssh'", "'ssh'")}}),
+        _ssh_task(**{SSHD_T_MODULE: {"argv": SSH_ARGV.replace("'/usr/bin/env'", "'env'")}}),
+        _ssh_task(
+            **{
+                SSHD_T_MODULE: {
+                    "argv": SSH_ARGV.replace("['/usr/sbin/runuser'", "['/usr/sbin/runuser', '-l'")
+                }
+            }
+        ),
         _ssh_task(changed_when=None),
         _ssh_task(when=NOT_CHECK_MODE),
         _ssh_task(when=None),
@@ -2190,6 +2286,20 @@ def test_ssh_version_rule_rejects(task: Dict[str, Any]) -> None:
 
 def test_ssh_version_rule_accepts_the_reference_task() -> None:
     assert _is_ssh_version(_ssh_task())
+
+
+def test_ssh_check_doc_uses_root_runuser() -> None:
+    """INSTALL.md: the ssh check runs as root through runuser (R3-3)."""
+    doc = INSTALL.read_text(encoding="utf-8")
+    flat = " ".join(doc.split())
+    assert "runuser -u ostack-agent" in doc
+    assert (
+        "/usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i"
+        " HOME=/home/ostack-agent PATH=/usr/bin:/bin /usr/bin/ssh" in flat
+    )
+    assert "`(root) NOPASSWD: ALL`, is enough" in flat
+    for word in ("become_user: ostack-agent", "non-root user", "pipelining", "`acl` package"):
+        assert word not in flat, word
 
 
 def _ansible_env(tmp_path: Path) -> Dict[str, str]:

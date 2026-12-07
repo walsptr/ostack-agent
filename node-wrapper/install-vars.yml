@@ -97,10 +97,14 @@ ostack_sudoers_rules:
   - !unsafe "ostack-ro ALL=(root) NOPASSWD: /usr/bin/podman ps --all --format {{.Names}}|{{.Status}}"
 
 # Step 7 (part 3b): end-to-end check from the agent host. The ssh command
-# runs on the Ansible control node (delegate_to: localhost) as the agent's
-# local user, with that user's default key (no -i, the key is never read or
-# copied). /usr/bin/ssh is a literal in install.yml, never a variable.
+# runs on the Ansible control node (delegate_to: localhost, become root) as
+# the agent's local user through "/usr/sbin/runuser -u <user> --
+# /usr/bin/env -i HOME=<home> PATH=/usr/bin:/bin", with that user's default
+# key (no -i, the key is never read or copied). /usr/sbin/runuser,
+# /usr/bin/env and /usr/bin/ssh are literals in install.yml, never variables.
 ostack_agent_user: ostack-agent
+# Home of the agent user; AGENT_HOME of runtime/setup-runtime-user.sh.
+ostack_agent_home: /home/ostack-agent
 # Exactly ostack_agent.platform.rhosp.SSH_OPTIONS (a test compares them).
 ostack_ssh_options:
   - "-T"

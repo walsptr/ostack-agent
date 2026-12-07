@@ -581,12 +581,168 @@ The lab TUI works but feels not interactive enough. Items (operator request):
 11. TUI tool block for `ostack os` (M5.1 R3-17): the header shows resource +
     name/ID + status (e.g. "▸ ostack os server show web-01  ACTIVE  0.8s"),
     body = redacted output, collapsible.
+12. Chat history scroll: the conversation area scrolls (mouse wheel,
+    PageUp/PageDown, Home/End, Shift+Up/Down). Auto-scroll to the bottom only
+    when the view is already at the bottom; when the operator has scrolled
+    up the position is never pulled down and a "↓ pesan baru" marker appears
+    (click/End returns to the bottom). Long answers and expanded tool-call
+    blocks stay fully readable.
+    Acceptance: pilot test — content taller than the screen can be scrolled;
+    streaming does not move the position while the operator is scrolled up.
+13. Login from ostack-agent for the `claude-code` provider:
+    - `ostack-agent login`, `ostack-agent logout`, `ostack-agent status`
+      (login state, provider, model).
+    - First check which subcommands the installed Claude CLI offers (e.g.
+      `setup-token`) and record it in DECISIONS.
+    - The token is stored in a separate file owned by the user (e.g.
+      `~/.config/ostack-agent/provider-token`, mode 600, symlinks refused,
+      written via mktemp → mv), NOT in config.yaml; never printed to the
+      terminal or logs; passed to the `claude` subprocess through its
+      environment only, for that process only.
+    - Messages from Claude CLI (login, usage limits, errors) are mapped to
+      neutral ostack-agent messages.
+    - Provider and model STAY visible in the banner, the status bar and
+      `ostack-agent status` (transparency about where data goes, for the
+      operator and security).
+    - README: who owns the login, and that shared use by several operators
+      needs a suitable plan/account (not a personal subscription).
+    - Acceptance: the token never appears in stdout/stderr/argv; file mode
+      600; logout removes the token; `status` without login → clear message.
 Acceptance: snapshot/pilot tests of the TUI (banner, spinner shown while
 waiting, cancel, markdown rendering); the banner never exceeds the terminal
 width; the persona prompt is locked by tests (does not mention code,
 schedules or admin credentials as an option); Python 3.9; the read-only rules
 and the `claude-code` fixed argv tests are kept (the new flag is a fixed
 argument, the prompt text is a constant).
+
+## M5.3 — install completeness (from RHOSP 17.1 lab test 3, 2026-12-07)
+Steps of lab test 3 that neither `setup-runtime-user.sh` nor
+`create-reader-credential.sh` covers (operator request). The loop takes this
+milestone after M5.2. TripleO context: `stack` has only `(root) NOPASSWD:
+ALL`; root never opens paths inside the agent's home (runuser + `env -i`
+as `ostack-agent` instead). Each item records its choices in DECISIONS.
+- R3-19 (point 5) public key for Ansible: `setup-runtime-user.sh` copies the
+  `ostack-agent` public key to `/var/lib/ostack-agent/ostack-ro.pub` (dir
+  root:root 0755, file 0644). The content is read AS `ostack-agent`
+  (runuser, `env -i`), validated by a one-line `ssh-ed25519` regex, and root
+  writes it to its own path (mktemp → mv); root never opens a path inside the
+  agent's home. `install.yml` default public key = that path (overridable
+  with `-e`).
+  Acceptance: tests for the read-as-agent argv, invalid/multi-line key →
+  stop without writing, modes/owner, the `install.yml` default; idempotent.
+- R3-20 (point 7) Claude CLI for `ostack-agent`, automatic: installed AS
+  `ostack-agent` (not root, no sudo); the official installer is downloaded
+  to a file first (no `curl | bash`), then run; DECISIONS records the
+  version/channel pinning options available. Skipped when already
+  installed. Offline: `--claude-binary <path>` for a director without
+  internet. Connectivity is checked first; failure → a clear message
+  (offline option or move to a bastion). Auto-update disabled (with the
+  mechanism the installed CLI supports); preflight uses the absolute path
+  from the install. Operator output is neutral: "provider CLI: terpasang
+  (versi X)".
+  Acceptance: tests with a fake downloader/installer: download-then-run
+  order, run as the agent user, skip when present, `--claude-binary`
+  validation (absolute, regular, executable), offline failure message,
+  auto-update setting applied.
+- R3-21 (point 3) `config.yaml` from the TripleO inventory: group
+  `Controller` → role controller, `Compute*` → compute, ctlplane IPs;
+  `platform: rhosp`, `cloud` from the credential step, `ssh_user:
+  ostack-ro`, `log_timezone` from node facts (read through Ansible),
+  `agent: provider: claude-code`. Shows a preview and asks for confirmation;
+  written AS `ostack-agent`, mode 600; an existing config is not overwritten
+  without `--force` (backup first). Validated with `config.parse_config`.
+  Acceptance: tests with fixture inventories (incl. `ComputeInstanceHA`,
+  missing ctlplane IP → stop), preview/confirm, no overwrite without
+  `--force`, backup, `parse_config` passes; no real hostnames in fixtures.
+- R3-22 (point 4) `~/.ssh/config` and `known_hosts` of `ostack-agent`: host
+  keys are fetched through Ansible from `/etc/ssh/ssh_host_ed25519_key.pub`
+  of each node (the already trusted tripleo-admin channel), NOT
+  ssh-keyscan/TOFU. `known_hosts` written as `ostack-agent` (600).
+  `~/.ssh/config` per node: `User ostack-ro`, `IdentityFile` = the ostack-ro
+  key, `IdentitiesOnly yes`, `StrictHostKeyChecking yes`. Other entries are
+  never overwritten without confirmation.
+  Acceptance: tests that no keyscan is used, key line validation, file
+  modes, existing entries kept/confirmed.
+- R3-23 (point 6) one install flow `runtime/install.sh` (run as `stack`;
+  refuses root and other users):
+  1) `sudo runtime/setup-runtime-user.sh` (+ `[tui]`/`[osc]`, Claude CLI,
+     public key);
+  2) find the TripleO inventory, show the nodes per role, confirm;
+  3) `install.yml --check --diff` → summary → confirm y/N → apply
+     (`serial: 1`) → run again, must be 0 changed;
+  4) `runtime/create-reader-credential.sh` (options passed through:
+     `--dedicated-user`, `--expires-in-days`);
+  5) `config.yaml` (R3-21) + ssh config/known_hosts (R3-22);
+  6) `ostack-agent doctor` as `ostack-agent` (R3-24);
+  7) print the next steps: `ostack-agent login`, then `ostack-agent`.
+  No `--yes` for step 3 (sshd changes are always confirmed by a human);
+  `--skip-nodes`, `--skip-credential`, `--skip-config`. Stops at the first
+  error; safe to rerun.
+- R3-24 (point 8) `ostack-agent doctor` (read-only, run as `ostack-agent`):
+  checks — config valid; `clouds.yaml` owned by self, mode 600, and auth
+  works (one light read call); every node answers the wrapper `version`
+  over ssh; isolation (cannot read `/home/stack/overcloudrc`, `sudo -n
+  true` fails); runtime profile matches its hash; provider CLI present,
+  version, login state; extras `[tui]`/`[osc]` installed. Output: a
+  PASS/FAIL/WARN table per check + a short hint, `--json`, exit 1 when any
+  FAIL. Tests of every check with a fake runner; no write action. Add
+  `doctor` to AGENTS.md entry points (DECISIONS entry).
+Common acceptance: shellcheck; README content tests; `install.sh` flow with
+a fake runner (step order, mandatory confirmation before apply, no root
+execution inside the agent's home).
+
+Next (scheduled in M5.4 item 2): point 9 — `setup-runtime-user.sh --upgrade`
+(refresh the deploy copy and the venv; today existing items are kept, never
+overwritten); point 10 — `runtime/remove-runtime-user.sh` (remove the
+runtime user and `/var/lib/ostack-agent`; the Keystone user stays a
+separate, explicit step).
+
+## M5.4 — production readiness (operator request, 2026-12-07)
+The loop takes this milestone after M5.3. Each item records its choices in
+DECISIONS; AGENTS.md is updated when an entry point or the node wrapper
+protocol changes.
+1. Audit log: every chat/ask session writes to
+   `~/.local/state/ostack-agent/audit.jsonl` (append-only, 600): time, the
+   real operator (`SUDO_USER` / login uid — `/proc/self/loginuid`, since
+   `runuser -l` clears the environment), provider + model, the question,
+   every tool call (argv, exit, duration) — WITHOUT tool output and without
+   secrets (through redaction, the question included). Size-based rotation;
+   `ostack-agent audit [--since]` to read it. The file lives in the runtime
+   user's home, so it is an operator record, not a tamper-proof log (a
+   journald/syslog sink can follow later).
+   Acceptance: tests that planted secrets in the question and argv are not
+   written, no tool output is written, mode 600, rotation, symlink refused,
+   `audit --since` filtering; Python 3.9.
+2. Lifecycle (M5.3 points 9 and 10):
+   - `setup-runtime-user.sh --upgrade`: refresh the deploy copy + venv +
+     extras, Claude CLI to the pinned version; `config.yaml`, `clouds.yaml`
+     and keys are never touched; `ostack-agent doctor` at the end.
+   - `runtime/remove-runtime-user.sh`: remove the OS user and
+     `/var/lib/ostack-agent`, with confirmation; plus a guide (README) to
+     revoke the credential, optionally delete the Keystone user, and run
+     `uninstall.yml` on the nodes.
+   Acceptance: tests with a fake runner (upgrade leaves config/credential/
+   key files untouched; remove asks for confirmation and refuses other
+   users/root); shellcheck; README content tests.
+3. Version & offline: `ostack-agent --version` (package version + commit),
+   `CHANGELOG.md`, `make wheelhouse` builds an offline bundle (all
+   dependencies + extras) and setup/upgrade accept `--wheelhouse <dir>`
+   (pip `--no-index --find-links`).
+   Acceptance: tests of the version string (commit optional when not built
+   from git), the wheelhouse option argv, CHANGELOG present.
+4. More log sources in the node wrapper (protocol stays compatible; the path
+   table is locked by tests; ACL only on those directories): libvirt
+   (compute), ovn-controller and ovn-metadata-agent (compute), neutron-server
+   (controller). Paths verified in the next lab round; skills/references
+   (VIF plugging, boot failures) updated so they no longer say "Unknown"
+   when the log is available. Redaction covers the new sources (e.g. qemu
+   command lines).
+   Acceptance: wrapper tests for the new services (allowed paths only,
+   traversal/symlink refused), `install.yml`/`uninstall.yml` ACL task
+   tests, `ostack logs` service list + docs in sync.
+5. doctor: WARN when the reader credential expires in < 24 hours, FAIL when
+   it has expired.
+   Acceptance: tests with a fake clock and credential metadata.
 
 ## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md

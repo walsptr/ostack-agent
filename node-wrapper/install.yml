@@ -29,8 +29,10 @@
 # idempotent. The ansible.builtin.command tasks have a fixed argv (no shell)
 # and only read: "/usr/sbin/sshd -T" on the node (also in check mode), and
 # "/usr/bin/ssh ... -l ostack-ro -- <node> version" on localhost as the
-# agent user with its default key (the read-only wrapper "version" request;
-# skipped in check mode, where a new node has no wrapper yet).
+# agent user with its default key (become root, then "/usr/sbin/runuser -u
+# ostack-agent -- /usr/bin/env -i HOME=... PATH=..."; the read-only wrapper
+# "version" request; skipped in check mode, where a new node has no wrapper
+# yet).
 #
 # run_once with serial: 1 runs once per batch of one host, so facts set by
 # run_once tasks (ostack_agent_pubkey) and their registered results exist for
@@ -562,7 +564,10 @@
     # Step 7: end-to-end check, after the reload. The agent user on the
     # control node runs the read-only wrapper request "version" over ssh with
     # the agent's ssh options and its own default key (no -i; the key is
-    # never read or copied). The node address is set without delegation
+    # never read or copied). become goes to root only (the TripleO default
+    # sudoers rule of "stack" is "(root) NOPASSWD: ALL"); root then switches
+    # to the agent user with /usr/sbin/runuser and a clean environment
+    # (env -i with only HOME and PATH). The node address is set without delegation
     # (under delegate_to: localhost, ansible_host would be the one of
     # localhost for a node without its own), then checked so it can never
     # become an ssh option. Skipped in check mode and on opt-out.
@@ -588,11 +593,14 @@
 
     - name: Run the wrapper version request over ssh as the agent user
       ansible.builtin.command:
-        argv: "{{ ['/usr/bin/ssh'] + ostack_ssh_options + ['-l', ostack_ro_user, '--', ostack_node_addr, 'version'] }}"
+        argv: >-
+          {{ ['/usr/sbin/runuser', '-u', ostack_agent_user, '--', '/usr/bin/env', '-i',
+          'HOME=' ~ ostack_agent_home, 'PATH=/usr/bin:/bin', '/usr/bin/ssh'] + ostack_ssh_options
+          + ['-l', ostack_ro_user, '--', ostack_node_addr, 'version'] }}
       register: ostack_wrapper_version
       delegate_to: localhost
       become: true
-      become_user: "{{ ostack_agent_user }}"
+      become_user: root
       changed_when: false
       failed_when: false
       when:

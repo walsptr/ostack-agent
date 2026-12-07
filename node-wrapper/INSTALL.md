@@ -173,9 +173,13 @@ again, or run `install.yml` first so that it adopts an exact block, then
   that is expected.
 - **The ssh check runs on the director.** The last check runs
   `ssh ... ostack-ro@<node> version` on localhost (the director) as the
-  `ostack-agent` user, with `become` from `stack` to that non-root user. That
-  needs the `acl` package (`setfacl`) or Ansible pipelining on the control
-  node; this is not verified in a lab. The `known_hosts` of `ostack-agent`
+  `ostack-agent` user: `become` goes from `stack` to root only, and root runs
+  `/usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i
+  HOME=/home/ostack-agent PATH=/usr/bin:/bin /usr/bin/ssh ...` (a clean
+  environment, nothing of `stack` is passed on). The TripleO default sudo
+  rule of `stack`, `(root) NOPASSWD: ALL`, is enough; no sudo rule to
+  `ostack-agent` is needed (this root plus `runuser` path is not verified in
+  a lab yet). The `known_hosts` of `ostack-agent`
   must already have the host key of every node under the address in the
   inventory (`StrictHostKeyChecking=yes`), and its ssh configuration must
   select the agent key for that address (README, ssh access). If the agent

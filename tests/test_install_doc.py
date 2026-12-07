@@ -485,8 +485,10 @@ def test_prerequisites_and_limits() -> None:
     assert "`cp containers` and `cp pacemaker` answer `check failed`" in text
     # (c) ssh check on localhost as ostack-agent.
     assert "as the `ostack-agent` user" in text
-    assert "`become`" in text
-    assert "`acl` package (`setfacl`) or Ansible pipelining" in text
+    assert "`become` goes from `stack` to root only" in text
+    assert "`/usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i" in text
+    assert "`(root) NOPASSWD: ALL`, is enough" in text
+    assert "`acl` package" not in text and "pipelining" not in text
     assert "not verified in a lab" in text
     assert """`-e '{"ostack_skip_ssh_verify": true}'`""" in text
     assert "`ssh ostack-ro@<node> version` by hand as `ostack-agent`" in text
