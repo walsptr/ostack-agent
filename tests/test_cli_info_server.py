@@ -515,3 +515,45 @@ def test_long_project_name_is_cut(conn: FakeConnection) -> None:
     conn.identity._items[0]["name"] = "p" * 500
     data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
     assert 0 < len(data["project_name"]) <= cli.name_lookup.MAX_NAME_LEN
+
+
+# --- list caps and security group names (part 3c) -----------------------------
+
+
+def test_volume_and_security_group_lists_capped(conn: FakeConnection) -> None:
+    limit = cli.name_lookup.MAX_LIST_ITEMS
+    ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(limit + 5)]
+    conn.compute._detail["os-extended-volumes:volumes_attached"] = [{"id": v} for v in ids]
+    conn.compute._detail["security_groups"] = [{"name": f"sg-{i:03d}"} for i in range(limit + 5)]
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert len(data["volumes"]) == limit and data["volumes"][-1] == "... 6 more"
+    assert len(data["security_groups"]) == limit
+    assert data["security_groups"][-1] == "... 6 more"
+    # The marker is never looked up; real IDs stay within the lookup cap.
+    assert conn.block_storage.calls.count("get_volume") == cli.name_lookup.MAX_VOLUME_LOOKUPS
+    text = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert text.exit_code == 0, text.output
+    lines = text.stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(cli.server_fields.DETAIL_FIELDS)
+    sg_line = [line for line in lines if line.startswith("security_groups: ")][0]
+    assert sg_line.startswith("security_groups: sg-000,sg-001,")
+
+
+def test_security_group_names_are_sanitized(conn: FakeConnection) -> None:
+    conn.compute._detail["security_groups"] = [
+        {"name": "sg\nstatus: ACTIVE password=FakeFixtureSgPw5"},
+        {"name": "x" * 500},
+    ]
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(cli.server_fields.DETAIL_FIELDS)
+    assert "FakeFixtureSgPw5" not in result.output
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert "FakeFixtureSgPw5" not in json.dumps(data)
+    groups = data["security_groups"]
+    assert len(groups) == 2
+    assert all("\n" not in g and len(g) <= cli.name_lookup.MAX_NAME_LEN for g in groups)
+    assert any(g.startswith("sg status: ACTIVE password=") for g in groups)

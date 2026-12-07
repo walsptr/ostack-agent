@@ -13,7 +13,7 @@ means "no name": the caller shows the ID. :class:`ReadOnlyViolation` is not an
 Names are cleaned like any other output value (one line, redacted, cut).
 """
 
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ostack_agent.api.client import ApiError
 from ostack_agent.output import one_line, truncate
@@ -21,6 +21,10 @@ from ostack_agent.redact import redact_text
 
 # Volume lookups per command; attached volumes past this stay plain IDs.
 MAX_VOLUME_LOOKUPS = 20
+# Server lookups per command (``info volume <ID>``); servers past this stay IDs.
+MAX_SERVER_LOOKUPS = 20
+# Items of one list field in a detail view, including the ``... N more`` marker.
+MAX_LIST_ITEMS = 50
 MAX_NAME_LEN = 100
 
 
@@ -30,6 +34,17 @@ def clean_name(value: Any) -> Optional[str]:
         return None
     text = truncate(one_line(redact_text(str(value))), MAX_NAME_LEN)
     return text or None
+
+
+def cap_items(items: Sequence[str], limit: int = MAX_LIST_ITEMS) -> List[str]:
+    """At most ``limit`` items; the overflow becomes a final ``... N more`` item.
+
+    ``limit`` counts the marker, like the line caps of :mod:`ostack_agent.output`.
+    """
+    if limit < 2 or len(items) <= limit:
+        return list(items)
+    shown = limit - 1
+    return list(items[:shown]) + [f"... {len(items) - shown} more"]
 
 
 def label(name: Optional[str], resource_id: str) -> str:

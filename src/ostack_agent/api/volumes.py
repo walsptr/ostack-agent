@@ -8,11 +8,18 @@ names (``host``, ``project_id``, ``migration_status``, ``is_bootable``,
 ``metadata``, ``volume_image_metadata``, ``encryption_key_id``,
 ``connection_info``, the migration ``name_id`` and the raw attachment records
 (``host_name``, ``attachment_id``) never reach the output.
+
+Server and project names are looked up by the caller (``ostack info volume
+<ID>`` only) and inserted with the pure :func:`with_names`: ``attached_to``
+becomes ``name (id)`` per distinct server; ``project_id`` stays the raw ID and
+the project name goes to the separate ``project_name`` field.
 """
 
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ostack_agent.api.names import cap_items, label
 from ostack_agent.api.servers import pick
+from ostack_agent.output import one_line
 
 LIST_COLUMNS = (
     "id",
@@ -33,6 +40,7 @@ DETAIL_FIELDS = LIST_COLUMNS + (
     "migration_status",
     "replication_status",
     "project_id",
+    "project_name",
     "created_at",
     "updated_at",
 )
@@ -54,6 +62,8 @@ _SOURCES: Dict[str, Tuple[str, ...]] = {
     "migration_status": ("os-vol-mig-status-attr:migstat", "migration_status"),
     "replication_status": ("replication_status",),
     "project_id": ("os-vol-tenant-attr:tenant_id", "project_id"),
+    # Never in a Cinder record; filled by with_names() from a Keystone lookup.
+    "project_name": (),
     "created_at": ("created_at",),
     "updated_at": ("updated_at",),
 }
@@ -115,3 +125,37 @@ def volume_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
 def volume_detail(record: Mapping[str, Any]) -> Dict[str, Any]:
     """Fields for ``ostack info volume <ID|name>``."""
     return {name: _field(record, name) for name in DETAIL_FIELDS}
+
+
+def attached_server_ids(record: Mapping[str, Any]) -> List[str]:
+    """Distinct server IDs of the attachments, in attachment order.
+
+    A multiattach volume attached twice to one server lists that server once.
+    """
+    ids: List[str] = []
+    for entry in _attachment_entries(pick(record, _SOURCES["attachments"])):
+        server_id = str(entry["server_id"])
+        if server_id not in ids:
+            ids.append(server_id)
+    return ids
+
+
+def with_names(
+    detail: Mapping[str, Any],
+    server_ids: List[str],
+    server_names: Mapping[str, str],
+    project_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """A copy of ``detail`` with names for the resolved IDs.
+
+    ``attached_to`` lists ``server_ids`` (from :func:`attached_server_ids`)
+    as ``name (id)``, or the ID (one line) when the server has no name in
+    ``server_names``; at most :data:`~ostack_agent.api.names.MAX_LIST_ITEMS`
+    items. ``project_name`` (already cleaned) fills ``project_name``;
+    ``project_id`` and ``attachments`` are left unchanged.
+    """
+    out = dict(detail)
+    labels = [label(server_names.get(sid), one_line(sid)) for sid in server_ids]
+    out["attached_to"] = ",".join(cap_items(labels)) or None
+    out["project_name"] = project_name or None
+    return out

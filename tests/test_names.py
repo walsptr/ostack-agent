@@ -6,7 +6,14 @@ import pytest
 
 from ostack_agent.api import names
 from ostack_agent.api.client import ApiError, NotFound
-from ostack_agent.api.names import MAX_VOLUME_LOOKUPS, NameResolver, clean_name, label
+from ostack_agent.api.names import (
+    MAX_LIST_ITEMS,
+    MAX_VOLUME_LOOKUPS,
+    NameResolver,
+    cap_items,
+    clean_name,
+    label,
+)
 from ostack_agent.readonly import ReadOnlyViolation
 
 
@@ -118,3 +125,15 @@ def test_no_agent_module_imports() -> None:
     )
     for module in imported:
         assert not any(module == bad or module.startswith(bad + ".") for bad in forbidden)
+
+
+def test_cap_items() -> None:
+    assert cap_items([]) == []
+    assert cap_items(["a", "b", "c"], limit=3) == ["a", "b", "c"]
+    assert cap_items(["a", "b", "c", "d"], limit=3) == ["a", "b", "... 2 more"]
+    items = [str(i) for i in range(MAX_LIST_ITEMS + 1)]
+    capped = cap_items(items)
+    assert len(capped) == MAX_LIST_ITEMS and capped[-1] == "... 2 more"
+    # A copy, never the caller's list.
+    small = ["a"]
+    assert cap_items(small) is not small

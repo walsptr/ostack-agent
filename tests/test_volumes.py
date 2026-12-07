@@ -90,3 +90,41 @@ def test_bool_parsing() -> None:
     assert vl.volume_detail({"is_bootable": True})["bootable"] is True
     assert vl.volume_detail({"bootable": "maybe"})["bootable"] is None
     assert vl.volume_detail({})["encrypted"] is None
+
+
+def test_project_name_follows_project_id() -> None:
+    fields = list(vl.DETAIL_FIELDS)
+    assert fields.index("project_name") == fields.index("project_id") + 1
+    assert "project_name" not in vl.LIST_COLUMNS
+    assert vl.volume_detail(load_fixture("volumes_list.json")[1])["project_name"] is None
+
+
+def test_attached_server_ids_unique_in_order() -> None:
+    record = {
+        "attachments": [
+            {"server_id": "s2", "device": "/dev/vdb"},
+            {"server_id": "s1"},
+            {"server_id": "s2", "device": "/dev/vdc"},
+            {"server_id": ""},
+            "junk",
+        ]
+    }
+    assert vl.attached_server_ids(record) == ["s2", "s1"]
+    assert vl.attached_server_ids({}) == []
+
+
+def test_with_names() -> None:
+    detail = vl.volume_detail(
+        {
+            "id": "v",
+            "project_id": PROJECT_ID,
+            "attachments": [{"server_id": "s1", "device": "/dev/vdb"}, {"server_id": "s1"}],
+        }
+    )
+    out = vl.with_names(detail, ["s1", "s2\nx"], {"s1": "web-01"}, project_name="ops")
+    assert out["attached_to"] == "web-01 (s1),s2 x"
+    assert out["attachments"] == "s1:/dev/vdb,s1"
+    assert out["project_id"] == PROJECT_ID and out["project_name"] == "ops"
+    assert detail["project_name"] is None
+    empty = vl.with_names(vl.volume_detail({"id": "v"}), [], {}, project_name="")
+    assert empty["attached_to"] is None and empty["project_name"] is None

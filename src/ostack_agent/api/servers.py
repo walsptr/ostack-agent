@@ -7,7 +7,9 @@ anything else in the record (``adminPass``, metadata, user_data) never
 reaches the output.
 
 The detail view also lists the attached volume IDs and the security group
-names. Flavor, image, volume and project names are looked up by the caller
+names, each list capped at :data:`~ostack_agent.api.names.MAX_LIST_ITEMS`
+items (the last one is a ``... N more`` marker). Flavor, image, volume and
+project names are looked up by the caller
 (``ostack info server <ID>`` only) and inserted with the pure
 :func:`with_names`; ``project_id`` stays the raw ID and the project name goes
 to the separate ``project_name`` field.
@@ -15,8 +17,7 @@ to the separate ``project_name`` field.
 
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ostack_agent.api.names import label
-from ostack_agent.output import one_line
+from ostack_agent.api.names import cap_items, clean_name, label
 
 BOOT_FROM_VOLUME = "(boot from volume)"
 
@@ -134,7 +135,7 @@ def _fault(value: Any) -> Optional[Dict[str, Any]]:
 
 
 def _volume_ids(value: Any) -> List[str]:
-    """``[{"id": ...}, ...]`` -> unique volume IDs in server order."""
+    """``[{"id": ...}, ...]`` -> unique volume IDs in server order (uncapped)."""
     ids: List[str] = []
     if isinstance(value, list):
         for entry in value:
@@ -145,12 +146,15 @@ def _volume_ids(value: Any) -> List[str]:
 
 
 def _security_groups(value: Any) -> List[str]:
-    """``[{"name": ...}, ...]`` -> unique names, sorted (one line each)."""
+    """``[{"name": ...}, ...]`` -> unique cleaned names, sorted (uncapped).
+
+    Each name is cleaned like a looked-up name (one line, redacted, cut).
+    """
     names = set()
     if isinstance(value, list):
         for entry in value:
             name = entry.get("name") if isinstance(entry, Mapping) else entry
-            text = one_line(str(name)) if name not in (None, "") else ""
+            text = clean_name(name) if name not in (None, "") else None
             if text:
                 names.add(text)
     return sorted(names)
@@ -169,9 +173,11 @@ def _field(record: Mapping[str, Any], name: str) -> Any:
     if name == "fault":
         return _fault(value)
     if name == "volumes":
-        return _volume_ids(value)
+        # The ``... N more`` marker contains spaces, so the volume name
+        # lookup (IDs checked like operator IDs) never sends it to the API.
+        return cap_items(_volume_ids(value))
     if name == "security_groups":
-        return _security_groups(value)
+        return cap_items(_security_groups(value))
     return value
 
 

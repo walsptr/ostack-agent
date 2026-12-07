@@ -18,6 +18,8 @@ AVAILABLE_ID = "4b5c6d7e-8f9a-4b0c-9d1e-2f3a4b5c6d01"
 IN_USE_ID = "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02"
 ERROR_ID = "6d7e8f9a-0b1c-4d2e-9f3a-4b5c6d7e8f03"
 SERVER_ID = "8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515"
+DB_SERVER_ID = "856d90df-eaf4-44c0-abb6-43b2cb86b324"
+PROJECT_ID = "0123456789abcdef0123456789abcdef"
 BACKEND = "hostgroup@tripleo_ceph#tripleo_ceph"
 FORBIDDEN_KEYS = (
     "metadata",
@@ -73,6 +75,7 @@ def test_volume_list_text(conn: FakeConnection) -> None:
     assert lines[3].split() == [ERROR_ID, "-", "error", "5", "-", "-", "-"]
     assert result.stderr == ""
     assert conn.block_storage.calls == ["volumes"]
+    assert conn.compute.calls == [] and conn.identity.calls == []
     _clean(result, conn)
 
 
@@ -83,6 +86,7 @@ def test_volume_list_json(conn: FakeConnection) -> None:
     assert len(rows) == 3 and all(list(r) == list(vl.LIST_COLUMNS) for r in rows)
     assert rows[1]["attached_to"] == SERVER_ID and rows[0]["attached_to"] is None
     assert rows[1]["host"] == BACKEND
+    assert conn.compute.calls == [] and conn.identity.calls == []
     _clean(result, conn)
 
 
@@ -116,7 +120,7 @@ def test_volume_show_text(conn: FakeConnection, ref: str) -> None:
         "status: in-use",
         "size: 20",
         "volume_type: tripleo",
-        f"attached_to: {SERVER_ID}",
+        f"attached_to: web-01 ({SERVER_ID})",
         f"host: {BACKEND}",
         "availability_zone: nova",
         "bootable: true",
@@ -125,10 +129,14 @@ def test_volume_show_text(conn: FakeConnection, ref: str) -> None:
         f"attachments: {SERVER_ID}:/dev/vda",
         "migration_status: success",
         "replication_status: disabled",
-        "project_id: 0123456789abcdef0123456789abcdef",
+        f"project_id: {PROJECT_ID}",
+        "project_name: ops-reader",
     ]:
         assert line in lines
     assert conn.block_storage.calls == ["find_volume", "get_volume"]
+    assert conn.compute.calls == ["get_server"]
+    assert conn.identity.calls == ["get_project"]
+    assert conn.identity.requested_ids == [PROJECT_ID]
     _clean(result, conn)
 
 
@@ -139,6 +147,10 @@ def test_volume_show_json(conn: FakeConnection) -> None:
     assert list(data) == list(vl.DETAIL_FIELDS)
     assert data["bootable"] is True and data["encrypted"] is True
     assert data["attachments"] == f"{SERVER_ID}:/dev/vda"
+    assert data["attached_to"] == f"web-01 ({SERVER_ID})"
+    keys = list(data)
+    assert keys.index("project_name") == keys.index("project_id") + 1
+    assert data["project_id"] == PROJECT_ID and data["project_name"] == "ops-reader"
     _clean(result, conn)
 
 
@@ -212,3 +224,155 @@ def test_errors_are_short_and_redacted(
     assert "FakeFixtureTok5" not in result.output
     assert result.stderr.startswith(f"ostack: {type(error).__name__}")
     assert len(result.stderr.splitlines()) == 1
+
+
+# --- server and project names (part 3c) ---------------------------------------
+
+
+def _attach(conn: FakeConnection, server_ids: List[str]) -> None:
+    conn.block_storage._volumes[1]["attachments"] = [
+        {"server_id": sid, "device": f"/dev/vd{chr(98 + n % 20)}"}
+        for n, sid in enumerate(server_ids)
+    ]
+
+
+def test_list_with_attachments_makes_no_lookups(conn: FakeConnection) -> None:
+    _attach(conn, [SERVER_ID, DB_SERVER_ID, SERVER_ID])
+    for args in (["info", "volume"], ["info", "volume", "--json"]):
+        result = _invoke(args)
+        assert result.exit_code == 0, result.output
+    rows = json.loads(_invoke(["info", "volume", "--json"]).stdout)
+    # The list keeps the plain comma separated server IDs, duplicates included.
+    assert rows[1]["attached_to"] == f"{SERVER_ID},{DB_SERVER_ID},{SERVER_ID}"
+    assert all(list(row) == list(vl.LIST_COLUMNS) for row in rows)
+    assert conn.block_storage.calls == ["volumes"] * 3
+    assert conn.compute.calls == [] and conn.identity.calls == []
+
+
+def test_multiattach_servers_in_order_and_deduplicated(conn: FakeConnection) -> None:
+    _attach(conn, [DB_SERVER_ID, SERVER_ID, DB_SERVER_ID])
+    result = _invoke(["info", "volume", IN_USE_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["attached_to"] == f"db-01 ({DB_SERVER_ID}),web-01 ({SERVER_ID})"
+    # attachments is unchanged (one entry per attachment).
+    assert data["attachments"] == (
+        f"{DB_SERVER_ID}:/dev/vdb,{SERVER_ID}:/dev/vdc,{DB_SERVER_ID}:/dev/vdd"
+    )
+    assert conn.compute.calls == ["get_server", "get_server"]
+    text = _invoke(["info", "volume", IN_USE_ID]).stdout.splitlines()
+    assert f"attached_to: db-01 ({DB_SERVER_ID}),web-01 ({SERVER_ID})" in text
+
+
+def test_server_lookups_capped(conn: FakeConnection) -> None:
+    ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(25)]
+    conn.compute._servers = [{"id": sid, "name": f"vm-{n}"} for n, sid in enumerate(ids)]
+    _attach(conn, ids)
+    result = _invoke(["info", "volume", IN_USE_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    attached = json.loads(result.stdout)["attached_to"].split(",")
+    assert conn.compute.calls.count("get_server") == cli.name_lookup.MAX_SERVER_LOOKUPS == 20
+    assert attached[:20] == [f"vm-{n} ({sid})" for n, sid in enumerate(ids[:20])]
+    assert attached[20:] == ids[20:]
+
+
+def test_attached_to_list_capped(conn: FakeConnection) -> None:
+    limit = cli.name_lookup.MAX_LIST_ITEMS
+    ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(limit + 10)]
+    _attach(conn, ids)
+    data = json.loads(_invoke(["info", "volume", IN_USE_ID, "--json"]).stdout)
+    attached = data["attached_to"].split(",")
+    assert len(attached) == limit
+    assert attached[-1] == "... 11 more"
+    assert attached[:-1] == ids[: limit - 1]
+    result = _invoke(["info", "volume", IN_USE_ID])
+    assert result.exit_code == 0, result.output
+    assert len(result.stdout.splitlines()) == len(vl.DETAIL_FIELDS)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("Policy does not allow get token=FakeFixtureSrvTok1"),
+        sdk_exc.NotFoundException("No Server found"),
+        sdk_exc.HttpException("Service Unavailable"),
+    ],
+)
+def test_server_and_project_lookup_failure_keeps_id(conn: FakeConnection, error: Exception) -> None:
+    conn.compute.error = error
+    conn.identity.get_error = error
+    result = _invoke(["info", "volume", IN_USE_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert f"attached_to: {SERVER_ID}" in lines
+    assert f"project_id: {PROJECT_ID}" in lines
+    assert "project_name: -" in lines
+    assert result.stderr == ""
+    for text in ("Policy", "Forbidden", "No Server", "Unavailable", "not found"):
+        assert text not in result.output
+    _clean(result, conn)
+    data = json.loads(_invoke(["info", "volume", IN_USE_ID, "--json"]).stdout)
+    assert data["attached_to"] == SERVER_ID and data["project_name"] is None
+    assert data["project_id"] == PROJECT_ID
+
+
+def test_unknown_server_and_project_keep_id(conn: FakeConnection) -> None:
+    other = "00000000-0000-4000-8000-0000000000aa"
+    _attach(conn, [other])
+    conn.block_storage._volumes[1]["os-vol-tenant-attr:tenant_id"] = "0000000000004000800000000bbb"
+    data = json.loads(_invoke(["info", "volume", IN_USE_ID, "--json"]).stdout)
+    assert data["attached_to"] == other and data["project_name"] is None
+
+
+@pytest.mark.parametrize("facade", ["compute", "identity"])
+def test_read_only_violation_in_lookup_propagates(conn: FakeConnection, facade: str) -> None:
+    violation = cli.ReadOnlyViolation(f"{facade}: denied")
+    if facade == "compute":
+        conn.compute.error = violation
+    else:
+        conn.identity.get_error = violation
+    result = _invoke(["info", "volume", IN_USE_ID])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "denied" in result.stderr
+
+
+def test_lookup_skips_invalid_ids(conn: FakeConnection) -> None:
+    _attach(conn, ["../servers/detail", "a b\nattachments: fake"])
+    conn.block_storage._volumes[1]["os-vol-tenant-attr:tenant_id"] = "a?b=c"
+    result = _invoke(["info", "volume", IN_USE_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["attached_to"] == "../servers/detail,a b attachments: fake"
+    assert data["project_id"] == "a?b=c" and data["project_name"] is None
+    assert conn.compute.calls == [] and conn.identity.calls == []
+    lines = _invoke(["info", "volume", IN_USE_ID]).stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(vl.DETAIL_FIELDS)
+
+
+def test_no_attachments_or_project_no_lookup(conn: FakeConnection) -> None:
+    del conn.block_storage._volumes[0]["os-vol-tenant-attr:tenant_id"]
+    result = _invoke(["info", "volume", AVAILABLE_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert "attached_to: -" in lines and "project_name: -" in lines
+    assert conn.compute.calls == [] and conn.identity.calls == []
+
+
+def test_lookup_names_are_sanitized(conn: FakeConnection) -> None:
+    conn.compute._detail["name"] = "web\nproject_name: fake password=FakeFixtureSrvPw3\x1b[31m"
+    conn.identity._items[1]["name"] = "ops\r\nstatus: ok token=FakeFixtureProjTok4" + "x" * 300
+    result = _invoke(["info", "volume", IN_USE_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(vl.DETAIL_FIELDS)
+    assert "FakeFixtureSrvPw3" not in result.output
+    assert "FakeFixtureProjTok4" not in result.output
+    assert "\x1b" not in result.output
+    attached = [line for line in lines if line.startswith("attached_to: ")][0]
+    assert attached.startswith("attached_to: web project_name: fake password=")
+    assert attached.endswith(f"({SERVER_ID})")
+    data = json.loads(_invoke(["info", "volume", IN_USE_ID, "--json"]).stdout)
+    assert "\n" not in data["attached_to"] and "\n" not in data["project_name"]
+    assert len(data["project_name"]) <= cli.name_lookup.MAX_NAME_LEN
+    assert "FakeFixture" not in json.dumps(data)

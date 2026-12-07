@@ -1240,7 +1240,10 @@ The detail view (`ostack info server <ID>` only, never the list) resolves
 names with allowlisted read calls of the read-only facade (the image and
 identity facades expose only `get_image` and `get_project`).
 `security_groups` lists
-the unique group names of the server record, sorted. `volumes` lists the
+the unique group names of the server record, sorted, each cleaned like a
+looked-up name (one line, redacted, cut at 100 characters). `volumes` and
+`security_groups` show at most 50 items; the last one is then a
+`... N more` marker (text and `--json`). `volumes` lists the
 attached volumes as `name (id)`: one `GET` volume per distinct ID, at most 20
 per command; volumes past that, volumes without a name and failed lookups
 show the ID only. `flavor` is the name from the server record
@@ -1379,6 +1382,21 @@ as `ostack info server`. `attached_to` lists the server IDs of the
 attachments; `host` is the backend host (`host@backend#pool`, admin-only
 field, `-` when hidden by policy).
 
+The detail view (`ostack info volume <ID>` only, never the list, which makes
+no lookups) resolves names like `ostack info server <ID>`. `attached_to`
+lists each distinct attached server once, in attachment order, as
+`name (id)`: one `GET` server per distinct ID, at most 20 per command, at
+most 50 items (the last one is then `... N more`); servers past the lookup
+limit, servers without a name and failed lookups show the ID only.
+`attachments` stays one `server_id:device` entry per attachment.
+`project_id` stays the raw ID; the project name goes to the separate
+`project_name` field right after it (one `GET /v3/projects/{id}`), `-`
+(`null` in `--json`) when the lookup fails or there is no project. A failed
+lookup (not found, 403, any API error) never fails the command and prints no
+error text. Server IDs taken from the volume record are checked like
+operator IDs before any lookup; names are cleaned (one line, redacted, cut
+at 100 characters).
+
 ```console
 $ ostack info volume
 id                                    name         status     size  volume_type  attached_to                           host
@@ -1390,7 +1408,10 @@ $ ostack info volume web-01-root
 id: 5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02
 name: web-01-root
 status: in-use
-...
+size: 20
+volume_type: tripleo
+attached_to: web-01 (8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515)
+host: hostgroup@tripleo_ceph#tripleo_ceph
 availability_zone: nova
 bootable: true
 multiattach: false
@@ -1399,6 +1420,7 @@ attachments: 8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515:/dev/vda
 migration_status: success
 replication_status: disabled
 project_id: 0123456789abcdef0123456789abcdef
+project_name: ops-reader
 created_at: 2026-01-12T09:00:00.000000
 updated_at: 2026-01-12T09:01:30.000000
 

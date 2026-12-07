@@ -336,16 +336,21 @@ def _server_names(
             accept=_is_lookup_id,
         )
         volume_names = volumes.names(detail["volumes"])
-    project_name: Optional[str] = None
-    project_id = detail.get("project_id")
-    if isinstance(project_id, str) and project_id:
-        projects = name_lookup.NameResolver(
-            cloud.identity.get_project, limit=1, accept=_is_lookup_id
-        )
-        project_name = projects.name(project_id)
     return server_fields.with_names(
-        detail, flavor_names, volume_names, image_names=image_names, project_name=project_name
+        detail,
+        flavor_names,
+        volume_names,
+        image_names=image_names,
+        project_name=_project_name(cloud, detail.get("project_id")),
     )
+
+
+def _project_name(cloud: ReadOnlyCloud, project_id: Any) -> Optional[str]:
+    """Cleaned name of ``project_id`` (one lookup), or ``None``."""
+    if not isinstance(project_id, str) or not project_id:
+        return None
+    projects = name_lookup.NameResolver(cloud.identity.get_project, limit=1, accept=_is_lookup_id)
+    return projects.name(project_id)
 
 
 def _info_hypervisor(hypervisor_id: Optional[str], json_out: bool) -> None:
@@ -397,14 +402,42 @@ def _info_port(port_id: Optional[str], json_out: bool) -> None:
 
 
 def _info_volume(volume_id: Optional[str], json_out: bool) -> None:
-    block_storage = _open_cloud().block_storage
+    cloud = _open_cloud()
+    block_storage = cloud.block_storage
     if volume_id is None:
         rows = [volume_fields.volume_summary(item) for item in block_storage.volumes()]
         _show_list(rows, volume_fields.LIST_COLUMNS, "(no volumes)", json_out)
         return
     found_id = _found_id(block_storage.find_volume(volume_id), "volume")
-    detail = volume_fields.volume_detail(block_storage.get_volume(found_id))
+    record = block_storage.get_volume(found_id)
+    detail = _volume_names(cloud, record, volume_fields.volume_detail(record))
     _show_record(detail, volume_fields.DETAIL_FIELDS, json_out)
+
+
+def _volume_names(
+    cloud: ReadOnlyCloud, record: Mapping[str, Any], detail: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Insert attached server and project names (detail view only).
+
+    At most ``MAX_SERVER_LOOKUPS`` server lookups (one per distinct server)
+    and one project lookup. Failed lookups keep the ID (``project_name``
+    stays empty); ``ReadOnlyViolation`` propagates.
+    """
+    server_ids = volume_fields.attached_server_ids(record)
+    server_names: Dict[str, str] = {}
+    if server_ids:
+        servers = name_lookup.NameResolver(
+            cloud.compute.get_server,
+            limit=name_lookup.MAX_SERVER_LOOKUPS,
+            accept=_is_lookup_id,
+        )
+        server_names = servers.names(server_ids)
+    return volume_fields.with_names(
+        detail,
+        server_ids,
+        server_names,
+        project_name=_project_name(cloud, detail.get("project_id")),
+    )
 
 
 def _flavor_extra_specs(

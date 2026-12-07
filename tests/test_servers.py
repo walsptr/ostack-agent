@@ -2,6 +2,7 @@ from typing import Any, Optional
 
 import pytest
 
+from ostack_agent.api.names import MAX_LIST_ITEMS, MAX_NAME_LEN
 from ostack_agent.api.servers import (
     DETAIL_FIELDS,
     LIST_COLUMNS,
@@ -115,6 +116,47 @@ def test_detail_volumes_and_security_groups_sdk_names() -> None:
     )
     assert detail["volumes"] == ["v2", "v1"]
     assert detail["security_groups"] == ["a", "b c"]
+
+
+def test_detail_security_group_names_cleaned() -> None:
+    detail = server_detail(
+        {
+            "id": "x",
+            "security_groups": [
+                {"name": "sg password=FakeFixtureSgPw1"},
+                {"name": "g" * 300},
+                {"name": "sg password=FakeFixtureSgPw1"},
+            ],
+        }
+    )
+    groups = detail["security_groups"]
+    assert len(groups) == 2
+    assert all("FakeFixtureSgPw1" not in g and len(g) <= MAX_NAME_LEN for g in groups)
+    assert "sg password=***" in groups
+
+
+def test_detail_lists_capped() -> None:
+    count = MAX_LIST_ITEMS + 7
+    detail = server_detail(
+        {
+            "id": "x",
+            "attached_volumes": [{"id": f"v{i:03d}"} for i in range(count)],
+            "security_groups": [{"name": f"sg-{i:03d}"} for i in range(count)],
+        }
+    )
+    for field, prefix in (("volumes", "v"), ("security_groups", "sg-")):
+        items = detail[field]
+        assert len(items) == MAX_LIST_ITEMS
+        assert items[-1] == "... 8 more"
+        assert items[:-1] == [f"{prefix}{i:03d}" for i in range(MAX_LIST_ITEMS - 1)]
+
+
+def test_detail_lists_at_limit_not_capped() -> None:
+    detail = server_detail(
+        {"id": "x", "attached_volumes": [{"id": f"v{i}"} for i in range(MAX_LIST_ITEMS)]}
+    )
+    assert len(detail["volumes"]) == MAX_LIST_ITEMS
+    assert not any(v.startswith("...") for v in detail["volumes"])
 
 
 def test_detail_without_volumes_or_security_groups() -> None:
