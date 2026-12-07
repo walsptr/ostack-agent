@@ -549,6 +549,9 @@ def test_create_failure_never_deletes(env):
     _assert_unknown_state_hint(env, result)
     assert "create failed;" in result.stderr
     assert not env.clouds.exists()
+    # openstack reported the error; the writer, given no input, says nothing.
+    assert "writer:" not in result.stderr
+    assert "not valid JSON" not in result.stderr
 
 
 def test_create_failure_after_writer_success_never_deletes(env):
@@ -673,6 +676,27 @@ def test_writer_rejects_bad_mode_or_argc(env, args):
     assert result.returncode == 1
     assert "bad arguments" in result.stderr
     assert env.clouds.read_text(encoding="utf-8") == before
+
+
+def test_writer_empty_input_exits_1_silently(env):
+    result = _run_writer(env, "write", str(env.home), "overcloud-reader", AUTH_URL, "", "public")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert not env.clouds.exists()
+    assert os.listdir(env.cfg) == []
+
+
+@pytest.mark.parametrize("stdin", ["\n", " ", "not json", "{", "\ufeff"])
+def test_writer_non_json_input_is_reported(env, stdin):
+    result = _run_writer(
+        env, "write", str(env.home), "overcloud-reader", AUTH_URL, "", "public", stdin=stdin
+    )
+    assert result.returncode == 1
+    assert (
+        result.stderr == "create-reader-credential: writer: credential output is not valid JSON\n"
+    )
+    assert not env.clouds.exists()
 
 
 # --- revoke --------------------------------------------------------------------

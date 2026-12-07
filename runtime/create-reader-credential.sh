@@ -47,8 +47,10 @@
 # ostack-agent instead of the operator. A fixed Python identity block runs as
 # the operator with python3 from PATH (same trust checks as openstack) and the
 # system openstacksdk, authenticated as admin from the operator's own OS_*
-# environment. In one process it finds the project (missing or ambiguous: exit
-# 1), finds user ostack-agent in the project's domain or creates it (enabled,
+# auth variables (OS_CLOUD and OS_CLOUD_NAME, set by a standard overcloudrc,
+# are dropped from its environment; clouds.yaml is never read). In one
+# process it finds the project (missing or ambiguous: exit 1), finds user
+# ostack-agent in the project's domain or creates it (enabled,
 # default project PROJECT), refuses to reuse a user that has any role
 # assignment other than reader on PROJECT (domain, system, inherited or other
 # projects) or is in a group, stops when that user already has a credential
@@ -57,6 +59,8 @@
 # kept after the process exits), authenticates as the user scoped to PROJECT
 # and creates the credential (role reader, same expiry, description and
 # access rules). Its JSON output goes straight into the same writer. When the
+# producer (identity block or openstack) fails it reports the error itself and
+# the writer, given no input at all, exits 1 without a message. When the
 # writer fails, the identity block deletes that credential again as admin.
 #
 # --revoke (same user, environment and prerequisite checks): deletes the
@@ -188,6 +192,9 @@ def validate_rules():
 
 def read_credential():
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if not raw:
+        # The producer upstream failed and already reported why: no message.
+        sys.exit(1)
     if len(raw) > MAX_INPUT:
         die("credential output too large")
     try:
@@ -347,6 +354,7 @@ readonly WRITER
 # Diagnostics are static strings (no exception text).
 IFS= read -r -d '' IDENTITY <<'PYEOF' || true
 import json
+import os
 import re
 import secrets
 import sys
@@ -357,6 +365,7 @@ PASSWORD_BYTES = 48
 HEX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 OK_PUT = (200, 201, 204)
+CLOUD_ENV_VARS = ("OS_CLOUD", "OS_CLOUD_NAME")
 
 
 class Fail(Exception):
@@ -394,6 +403,11 @@ def connect():
         import openstack
     except ImportError:
         raise Fail("openstacksdk is not available for python3") from None
+    # Admin auth comes from the OS_* auth variables only. A standard
+    # overcloudrc also sets OS_CLOUD; without clouds.yaml (never read here)
+    # the sdk would fail looking that cloud up, so it is dropped first.
+    for key in CLOUD_ENV_VARS:
+        os.environ.pop(key, None)
     return openstack.connect(load_yaml_config=False)
 
 

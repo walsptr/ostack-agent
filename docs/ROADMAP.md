@@ -429,6 +429,9 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   Acceptance: test with `OS_CLOUD=overcloud` + `OS_AUTH_URL`/`OS_USERNAME`/...
   set and no clouds.yaml → the identity step authenticates from `OS_*`; an
   identity failure prints one clear message and no "not valid JSON".
+  **Done** (identity drops `OS_CLOUD`/`OS_CLOUD_NAME` before
+  `openstack.connect(load_yaml_config=False)`; the writer exits 1 silently on
+  empty input).
 - R3-6 (Medium): `create-reader-credential.sh` uses `sudo -n -u ostack-agent`
   (writer, prerequisite check). Use `sudo -n runuser -u ostack-agent -- ...`
   (root rule only) and update the messages.

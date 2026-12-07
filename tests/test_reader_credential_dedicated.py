@@ -252,8 +252,19 @@ class Connection:
         raise RuntimeError("authentication failed")
 
 
+class ConfigException(Exception):  # like openstack.exceptions.ConfigException
+    pass
+
+
 def connect(**kwargs):
-    _log({"argv": ["connect"], "kwargs": kwargs})
+    # The OS_* environment the sdk would read (the real one consults OS_CLOUD
+    # and, without clouds.yaml, fails with ConfigException).
+    env = {k: v for k, v in os.environ.items() if k.startswith("OS_")}
+    _log({"argv": ["connect"], "kwargs": kwargs, "env": env})
+    if "OS_CLOUD" in env or "OS_CLOUD_NAME" in env:
+        raise ConfigException("Cloud " + env.get("OS_CLOUD", "") + " was not found.")
+    if _flag("config_fail"):
+        raise ConfigException("config problem")
     if _flag("connect_fail"):
         raise RuntimeError("cannot connect")
     return Connection("admin")
@@ -434,7 +445,9 @@ def test_new_user_success(denv):
         ("user", "POST", f"/users/{NEW_USER_ID}/application_credentials"),
     ]
     connect = [e for e in denv.sdk() if e["argv"] == ["connect"]]
-    assert connect == [{"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}]
+    assert [{k: v for k, v in e.items() if k != "env"} for e in connect] == [
+        {"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}
+    ]
     assert denv.keystone()["assignments"] == [_assignment(user=NEW_USER_ID)]
 
 
@@ -533,8 +546,11 @@ def _assert_stopped(env, result, message):
     assert env.writes() == []
     assert not any(e["argv"] == ["connect_as"] for e in env.sdk())
     assert not env.clouds.exists()
-    # The writer at the end of the pipeline got no credential and wrote nothing.
-    assert "writer: credential output is not valid JSON" in result.stderr
+    # One identity error only: the writer at the end of the pipeline got no
+    # input, wrote nothing and printed nothing.
+    assert len(re.findall(r"^create-reader-credential: identity: ", result.stderr, re.M)) == 1
+    assert "writer:" not in result.stderr
+    assert "not valid JSON" not in result.stderr
     assert env.modes() == ["create"]
     assert result.stdout == ""
     assert env.secret not in result.stderr
@@ -661,6 +677,11 @@ def _assert_unknown_state(env, result):
     assert "'openstack application credential list --user ostack-agent'" in result.stderr
     assert env.modes() == ["create"]
     assert not [c for c in env.rest() if c[1] == "DELETE"]
+    # One error line from the identity block and the hint; the writer, given
+    # no input, prints nothing.
+    assert len(re.findall(r"^create-reader-credential: identity: ", result.stderr, re.M)) == 1
+    assert "writer:" not in result.stderr
+    assert "not valid JSON" not in result.stderr
     _assert_no_secret_leak(env, result)
 
 
@@ -689,6 +710,108 @@ def test_connect_failure(denv):
     assert "unexpected error (RuntimeError)" in result.stderr
     assert "cannot connect" not in result.stderr
     assert denv.rest() == []
+
+
+def test_config_exception_is_one_static_message(denv):
+    denv.set("config_fail")
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_unknown_state(denv, result)
+    assert "create-reader-credential: identity: unexpected error (ConfigException)\n" in (
+        result.stderr
+    )
+    assert "config problem" not in result.stderr
+    assert not denv.clouds.exists()
+
+
+# --- standard overcloudrc (OS_CLOUD set, no clouds.yaml) ------------------------------
+
+OVERCLOUDRC = {
+    "OS_CLOUD": "overcloud",
+    "OS_CLOUD_NAME": "overcloud",
+    "OS_USERNAME": "admin",
+    "OS_PASSWORD": "admin-pw",
+    "OS_PROJECT_NAME": "admin",
+    "OS_USER_DOMAIN_NAME": "Default",
+    "OS_PROJECT_DOMAIN_NAME": "Default",
+    "OS_IDENTITY_API_VERSION": "3",
+    "OS_REGION_NAME": "regionOne",
+}
+
+
+def _assert_connect_env(env, count):
+    """Every connect saw the OS_* auth variables unchanged and no OS_CLOUD."""
+    seen = [e["env"] for e in env.sdk() if e["argv"] == ["connect"]]
+    assert len(seen) == count
+    expected = {k: v for k, v in OVERCLOUDRC.items() if k not in ("OS_CLOUD", "OS_CLOUD_NAME")}
+    expected["OS_AUTH_URL"] = AUTH_URL
+    for item in seen:
+        assert item == expected
+    # The identity process itself was started with the operator's environment.
+    for py_env in [e["env"] for e in env.log() if e["cmd"] == "python3"]:
+        assert py_env["OS_CLOUD"] == "overcloud"
+
+
+def test_overcloudrc_create_succeeds(denv):
+    result = denv.run("--dedicated-user", PROJECT, env=OVERCLOUDRC)
+    _assert_success(denv, result, NEW_USER_ID)
+    assert result.stderr == ""
+    _assert_connect_env(denv, 1)
+    assert sorted(os.listdir(denv.cfg)) == ["clouds.yaml"]
+    assert not (denv.tmp / ".config").exists()
+    assert "admin-pw" not in result.stdout + result.stderr
+
+
+def test_overcloudrc_cleanup_delete_succeeds(denv, tmp_path):
+    denv.clouds.symlink_to(tmp_path / "missing.yaml")
+    result = denv.run("--dedicated-user", PROJECT, env=OVERCLOUDRC)
+    assert result.returncode == 1
+    assert "credential deleted" in result.stderr
+    assert denv.modes() == ["create", "delete"]
+    assert denv.keystone()["creds"] == []
+    _assert_connect_env(denv, 2)
+    assert "admin-pw" not in result.stdout + result.stderr
+    _assert_no_secret_leak(denv, result)
+
+
+def test_overcloudrc_revoke_succeeds(denv):
+    _seed_revoke(denv)
+    result = denv.run("--revoke", "--dedicated-user", PROJECT, env=OVERCLOUDRC)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    _assert_revoke_calls(denv)
+    _assert_connect_env(denv, 1)
+    _assert_revoke_output(denv, result)
+
+
+def _run_identity_fake_sdk(env, code, *args):
+    """Run identity code through the fake python3 (fake sdk on sys.path)."""
+    full = {"PATH": "/usr/bin:/bin", "FAKE_STATE": str(env.state), "OS_AUTH_URL": AUTH_URL}
+    full.update(OVERCLOUDRC)
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(env.bin / "python3"), "-I", "-c", code, *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=full,
+    )
+
+
+def test_identity_without_os_cloud_drop_fails_like_the_lab(denv):
+    """Negative control: without dropping OS_CLOUD the fake sdk fails."""
+    needle = "        os.environ.pop(key, None)\n"
+    broken = IDENTITY_CODE.replace(needle, "        pass\n", 1)
+    assert broken != IDENTITY_CODE
+    args = ("revoke", PROJECT, USER, CRED_NAME)
+    result = _run_identity_fake_sdk(denv, broken, *args)
+    assert result.returncode == 1
+    assert (
+        result.stderr == "create-reader-credential: identity: unexpected error (ConfigException)\n"
+    )
+    result = _run_identity_fake_sdk(denv, IDENTITY_CODE, *args)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == ""
 
 
 def test_writer_failure_deletes_new_credential(denv, tmp_path):
@@ -807,7 +930,9 @@ def test_revoke_dedicated_argv_and_writer(denv):
     py_env = [e["env"] for e in denv.log() if e["cmd"] == "python3"][0]
     assert py_env["OS_AUTH_URL"] == AUTH_URL
     connect = [e for e in denv.sdk() if e["argv"] == ["connect"]]
-    assert connect == [{"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}]
+    assert [{k: v for k, v in e.items() if k != "env"} for e in connect] == [
+        {"cmd": "sdk", "argv": ["connect"], "kwargs": {"load_yaml_config": False}}
+    ]
     home = str(denv.home)
     writer = [a for a in denv.calls("sudo") if "-c" in a]
     assert len(writer) == 1
@@ -1146,6 +1271,11 @@ def test_identity_block_shape():
     match = re.search(r"^PASSWORD_BYTES = (\d+)$", IDENTITY_PART, re.M)
     assert match and int(match.group(1)) >= 32
     assert "openstack.connect(load_yaml_config=False)" in IDENTITY_PART
+    assert 'CLOUD_ENV_VARS = ("OS_CLOUD", "OS_CLOUD_NAME")' in IDENTITY_PART
+    connect = IDENTITY_PART.split("def connect():", 1)[1].split("\ndef ", 1)[0]
+    drop = "    for key in CLOUD_ENV_VARS:\n        os.environ.pop(key, None)\n"
+    assert drop in connect
+    assert connect.index(drop) < connect.index("openstack.connect(load_yaml_config=False)")
     assert '"unrestricted": False' in IDENTITY_PART
     assert "print(" not in IDENTITY_PART
     assert "--unrestricted" not in RAW

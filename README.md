@@ -249,8 +249,11 @@ above for paths (a) and (b).
 user `ostack-agent` instead of the operator. `PROJECT` is a project name or
 ID (`[A-Za-z0-9_.-]`, at most 64 characters); a missing or ambiguous project
 stops with exit 1. It needs `python3` with openstacksdk (the system package
-on the director) and runs as admin from the operator's own `OS_*`
-environment:
+on the director) and runs as admin from the operator's own `OS_*` auth
+variables (`OS_AUTH_URL`, `OS_USERNAME`, `OS_PASSWORD`, `OS_PROJECT_NAME`,
+...). `OS_CLOUD` (set by the standard `overcloudrc`) is ignored and
+`clouds.yaml` is never read, so no `env -u OS_CLOUD` is needed. If this step
+fails, it prints one `identity: ...` line and the hint, nothing else:
 
 - The user `ostack-agent` is created in the project's domain if missing,
   with only the `reader` role on that one project. An existing user is
