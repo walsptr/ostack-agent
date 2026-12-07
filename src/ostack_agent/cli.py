@@ -32,6 +32,7 @@ from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import events as event_fields
 from ostack_agent.api import flavors as flavor_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
+from ostack_agent.api import names as name_lookup
 from ostack_agent.api import ports as port_fields
 from ostack_agent.api import quotas as quota_fields
 from ostack_agent.api import servers as server_fields
@@ -288,14 +289,48 @@ def _show_record(record: Mapping[str, Any], fields: Any, json_out: bool) -> None
 
 
 def _info_server(server_id: Optional[str], json_out: bool) -> None:
-    compute = _open_cloud().compute
+    cloud = _open_cloud()
+    compute = cloud.compute
     if server_id is None:
         rows = [server_fields.server_summary(item) for item in compute.servers()]
         _show_list(rows, server_fields.LIST_COLUMNS, "(no servers)", json_out)
         return
     found_id = _found_id(compute.find_server(server_id), "server")
-    detail = server_fields.server_detail(compute.get_server(found_id))
+    record = compute.get_server(found_id)
+    detail = _server_names(cloud, record, server_fields.server_detail(record))
     _show_record(detail, server_fields.DETAIL_FIELDS, json_out)
+
+
+def _is_lookup_id(value: str) -> bool:
+    """IDs taken from an API record get the same checks as operator IDs."""
+    try:
+        validate_id(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _server_names(
+    cloud: ReadOnlyCloud, record: Mapping[str, Any], detail: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Insert flavor and attached volume names (detail view only).
+
+    Failed lookups keep the ID; ``ReadOnlyViolation`` propagates.
+    """
+    flavor_names: Dict[str, str] = {}
+    flavor_id = server_fields.flavor_lookup_id(record)
+    if flavor_id is not None:
+        flavors = name_lookup.NameResolver(cloud.compute.get_flavor, accept=_is_lookup_id)
+        flavor_names = flavors.names([flavor_id])
+    volume_names: Dict[str, str] = {}
+    if detail.get("volumes"):
+        volumes = name_lookup.NameResolver(
+            cloud.block_storage.get_volume,
+            limit=name_lookup.MAX_VOLUME_LOOKUPS,
+            accept=_is_lookup_id,
+        )
+        volume_names = volumes.names(detail["volumes"])
+    return server_fields.with_names(detail, flavor_names, volume_names)
 
 
 def _info_hypervisor(hypervisor_id: Optional[str], json_out: bool) -> None:

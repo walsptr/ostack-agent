@@ -1,8 +1,14 @@
+from typing import Any, Optional
+
+import pytest
+
 from ostack_agent.api.servers import (
     DETAIL_FIELDS,
     LIST_COLUMNS,
+    flavor_lookup_id,
     server_detail,
     server_summary,
+    with_names,
 )
 from tests.fake_cloud import load_fixture
 
@@ -65,3 +71,83 @@ def test_summary_columns() -> None:
     assert all(tuple(r) == LIST_COLUMNS for r in rows)
     assert rows[1]["host"] == "compute-1.example.com"
     assert rows[3]["host"] is None
+
+
+def test_detail_field_order() -> None:
+    assert DETAIL_FIELDS == (
+        "id",
+        "name",
+        "status",
+        "task_state",
+        "vm_state",
+        "power_state",
+        "host",
+        "hypervisor_hostname",
+        "flavor",
+        "image",
+        "volumes",
+        "addresses",
+        "security_groups",
+        "fault",
+        "created",
+        "updated",
+        "project_id",
+    )
+    assert "volumes" not in LIST_COLUMNS and "security_groups" not in LIST_COLUMNS
+
+
+def test_detail_volumes_and_security_groups_raw() -> None:
+    detail = server_detail(load_fixture("server_show.json"))
+    assert detail["volumes"] == ["5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02"]
+    assert detail["security_groups"] == ["default", "web"]
+
+
+def test_detail_volumes_and_security_groups_sdk_names() -> None:
+    detail = server_detail(
+        {
+            "id": "x",
+            "attached_volumes": [{"id": "v2"}, {"id": "v1"}, {"id": "v2"}, {}, "junk"],
+            "security_groups": [{"name": "b\nc"}, "a", {"name": ""}, None],
+        }
+    )
+    assert detail["volumes"] == ["v2", "v1"]
+    assert detail["security_groups"] == ["a", "b c"]
+
+
+def test_detail_without_volumes_or_security_groups() -> None:
+    detail = server_detail({"id": "x"})
+    assert detail["volumes"] == [] and detail["security_groups"] == []
+
+
+@pytest.mark.parametrize(
+    "flavor, expected",
+    [
+        ({"original_name": "m1.small", "vcpus": 1}, None),
+        ({"name": "m1.tiny", "id": "f1"}, None),
+        ({"id": "f1", "name": None, "original_name": None}, "f1"),
+        ({"id": "f1"}, "f1"),
+        ("f1", "f1"),
+        ({}, None),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_flavor_lookup_id(flavor: Any, expected: Optional[str]) -> None:
+    assert flavor_lookup_id({"flavor": flavor}) == expected
+
+
+def test_with_names() -> None:
+    detail = server_detail(
+        {"id": "x", "flavor": {"id": "f1"}, "attached_volumes": [{"id": "v1"}, {"id": "v2"}]}
+    )
+    out = with_names(detail, {"f1": "m1.small"}, {"v1": "data-01"})
+    assert out["flavor"] == "m1.small (f1)"
+    assert out["volumes"] == ["data-01 (v1)", "v2"]
+    assert tuple(out) == DETAIL_FIELDS
+    # Pure: the input is not changed.
+    assert detail["flavor"] == "f1" and detail["volumes"] == ["v1", "v2"]
+
+
+def test_with_names_keeps_named_flavor() -> None:
+    detail = server_detail({"id": "x", "flavor": {"original_name": "f1"}})
+    assert with_names(detail, {}, {})["flavor"] == "f1"

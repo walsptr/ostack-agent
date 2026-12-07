@@ -43,6 +43,8 @@
   "adminPass": "FakeFixtureAdminPass1",
   "metadata": {"password": "FakeFixtureMetaPass2"},
   "key_name": "ops-key",
-  "security_groups": [{"name": "default"}],
-  "os-extended-volumes:volumes_attached": []
+  "security_groups": [{"name": "web"}, {"name": "default"}, {"name": "web"}],
+  "os-extended-volumes:volumes_attached": [
+    {"id": "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02", "delete_on_termination": false}
+  ]
 }

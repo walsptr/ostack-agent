@@ -1213,7 +1213,9 @@ host: compute-0.example.com
 hypervisor_hostname: compute-0.example.com
 flavor: m1.small
 image: ef2ce75d-5018-4cb6-8239-a6acf1a8eed2
+volumes: web-01-root (5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02)
 addresses: storage-net=192.0.2.115; tenant-net=192.0.2.15,198.51.100.25
+security_groups: default,web
 fault: code=500 message=MessagingTimeout: Timed out waiting for a reply via rabbit://nova:***@ctrl-0.example.com:5672/?ssl=1
 created: 2026-01-15T10:20:11Z
 updated: 2026-01-15T10:21:03Z
@@ -1224,7 +1226,20 @@ $ ostack info server web-01 --json
 ```
 
 The list covers the current project. Only the fields shown are printed
-(`adminPass`, metadata and the fault traceback are never included). IDs or
+(`adminPass`, metadata and the fault traceback are never included).
+
+The detail view (`ostack info server <ID>` only, never the list) resolves
+names with read calls the facade already allows. `security_groups` lists
+the unique group names of the server record, sorted. `volumes` lists the
+attached volumes as `name (id)`: one `GET` volume per distinct ID, at most 20
+per command; volumes past that, volumes without a name and failed lookups
+show the ID only. `flavor` is the name from the server record
+(microversion 2.47 and later); when the record only has the flavor ID, one
+`GET` flavor gives `name (id)`. A failed lookup (not found, 403 from the
+policy, any API error) never fails the command and prints no error text:
+the field keeps the ID and the exit code stays 0. Looked-up names are
+cleaned like every other value (one line, redacted, cut at 100 characters).
+Image and project names are not resolved yet. IDs or
 names are rejected if they start with `-`, contain whitespace, control
 characters or any of `/ \ ? # %`, or are longer than 255 characters.
 

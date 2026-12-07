@@ -1,5 +1,5 @@
 import json
-from typing import Any, List
+from typing import Any, Dict, List
 
 import pytest
 from openstack import exceptions as sdk_exc
@@ -198,3 +198,163 @@ def test_unknown_resource_rejected(conn: FakeConnection) -> None:
     assert result.exit_code == ERROR_EXIT
     assert "unknown resource" in result.stderr
     assert conn.compute.calls == []
+
+
+ROOT_VOL = "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e02"
+FLAVOR_ID = "1a2b3c4d-0000-4000-8000-000000000001"
+
+
+def _volume(volume_id: str, name: str) -> Dict[str, Any]:
+    return {"id": volume_id, "name": name, "status": "in-use", "attachments": []}
+
+
+def test_show_names_text(conn: FakeConnection) -> None:
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == list(cli.server_fields.DETAIL_FIELDS)
+    assert f"volumes: web-01-root ({ROOT_VOL})" in lines
+    assert "security_groups: default,web" in lines
+    # The record already names the flavor (microversion >= 2.47): no lookup.
+    assert "flavor: m1.small" in lines
+    assert "get_flavor" not in conn.compute.calls
+    assert conn.block_storage.calls == ["get_volume"]
+    assert "FakeFixtureConnSecret2" not in result.output
+    assert conn.compute.write_calls == [] and conn.block_storage.write_calls == []
+
+
+def test_show_names_json(conn: FakeConnection) -> None:
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert list(data) == list(cli.server_fields.DETAIL_FIELDS)
+    assert data["volumes"] == [f"web-01-root ({ROOT_VOL})"]
+    assert data["security_groups"] == ["default", "web"]
+    assert data["flavor"] == "m1.small"
+
+
+def test_show_without_volumes_or_security_groups(conn: FakeConnection) -> None:
+    del conn.compute._detail["os-extended-volumes:volumes_attached"]
+    del conn.compute._detail["security_groups"]
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert "volumes: -" in result.stdout.splitlines()
+    assert "security_groups: -" in result.stdout.splitlines()
+    assert conn.block_storage.calls == []
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert data["volumes"] == [] and data["security_groups"] == []
+
+
+@pytest.mark.parametrize("flavor", [{"id": FLAVOR_ID, "links": []}, FLAVOR_ID])
+def test_flavor_id_only_is_looked_up_once(conn: FakeConnection, flavor: Any) -> None:
+    conn.compute._detail["flavor"] = flavor
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert f"flavor: m1.small ({FLAVOR_ID})" in result.stdout.splitlines()
+    assert conn.compute.calls.count("get_flavor") == 1
+
+
+def test_flavor_lookup_failure_keeps_id(conn: FakeConnection) -> None:
+    conn.compute._detail["flavor"] = {"id": "00000000-0000-0000-0000-0000000000ff"}
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert "flavor: 00000000-0000-0000-0000-0000000000ff" in result.stdout.splitlines()
+    assert result.stderr == ""
+    assert "not found" not in result.output
+
+
+def test_volume_lookups_cached(conn: FakeConnection) -> None:
+    conn.compute._detail["os-extended-volumes:volumes_attached"] = [
+        {"id": ROOT_VOL},
+        {"id": ROOT_VOL},
+        {"id": "4b5c6d7e-8f9a-4b0c-9d1e-2f3a4b5c6d01"},
+        {"id": "6d7e8f9a-0b1c-4d2e-9f3a-4b5c6d7e8f03"},
+    ]
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["volumes"] == [
+        f"web-01-root ({ROOT_VOL})",
+        "data-01 (4b5c6d7e-8f9a-4b0c-9d1e-2f3a4b5c6d01)",
+        # A volume without a name shows its ID only.
+        "6d7e8f9a-0b1c-4d2e-9f3a-4b5c6d7e8f03",
+    ]
+    assert conn.block_storage.calls.count("get_volume") == 3
+
+
+def test_volume_lookups_capped(conn: FakeConnection) -> None:
+    ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(25)]
+    conn.block_storage._volumes = [_volume(v, f"vol-{n}") for n, v in enumerate(ids)]
+    conn.compute._detail["os-extended-volumes:volumes_attached"] = [{"id": v} for v in ids]
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    volumes = json.loads(result.stdout)["volumes"]
+    assert conn.block_storage.calls.count("get_volume") == 20
+    assert volumes[:20] == [f"vol-{n} ({v})" for n, v in enumerate(ids[:20])]
+    assert volumes[20:] == ids[20:]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exc.ForbiddenException("Policy does not allow volume:get"),
+        sdk_exc.NotFoundException("No Volume found"),
+        sdk_exc.HttpException("Service Unavailable"),
+    ],
+)
+def test_volume_lookup_failure_keeps_id(conn: FakeConnection, error: Exception) -> None:
+    conn.block_storage.get_error = error
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    assert f"volumes: {ROOT_VOL}" in result.stdout.splitlines()
+    assert result.stderr == ""
+    for text in ("Policy", "Forbidden", "No Volume", "Unavailable", "not found"):
+        assert text not in result.output
+
+
+def test_read_only_violation_in_lookup_propagates(conn: FakeConnection) -> None:
+    conn.block_storage.get_error = cli.ReadOnlyViolation("block_storage: denied")
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "denied" in result.stderr
+
+
+def test_lookup_names_are_sanitized(conn: FakeConnection) -> None:
+    conn.block_storage._volumes = [
+        _volume(ROOT_VOL, "evil\nflavor: fake password=FakeFixtureVolPw8\x1b[31m")
+    ]
+    conn.compute._detail["flavor"] = {"id": FLAVOR_ID}
+    conn.compute._flavors[0]["name"] = "m1\nsmall token=FakeFixtureFlavorTok9"
+    result = runner.invoke(app, ["info", "server", SHOW_ID])
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert len(lines) == len(cli.server_fields.DETAIL_FIELDS)
+    assert "FakeFixtureVolPw8" not in result.output
+    assert "FakeFixtureFlavorTok9" not in result.output
+    assert "\x1b" not in result.output
+    volumes_line = [line for line in lines if line.startswith("volumes: ")][0]
+    assert volumes_line.startswith("volumes: evil flavor: fake password=")
+    assert volumes_line.endswith(f"({ROOT_VOL})")
+    data = json.loads(runner.invoke(app, ["info", "server", SHOW_ID, "--json"]).stdout)
+    assert "\n" not in data["volumes"][0] and "\n" not in data["flavor"]
+    assert "FakeFixtureVolPw8" not in json.dumps(data)
+
+
+def test_lookup_skips_invalid_ids(conn: FakeConnection) -> None:
+    conn.compute._detail["os-extended-volumes:volumes_attached"] = [{"id": "../os-volumes"}]
+    conn.compute._detail["flavor"] = {"id": "a?b=c"}
+    result = runner.invoke(app, ["info", "server", SHOW_ID, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["volumes"] == ["../os-volumes"] and data["flavor"] == "a?b=c"
+    assert conn.block_storage.calls == [] and "get_flavor" not in conn.compute.calls
+
+
+def test_list_makes_no_lookups(conn: FakeConnection) -> None:
+    for args in (["info", "server"], ["info", "server", "--json"]):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+    assert conn.compute.calls == ["servers", "servers"]
+    assert conn.block_storage.calls == []
+    rows = json.loads(runner.invoke(app, ["info", "server", "--json"]).stdout)
+    assert all(list(row) == list(cli.server_fields.LIST_COLUMNS) for row in rows)
