@@ -2397,8 +2397,10 @@ rule. It is default-deny and has no bypass switch:
   (down to one letter, e.g. `--i` or `--l`):
   every `--os-*` option (including `--os-cloud`; the cloud comes from the
   config), `--insecure`, `-v`/`-vv`/`--verbose`, `--debug`, `--log-file`,
-  `--help`/`-h`, `--version` and `--timing`. A `-v`/`-q`/`-h` cluster with
-  `=` (`-q=v`, `-qq=h`) is rejected as well; `-q` and `-qq` alone pass.
+  `--help`/`-h`, `--version` and `--timing`. A short option that is not a
+  negative number and does not start with `-f`/`-c` (they take a value:
+  `-fjson`, `-cHost`) is rejected when it contains `h`, `v` or `=` anywhere
+  (`-nh`, `-qnh`, `-q=v`); `-q`, `-qq` and `--limit -1` pass.
   `image list --private` is rejected on purpose: `--private` is an
   abbreviation of `--private-key` (`image list` without it works).
 - `check_oc_argv(argv)` allows only `get`, `describe`, `logs`, `api-resources`

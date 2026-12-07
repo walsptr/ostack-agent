@@ -337,6 +337,38 @@ def test_openstack_short_options_without_smuggle_still_allowed(cmd: str) -> None
     check_openstack_argv(_argv(cmd))
 
 
+# R3-17 part 2b: any short cluster may hide -h/-v behind a value-less flag.
+SHORT_CLUSTER_SMUGGLE = ["-nh", "-nv", "-qnh", "-xh", "-nqv", "-q=v", "-hn", "-n=x", "-1h"]
+
+
+@pytest.mark.parametrize("flag", SHORT_CLUSTER_SMUGGLE)
+def test_openstack_short_cluster_with_h_v_or_equals_rejected(flag: str) -> None:
+    for argv in (["server", "list", flag], [flag, "server", "list"]):
+        with pytest.raises(ReadOnlyViolation) as exc:
+            check_openstack_argv(argv)
+        assert str(exc.value) == "openstack option is not allowed in read-only mode"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "server list -q",
+        "server list -qq",
+        "server list -n",
+        "server list -fjson",
+        "server list -f=json",
+        "server list -cHost",
+        "server list -chost",
+        "server list -c=ID",
+        "server list -fvalue",
+        "server list --limit -1",
+        "server list --limit -10",
+    ],
+)
+def test_openstack_short_value_options_and_negative_numbers_allowed(cmd: str) -> None:
+    check_openstack_argv(_argv(cmd))
+
+
 @pytest.mark.parametrize("cmd", ["image list --private", "image list --pri"])
 def test_openstack_private_prefix_of_private_key_rejected_on_purpose(cmd: str) -> None:
     with pytest.raises(ReadOnlyViolation):

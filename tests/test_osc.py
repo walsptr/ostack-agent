@@ -201,6 +201,39 @@ def _symlink_fs(target_dir_mode: int, writable: frozenset = frozenset()) -> Dict
     )
 
 
+@pytest.mark.parametrize("extra", [stat.S_IWOTH, stat.S_IWOTH | stat.S_ISVTX])
+def test_configured_binary_in_other_writable_dir_rejected(extra: int) -> None:
+    fs = _fake(
+        lmodes={"/srv/osc/openstack": REG},
+        modes={"/srv/osc/openstack": REG, "/srv/osc": DIR | extra},
+        executable=frozenset({"/srv/osc/openstack"}),
+    )
+    with pytest.raises(OscUnavailable) as exc:
+        resolve_openstack(Config(openstack_cli="/srv/osc/openstack"), **fs)
+    _assert_static(exc, "/srv/osc")
+
+
+def test_configured_binary_in_safe_dir_accepted() -> None:
+    fs = _fake(
+        lmodes={"/srv/osc/openstack": REG},
+        modes={"/srv/osc/openstack": REG, "/srv/osc": DIR},
+        executable=frozenset({"/srv/osc/openstack"}),
+    )
+    assert resolve_openstack(Config(openstack_cli="/srv/osc/openstack"), **fs) == (
+        "/srv/osc/openstack"
+    )
+
+
+def test_default_venv_bin_dir_mode_not_checked() -> None:
+    # Unchanged behaviour: a regular venv binary does not need a safe dir
+    # (the dir is not even stat-ed, so an other-writable venv still works).
+    fs = _fake(
+        lmodes={"/venv/bin/openstack": REG},
+        modes={"/venv/bin/openstack": REG, "/venv/bin": DIR | stat.S_IWOTH},
+    )
+    assert resolve_openstack(Config(), venv_bin="/venv/bin", **fs) == "/venv/bin/openstack"
+
+
 def test_symlink_to_safe_dir_returns_resolved_target() -> None:
     result = resolve_openstack(Config(), venv_bin="/venv/bin", **_symlink_fs(DIR))
     assert result == "/usr/lib/osc/bin/openstack"
@@ -296,17 +329,36 @@ def test_osc_imports_no_agent_module() -> None:
         assert not parts or parts[0] not in forbidden, name
 
 
-def test_osc_does_not_use_subprocess_or_which() -> None:
+def _subprocess_import_functions(tree: ast.AST) -> list:  # type: ignore[type-arg]
+    owners = []
+    for func in ast.walk(tree):
+        if isinstance(func, ast.FunctionDef):
+            for node in ast.walk(func):
+                if isinstance(node, ast.Import) and any(a.name == "subprocess" for a in node.names):
+                    owners.append(func.name)
+    return owners
+
+
+def test_osc_uses_subprocess_only_in_default_runner_and_no_which() -> None:
     source = (PKG / "osc.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     names = _imported_modules(PKG / "osc.py")
-    for bad in ("subprocess", "shutil", "pty", "multiprocessing"):
+    for bad in ("shutil", "pty", "multiprocessing"):
         assert not any(n.split(".")[0] == bad for n in names), bad
+    # subprocess: imported once, locally, inside the default runner only.
+    top_level = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    for node in top_level:
+        mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module]
+        assert "subprocess" not in mods
+    assert _subprocess_import_functions(tree) == ["run_subprocess"]
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             assert node.attr not in (
                 "system",
                 "popen",
+                "Popen",
+                "call",
+                "check_output",
                 "which",
                 "execv",
                 "execve",
@@ -314,7 +366,9 @@ def test_osc_does_not_use_subprocess_or_which() -> None:
                 "fork",
             ), node.attr
         if isinstance(node, ast.Name):
-            assert node.id not in ("subprocess", "which"), node.id
+            assert node.id != "which", node.id
+        if isinstance(node, ast.keyword) and node.arg == "shell":
+            assert isinstance(node.value, ast.Constant) and node.value.value is False
 
 
 # --------------------------------------------------------------------------
