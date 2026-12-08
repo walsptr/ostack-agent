@@ -47,11 +47,12 @@ def _lines_with(pattern):
     return [line for line in CODE if re.search(pattern, line)]
 
 
-def _run(args, tmp_path):
+def _run(args, tmp_path, extra_env=None):
     env = {
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
         "PATH": "/usr/sbin:/usr/bin:/bin",
+        **(extra_env or {}),
     }
     return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
         [BASH, str(SCRIPT), *args],
@@ -203,6 +204,7 @@ def test_only_validated_public_key_printed():
     assert _lines_with(r"\bhead\b") == [
         'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
         'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
+        "2>/dev/null </dev/null | head -c 256) &&",
     ]
     assert 'if [[ ! "$pub" =~ $PUBKEY_RE ]]; then' in CODE
     assert _index('if [[ ! "$pub" =~ $PUBKEY_RE ]]') < _index('say "$pub"')
@@ -334,7 +336,12 @@ def test_failed_venv_setup_removed_and_fails():
     assert CODE[venv + 4].startswith("fail 1 ")
     assert CODE[venv + 7] == "fi"
     assert CODE[venv + 8].startswith("fail 1 ")
-    assert _lines_with(r"\brm\b") == ['as_agent rm -rf -- "$VENV_DIR"', 'rm -f -- "$tmp"']
+    assert _lines_with(r"\brm\b") == [
+        'as_agent rm -rf -- "$VENV_DIR"',
+        'rm -f -- "$tmp"',
+        'as_agent rm -f -- "$tmp"',
+        'as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"',
+    ]
 
 
 def test_existing_user_with_supplementary_group_refused():
@@ -369,7 +376,8 @@ def test_user_owned_steps_run_as_agent_with_clean_env():
 
 # Paths inside the agent's home (variables derived from AGENT_HOME, loop var d).
 _HOME_REF = re.compile(
-    r"\$\{?(AGENT_HOME|DEPLOY_DIR|VENV_DIR|SSH_DIR|OS_CONFIG_DIR|CLOUDS_FILE|SSH_KEY|d)\b"
+    r"\$\{?(AGENT_HOME|DEPLOY_DIR|VENV_DIR|SSH_DIR|OS_CONFIG_DIR|CLOUDS_FILE|SSH_KEY|d"
+    r"|LOCAL_DIR|LOCAL_BIN_DIR|CLAUDE_BIN)\b"
 )
 # Root lines allowed to name the home: the home dir itself (in root-owned /home).
 _ROOT_HOME_ALLOWED = {
@@ -379,9 +387,11 @@ _ROOT_HOME_ALLOWED = {
     'if [ -L "$AGENT_HOME" ] || [ ! -d "$AGENT_HOME" ]; then',
     'chown "$AGENT_USER": "$AGENT_HOME"',
     'chmod 0700 "$AGENT_HOME"',
+    # case pattern on the agent's mktemp output (no file access by root)
+    '"$LOCAL_BIN_DIR"/.claude.??????) ;;',
 }
 _AGENT_PREFIX = re.compile(
-    r"^(as_agent |agent_exists |say |fail |readonly |for d in |pub=\$\(as_agent )"
+    r"^(as_agent |agent_exists |say |fail |readonly |for d in |(pub|tmp|out)=\$\(as_agent )"
 )
 
 
@@ -623,7 +633,10 @@ def test_root_check_after_argument_parsing():
 def test_help_mentions_no_extras(tmp_path):
     result = _run(["--help"], tmp_path)
     assert result.returncode == 0
-    assert "usage: setup-runtime-user.sh [--no-extras] [-h|--help]" in result.stdout
+    assert (
+        "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH] [-h|--help]"
+        in result.stdout
+    )
     assert "--no-extras  install the package without the [osc,tui] extras" in result.stdout
     assert result.stderr == ""
 
@@ -1005,3 +1018,525 @@ def test_header_and_help_document_the_copy(tmp_path):
     assert result.returncode == 0
     assert f"The agent public key is copied to {PUB_FILE} (root:root 0644)," in result.stdout
     assert "the default ostack_agent_pubkey_file of node-wrapper/install.yml." in result.stdout
+
+
+# 11. provider CLI (Claude CLI) at ~/.local/bin/claude, offline install with
+# --claude-binary. The fake runuser records the agent's argv, then runs it for
+# real with /home/ostack-agent mapped to a directory under tmp_path (and the
+# output mapped back), so every file in the "home" is written by a command
+# that went through runuser ... env -i. No root, no network.
+
+AGENT_BIN_DIR = "/home/ostack-agent/.local/bin"
+CLAUDE_BIN = AGENT_BIN_DIR + "/claude"
+LOCAL_DIR = "/home/ostack-agent/.local"
+FAKE_CLI = "#!/bin/sh\nprintf '%s\\n' '{out}'\nexit {rc}\n"
+# Only the CLI just installed is run: new session (no controlling terminal).
+VERSION_CALL = [
+    "/usr/bin/setsid",
+    "-w",
+    "/usr/bin/timeout",
+    "-k",
+    "5",
+    "30",
+    CLAUDE_BIN,
+    "--version",
+]
+EXISTING_LINES = [
+    f"provider CLI {CLAUDE_BIN} exists; skipped (not overwritten)",
+    "provider CLI: installed (version not checked; an existing CLI is never run)",
+]
+SUDO_ENV = {"SUDO_UID": str(os.getuid())}
+
+FAKE_AGENT = r"""
+runuser() {
+    printf '%s\037' "$@" >>"$FAKE_LOG"
+    printf '\n' >>"$FAKE_LOG"
+    shift 8
+    if [ "$1" = "${FAKE_FAIL:-}" ]; then
+        return 1
+    fi
+    if [ "$1" = ln ] && [ -n "${FAKE_RACE:-}" ]; then
+        printf 'theirs\n' >"$FAKE_HOME/.local/bin/claude"
+    fi
+    local a=() x
+    for x in "$@"; do
+        a+=("${x//\/home\/ostack-agent/$FAKE_HOME}")
+    done
+    "${a[@]}" | sed -e "s|$FAKE_HOME|/home/ostack-agent|g"
+}
+"""
+
+
+def _cli_probe(hook=""):
+    raw = SCRIPT.read_text(encoding="utf-8")
+    constants = re.findall(r"^readonly [A-Z_]+=(?!\().*$", raw, flags=re.MULTILINE)
+    names = (
+        "say",
+        "fail",
+        "usage",
+        "as_agent",
+        "agent_exists",
+        "parse_args",
+        "check_claude_binary",
+        "report_claude_version",
+        "copy_claude_binary",
+        "setup_provider_cli",
+    )
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            "umask 077",
+            *constants,
+            *[_raw_function(name) for name in names],
+            FAKE_AGENT,
+            'parse_args "$@"',
+            "check_claude_binary",
+            hook,
+            "setup_provider_cli",
+        ]
+    )
+
+
+def _fake_cli(path, out="2.1.3 (Claude Code)", rc=0, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(FAKE_CLI.format(out=out, rc=rc), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _run_cli(tmp_path, args, fail="", hook="", race=False):
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    log = tmp_path / "agent.log"
+    if log.exists():
+        log.unlink()
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "FAKE_HOME": str(home),
+        "FAKE_FAIL": fail,
+        "FAKE_RACE": "1" if race else "",
+        **SUDO_ENV,
+    }
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-c", _cli_probe(hook), "probe", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=env,
+        cwd=str(tmp_path),
+    )
+    calls = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            argv = line.split("\x1f")[:-1]
+            assert argv[:8] == AGENT_ENV, argv
+            calls.append(argv[8:])
+    return result, calls, home
+
+
+def _names(calls):
+    return [c[0] if c[0] != "test" else " ".join(c[:2]) for c in calls]
+
+
+def _home_files(home):
+    return sorted(str(p.relative_to(home)) for p in home.rglob("*"))
+
+
+def test_cli_offline_install_root_reads_agent_writes_chmod_then_link(tmp_path):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, home = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert result.returncode == 0, result.stderr
+    writes = [c for c in calls if c[0] in ("mkdir", "mktemp", "tee", "stat", "chmod", "ln", "rm")]
+    tmp = writes[3][-1]
+    assert re.fullmatch(re.escape(AGENT_BIN_DIR) + r"/\.claude\.[A-Za-z0-9]{6}", tmp)
+    assert writes == [
+        ["mkdir", "-m", "0700", "--", LOCAL_DIR],
+        ["mkdir", "-m", "0700", "--", AGENT_BIN_DIR],
+        ["mktemp", "--", AGENT_BIN_DIR + "/.claude.XXXXXX"],
+        ["tee", "--", tmp],
+        ["stat", "-c", "%s", "--", tmp],
+        ["chmod", "0755", "--", tmp],
+        ["ln", "-T", "--", tmp, CLAUDE_BIN],
+        ["rm", "-f", "--", tmp],
+    ]
+    # Existence and symlink checks come first, the version is read last.
+    assert calls[0] == ["test", "-e", CLAUDE_BIN]
+    assert calls.index(["test", "-L", LOCAL_DIR]) < calls.index(writes[0])
+    assert calls.index(["test", "-L", AGENT_BIN_DIR]) < calls.index(writes[0])
+    assert calls[-1] == VERSION_CALL
+    target = home / ".local" / "bin" / "claude"
+    # Root read the source and streamed it; the agent's copy is identical.
+    assert target.read_bytes() == src.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert stat.S_IMODE((home / ".local").stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / ".local" / "bin").stat().st_mode) == 0o700
+    assert _home_files(home) == [".local", ".local/bin", ".local/bin/claude"]
+    assert result.stdout.splitlines() == [
+        f"provider CLI installed: {CLAUDE_BIN} (from --claude-binary)",
+        "provider CLI: installed (version 2.1.3)",
+    ]
+    assert str(src) not in result.stdout + result.stderr
+    assert result.stderr == ""
+
+
+def test_cli_rerun_is_skipped_without_writes(tmp_path):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    first, _, home = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert first.returncode == 0, first.stderr
+    target = home / ".local" / "bin" / "claude"
+    before = target.read_bytes()
+    _fake_cli(src, out="9.9.9")
+    for args in ([], ["--claude-binary", str(src)]):
+        result, calls, _ = _run_cli(tmp_path, args)
+        assert result.returncode == 0, result.stderr
+        # The existing (agent-controlled) CLI is never executed.
+        assert calls == [["test", "-e", CLAUDE_BIN]]
+        assert result.stdout.splitlines() == EXISTING_LINES
+        assert target.read_bytes() == before
+        assert _home_files(home) == [".local", ".local/bin", ".local/bin/claude"]
+
+
+def test_cli_existing_symlink_from_installer_is_kept(tmp_path):
+    home = tmp_path / "home"
+    real = _fake_cli(home / ".local" / "share" / "claude" / "versions" / "2.0.0", out="2.0.0")
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".local" / "bin" / "claude").symlink_to(real)
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, _ = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert result.returncode == 0, result.stderr
+    assert calls == [["test", "-e", CLAUDE_BIN]]
+    assert (home / ".local" / "bin" / "claude").is_symlink()
+    assert result.stdout.splitlines() == EXISTING_LINES
+    assert "2.0.0" not in result.stdout
+
+
+def test_cli_missing_without_option_is_a_hint_not_an_error(tmp_path):
+    result, calls, home = _run_cli(tmp_path, [])
+    assert result.returncode == 0, result.stderr
+    assert calls == [["test", "-e", CLAUDE_BIN], ["test", "-L", CLAUDE_BIN]]
+    assert _home_files(home) == []
+    assert result.stdout.splitlines() == [
+        f"provider CLI: not installed ({CLAUDE_BIN} missing; needed only by",
+        "  the claude-code provider). To install it offline, rerun with",
+        "  --claude-binary /absolute/path/to/claude (a copy of the Claude CLI binary)",
+    ]
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("out", "rc", "shown"),
+    [
+        ("2.1.3 (Claude Code)", 0, "2.1.3"),
+        ("2.1.3", 0, "2.1.3"),
+        ("10.20.300 (Claude Code)", 0, "10.20.300"),
+        ("v2.1.3", 0, None),
+        ("2.1", 0, None),
+        ("2.1.3abc", 0, None),
+        ("2.1.3-SECRET-TOKEN", 0, None),
+        ("SECRET-TOKEN 2.1.3", 0, None),
+        ("", 0, None),
+        ("2.1.3 (Claude Code)", 1, None),
+    ],
+)
+def test_cli_version_strict_and_raw_output_never_echoed(tmp_path, out, rc, shown):
+    src = _fake_cli(tmp_path / "media" / "claude", out=out, rc=rc)
+    result, _, _ = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert result.returncode == 0, result.stderr
+    last = result.stdout.splitlines()[-1]
+    if shown:
+        assert last == f"provider CLI: installed (version {shown})"
+    else:
+        assert last == "provider CLI: installed (version unknown)"
+    if out and not shown:
+        assert out not in result.stdout + result.stderr
+    assert "SECRET" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "layout", ["local-link", "bin-link", "bin-dangling", "local-file", "bin-file"]
+)
+def test_cli_bad_local_dirs_stop_without_writing(tmp_path, layout):
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    home.mkdir()
+    if layout == "local-link":
+        (home / ".local").symlink_to(elsewhere)
+    elif layout == "local-file":
+        (home / ".local").write_text("x", encoding="utf-8")
+    else:
+        (home / ".local").mkdir()
+        bin_dir = home / ".local" / "bin"
+        if layout == "bin-link":
+            bin_dir.symlink_to(elsewhere)
+        elif layout == "bin-dangling":
+            bin_dir.symlink_to(tmp_path / "absent")
+        else:
+            bin_dir.write_text("x", encoding="utf-8")
+    before = _home_files(home)
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, _ = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert result.returncode == 1
+    assert [c for c in calls if c[0] in ("mkdir", "mktemp", "tee", "chmod", "mv")] == []
+    assert _home_files(home) == before
+    assert list(elsewhere.iterdir()) == []
+    assert not (tmp_path / "absent").exists()
+    assert "remove it first; provider CLI not installed" in result.stderr
+    assert str(src) not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("step", ["tee", "chmod", "ln"])
+def test_cli_failed_step_removes_temp_file(tmp_path, step):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, home = _run_cli(tmp_path, ["--claude-binary", str(src)], fail=step)
+    assert result.returncode == 1
+    assert calls[-1][:3] == ["rm", "-f", "--"]
+    assert calls[-1][3].startswith(AGENT_BIN_DIR + "/.claude.")
+    assert _home_files(home) == [".local", ".local/bin"]
+    assert result.stderr == (
+        "setup-runtime-user: installing the provider CLI failed (an existing"
+        f" {CLAUDE_BIN} is never overwritten); temporary file removed\n"
+    )
+    assert "provider CLI installed" not in result.stdout
+
+
+@pytest.mark.parametrize("swap", ["other-file", "symlink", "removed"])
+def test_cli_source_swapped_after_validation_is_refused(tmp_path, swap):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    other = _fake_cli(tmp_path / "media" / "other", out="6.6.6")
+    if swap == "other-file":
+        hook = f"command mv -f -- '{other}' '{src}'"
+    elif swap == "symlink":
+        hook = f"command rm -f -- '{src}'; command ln -s -- '{other}' '{src}'"
+    else:
+        hook = f"command rm -f -- '{src}'"
+    result, calls, home = _run_cli(tmp_path, ["--claude-binary", str(src)], hook=hook)
+    assert result.returncode == 1
+    # The opened file is not the validated one: nothing reaches the agent.
+    assert [c for c in calls if c[0] == "tee"] == []
+    assert calls[-1][:3] == ["rm", "-f", "--"]
+    assert _home_files(home) == [".local", ".local/bin"]
+    assert "temporary file removed" in result.stderr
+    assert str(src) not in result.stdout + result.stderr
+
+
+# Validation of --claude-binary by the whole script: before the root check and
+# before any host change, the value is never echoed.
+
+MARK = "MARKER-c1a7e9"
+
+
+def _cli_source(tmp_path, kind):
+    base = tmp_path / MARK
+    base.mkdir()
+    path = base / "claude"
+    if kind == "ok":
+        _fake_cli(path)
+    elif kind == "symlink":
+        path.symlink_to(_fake_cli(base / "real"))
+    elif kind == "dangling":
+        path.symlink_to(base / "absent")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(str(path))
+    elif kind == "not-executable":
+        _fake_cli(path, mode=0o644)
+    elif kind == "empty":
+        path.write_bytes(b"")
+        path.chmod(0o755)
+    elif kind == "too-big":
+        _fake_cli(path)
+        os.truncate(str(path), 1073741824 + 1)
+    return path
+
+
+def _tree(tmp_path):
+    return sorted(str(p) for p in tmp_path.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("missing", "--claude-binary file not found"),
+        ("symlink", "--claude-binary is a symlink"),
+        ("dangling", "--claude-binary is a symlink"),
+        ("directory", "--claude-binary is not a regular file"),
+        ("fifo", "--claude-binary is not a regular file"),
+        ("not-executable", "--claude-binary is not a readable executable file"),
+        ("empty", "--claude-binary is empty or larger than 1 GiB"),
+        ("too-big", "--claude-binary is empty or larger than 1 GiB"),
+    ],
+)
+def test_claude_binary_invalid_file_exit_1_not_echoed(tmp_path, kind, message):
+    path = _cli_source(tmp_path, kind)
+    before = _tree(tmp_path)
+    result = _run(["--claude-binary", str(path)], tmp_path, SUDO_ENV)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.startswith("setup-runtime-user: " + message)
+    assert result.stderr.rstrip("\n").endswith("; nothing was changed")
+    assert result.stderr.count("\n") == 1
+    assert MARK not in result.stderr
+    assert _tree(tmp_path) == before
+
+
+def test_claude_binary_relative_path_exit_1_not_echoed(tmp_path):
+    _cli_source(tmp_path, "ok")
+    result = _run(["--claude-binary", f"{MARK}/claude"], tmp_path)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "setup-runtime-user: --claude-binary must be an absolute path; nothing was changed\n"
+    )
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--claude-binary"], "--claude-binary needs a value (see --help)"),
+        (["--claude-binary", ""], "--claude-binary needs a value (see --help)"),
+        (["--no-extras", "--claude-binary"], "--claude-binary needs a value (see --help)"),
+        (
+            ["--claude-binary", f"/{MARK}/a", "--claude-binary", f"/{MARK}/b"],
+            "--claude-binary given more than once",
+        ),
+    ],
+)
+def test_claude_binary_usage_errors_exit_2_not_echoed(tmp_path, args, message):
+    result = _run(args, tmp_path)
+    assert result.returncode == 2
+    assert result.stderr == f"setup-runtime-user: {message}\n"
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+@NOT_ROOT
+def test_claude_binary_valid_file_then_root_check(tmp_path):
+    path = _cli_source(tmp_path, "ok")
+    before = _tree(tmp_path)
+    result = _run(["--no-extras", "--claude-binary", str(path)], tmp_path, SUDO_ENV)
+    assert result.returncode == 2
+    assert result.stderr == "setup-runtime-user: must be run as root; nothing was changed\n"
+    assert _tree(tmp_path) == before
+
+
+def test_claude_binary_value_is_not_an_option(tmp_path):
+    # "--claude-binary --help" takes "--help" as the (relative) value.
+    result = _run(["--claude-binary", "--help"], tmp_path)
+    assert result.returncode == 1
+    assert "usage:" not in result.stdout
+    assert "must be an absolute path" in result.stderr
+
+
+def test_claude_paths_are_fixed_constants():
+    assert 'readonly LOCAL_DIR="$AGENT_HOME/.local"' in CODE
+    assert 'readonly LOCAL_BIN_DIR="$LOCAL_DIR/bin"' in CODE
+    assert 'readonly CLAUDE_BIN="$LOCAL_BIN_DIR/claude"' in CODE
+    for name in ("LOCAL_DIR", "LOCAL_BIN_DIR", "CLAUDE_BIN", "CLAUDE_VERSION_RE"):
+        assert len(_lines_with(rf"\b{name}=")) == 1, name
+        assert not re.search(rf"\$\{{{name}:?[-=+?]", TEXT), name
+        assert f"export {name}" not in TEXT
+    assert "readonly CLAUDE_VERSION_RE='^([0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6})( |$)'" in CODE
+    # The only write of CLAUDE_BIN is the agent's no-clobber hard link.
+    writes = _lines_with(r"\b(mv|cp|tee|dd|ln|install|rm|chmod)\b.*\$CLAUDE_BIN")
+    assert writes == ['as_agent ln -T -- "$tmp" "$CLAUDE_BIN"; }; then']
+    # CLAUDE_BIN is executed only in report_claude_version, in a new session.
+    runs = [line for line in CODE if re.search(r'as_agent [^|]*"\$CLAUDE_BIN" --version', line)]
+    assert runs == [
+        'if out=$(as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 30 "$CLAUDE_BIN" --version \\'
+    ]
+    assert _index("if out=$(as_agent /usr/bin/setsid") + 1 == _index(
+        "2>/dev/null </dev/null | head -c 256) &&"
+    )
+    assert CODE.count("report_claude_version") == 1
+    # Root only opens the validated source, on stdin of the copy function.
+    assert 'copy_claude_binary "$tmp" 2>/dev/null <"$CLAUDE_SRC" &&' in CODE
+    assert len(_lines_with(r"<\s*\"?\$CLAUDE_SRC")) == 1
+
+
+def test_claude_steps_ordered_in_main_flow():
+    assert CODE.count("check_claude_binary") == 1
+    assert CODE.count("setup_provider_cli") == 1
+    check = CODE.index("check_claude_binary")
+    assert _index('parse_args "$@"') < check < _index('if [ "$(id -u)" -ne 0 ]; then')
+    assert check < _index("useradd ")
+    setup = CODE.index("setup_provider_cli")
+    assert CODE.index("publish_pubkey") < setup < _index('if as_agent test -r "$p"; then')
+
+
+def test_header_and_help_document_claude_binary(tmp_path):
+    header = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    text = " ".join(" ".join(header).replace("#", " ").split())
+    for phrase in (
+        "~/.local/bin/claude",
+        "--claude-binary <absolute path>",
+        "never overwritten",
+        "root only reads it",
+        "No network access",
+    ):
+        assert phrase in text, phrase
+    result = _run(["--help"], tmp_path)
+    assert result.returncode == 0
+    assert "  --claude-binary PATH" in result.stdout
+    assert f"as {CLAUDE_BIN}" in result.stdout
+
+
+def test_cli_never_overwrites_a_cli_that_appears_meanwhile(tmp_path):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, home = _run_cli(tmp_path, ["--claude-binary", str(src)], race=True)
+    assert result.returncode == 1
+    target = home / ".local" / "bin" / "claude"
+    assert target.read_text(encoding="utf-8") == "theirs\n"
+    assert _home_files(home) == [".local", ".local/bin", ".local/bin/claude"]
+    assert calls[-1][:3] == ["rm", "-f", "--"]
+    assert VERSION_CALL not in calls
+    assert "is never overwritten); temporary file removed" in " ".join(result.stderr.split())
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "mode", "message"),
+    [
+        ({}, 0o755, "--claude-binary is not owned by root or the invoking user (SUDO_UID)"),
+        (
+            {"SUDO_UID": str(os.getuid() + 1)},
+            0o755,
+            "not owned by root or the invoking user (SUDO_UID)",
+        ),
+        (
+            {"SUDO_UID": "x" + str(os.getuid())},
+            0o755,
+            "not owned by root or the invoking user (SUDO_UID)",
+        ),
+        (SUDO_ENV, 0o775, "--claude-binary is writable by group or others"),
+        (SUDO_ENV, 0o757, "--claude-binary is writable by group or others"),
+        (SUDO_ENV, 0o777, "--claude-binary is writable by group or others"),
+    ],
+)
+@NOT_ROOT
+def test_claude_binary_owner_and_mode_checked(tmp_path, extra_env, mode, message):
+    path = _cli_source(tmp_path, "ok")
+    path.chmod(mode)
+    before = _tree(tmp_path)
+    result = _run(["--claude-binary", str(path)], tmp_path, extra_env)
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert result.stderr.endswith("; nothing was changed\n")
+    assert MARK not in result.stderr
+    assert result.stdout == ""
+    assert _tree(tmp_path) == before
+
+
+@NOT_ROOT
+def test_claude_binary_owned_by_sudo_caller_passes_validation(tmp_path):
+    path = _cli_source(tmp_path, "ok")
+    path.chmod(0o750)
+    result = _run(["--claude-binary", str(path)], tmp_path, SUDO_ENV)
+    assert result.returncode == 2
+    assert "must be run as root" in result.stderr

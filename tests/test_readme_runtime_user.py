@@ -136,6 +136,39 @@ def test_readme_extras_match_script() -> None:
     assert "--no-extras)" in script
 
 
+CLAUDE_CLI_PHRASES = (
+    "`~/.local/bin/claude`",
+    "An existing one (file or symlink) is never overwritten and never run",
+    "owned by root or by the user who ran `sudo` (`SUDO_UID`) and not writable by group or others",
+    "in a new session without a terminal (`setsid`",
+    "`ln -T`, which fails instead of overwriting",
+    "sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude",
+    "it never echoes the path",
+    "Root only reads the file and streams it to `ostack-agent`",
+    "Without `--claude-binary` a missing CLI is not an error",
+    "`provider CLI: installed (version X.Y.Z)`",
+    "The script never downloads anything",
+)
+
+
+@pytest.mark.parametrize("phrase", CLAUDE_CLI_PHRASES)
+def test_step1_documents_claude_cli(phrase: str) -> None:
+    step1 = _subsection("### 1. Install")
+    assert _normalized(phrase) in _normalized(step1)
+
+
+def test_readme_claude_cli_matches_script() -> None:
+    constants = _script_constants()
+    home = constants["AGENT_HOME"]
+    assert constants["CLAUDE_BIN"] == home + "/.local/bin/claude"
+    assert constants["CLAUDE_MAX_BYTES"] == str(1024**3)
+    assert "--claude-binary)" in SCRIPT.read_text(encoding="utf-8")
+    readme = _normalized(README.read_text(encoding="utf-8"))
+    assert "Install the Claude CLI for the user `ostack-agent` and sign it in (not covered" not in (
+        readme
+    )
+
+
 @pytest.mark.parametrize(
     "phrase",
     ["for example `stack` on the director", "Install as an unprivileged user"],

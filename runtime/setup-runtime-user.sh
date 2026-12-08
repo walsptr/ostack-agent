@@ -29,6 +29,20 @@
 #     and an invalid one stops (exit 1), both without writing anything there;
 #     a symlink, non-directory or non-root-owned /var/lib/ostack-agent or a
 #     non-regular ostack-ro.pub also stops (exit 1) without writing.
+#   - provider CLI (Claude CLI) at the fixed path ~/.local/bin/claude: an
+#     existing one (file or symlink, as left by the official installer) is
+#     never overwritten, only its version is reported. When it is missing,
+#     --claude-binary <absolute path> installs a copy offline: the file is
+#     validated (absolute path, regular file, not a symlink, executable,
+#     at most 1 GiB, owned by root or the sudo caller, not writable by group
+#     or others) before any host change, root only reads it and streams it
+#     on stdin to the agent, which writes a temporary file in ~/.local/bin,
+#     chmod 0755 and hard-links it to the final name (ln -T, never
+#     overwrites). Without the option a missing CLI is not an error: a hint
+#     is printed. Only the CLI just installed is run ("claude --version" as
+#     the agent, in a new session without terminal) and its version printed
+#     only when it matches a strict X.Y.Z pattern; an existing CLI is never
+#     run. No network access.
 #   - final check: the user must not be able to read the TripleO secrets of
 #     the stack user; prints FAIL and exits 1 otherwise (it never changes
 #     permissions under /home/stack)
@@ -40,7 +54,9 @@
 # /var/lib/ostack-agent (never a path given by an argument or environment).
 #
 # Options: -h|--help prints usage; --no-extras skips the [osc,tui] extras
-# (at most once). Any other argument is a usage error (value never echoed).
+# (at most once); --claude-binary <path> installs the Claude CLI from that
+# file when it is missing (at most once). Any other argument is a usage
+# error; no argument value is ever echoed.
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
@@ -67,6 +83,15 @@ readonly PUB_FILE="$PUB_DIR/ostack-ro.pub"
 # The only public key accepted for printing and publishing: one ed25519 key
 # line; every match also matches ostack_pubkey_regex of install-vars.yml.
 readonly PUBKEY_RE='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}( [A-Za-z0-9_.@-]+)?$'
+# Provider CLI of the claude-code provider (fixed path, never from arguments
+# or environment; the default location of the official installer).
+readonly LOCAL_DIR="$AGENT_HOME/.local"
+readonly LOCAL_BIN_DIR="$LOCAL_DIR/bin"
+readonly CLAUDE_BIN="$LOCAL_BIN_DIR/claude"
+# Largest accepted --claude-binary file (1 GiB).
+readonly CLAUDE_MAX_BYTES=1073741824
+# Only this much of "claude --version" is printed: a plain X.Y.Z version.
+readonly CLAUDE_VERSION_RE='^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})( |$)'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -97,12 +122,17 @@ fail() {
 }
 
 usage() {
-    say "usage: setup-runtime-user.sh [--no-extras] [-h|--help]"
+    say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH] [-h|--help]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
     say "the default ostack_agent_pubkey_file of node-wrapper/install.yml."
     say "  --no-extras  install the package without the [osc,tui] extras"
+    say "  --claude-binary PATH"
+    say "               install the Claude CLI offline from this file (absolute"
+    say "               path, regular executable file owned by root or the invoking"
+    say "               user, not group/other writable) as $CLAUDE_BIN"
+    say "               when it is missing; an existing one is never replaced"
     say "  -h, --help   show this help and exit"
 }
 
@@ -117,9 +147,12 @@ agent_exists() {
     as_agent test -e "$1" || as_agent test -L "$1"
 }
 
-# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras) and PIP_TARGET.
+# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), PIP_TARGET and
+# CLAUDE_SRC (empty unless --claude-binary is given).
 parse_args() {
     INSTALL_EXTRAS=1
+    CLAUDE_SRC=
+    local claude_given=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -h | --help)
@@ -130,6 +163,13 @@ parse_args() {
                 [ "$INSTALL_EXTRAS" -eq 1 ] || fail 2 "--no-extras given more than once"
                 INSTALL_EXTRAS=0
                 ;;
+            --claude-binary)
+                [ "$claude_given" -eq 0 ] || fail 2 "--claude-binary given more than once"
+                [ "$#" -ge 2 ] && [ -n "$2" ] || fail 2 "--claude-binary needs a value (see --help)"
+                claude_given=1
+                CLAUDE_SRC=$2
+                shift
+                ;;
             *)
                 # Never echo the value back.
                 fail 2 "unknown argument (see --help)"
@@ -137,12 +177,55 @@ parse_args() {
         esac
         shift
     done
-    readonly INSTALL_EXTRAS
+    readonly INSTALL_EXTRAS CLAUDE_SRC
     if [ "$INSTALL_EXTRAS" -eq 1 ]; then
         readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"
     else
         readonly PIP_TARGET="$DEPLOY_DIR"
     fi
+}
+
+# Validate --claude-binary before any host change (the value is never
+# echoed). The file must be owned by root or by the sudo caller (SUDO_UID)
+# and not writable by group or others. Records the device:inode and size of
+# the file in CLAUDE_SRC_ID and CLAUDE_SRC_SIZE, checked again on copy.
+check_claude_binary() {
+    local id owner mode
+    CLAUDE_SRC_ID=
+    CLAUDE_SRC_SIZE=
+    if [ -n "$CLAUDE_SRC" ]; then
+        case "$CLAUDE_SRC" in
+            /*) ;;
+            *) fail 1 "--claude-binary must be an absolute path; nothing was changed" ;;
+        esac
+        [ ! -L "$CLAUDE_SRC" ] ||
+            fail 1 "--claude-binary is a symlink; give the file itself; nothing was changed"
+        [ -e "$CLAUDE_SRC" ] || fail 1 "--claude-binary file not found; nothing was changed"
+        [ -f "$CLAUDE_SRC" ] ||
+            fail 1 "--claude-binary is not a regular file; nothing was changed"
+        [ -r "$CLAUDE_SRC" ] && [ -x "$CLAUDE_SRC" ] ||
+            fail 1 "--claude-binary is not a readable executable file; nothing was changed"
+        id=$(stat -c %u:%a:%d:%i:%s -- "$CLAUDE_SRC" 2>/dev/null) ||
+            fail 1 "--claude-binary cannot be inspected; nothing was changed"
+        owner=${id%%:*}
+        id=${id#*:}
+        mode=${id%%:*}
+        id=${id#*:}
+        CLAUDE_SRC_SIZE=${id##*:}
+        CLAUDE_SRC_ID=${id%:*}
+        if [ "$owner" != 0 ] &&
+            { [[ ! "${SUDO_UID:-}" =~ ^[0-9]+$ ]] || [ "$owner" != "$SUDO_UID" ]; }; then
+            fail 1 "--claude-binary is not owned by root or the invoking user (SUDO_UID);" \
+                "nothing was changed"
+        fi
+        if [[ ! "$mode" =~ ^[0-7]{1,4}$ ]] || ((8#$mode & 8#022)); then
+            fail 1 "--claude-binary is writable by group or others; nothing was changed"
+        fi
+        if [ "$CLAUDE_SRC_SIZE" -le 0 ] || [ "$CLAUDE_SRC_SIZE" -gt "$CLAUDE_MAX_BYTES" ]; then
+            fail 1 "--claude-binary is empty or larger than 1 GiB; nothing was changed"
+        fi
+    fi
+    readonly CLAUDE_SRC_ID CLAUDE_SRC_SIZE
 }
 
 # Create the venv and install the deploy copy into it, as the agent user.
@@ -223,7 +306,83 @@ publish_pubkey() {
     say "public key copy $verb: $PUB_FILE (root:root 0644, for install.yml)"
 }
 
+# Print the version of the provider CLI just installed from --claude-binary,
+# run as the agent in a new session without a controlling terminal (setsid,
+# stdin /dev/null, stderr dropped, stdout a pipe), so it cannot reach the
+# terminal of root. Only a strict X.Y.Z match is printed, never the raw
+# output. An existing CLI (agent-controlled) is never executed.
+report_claude_version() {
+    local out
+    if out=$(as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 30 "$CLAUDE_BIN" --version \
+        2>/dev/null </dev/null | head -c 256) &&
+        [[ "${out%%$'\n'*}" =~ $CLAUDE_VERSION_RE ]]; then
+        say "provider CLI: installed (version ${BASH_REMATCH[1]})"
+    else
+        say "provider CLI: installed (version unknown)"
+    fi
+}
+
+# Stream the source file (root's stdin, opened once by the caller) to a new
+# file of the agent. The opened file must be the one validated earlier.
+copy_claude_binary() {
+    [ -f /dev/stdin ] && [ "$(stat -L -c %d:%i -- /dev/stdin)" = "$CLAUDE_SRC_ID" ] &&
+        as_agent tee -- "$1" >/dev/null
+}
+
+# Claude CLI of the agent at CLAUDE_BIN: an existing one is kept; a missing
+# one is installed from --claude-binary (root only reads the source, the
+# agent writes every file in its home) or a hint is printed. The final step
+# is a hard link (ln fails when CLAUDE_BIN appeared meanwhile, so it is
+# never overwritten), then the temporary name is removed.
+setup_provider_cli() {
+    local d tmp
+    if agent_exists "$CLAUDE_BIN"; then
+        say "provider CLI $CLAUDE_BIN exists; skipped (not overwritten)"
+        say "provider CLI: installed (version not checked; an existing CLI is never run)"
+        return 0
+    fi
+    if [ -z "$CLAUDE_SRC" ]; then
+        say "provider CLI: not installed ($CLAUDE_BIN missing; needed only by"
+        say "  the claude-code provider). To install it offline, rerun with"
+        say "  --claude-binary /absolute/path/to/claude (a copy of the Claude CLI binary)"
+        return 0
+    fi
+    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
+        if as_agent test -L "$d"; then
+            fail 1 "$d is a symlink; remove it first; provider CLI not installed"
+        fi
+        if as_agent test -e "$d" && ! as_agent test -d "$d"; then
+            fail 1 "$d is not a directory; remove it first; provider CLI not installed"
+        fi
+    done
+    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
+        if ! as_agent test -d "$d"; then
+            as_agent mkdir -m 0700 -- "$d" ||
+                fail 1 "cannot create $d; provider CLI not installed"
+        fi
+    done
+    tmp=$(as_agent mktemp -- "$LOCAL_BIN_DIR/.claude.XXXXXX") ||
+        fail 1 "cannot create a temporary file in $LOCAL_BIN_DIR; provider CLI not installed"
+    case "$tmp" in
+        "$LOCAL_BIN_DIR"/.claude.??????) ;;
+        *) fail 1 "unexpected temporary file name; provider CLI not installed" ;;
+    esac
+    if ! { [ ! -L "$CLAUDE_SRC" ] && [ -f "$CLAUDE_SRC" ] &&
+        copy_claude_binary "$tmp" 2>/dev/null <"$CLAUDE_SRC" &&
+        [ "$(as_agent stat -c %s -- "$tmp")" = "$CLAUDE_SRC_SIZE" ] &&
+        as_agent chmod 0755 -- "$tmp" &&
+        as_agent ln -T -- "$tmp" "$CLAUDE_BIN"; }; then
+        as_agent rm -f -- "$tmp"
+        fail 1 "installing the provider CLI failed (an existing $CLAUDE_BIN is never" \
+            "overwritten); temporary file removed"
+    fi
+    as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"
+    say "provider CLI installed: $CLAUDE_BIN (from --claude-binary)"
+    report_claude_version
+}
+
 parse_args "$@"
+check_claude_binary
 
 if [ "$(id -u)" -ne 0 ]; then
     fail 2 "must be run as root; nothing was changed"
@@ -319,6 +478,7 @@ else
     say "ssh key created: $SSH_KEY"
 fi
 publish_pubkey
+setup_provider_cli
 
 # Final check: the user must not read the stack user's TripleO secrets.
 shopt -s nullglob

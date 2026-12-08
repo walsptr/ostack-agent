@@ -84,6 +84,34 @@ What the script does:
   hand. A missing public key is skipped and an invalid one stops the script
   (exit 1), in both cases without writing the copy; a symlinked,
   non-directory or non-root-owned `/var/lib/ostack-agent` also stops it.
+- Claude CLI (only needed by the `claude-code` provider) at the fixed path
+  `~/.local/bin/claude`, the default location of the official installer.
+  An existing one (file or symlink) is never overwritten and never run (it
+  is controlled by `ostack-agent`): the script prints `exists; skipped` and
+  `version not checked`. When it is missing, install it offline from a copy
+  of the Claude CLI binary:
+
+  ```sh
+  sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude
+  ```
+
+  The file must be an absolute path to a regular, executable, non-symlink
+  file of at most 1 GiB, owned by root or by the user who ran `sudo`
+  (`SUDO_UID`) and not writable by group or others; otherwise the script
+  exits 1 before any change (a missing or repeated value exits 2), and it
+  never echoes the path. Root only reads the file and streams it to
+  `ostack-agent`, which writes a temporary file in `~/.local/bin`, sets mode
+  `0755` and hard-links it to `~/.local/bin/claude` (`ln -T`, which fails
+  instead of overwriting a CLI that appeared meanwhile); on failure the
+  temporary file is removed. A
+  symlinked `~/.local` or `~/.local/bin` stops the script (exit 1). Without
+  `--claude-binary` a missing CLI is not an error, only a hint is printed.
+  Only the CLI just installed is run, once, with `claude --version` as
+  `ostack-agent` in a new session without a terminal (`setsid`, stdin
+  `/dev/null`, 30 s timeout); its version is printed only as a plain
+  `X.Y.Z` (`provider CLI: installed (version X.Y.Z)`, else
+  `version unknown`). The script never downloads anything; updates are
+  not done by this script.
 - `~/.config/openstack/clouds.yaml`: the script never creates, reads or
   prints its content; the operator fills it (step 3). When the file exists
   it must be a regular file owned by `ostack-agent` (else exit 1; the script
@@ -95,7 +123,7 @@ What the script does:
 
 Everything inside the home is created by `ostack-agent` itself, and no sudo
 rule or extra group is ever added. The script is safe to run again: existing
-items (user, deploy copy, venv, key, `clouds.yaml`) are kept, never
+items (user, deploy copy, venv, key, Claude CLI, `clouds.yaml`) are kept, never
 overwritten, so a rerun does not upgrade the deploy copy or the venv. Exit
 codes: `0` ok, `1` stopped for safety or final check failed, `2` usage error
 or not run as root.
@@ -1058,8 +1086,11 @@ inside your network).
 
 **`claude-code` setup.**
 
-1. Install the Claude CLI for the user `ostack-agent` and sign it in
-   (not covered here); `claude` must be on `PATH`.
+1. Install the Claude CLI for the user `ostack-agent` (offline with
+   `sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude`,
+   see [step 1](#1-install-on-the-director-or-bastion)) and sign it in
+   (`claude setup-token`, then `ostack-agent login`); `claude` must be on
+   `PATH` (the default RHEL 9 `~/.bashrc` puts `~/.local/bin` on it).
 2. Set `agent: provider: claude-code` (`base_url`, `api_key_env` and
    `models` are refused; `timeout_s` is the deadline per run).
 3. The preflight is the same as for `ostack ask` (step 7): never root, not
