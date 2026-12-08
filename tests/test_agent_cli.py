@@ -20,7 +20,14 @@ from typer.testing import CliRunner
 
 from ostack_agent import __version__, agent_app, agent_cli, cli
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
-from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, _preflight, after_note
+from tests.test_cli_launcher import (
+    CLAUDE,
+    PERSONA_ARGS,
+    REPO_PROFILE,
+    Recorder,
+    _preflight,
+    after_note,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "src" / "ostack_agent"
@@ -81,7 +88,7 @@ def test_chat_identical_to_ostack_chat(deploy, monkeypatch, agent_args, ostack_a
     assert agent_calls == tool_calls
     call = agent_calls[0]
     assert call["path"] == CLAUDE
-    assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL)]
+    assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL), *PERSONA_ARGS]
     assert call["cwd"] == str(deploy)
     assert "OS_PASSWORD" not in call["env"]
     assert agent.stderr == after_note(tool.stderr)

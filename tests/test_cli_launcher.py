@@ -24,10 +24,13 @@ from ostack_agent.launcher import (
     SECRET_ENV_VARS,
     USER_SETTINGS_REL,
 )
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_PROFILE = ROOT / "runtime" / "claude-settings.json"
 CLAUDE = "/opt/fake/bin/claude"
+# The fixed persona argument of every claude-code launch (M5.2 item 8).
+PERSONA_ARGS = ["--append-system-prompt", CLAUDE_CODE_PROMPT]
 
 runner = CliRunner()
 
@@ -167,7 +170,7 @@ def test_chat_execs_claude_with_fixed_argv(deploy, hooks, monkeypatch):
     assert len(hooks.calls) == 1
     call = hooks.calls[0]
     assert call["path"] == CLAUDE and os.path.isabs(call["path"])
-    assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL)]
+    assert call["argv"] == [CLAUDE, "--settings", str(deploy / PROFILE_REL), *PERSONA_ARGS]
     assert call["cwd"] == str(deploy)
     assert call["env"]["PATH"].startswith(_venv_path_prefix())
     assert result.stderr == cli.CHAT_DEPRECATION_NOTE + "\n"
@@ -195,7 +198,7 @@ def test_ask_runs_claude_with_question_on_stdin(deploy, hooks, monkeypatch):
     assert result.exit_code == 0, result.output
     assert len(hooks.calls) == 1
     call = hooks.calls[0]
-    assert call["argv"] == [CLAUDE, "-p", "--settings", str(deploy / PROFILE_REL)]
+    assert call["argv"] == [CLAUDE, "-p", "--settings", str(deploy / PROFILE_REL), *PERSONA_ARGS]
     assert call["input"] == QUESTION.encode("utf-8")
     assert call["cwd"] == str(deploy)
     assert call["env"]["PATH"].startswith(_venv_path_prefix())
@@ -213,6 +216,7 @@ def test_ask_json_adds_output_format(deploy, hooks, monkeypatch):
         "-p",
         "--settings",
         str(deploy / PROFILE_REL),
+        *PERSONA_ARGS,
         "--output-format",
         "json",
     ]
@@ -262,10 +266,10 @@ def test_ask_option_like_question_only_on_stdin(deploy, hooks, monkeypatch, ques
     result = runner.invoke(app, ["ask", "--", question])
     assert result.exit_code == 0, result.output
     call = hooks.calls[0]
-    assert call["argv"] == [CLAUDE, "-p", "--settings", str(deploy / PROFILE_REL)]
+    assert call["argv"] == [CLAUDE, "-p", "--settings", str(deploy / PROFILE_REL), *PERSONA_ARGS]
     assert not any(question in arg for arg in call["argv"])
     for word in question.split():
-        if word.startswith("-") and word not in ("-p", "--settings"):
+        if word.startswith("-") and word not in ("-p", "--settings", "--append-system-prompt"):
             assert word not in call["argv"]
     assert call["input"] == question.encode("utf-8")
 
@@ -325,7 +329,13 @@ def test_ask_ignores_env_for_argv(deploy, hooks, monkeypatch):
     monkeypatch.setenv("OSTACK_CLAUDE_ARGS", "--dangerously-skip-permissions")
     result = runner.invoke(app, ["ask", QUESTION])
     assert result.exit_code == 0
-    assert hooks.calls[0]["argv"] == [CLAUDE, "-p", "--settings", str(deploy / PROFILE_REL)]
+    assert hooks.calls[0]["argv"] == [
+        CLAUDE,
+        "-p",
+        "--settings",
+        str(deploy / PROFILE_REL),
+        *PERSONA_ARGS,
+    ]
 
 
 # --------------------------------------------------------------------------

@@ -7,8 +7,9 @@ This module only *prepares* that launch; it never runs anything itself.
 Security properties:
 
 - argv is built from a fixed list: the absolute ``claude`` path, ``-p`` for
-  ``ask``, one ``--settings <profile>`` and optionally ``--output-format
-  json``. There is no passthrough of free arguments and no environment
+  ``ask``, one ``--settings <profile>``, one ``--append-system-prompt`` with
+  the constant :data:`ostack_agent.persona.CLAUDE_CODE_PROMPT` and
+  optionally ``--output-format json``. There is no passthrough of free arguments and no environment
   variable is read to add arguments. The ``ask`` question is never an argv
   element (it is sent on stdin by the caller), so a question such as
   ``--dangerously-skip-permissions`` can never become an option.
@@ -51,6 +52,8 @@ import stat
 import sys
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
+
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 
 PROFILE_REL = "runtime/claude-settings.json"
 SKILLS_REL = ".claude/skills"
@@ -163,13 +166,20 @@ def launch_env(environ: Mapping[str, str], venv_bin: Optional[str] = None) -> Di
 
 
 def chat_argv(pre: Preflight) -> List[str]:
-    """argv of the interactive session."""
-    return [pre.claude, "--settings", pre.profile]
+    """argv of the interactive session (fixed persona appended)."""
+    return [pre.claude, "--settings", pre.profile, "--append-system-prompt", CLAUDE_CODE_PROMPT]
 
 
 def ask_argv(pre: Preflight, json_out: bool = False) -> List[str]:
     """argv of a one-shot question; the question itself goes on stdin."""
-    argv = [pre.claude, "-p", "--settings", pre.profile]
+    argv = [
+        pre.claude,
+        "-p",
+        "--settings",
+        pre.profile,
+        "--append-system-prompt",
+        CLAUDE_CODE_PROMPT,
+    ]
     if json_out:
         argv += ["--output-format", "json"]
     return argv

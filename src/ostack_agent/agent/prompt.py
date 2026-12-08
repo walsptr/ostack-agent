@@ -1,8 +1,9 @@
 """Fixed system prompt of the in-process agent and the first-turn messages.
 
 :data:`SYSTEM_PROMPT` is a constant: it cannot be changed from
-``config.yaml``, the environment or the question. It tells the model what
-the agent is (strictly read-only), which tools exist (``ostack``,
+``config.yaml``, the environment or the question. It starts with the shared
+:data:`ostack_agent.persona.PERSONA` (who the agent is, what it offers, the
+answer language, no admin credentials) and then tells the model which tools exist (``ostack``,
 ``load_skill``, ``read_reference``) and how to answer (load the relevant
 skill first, quote tool output lines as evidence, refuse change requests,
 never guess, never suggest widening permissions). The real limits are
@@ -15,12 +16,11 @@ Pure module: no I/O.
 from typing import List
 
 from ostack_agent.agent.provider import ROLE_SYSTEM, ROLE_USER, Message
+from ostack_agent.persona import PERSONA
 
-SYSTEM_PROMPT = """\
-You are OStack Agent, a strictly read-only operations assistant for OpenStack \
-clouds (RHOSP 17.1, RHOSO 18, kolla-ansible). You help operators answer \
-information questions and find the root cause of incidents.
-
+SYSTEM_PROMPT = (
+    PERSONA
+    + """
 Tools:
 - ostack: run one read-only ostack command. argv is the argument list \
 without the program name, for example ["detect"], ["info", "server", "<id>"], \
@@ -54,6 +54,7 @@ settings or profiles, /permissions, sudoers or policy, and never use or ask \
 for admin credentials. Instead offer the matching ostack command if there is \
 one, or ask the operator to run the command themselves and paste the output.
 """
+)
 
 
 def build_messages(question: str) -> List[Message]:

@@ -37,7 +37,7 @@ from ostack_agent.agent.provider import (
 from ostack_agent.config import Config, load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from tests.test_agent_cli import _imported_modules
-from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, after_note
+from tests.test_cli_launcher import CLAUDE, PERSONA_ARGS, REPO_PROFILE, Recorder, after_note
 from tests.test_cli_launcher import _preflight as _claude_preflight
 from tests.test_provider_openai_compat import FakeServer, Reply
 
@@ -806,7 +806,13 @@ def test_launcher_path_without_openai_compat(claude_deploy, monkeypatch, agent, 
     assert agent_res.exit_code == tool_res.exit_code == 0, agent_res.output
     assert len(rec.calls) == 2
     assert rec.calls[0] == rec.calls[1]
-    expected = [CLAUDE, "-p", "--settings", str(claude_deploy["root"] / PROFILE_REL)]
+    expected = [
+        CLAUDE,
+        "-p",
+        "--settings",
+        str(claude_deploy["root"] / PROFILE_REL),
+        *PERSONA_ARGS,
+    ]
     if "--json" in args:
         expected += ["--output-format", "json"]
     assert rec.calls[0]["argv"] == expected
@@ -872,7 +878,9 @@ def test_system_prompt_content():
         assert skill in SYSTEM_PROMPT
         assert (SKILLS_DIR / skill / "SKILL.md").is_file()
     assert "refuse" in lowered and "do not guess" in lowered and "evidence" in lowered
-    assert "ostack-agent" not in SYSTEM_PROMPT
+    # M5.2 item 8: "ostack-agent" is only the persona identity, never a command.
+    assert SYSTEM_PROMPT.count("ostack-agent") == 1
+    assert SYSTEM_PROMPT.startswith("You are ostack-agent, ")
 
 
 def test_system_prompt_never_suggests_widening_permissions():
@@ -899,7 +907,7 @@ def test_system_prompt_never_suggests_widening_permissions():
         "paste the output",
     ):
         assert phrase in rule, phrase
-    assert "ostack-agent" not in SYSTEM_PROMPT
+    assert SYSTEM_PROMPT.count("ostack-agent") == 1
 
 
 def test_build_messages():
@@ -922,6 +930,8 @@ def test_prompt_module_imports():
         "ostack_agent.agent.provider.ROLE_SYSTEM",
         "ostack_agent.agent.provider.ROLE_USER",
         "ostack_agent.agent.provider.Message",
+        "ostack_agent.persona",
+        "ostack_agent.persona.PERSONA",
     }
 
 

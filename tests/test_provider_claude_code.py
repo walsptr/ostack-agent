@@ -21,6 +21,7 @@ from ostack_agent.agent.provider import (
 )
 from ostack_agent.agent.tools import MAX_OUTPUT_CHARS, TRUNCATED_MARKER, ToolResult
 from ostack_agent.launcher import Preflight
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 from ostack_agent.providers.claude_code import (
     INVALID_OUTPUT,
     INVALID_RESUME,
@@ -703,6 +704,8 @@ BASE_ARGV = [
     "--output-format",
     "stream-json",
     "--verbose",
+    "--append-system-prompt",
+    CLAUDE_CODE_PROMPT,
 ]
 
 

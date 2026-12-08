@@ -22,6 +22,7 @@ from ostack_agent import agent_app, agent_cli, cli, launcher
 from ostack_agent.agent.provider import TextDelta
 from ostack_agent.config import load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 from ostack_agent.providers.claude_code import ToolResultView, ToolUseView
 from tests.test_claude_runner import FAKE_CLAUDE
 from tests.test_cli_launcher import REPO_PROFILE
@@ -283,6 +284,8 @@ def test_argv_is_stream_argv_and_question_only_on_stdin(env, monkeypatch, tmp_pa
         "--output-format",
         "stream-json",
         "--verbose",
+        "--append-system-prompt",
+        CLAUDE_CODE_PROMPT,
     ]
     assert rec.calls[0]["argv"] == expected
     assert rec.calls[0]["cwd"] == str(env["root"])

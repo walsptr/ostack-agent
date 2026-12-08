@@ -39,6 +39,7 @@ from ostack_agent.agent.provider import ProviderError, TextDelta, Usage
 from ostack_agent.agent.tools import cap_output
 from ostack_agent.agent.transcript import clean_text
 from ostack_agent.launcher import Preflight
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 from ostack_agent.redact import redact_text
 
 PROVIDER_NAME = "claude-code"
@@ -357,6 +358,9 @@ class ClaudeStreamState:
 def stream_argv(pre: Preflight, resume: Optional[str] = None) -> List[str]:
     """argv of one ``claude`` stream-json run; the question goes on stdin.
 
+    The fixed persona :data:`ostack_agent.persona.CLAUDE_CODE_PROMPT` is
+    always appended with ``--append-system-prompt`` (before ``--resume``).
+
     ``resume`` (a session id from a previous :class:`SessionInfo`) adds
     ``--resume <id>`` and must be a lowercase UUID (``ValueError`` otherwise,
     the value is not echoed).
@@ -371,6 +375,8 @@ def stream_argv(pre: Preflight, resume: Optional[str] = None) -> List[str]:
         "--output-format",
         "stream-json",
         "--verbose",
+        "--append-system-prompt",
+        CLAUDE_CODE_PROMPT,
     ]
     if resume is not None:
         if not is_session_id(resume):

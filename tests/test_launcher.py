@@ -35,11 +35,13 @@ from ostack_agent.launcher import (
     preflight,
     secret_env_names,
 )
+from ostack_agent.persona import CLAUDE_CODE_PROMPT
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "src" / "ostack_agent"
 REPO_PROFILE = ROOT / "runtime" / "claude-settings.json"
 CLAUDE = "/opt/fake/bin/claude"
+PERSONA_ARGS = ["--append-system-prompt", CLAUDE_CODE_PROMPT]
 VENV_BIN = "/opt/venv/bin"
 
 FORBIDDEN_FLAGS = (
@@ -747,11 +749,11 @@ def pre():
 
 
 def test_chat_argv(pre):
-    assert chat_argv(pre) == [CLAUDE, "--settings", "/d/" + PROFILE_REL]
+    assert chat_argv(pre) == [CLAUDE, "--settings", "/d/" + PROFILE_REL, *PERSONA_ARGS]
 
 
 def test_ask_argv(pre):
-    assert ask_argv(pre, False) == [CLAUDE, "-p", "--settings", "/d/" + PROFILE_REL]
+    assert ask_argv(pre, False) == [CLAUDE, "-p", "--settings", "/d/" + PROFILE_REL, *PERSONA_ARGS]
     assert ask_argv(pre) == ask_argv(pre, False)
 
 
@@ -761,6 +763,7 @@ def test_ask_argv_json(pre):
         "-p",
         "--settings",
         "/d/" + PROFILE_REL,
+        *PERSONA_ARGS,
         "--output-format",
         "json",
     ]
@@ -803,7 +806,7 @@ def test_source_reads_no_extra_args_env():
         and isinstance(node.value, str)
         and node.value.startswith("-")
     }
-    assert options == {"-p", "--settings", "--output-format"}
+    assert options == {"-p", "--settings", "--output-format", "--append-system-prompt"}
 
 
 # --------------------------------------------------------------------------
@@ -911,9 +914,13 @@ def test_launcher_imports_only_stdlib_and_config():
     for name in _imports(PKG / "launcher.py"):
         top = name.split(".")[0]
         if top == "ostack_agent":
-            assert name in ("ostack_agent", "ostack_agent.config") or name.startswith(
-                "ostack_agent.config."
-            ), name
+            # persona: the fixed claude-code prompt (pure constants, M5.2 item 8).
+            assert name in (
+                "ostack_agent",
+                "ostack_agent.config",
+                "ostack_agent.persona",
+                "ostack_agent.persona.CLAUDE_CODE_PROMPT",
+            ) or name.startswith("ostack_agent.config."), name
         else:
             assert top in STDLIB_ALLOWED, name
 

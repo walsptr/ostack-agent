@@ -978,6 +978,18 @@ is not echoed) or an unknown node, or no node has the role `edpm`
 Without an `agent:` section, `ostack-agent` is exactly `ostack chat` /
 `ostack ask` (Claude Code started directly).
 
+**Persona.** With both providers the model is told that it is
+`ostack-agent`, a strictly read-only OpenStack operations assistant that
+offers only the `ostack` capabilities (information, control plane health,
+logs, request ID tracing, RCA). It answers in the language of the question,
+never uses or asks for admin credentials and never suggests widening
+permissions; when more access is needed it asks you to run the command
+yourself and paste the output. The prompt is a constant in the code
+(`ostack_agent/persona.py`): `openai-compat` starts its system prompt with
+it, and every `claude` launch (`ostack-agent`, `ostack chat`/`ask`) passes it
+as one fixed `--append-system-prompt` argument. It cannot be changed through
+`config.yaml`, the environment or the question.
+
 ### Choosing and setting up a provider
 
 | | `openai-compat` | `claude-code` |

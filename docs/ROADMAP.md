@@ -626,6 +626,10 @@ The lab TUI works but feels not interactive enough. Items (operator request):
    (info, cp-health, logs, trace, RCA); answers in the user's language; never
    suggests using or requesting admin credentials nor widening permissions —
    suggests the operator runs admin commands themselves (R3-10, R3-11).
+   **Done** (`ostack_agent/persona.py`: `PERSONA` starts the openai-compat
+   `SYSTEM_PROMPT`; `CLAUDE_CODE_PROMPT` is one fixed
+   `--append-system-prompt` argument of `stream_argv`, `launcher.chat_argv`
+   and `launcher.ask_argv`; interactive mode still to be checked in the lab).
 9. Line mode (without the `[tui]` extra) also gets a simple banner and spinner.
 10. Progress text never appears in the final output of `ask`; in `ask`,
     progress goes to stderr only (R3-13).
