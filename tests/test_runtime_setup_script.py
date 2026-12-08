@@ -121,7 +121,6 @@ def test_user_name_is_constant():
         r"NOPASSWD",
         r"(^|[;&|(]\s*|\s)sudo\s",
         r"\beval\b",
-        r"\bcurl\b",
         r"\bwget\b",
         r"\bbash\s+-c\b",
         r"\bsh\s+-c\b",
@@ -205,6 +204,7 @@ def test_only_validated_public_key_printed():
         'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
         'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
         "2>/dev/null </dev/null | head -c 256) &&",
+        '[ "$(as_agent head -c 2 -- "$tmp")" = \'#!\' ]; }; then',
     ]
     assert 'if [[ ! "$pub" =~ $PUBKEY_RE ]]; then' in CODE
     assert _index('if [[ ! "$pub" =~ $PUBKEY_RE ]]') < _index('say "$pub"')
@@ -339,6 +339,12 @@ def test_failed_venv_setup_removed_and_fails():
     assert _lines_with(r"\brm\b") == [
         'as_agent rm -rf -- "$VENV_DIR"',
         'rm -f -- "$tmp"',
+        # install_claude_online: download, installer and missing CLI failures
+        'as_agent rm -f -- "$tmp"',
+        'as_agent rm -f -- "$tmp"',
+        'as_agent rm -f -- "$tmp"',
+        'as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"',
+        # setup_provider_cli (--claude-binary)
         'as_agent rm -f -- "$tmp"',
         'as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"',
     ]
@@ -389,9 +395,10 @@ _ROOT_HOME_ALLOWED = {
     'chmod 0700 "$AGENT_HOME"',
     # case pattern on the agent's mktemp output (no file access by root)
     '"$LOCAL_BIN_DIR"/.claude.??????) ;;',
+    '"$LOCAL_DIR"/.claude-install.??????) ;;',
 }
 _AGENT_PREFIX = re.compile(
-    r"^(as_agent |agent_exists |say |fail |readonly |for d in |(pub|tmp|out)=\$\(as_agent )"
+    r"^(as_agent |agent_exists |say |fail |readonly |for d in |(pub|tmp|out|size)=\$\(as_agent )"
 )
 
 
@@ -633,10 +640,10 @@ def test_root_check_after_argument_parsing():
 def test_help_mentions_no_extras(tmp_path):
     result = _run(["--help"], tmp_path)
     assert result.returncode == 0
-    assert (
-        "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH] [-h|--help]"
-        in result.stdout
-    )
+    assert result.stdout.splitlines()[:2] == [
+        "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH |",
+        "                             --claude-version stable|latest|X.Y.Z] [-h|--help]",
+    ]
     assert "--no-extras  install the package without the [osc,tui] extras" in result.stdout
     assert result.stderr == ""
 
@@ -1047,7 +1054,32 @@ EXISTING_LINES = [
 ]
 SUDO_ENV = {"SUDO_UID": str(os.getuid())}
 
+# The network is never used: any agent argv that contains /usr/bin/curl is
+# answered by fake_curl, which logs the URL and output path and (for a real
+# output file) writes FAKE_BODY, the fake installer. FAKE_CURL: ok, offline
+# (connectivity check fails), fetch-fail (download fails), too-big (the
+# download is 1 MiB + 1 byte, as when the server sends no Content-Length).
 FAKE_AGENT = r"""
+fake_curl() {
+    local out= url= prev= x
+    for x in "$@"; do
+        case "$prev" in
+            --output) out=$x ;;
+            --url) url=$x ;;
+        esac
+        prev=$x
+    done
+    printf '%s %s\n' "$url" "$out" >>"$FAKE_CURL_LOG"
+    if [ "$out" = /dev/null ]; then
+        [ "${FAKE_CURL:-ok}" != offline ]
+        return
+    fi
+    [ "${FAKE_CURL:-ok}" != fetch-fail ] || return 22
+    printf '%s' "$FAKE_BODY" >"$out"
+    if [ "${FAKE_CURL:-ok}" = too-big ]; then
+        truncate -s 1048577 -- "$out"
+    fi
+}
 runuser() {
     printf '%s\037' "$@" >>"$FAKE_LOG"
     printf '\n' >>"$FAKE_LOG"
@@ -1062,8 +1094,38 @@ runuser() {
     for x in "$@"; do
         a+=("${x//\/home\/ostack-agent/$FAKE_HOME}")
     done
+    for x in "${a[@]}"; do
+        if [ "$x" = /usr/bin/curl ]; then
+            fake_curl "${a[@]}"
+            return
+        fi
+    done
     "${a[@]}" | sed -e "s|$FAKE_HOME|/home/ostack-agent|g"
 }
+"""
+
+
+INSTALLER_URL = "https://claude.ai/install.sh"
+# Fake official installer (written by fake_curl): logs how it was run, then
+# (FAKE_INSTALLER ok) lays out the CLI like the real one, a symlink in
+# ~/.local/bin to a version file, and prints noise that must never be shown.
+FAKE_INSTALLER = r"""#!/bin/bash
+{
+    printf 'path=%s\n' "$0"
+    printf 'args=%s\n' "$*"
+    printf 'stdin=%s\n' "$(readlink /proc/self/fd/0)"
+} >>"$FAKE_INSTALLER_LOG"
+case "$FAKE_INSTALLER" in
+    fail) exit 3 ;;
+    noop) exit 0 ;;
+esac
+d="$FAKE_HOME/.local/share/claude/versions"
+mkdir -p "$d"
+printf '#!/bin/sh\nprintf "%%s\\n" "2.1.5 (Claude Code)"\n' >"$d/2.1.5"
+chmod 0755 "$d/2.1.5"
+ln -s "$d/2.1.5" "$FAKE_HOME/.local/bin/claude"
+echo "installer-noise SECRET-TOKEN"
+echo "installer-noise-stderr" >&2
 """
 
 
@@ -1077,9 +1139,12 @@ def _cli_probe(hook=""):
         "as_agent",
         "agent_exists",
         "parse_args",
+        "check_claude_version",
         "check_claude_binary",
         "report_claude_version",
         "copy_claude_binary",
+        "agent_fetch_installer",
+        "install_claude_online",
         "setup_provider_cli",
     )
     return "\n".join(
@@ -1090,6 +1155,7 @@ def _cli_probe(hook=""):
             *[_raw_function(name) for name in names],
             FAKE_AGENT,
             'parse_args "$@"',
+            "check_claude_version",
             "check_claude_binary",
             hook,
             "setup_provider_cli",
@@ -1104,18 +1170,24 @@ def _fake_cli(path, out="2.1.3 (Claude Code)", rc=0, mode=0o755):
     return path
 
 
-def _run_cli(tmp_path, args, fail="", hook="", race=False):
+def _run_cli(tmp_path, args, fail="", hook="", race=False, curl="ok", body=None, installer="ok"):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     log = tmp_path / "agent.log"
-    if log.exists():
-        log.unlink()
+    for name in ("agent.log", "curl.log", "installer.log"):
+        if (tmp_path / name).exists():
+            (tmp_path / name).unlink()
     env = {
         "PATH": "/usr/bin:/bin",
         "FAKE_LOG": str(log),
         "FAKE_HOME": str(home),
         "FAKE_FAIL": fail,
         "FAKE_RACE": "1" if race else "",
+        "FAKE_CURL": curl,
+        "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+        "FAKE_BODY": FAKE_INSTALLER if body is None else body,
+        "FAKE_INSTALLER": installer,
+        "FAKE_INSTALLER_LOG": str(tmp_path / "installer.log"),
         **SUDO_ENV,
     }
     result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
@@ -1212,17 +1284,11 @@ def test_cli_existing_symlink_from_installer_is_kept(tmp_path):
     assert "2.0.0" not in result.stdout
 
 
-def test_cli_missing_without_option_is_a_hint_not_an_error(tmp_path):
+def test_cli_missing_without_option_installs_online(tmp_path):
     result, calls, home = _run_cli(tmp_path, [])
     assert result.returncode == 0, result.stderr
-    assert calls == [["test", "-e", CLAUDE_BIN], ["test", "-L", CLAUDE_BIN]]
-    assert _home_files(home) == []
-    assert result.stdout.splitlines() == [
-        f"provider CLI: not installed ({CLAUDE_BIN} missing; needed only by",
-        "  the claude-code provider). To install it offline, rerun with",
-        "  --claude-binary /absolute/path/to/claude (a copy of the Claude CLI binary)",
-    ]
-    assert result.stderr == ""
+    assert _curl_log(tmp_path)[0] == f"{INSTALLER_URL} /dev/null"
+    assert (home / ".local" / "bin" / "claude").is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -1451,7 +1517,8 @@ def test_claude_paths_are_fixed_constants():
     assert _index("if out=$(as_agent /usr/bin/setsid") + 1 == _index(
         "2>/dev/null </dev/null | head -c 256) &&"
     )
-    assert CODE.count("report_claude_version") == 1
+    # Called once per install path (offline copy, official installer).
+    assert CODE.count("report_claude_version") == 2
     # Root only opens the validated source, on stdin of the copy function.
     assert 'copy_claude_binary "$tmp" 2>/dev/null <"$CLAUDE_SRC" &&' in CODE
     assert len(_lines_with(r"<\s*\"?\$CLAUDE_SRC")) == 1
@@ -1479,7 +1546,7 @@ def test_header_and_help_document_claude_binary(tmp_path):
         "--claude-binary <absolute path>",
         "never overwritten",
         "root only reads it",
-        "No network access",
+        "an existing CLI is never run and no network access is made for it",
     ):
         assert phrase in text, phrase
     result = _run(["--help"], tmp_path)
@@ -1540,3 +1607,407 @@ def test_claude_binary_owned_by_sudo_caller_passes_validation(tmp_path):
     result = _run(["--claude-binary", str(path)], tmp_path, SUDO_ENV)
     assert result.returncode == 2
     assert "must be run as root" in result.stderr
+
+
+# 12. provider CLI online install with the official installer (fake curl and
+# installer; the network is never used).
+
+
+def _curl_call(out, seconds):
+    return [
+        "/usr/bin/timeout",
+        "-k",
+        "5",
+        str(seconds + 10),
+        "/usr/bin/curl",
+        "-q",
+        "--silent",
+        "--fail",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "3",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        str(seconds),
+        "--max-filesize",
+        "1048576",
+        "--output",
+        out,
+        "--url",
+        INSTALLER_URL,
+    ]
+
+
+PROBE_CALL = _curl_call("/dev/null", 20)
+INSTALL_TMP_RE = re.escape(LOCAL_DIR) + r"/\.claude-install\.[A-Za-z0-9]{6}"
+
+
+def _install_call(tmp, version="stable"):
+    return [
+        "/usr/bin/setsid",
+        "-w",
+        "/usr/bin/timeout",
+        "-k",
+        "10",
+        "900",
+        "/usr/bin/bash",
+        "--",
+        tmp,
+        version,
+    ]
+
+
+def _curl_log(tmp_path):
+    log = tmp_path / "curl.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _installer_log(tmp_path):
+    log = tmp_path / "installer.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _is_curl(call):
+    return "/usr/bin/curl" in call
+
+
+ONLINE_START = [
+    f"provider CLI: {CLAUDE_BIN} missing; installing it online with the official",
+    "  installer as ostack-agent (stable)",
+]
+
+
+def test_cli_online_install_downloads_to_file_then_runs_it_as_agent(tmp_path):
+    result, calls, home = _run_cli(tmp_path, [])
+    assert result.returncode == 0, result.stderr
+    # Every call went through runuser ... env -i (checked by _run_cli).
+    start = calls.index(PROBE_CALL)
+    tmp = calls[start + 1 :][1][-3]
+    assert re.fullmatch(INSTALL_TMP_RE, tmp), tmp
+    assert calls[start:] == [
+        PROBE_CALL,
+        ["mktemp", "--", LOCAL_DIR + "/.claude-install.XXXXXX"],
+        _curl_call(tmp, 60),
+        ["stat", "-c", "%s", "--", tmp],
+        ["head", "-c", "2", "--", tmp],
+        _install_call(tmp),
+        ["test", "-e", CLAUDE_BIN],
+        VERSION_CALL,
+        ["rm", "-f", "--", tmp],
+    ]
+    # ~/.local and ~/.local/bin are checked and created first, as for 20a.
+    assert calls.index(["mkdir", "-m", "0700", "--", AGENT_BIN_DIR]) < start
+    assert calls[0] == ["test", "-e", CLAUDE_BIN]
+    # Download first (to the file), then that same file is run with bash as
+    # an argument; the installer's stdin is /dev/null, never a pipe.
+    mapped = tmp.replace("/home/ostack-agent", str(home))
+    assert _curl_log(tmp_path) == [f"{INSTALLER_URL} /dev/null", f"{INSTALLER_URL} {mapped}"]
+    assert _installer_log(tmp_path) == [f"path={mapped}", "args=stable", "stdin=/dev/null"]
+    assert (home / ".local" / "bin" / "claude").is_symlink()
+    assert not [p for p in _home_files(home) if ".claude-install." in p]
+    assert result.stdout.splitlines() == [
+        *ONLINE_START,
+        f"provider CLI installed: {CLAUDE_BIN} (official installer)",
+        "provider CLI: installed (version 2.1.5)",
+    ]
+    out = result.stdout + result.stderr
+    assert "installer-noise" not in out and "SECRET" not in out
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("version", ["stable", "latest", "2.0.14", "10.200.3000"])
+def test_cli_online_install_passes_channel_or_version(tmp_path, version):
+    result, calls, _ = _run_cli(tmp_path, ["--claude-version", version])
+    assert result.returncode == 0, result.stderr
+    installs = [c for c in calls if c[:1] == ["/usr/bin/setsid"] and "/usr/bin/bash" in c]
+    assert len(installs) == 1
+    assert installs[0][-1] == version
+    assert _installer_log(tmp_path)[1] == f"args={version}"
+    assert f"  installer as ostack-agent ({version})" in result.stdout.splitlines()
+
+
+OFFLINE_MESSAGE = (
+    "setup-runtime-user: cannot reach the official Claude CLI installer over HTTPS as"
+    " ostack-agent; provider CLI not installed. Install it offline with --claude-binary"
+    " /absolute/path/to/claude, or run the online install on a bastion or host with"
+    " internet access. The earlier steps are done and kept; rerun with one of these to"
+    " finish the setup\n"
+)
+
+
+def test_cli_online_no_connectivity_exit_1_without_temp_file(tmp_path):
+    result, calls, home = _run_cli(tmp_path, [], curl="offline")
+    assert result.returncode == 1
+    assert result.stderr == OFFLINE_MESSAGE
+    assert calls[-1] == PROBE_CALL
+    assert [c for c in calls if c[0] == "mktemp"] == []
+    assert _curl_log(tmp_path) == [f"{INSTALLER_URL} /dev/null"]
+    assert _installer_log(tmp_path) == []
+    assert _home_files(home) == [".local", ".local/bin"]
+    assert result.stdout.splitlines() == ONLINE_START
+
+
+@pytest.mark.parametrize(
+    ("curl", "body"),
+    [
+        ("fetch-fail", None),
+        ("ok", ""),
+        ("too-big", None),
+        ("ok", "<html>captive portal</html>\n"),
+    ],
+    ids=["fetch-fail", "empty", "too-big", "not-a-script"],
+)
+def test_cli_online_bad_download_removed_installer_not_run(tmp_path, curl, body):
+    result, calls, home = _run_cli(tmp_path, [], curl=curl, body=body)
+    assert result.returncode == 1
+    assert [c for c in calls if "/usr/bin/bash" in c] == []
+    assert _installer_log(tmp_path) == []
+    assert calls[-1][:3] == ["rm", "-f", "--"]
+    assert re.fullmatch(INSTALL_TMP_RE, calls[-1][3])
+    assert _home_files(home) == [".local", ".local/bin"]
+    assert result.stderr == (
+        "setup-runtime-user: downloading the official Claude CLI installer failed (or it is"
+        " empty, too large or not a script); temporary file removed; provider CLI not"
+        " installed\n"
+    )
+    assert "provider CLI installed" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("installer", "message"),
+    [
+        (
+            "fail",
+            "setup-runtime-user: the official Claude CLI installer failed or timed out;"
+            " temporary file removed; provider CLI not installed (rerun to retry, or use"
+            " --claude-binary)\n",
+        ),
+        (
+            "noop",
+            f"setup-runtime-user: the official Claude CLI installer finished but {CLAUDE_BIN}"
+            " is missing; temporary file removed; provider CLI not installed\n",
+        ),
+    ],
+)
+def test_cli_online_installer_failure_exit_1_temp_removed(tmp_path, installer, message):
+    result, calls, home = _run_cli(tmp_path, [], installer=installer)
+    assert result.returncode == 1
+    assert result.stderr == message
+    assert calls[-1][:3] == ["rm", "-f", "--"]
+    assert VERSION_CALL not in calls
+    assert _home_files(home) == [".local", ".local/bin"]
+    assert "installer-noise" not in result.stdout + result.stderr
+    assert "provider CLI installed" not in result.stdout
+
+
+def test_cli_existing_makes_no_network_access(tmp_path):
+    home = tmp_path / "home"
+    _fake_cli(home / ".local" / "bin" / "claude")
+    for args in ([], ["--claude-version", "latest"]):
+        result, calls, _ = _run_cli(tmp_path, args)
+        assert result.returncode == 0, result.stderr
+        assert calls == [["test", "-e", CLAUDE_BIN]]
+        assert _curl_log(tmp_path) == []
+        assert _installer_log(tmp_path) == []
+        assert result.stdout.splitlines() == EXISTING_LINES
+
+
+def test_cli_offline_binary_path_makes_no_network_access(tmp_path):
+    src = _fake_cli(tmp_path / "media" / "claude")
+    result, calls, _ = _run_cli(tmp_path, ["--claude-binary", str(src)])
+    assert result.returncode == 0, result.stderr
+    assert [c for c in calls if _is_curl(c)] == []
+    assert _curl_log(tmp_path) == []
+    assert _installer_log(tmp_path) == []
+
+
+# --claude-version usage errors (whole script, before the root check and any
+# change; the value is never echoed).
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--claude-version"], "--claude-version needs a value (see --help)"),
+        (["--claude-version", ""], "--claude-version needs a value (see --help)"),
+        (
+            ["--claude-version", "stable", "--claude-version", "latest"],
+            "--claude-version given more than once",
+        ),
+        (
+            ["--claude-version", MARK],
+            "--claude-version must be stable, latest or X.Y.Z (see --help)",
+        ),
+        (
+            ["--claude-version", "stable", "--claude-binary", f"/{MARK}/claude"],
+            "--claude-version cannot be used with --claude-binary (see --help)",
+        ),
+        (
+            ["--claude-binary", f"/{MARK}/claude", "--claude-version", "1.2.3"],
+            "--claude-version cannot be used with --claude-binary (see --help)",
+        ),
+    ],
+)
+def test_claude_version_usage_errors_exit_2_not_echoed(tmp_path, args, message):
+    result = _run(args, tmp_path)
+    assert result.returncode == 2
+    assert result.stderr == f"setup-runtime-user: {message}\n"
+    assert result.stdout == ""
+    assert MARK not in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "STABLE",
+        "Stable",
+        "stable ",
+        " stable",
+        "beta",
+        "v1.2.3",
+        "1.2",
+        "1.2.3.4",
+        "1.2.3-beta",
+        "1.2.3\n",
+        "1.2.3;id",
+        "1234567.1.1",
+        "../1.2.3",
+        "-1.2.3",
+        "--help",
+    ],
+)
+def test_claude_version_invalid_value_exit_2_not_echoed(tmp_path, value):
+    result = _run(["--claude-version", value], tmp_path)
+    assert result.returncode == 2
+    assert result.stderr == (
+        "setup-runtime-user: --claude-version must be stable, latest or X.Y.Z (see --help)\n"
+    )
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+@NOT_ROOT
+@pytest.mark.parametrize("value", ["stable", "latest", "0.0.1", "2.1.14"])
+def test_claude_version_valid_then_root_check(tmp_path, value):
+    result = _run(["--no-extras", "--claude-version", value], tmp_path)
+    assert result.returncode == 2
+    assert result.stderr == "setup-runtime-user: must be run as root; nothing was changed\n"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_claude_version_checked_after_parse_before_root_and_binary():
+    check = CODE.index("check_claude_version")
+    assert CODE.index('parse_args "$@"') + 1 == check
+    assert check < CODE.index("check_claude_binary") < _index('if [ "$(id -u)" -ne 0 ]; then')
+    assert (
+        "readonly CLAUDE_CHANNEL_RE='^(stable|latest|[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6})$'"
+        in (CODE)
+    )
+    assert "CLAUDE_VERSION=stable" in CODE
+
+
+def test_help_documents_claude_version(tmp_path):
+    result = _run(["--help"], tmp_path)
+    assert result.returncode == 0
+    assert "  --claude-version stable|latest|X.Y.Z" in result.stdout
+    assert "Claude CLI with the official installer (default stable;" in result.stdout
+    header = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    text = " ".join(" ".join(header).replace("#", " ").split())
+    for phrase in (
+        "--claude-version <stable|latest|X.Y.Z>",
+        "official installer",
+        "never piped into a shell",
+        "Root never runs or opens the download",
+    ):
+        assert phrase in text, phrase
+
+
+# Static rules of the online path.
+
+
+def _function_lines(name):
+    start = CODE.index(f"{name}() {{")
+    end = CODE.index("}", start)
+    return CODE[start + 1 : end]
+
+
+def test_curl_only_in_the_fetch_function_as_agent_with_fixed_url():
+    body = _function_lines("agent_fetch_installer")
+    curl_lines = _lines_with(r"\bcurl\b")
+    assert curl_lines and all(line in body for line in curl_lines)
+    assert len(curl_lines) == 1
+    command = " ".join(body)
+    assert command.startswith("as_agent /usr/bin/timeout -k 5 ")
+    assert " /usr/bin/curl -q " in command
+    for option in (
+        "--fail",
+        "--proto =https",
+        "--proto-redir =https",
+        "--max-redirs 3",
+        "--connect-timeout 10",
+        '--max-time "$2"',
+        '--max-filesize "$CLAUDE_INSTALLER_MAX_BYTES"',
+        '--url "$CLAUDE_INSTALLER_URL"',
+        "</dev/null >/dev/null 2>&1",
+    ):
+        assert option in command, option
+    assert "|" not in command
+    # The URL constant is used only there and is a fixed HTTPS URL.
+    assert "readonly CLAUDE_INSTALLER_URL=https://claude.ai/install.sh" in CODE
+    uses = _lines_with(r"CLAUDE_INSTALLER_URL")
+    assert uses == ["readonly CLAUDE_INSTALLER_URL=https://claude.ai/install.sh", body[-1]]
+    assert not re.search(r"\$\{CLAUDE_INSTALLER_URL:?[-=+?]", TEXT)
+    assert "export CLAUDE" not in TEXT
+    assert len(_lines_with(r"\bagent_fetch_installer\b")) == 3
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"\|\s*(/usr)?(/bin/)?(ba)?sh\b",
+        r"\|\s*as_agent\b.*\b(ba)?sh\b",
+        r"\bsource\b",
+        r"(^|\s)\.\s+\"?\$",
+        r"<\s*\"?\$tmp",
+        r"<\(",
+    ],
+)
+def test_installer_never_piped_sourced_or_read_by_root(pattern):
+    assert _lines_with(pattern) == []
+
+
+def test_installer_run_as_agent_in_new_session_with_limits():
+    body = _function_lines("install_claude_online")
+    runs = [line for line in body if "/usr/bin/bash" in line]
+    assert runs == ['/usr/bin/bash -- "$tmp" "$CLAUDE_VERSION" </dev/null >/dev/null 2>&1; then']
+    previous = body[body.index(runs[0]) - 1]
+    assert previous == (
+        'if ! as_agent /usr/bin/setsid -w /usr/bin/timeout -k 10 "$CLAUDE_INSTALL_SECONDS" \\'
+    )
+    # Every line that names the downloaded file is a command of the agent
+    # (or the case check of its name, a message or the version report).
+    for line in body:
+        if "$tmp" in line and line not in runs:
+            assert re.match(
+                r'^(if ! \{ )?(as_agent |agent_fetch_installer |size=\$\(as_agent |\[ "\$\(as_agent'
+                r'|case "\$tmp" in|tmp=\$\(as_agent )',
+                line,
+            ), line
+    for name, value in (
+        ("CLAUDE_INSTALLER_MAX_BYTES", "1048576"),
+        ("CLAUDE_PROBE_SECONDS", "20"),
+        ("CLAUDE_FETCH_SECONDS", "60"),
+        ("CLAUDE_INSTALL_SECONDS", "900"),
+    ):
+        assert f"readonly {name}={value}" in CODE
+        assert len(_lines_with(rf"\b{name}=")) == 1

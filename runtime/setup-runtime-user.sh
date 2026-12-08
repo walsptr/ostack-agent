@@ -38,11 +38,20 @@
 #     or others) before any host change, root only reads it and streams it
 #     on stdin to the agent, which writes a temporary file in ~/.local/bin,
 #     chmod 0755 and hard-links it to the final name (ln -T, never
-#     overwrites). Without the option a missing CLI is not an error: a hint
-#     is printed. Only the CLI just installed is run ("claude --version" as
+#     overwrites). Without the option a missing CLI is installed online with
+#     the official installer (fixed HTTPS URL CLAUDE_INSTALLER_URL), all as
+#     the agent: one short HTTPS request checks connectivity, the installer
+#     is downloaded to a new file of the agent (HTTPS only, also on
+#     redirects, size and time capped), then that file is run with bash
+#     (never piped into a shell) in a new session without terminal, stdin
+#     /dev/null, output dropped, under a fixed time limit, with the channel
+#     or version of --claude-version (stable by default). Root never runs or
+#     opens the download. No connectivity, a failed download or installer
+#     stops (exit 1) with a fixed message; --claude-binary is the offline
+#     alternative. Only the CLI just installed is run ("claude --version" as
 #     the agent, in a new session without terminal) and its version printed
 #     only when it matches a strict X.Y.Z pattern; an existing CLI is never
-#     run. No network access.
+#     run and no network access is made for it.
 #   - final check: the user must not be able to read the TripleO secrets of
 #     the stack user; prints FAIL and exits 1 otherwise (it never changes
 #     permissions under /home/stack)
@@ -55,8 +64,10 @@
 #
 # Options: -h|--help prints usage; --no-extras skips the [osc,tui] extras
 # (at most once); --claude-binary <path> installs the Claude CLI from that
-# file when it is missing (at most once). Any other argument is a usage
-# error; no argument value is ever echoed.
+# file when it is missing (at most once); --claude-version
+# <stable|latest|X.Y.Z> picks the channel or version of the online install
+# (at most once, default stable, not with --claude-binary). Any other
+# argument is a usage error; no argument value is ever echoed.
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
@@ -92,6 +103,18 @@ readonly CLAUDE_BIN="$LOCAL_BIN_DIR/claude"
 readonly CLAUDE_MAX_BYTES=1073741824
 # Only this much of "claude --version" is printed: a plain X.Y.Z version.
 readonly CLAUDE_VERSION_RE='^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})( |$)'
+# Official installer of the Claude CLI (fixed HTTPS URL, never from arguments
+# or environment). It is downloaded to a file as the agent and run from that
+# file as the agent, never piped into a shell.
+readonly CLAUDE_INSTALLER_URL=https://claude.ai/install.sh
+# Largest accepted installer download (1 MiB) and the time limits (seconds)
+# of the connectivity check, the download and the installer run.
+readonly CLAUDE_INSTALLER_MAX_BYTES=1048576
+readonly CLAUDE_PROBE_SECONDS=20
+readonly CLAUDE_FETCH_SECONDS=60
+readonly CLAUDE_INSTALL_SECONDS=900
+# Accepted --claude-version values: a channel or a strict X.Y.Z version.
+readonly CLAUDE_CHANNEL_RE='^(stable|latest|[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -122,7 +145,8 @@ fail() {
 }
 
 usage() {
-    say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH] [-h|--help]"
+    say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH |"
+    say "                             --claude-version stable|latest|X.Y.Z] [-h|--help]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
@@ -133,6 +157,10 @@ usage() {
     say "               path, regular executable file owned by root or the invoking"
     say "               user, not group/other writable) as $CLAUDE_BIN"
     say "               when it is missing; an existing one is never replaced"
+    say "  --claude-version stable|latest|X.Y.Z"
+    say "               channel or version for the online install of a missing"
+    say "               Claude CLI with the official installer (default stable;"
+    say "               downloaded to a file and run as $AGENT_USER)"
     say "  -h, --help   show this help and exit"
 }
 
@@ -147,11 +175,14 @@ agent_exists() {
     as_agent test -e "$1" || as_agent test -L "$1"
 }
 
-# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), PIP_TARGET and
-# CLAUDE_SRC (empty unless --claude-binary is given).
+# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), PIP_TARGET,
+# CLAUDE_SRC (empty unless --claude-binary is given), CLAUDE_VERSION (stable
+# unless --claude-version is given) and CLAUDE_VERSION_GIVEN (0 or 1).
 parse_args() {
     INSTALL_EXTRAS=1
     CLAUDE_SRC=
+    CLAUDE_VERSION=stable
+    CLAUDE_VERSION_GIVEN=0
     local claude_given=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -170,6 +201,13 @@ parse_args() {
                 CLAUDE_SRC=$2
                 shift
                 ;;
+            --claude-version)
+                [ "$CLAUDE_VERSION_GIVEN" -eq 0 ] || fail 2 "--claude-version given more than once"
+                [ "$#" -ge 2 ] && [ -n "$2" ] || fail 2 "--claude-version needs a value (see --help)"
+                CLAUDE_VERSION_GIVEN=1
+                CLAUDE_VERSION=$2
+                shift
+                ;;
             *)
                 # Never echo the value back.
                 fail 2 "unknown argument (see --help)"
@@ -177,12 +215,22 @@ parse_args() {
         esac
         shift
     done
-    readonly INSTALL_EXTRAS CLAUDE_SRC
+    readonly INSTALL_EXTRAS CLAUDE_SRC CLAUDE_VERSION CLAUDE_VERSION_GIVEN
     if [ "$INSTALL_EXTRAS" -eq 1 ]; then
         readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"
     else
         readonly PIP_TARGET="$DEPLOY_DIR"
     fi
+}
+
+# Validate --claude-version before any host change (the value is never
+# echoed): stable, latest or a strict X.Y.Z, and not with --claude-binary.
+check_claude_version() {
+    if [ "$CLAUDE_VERSION_GIVEN" -eq 1 ] && [ -n "$CLAUDE_SRC" ]; then
+        fail 2 "--claude-version cannot be used with --claude-binary (see --help)"
+    fi
+    [[ "$CLAUDE_VERSION" =~ $CLAUDE_CHANNEL_RE ]] ||
+        fail 2 "--claude-version must be stable, latest or X.Y.Z (see --help)"
 }
 
 # Validate --claude-binary before any host change (the value is never
@@ -306,7 +354,8 @@ publish_pubkey() {
     say "public key copy $verb: $PUB_FILE (root:root 0644, for install.yml)"
 }
 
-# Print the version of the provider CLI just installed from --claude-binary,
+# Print the version of the provider CLI just installed (from --claude-binary
+# or by the official installer run by this script),
 # run as the agent in a new session without a controlling terminal (setsid,
 # stdin /dev/null, stderr dropped, stdout a pipe), so it cannot reach the
 # terminal of root. Only a strict X.Y.Z match is printed, never the raw
@@ -329,9 +378,71 @@ copy_claude_binary() {
         as_agent tee -- "$1" >/dev/null
 }
 
-# Claude CLI of the agent at CLAUDE_BIN: an existing one is kept; a missing
-# one is installed from --claude-binary (root only reads the source, the
-# agent writes every file in its home) or a hint is printed. The final step
+# HTTPS GET of the fixed installer URL as the agent into $1 (/dev/null for
+# the connectivity check, else the agent's temporary file) within $2
+# seconds: no curl config file (-q), HTTPS only, also on redirects (at most
+# 3), HTTP errors fail, size capped, no output shown, stdin /dev/null.
+# The only curl command of this script.
+agent_fetch_installer() {
+    as_agent /usr/bin/timeout -k 5 "$(($2 + 10))" /usr/bin/curl -q --silent --fail --location \
+        --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 10 \
+        --max-time "$2" --max-filesize "$CLAUDE_INSTALLER_MAX_BYTES" --output "$1" \
+        --url "$CLAUDE_INSTALLER_URL" </dev/null >/dev/null 2>&1
+}
+
+# Install a missing Claude CLI online with the official installer, every
+# step as the agent: connectivity check, download to a new file of the
+# agent (name checked), size and "#!" checked, then that file is run with
+# bash (an argument, never stdin or a pipe) in a new session without
+# terminal, stdin /dev/null, output dropped, under a fixed time limit.
+# Root never runs or opens the download. Any failure removes the temporary
+# file and stops (exit 1) with a fixed message.
+install_claude_online() {
+    local tmp size
+    say "provider CLI: $CLAUDE_BIN missing; installing it online with the official"
+    say "  installer as $AGENT_USER ($CLAUDE_VERSION)"
+    if ! agent_fetch_installer /dev/null "$CLAUDE_PROBE_SECONDS"; then
+        fail 1 "cannot reach the official Claude CLI installer over HTTPS as $AGENT_USER;" \
+            "provider CLI not installed. Install it offline with --claude-binary" \
+            "/absolute/path/to/claude, or run the online install on a bastion or host" \
+            "with internet access. The earlier steps are done and kept; rerun with one of" \
+            "these to finish the setup"
+    fi
+    tmp=$(as_agent mktemp -- "$LOCAL_DIR/.claude-install.XXXXXX") ||
+        fail 1 "cannot create a temporary file in $LOCAL_DIR; provider CLI not installed"
+    case "$tmp" in
+        "$LOCAL_DIR"/.claude-install.??????) ;;
+        *) fail 1 "unexpected temporary file name; provider CLI not installed" ;;
+    esac
+    if ! { agent_fetch_installer "$tmp" "$CLAUDE_FETCH_SECONDS" &&
+        size=$(as_agent stat -c %s -- "$tmp") &&
+        [[ "$size" =~ ^[0-9]{1,10}$ ]] && [ "$size" -gt 0 ] &&
+        [ "$size" -le "$CLAUDE_INSTALLER_MAX_BYTES" ] &&
+        [ "$(as_agent head -c 2 -- "$tmp")" = '#!' ]; }; then
+        as_agent rm -f -- "$tmp"
+        fail 1 "downloading the official Claude CLI installer failed (or it is empty," \
+            "too large or not a script); temporary file removed; provider CLI not installed"
+    fi
+    if ! as_agent /usr/bin/setsid -w /usr/bin/timeout -k 10 "$CLAUDE_INSTALL_SECONDS" \
+        /usr/bin/bash -- "$tmp" "$CLAUDE_VERSION" </dev/null >/dev/null 2>&1; then
+        as_agent rm -f -- "$tmp"
+        fail 1 "the official Claude CLI installer failed or timed out; temporary file" \
+            "removed; provider CLI not installed (rerun to retry, or use --claude-binary)"
+    fi
+    if ! as_agent test -e "$CLAUDE_BIN"; then
+        as_agent rm -f -- "$tmp"
+        fail 1 "the official Claude CLI installer finished but $CLAUDE_BIN is missing;" \
+            "temporary file removed; provider CLI not installed"
+    fi
+    say "provider CLI installed: $CLAUDE_BIN (official installer)"
+    report_claude_version
+    as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"
+}
+
+# Claude CLI of the agent at CLAUDE_BIN: an existing one is kept (no network
+# access, never run); a missing one is installed from --claude-binary (root
+# only reads the source, the agent writes every file in its home) or online
+# with the official installer (install_claude_online). The final step
 # is a hard link (ln fails when CLAUDE_BIN appeared meanwhile, so it is
 # never overwritten), then the temporary name is removed.
 setup_provider_cli() {
@@ -339,12 +450,6 @@ setup_provider_cli() {
     if agent_exists "$CLAUDE_BIN"; then
         say "provider CLI $CLAUDE_BIN exists; skipped (not overwritten)"
         say "provider CLI: installed (version not checked; an existing CLI is never run)"
-        return 0
-    fi
-    if [ -z "$CLAUDE_SRC" ]; then
-        say "provider CLI: not installed ($CLAUDE_BIN missing; needed only by"
-        say "  the claude-code provider). To install it offline, rerun with"
-        say "  --claude-binary /absolute/path/to/claude (a copy of the Claude CLI binary)"
         return 0
     fi
     for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
@@ -361,6 +466,10 @@ setup_provider_cli() {
                 fail 1 "cannot create $d; provider CLI not installed"
         fi
     done
+    if [ -z "$CLAUDE_SRC" ]; then
+        install_claude_online
+        return 0
+    fi
     tmp=$(as_agent mktemp -- "$LOCAL_BIN_DIR/.claude.XXXXXX") ||
         fail 1 "cannot create a temporary file in $LOCAL_BIN_DIR; provider CLI not installed"
     case "$tmp" in
@@ -382,6 +491,7 @@ setup_provider_cli() {
 }
 
 parse_args "$@"
+check_claude_version
 check_claude_binary
 
 if [ "$(id -u)" -ne 0 ]; then

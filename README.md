@@ -87,9 +87,51 @@ What the script does:
 - Claude CLI (only needed by the `claude-code` provider) at the fixed path
   `~/.local/bin/claude`, the default location of the official installer.
   An existing one (file or symlink) is never overwritten and never run (it
-  is controlled by `ostack-agent`): the script prints `exists; skipped` and
-  `version not checked`. When it is missing, install it offline from a copy
-  of the Claude CLI binary:
+  is controlled by `ostack-agent`), and no network access is made for it:
+  the script prints `exists; skipped` and `version not checked`.
+
+  **Online (default).** When it is missing and `--claude-binary` is not
+  given, the script installs it with the official native installer of the
+  Claude CLI (the fixed HTTPS URL `CLAUDE_INSTALLER_URL` in the script, the
+  one documented by the vendor, never taken from an argument or the
+  environment), every step as `ostack-agent`:
+
+  1. one short HTTPS request to that URL checks connectivity
+     (`curl --proto =https`, 20 s limit);
+  2. the installer is downloaded to a new temporary file of `ostack-agent`
+     in `~/.local` (HTTPS only, also on redirects, at most 3 redirects,
+     `--fail`, 60 s limit, at most 1 MiB; an empty, oversized or
+     non-script download is removed and the script exits 1);
+  3. that file is run with `bash` as a file (never `curl | bash`, never on
+     stdin) in a new session without a terminal (`setsid`), stdin
+     `/dev/null`, its output dropped, at most 900 s, with the channel or
+     version chosen by `--claude-version` (`stable` by default):
+
+     ```sh
+     sudo runtime/setup-runtime-user.sh                          # stable channel
+     sudo runtime/setup-runtime-user.sh --claude-version latest
+     sudo runtime/setup-runtime-user.sh --claude-version 2.1.14   # pin X.Y.Z
+     ```
+
+  4. `~/.local/bin/claude` must exist afterwards; its version is printed and
+     the temporary file is removed.
+
+  Root never runs or opens the downloaded file. The installer is expected
+  to verify the checksum of the binary it downloads (to be confirmed in the
+  lab). `--claude-version` accepts only
+  `stable`, `latest` or a plain `X.Y.Z`, at most once, and cannot be
+  combined with `--claude-binary`; anything else exits 2 with a fixed
+  message (the value is never echoed). When the host has no HTTPS access to
+  the installer, the script stops with exit 1 and a fixed message that
+  points to the offline option below or to running the online install on a
+  bastion or host with internet access; no temporary file is left, and the
+  steps before it (user, deploy copy, venv, key, public key copy) are done,
+  so a rerun is safe. A failed or timed-out installer, or a missing
+  `~/.local/bin/claude` after it, also exits 1 with the temporary file
+  removed. The script passes no proxy settings to the installer.
+
+  **Offline.** On a host without internet access, install it from a copy
+  of the Claude CLI binary instead:
 
   ```sh
   sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude
@@ -103,15 +145,16 @@ What the script does:
   `ostack-agent`, which writes a temporary file in `~/.local/bin`, sets mode
   `0755` and hard-links it to `~/.local/bin/claude` (`ln -T`, which fails
   instead of overwriting a CLI that appeared meanwhile); on failure the
-  temporary file is removed. A
-  symlinked `~/.local` or `~/.local/bin` stops the script (exit 1). Without
-  `--claude-binary` a missing CLI is not an error, only a hint is printed.
-  Only the CLI just installed is run, once, with `claude --version` as
-  `ostack-agent` in a new session without a terminal (`setsid`, stdin
+  temporary file is removed. This path makes no network access.
+
+  A symlinked `~/.local` or `~/.local/bin` stops the script (exit 1) on both
+  paths. Only the CLI just installed is run, once, with `claude --version`
+  as `ostack-agent` in a new session without a terminal (`setsid`, stdin
   `/dev/null`, 30 s timeout); its version is printed only as a plain
   `X.Y.Z` (`provider CLI: installed (version X.Y.Z)`, else
-  `version unknown`). The script never downloads anything; updates are
-  not done by this script.
+  `version unknown`); the raw output of the installer, `curl` or the CLI is
+  never shown. Updates are not done by this script (auto-update of the CLI
+  is disabled at launch with `DISABLE_AUTOUPDATER=1`).
 - `~/.config/openstack/clouds.yaml`: the script never creates, reads or
   prints its content; the operator fills it (step 3). When the file exists
   it must be a regular file owned by `ostack-agent` (else exit 1; the script
@@ -1086,7 +1129,9 @@ inside your network).
 
 **`claude-code` setup.**
 
-1. Install the Claude CLI for the user `ostack-agent` (offline with
+1. Install the Claude CLI for the user `ostack-agent` (online with the
+   official installer by `sudo runtime/setup-runtime-user.sh`, optionally
+   `--claude-version stable|latest|X.Y.Z`, or offline with
    `sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude`,
    see [step 1](#1-install-on-the-director-or-bastion)) and sign it in
    (`claude setup-token`, then `ostack-agent login`). The preflight uses

@@ -145,9 +145,22 @@ CLAUDE_CLI_PHRASES = (
     "sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude",
     "it never echoes the path",
     "Root only reads the file and streams it to `ostack-agent`",
-    "Without `--claude-binary` a missing CLI is not an error",
     "`provider CLI: installed (version X.Y.Z)`",
-    "The script never downloads anything",
+    "This path makes no network access.",
+    "no network access is made for it",
+    # online install with the official installer (R3-20c)
+    "the fixed HTTPS URL `CLAUDE_INSTALLER_URL` in the script",
+    "never `curl | bash`, never on stdin",
+    "sudo runtime/setup-runtime-user.sh --claude-version latest",
+    "sudo runtime/setup-runtime-user.sh --claude-version 2.1.14",
+    "`stable` by default",
+    "Root never runs or opens the downloaded file.",
+    "The installer is expected to verify the checksum of the binary it downloads"
+    " (to be confirmed in the lab).",
+    "the script stops with exit 1",
+    "so a rerun is safe",
+    "at most 1 MiB",
+    "the raw output of the installer, `curl` or the CLI is never shown",
 )
 
 
@@ -163,7 +176,12 @@ def test_readme_claude_cli_matches_script() -> None:
     assert constants["CLAUDE_BIN"] == home + "/.local/bin/claude"
     assert constants["CLAUDE_MAX_BYTES"] == str(1024**3)
     assert "--claude-binary)" in SCRIPT.read_text(encoding="utf-8")
+    assert "--claude-version)" in SCRIPT.read_text(encoding="utf-8")
+    assert constants["CLAUDE_INSTALLER_URL"] == "https://claude.ai/install.sh"
+    assert constants["CLAUDE_INSTALLER_MAX_BYTES"] == str(1024**2)
     readme = _normalized(README.read_text(encoding="utf-8"))
+    assert "Without `--claude-binary` a missing CLI is not an error" not in readme
+    assert "The script never downloads anything" not in readme
     assert "Install the Claude CLI for the user `ostack-agent` and sign it in (not covered" not in (
         readme
     )
