@@ -3,8 +3,11 @@
 :class:`ClaudeChatController` has the interface of
 :class:`~ostack_agent.tui.controller.ChatController` (``submit``,
 ``cancel``, ``wait``, ``lines``, ``progress``, ``add_note``, ``toggle_last_tool``,
-``set_on_change``, ``busy`` and the same ``RESULT_*`` values; the elapsed
-time of ``progress`` comes from the injected monotonic ``clock``), so
+``set_on_change``, ``busy``, ``last_turn`` and the same ``RESULT_*`` values;
+the elapsed time of ``progress`` and the duration of ``last_turn`` come from
+the injected monotonic ``clock``, the usage of ``last_turn`` is
+``ClaudeTurn.usage``; a cancelled, failed or refused turn leaves
+``last_turn`` unchanged and ``/clear`` resets it), so
 :mod:`ostack_agent.tui.app` drives either one. The Claude session is
 injected (duck-typed: ``turn(question, *, cancel)`` returning an iterator
 of stream items, and ``reset()``); this module starts no process itself.
@@ -91,6 +94,8 @@ from ostack_agent.tui.controller import (
     TURN_FAILED,
     Progress,
     clock_value,
+    finished_turn,
+    turn_duration,
     turn_elapsed,
 )
 from ostack_agent.tui.view import (
@@ -102,6 +107,7 @@ from ostack_agent.tui.view import (
     CMD_MODEL,
     CMD_QUESTION,
     ChatView,
+    LastTurn,
     checked_aliases,
     checked_secrets,
     parse_command,
@@ -177,6 +183,8 @@ class ClaudeChatController:
         self._clock = clock
         # clock() when the active turn started (None: unknown).
         self._turn_started: Optional[float] = None
+        # Duration and usage of the last finished turn (None: none yet).
+        self._last_turn: Optional[LastTurn] = None
         self._on_change = on_change
         self._lock = threading.Lock()
         self._history = ShownHistory()
@@ -208,6 +216,15 @@ class ClaudeChatController:
         """The model ``claude`` reported first (cleaned), None before."""
         with self._lock:
             return self._model
+
+    @property
+    def last_turn(self) -> Optional[LastTurn]:
+        """Duration and usage of the last finished turn; None before any or after ``/clear``.
+
+        A cancelled, failed or refused turn leaves it unchanged.
+        """
+        with self._lock:
+            return self._last_turn
 
     def lines(self) -> List[Tuple[str, str]]:
         """A copy of the rendered view: ``(style class, text)`` per line."""
@@ -310,6 +327,7 @@ class ClaudeChatController:
             self._view.add_note(BUSY_NOTE)
             return RESULT_BUSY
         self._history.clear()
+        self._last_turn = None
         self._view.clear()
         self._view.add_note(CONVERSATION_CLEARED)
         return RESULT_HANDLED
@@ -391,7 +409,11 @@ class ClaudeChatController:
             result, answer, messages = None, None, None
             note = TURN_FAILED.format(name=type(exc).__name__)
         finally:
+            seconds = turn_duration(self._clock, self._turn_started)
             with self._lock:
+                finished = finished_turn(seconds, result)
+                if finished is not None:
+                    self._last_turn = finished
                 if result is not None:
                     shown = None if answer is None else alias_paths(answer, self._aliases)
                     self._view.end_turn(result, answer=shown)

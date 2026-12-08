@@ -77,7 +77,10 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
 :meth:`ChatView.render` returns ``(style class, text)`` pairs, one per
 display line; no text holds a line break or a control character (a tab is
 shown as spaces). :func:`status_line` and :func:`parse_command` give the
-status bar and the slash commands with the rules of the line-based chat.
+status bar and the slash commands with the rules of the line-based chat;
+:func:`turn_stats` gives the statistics of the last finished turn
+(:class:`LastTurn`: duration and token counts, formatted numbers only) that
+the full-screen chat adds to its status bar.
 
 Pure module: no I/O, no processes, no threads, no UI library.
 """
@@ -94,6 +97,7 @@ from ostack_agent.agent.provider import (
     READ_REFERENCE_TOOL_NAME,
     TextDelta,
     ToolCall,
+    Usage,
 )
 from ostack_agent.agent.tools import REFUSED_PREFIX
 from ostack_agent.agent.transcript import clean_text
@@ -121,6 +125,10 @@ MAX_TOOL_BODY_LINES = 200
 MORE_LINES = "[{count} more lines]"
 LIVE_REPLACED = "[live view replaced by the final answer]"
 EMPTY_VALUE = "-"
+# Last-turn statistics of the status bar (turn_stats).
+STATS_LAST_LABEL = "last"
+STATS_TOKENS_LABEL = "tokens"
+STATS_SEPARATOR = " | "
 # The one note of a cancelled turn (both providers; the line-based chat keeps
 # its own stop line).
 TURN_CANCELLED = "cancelled - back to the input"
@@ -249,6 +257,55 @@ def format_duration(seconds: Any) -> Optional[str]:
         tenths = min(math.floor(value * 10 + DURATION_EPSILON), SHORT_DURATION_SECONDS * 10 - 1)
         return f"{tenths / 10:.1f}s"
     return format_elapsed(value)
+
+
+@dataclass(frozen=True)
+class LastTurn:
+    """Statistics of the last finished turn for the status bar (immutable).
+
+    ``seconds`` is its duration by the controller's monotonic clock (None
+    when unknown) and ``usage`` the token counts the provider reported.
+    """
+
+    seconds: Optional[float]
+    usage: Usage
+
+
+def _token_count(value: Any) -> Optional[int]:
+    """``value`` as a plain non-negative int (never a bool); None otherwise."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return int(value)
+
+
+def turn_stats(seconds: Any, usage: Any) -> Optional[str]:
+    """``last: 12.3s | tokens: 1234 in / 567 out`` for the status bar; never raises.
+
+    The duration (:func:`format_duration`) is left out when it is not a
+    finite, non-negative number (also a bool). The token part is left out
+    when ``usage`` is not a :class:`Usage`, a count is not a non-negative
+    int, or both counts are 0 (the provider reported no usage). None when
+    both parts are left out. Only formatted numbers: ASCII, one line, at most
+    :data:`MAX_LINE_CHARS` characters.
+    """
+    try:
+        parts = []
+        duration = format_duration(seconds)
+        if duration is not None:
+            parts.append(f"{STATS_LAST_LABEL}: {duration}")
+        if isinstance(usage, Usage):
+            tokens_in = _token_count(usage.input_tokens)
+            tokens_out = _token_count(usage.output_tokens)
+            if tokens_in is not None and tokens_out is not None and (tokens_in or tokens_out):
+                parts.append(f"{STATS_TOKENS_LABEL}: {tokens_in:d} in / {tokens_out:d} out")
+        if not parts:
+            return None
+        line = STATS_SEPARATOR.join(parts)
+        if not line.isascii() or not line.isprintable():
+            return None
+        return line[:MAX_LINE_CHARS]
+    except Exception:  # e.g. an int too long to convert: never break the status bar
+        return None
 
 
 def _os_show_header(rest: str) -> bool:

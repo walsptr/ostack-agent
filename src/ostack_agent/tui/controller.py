@@ -12,6 +12,12 @@ the last tool block; ``on_change()`` (optional, set at construction or later
 with :meth:`~ChatController.set_on_change`) is called after every change of
 the view, outside the lock, from the UI thread or the turn thread (its
 exceptions are swallowed: a broken redraw never ends a turn).
+:attr:`~ChatController.last_turn` is the :class:`~ostack_agent.tui.view.LastTurn`
+of the last turn that finished with a ``TurnResult`` whose ``stop_reason``
+is not ``cancelled`` (duration by the injected ``clock`` from the start of
+the turn to its end, None when the clock fails, goes backwards or is not
+finite; the result's ``usage``); a cancelled, failed or refused turn leaves
+it unchanged and ``/clear`` resets it to None.
 
 Input rules are those of the line-based chat (:func:`view.parse_command`):
 
@@ -94,6 +100,7 @@ from ostack_agent.tui.view import (
     CMD_QUESTION,
     TURN_ACTIVE,
     ChatView,
+    LastTurn,
     checked_secrets,
     clock_value,
     parse_command,
@@ -126,6 +133,29 @@ def turn_elapsed(clock: Callable[[], float], started: Optional[float]) -> float:
     if not math.isfinite(elapsed):  # e.g. 1e308 - -1e308
         return 0.0
     return max(elapsed, 0.0)
+
+
+def turn_duration(clock: Callable[[], float], started: Optional[float]) -> Optional[float]:
+    """Seconds from ``started`` to now by ``clock``; None when unknown.
+
+    None when the clock fails, gives a bad value, went backwards or the
+    difference is not finite; never raises.
+    """
+    now = clock_value(clock)
+    if now is None or started is None:
+        return None
+    seconds = now - started
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def finished_turn(seconds: Optional[float], result: Any) -> Optional[LastTurn]:
+    """The :class:`LastTurn` of a finished turn; None for a cancelled or failed one."""
+    if not isinstance(result, TurnResult) or result.stop_reason == STOP_CANCELLED:
+        return None
+    usage = result.usage if isinstance(result.usage, Usage) else Usage()
+    return LastTurn(seconds=seconds, usage=usage)
 
 
 def _check_on_change(on_change: Any) -> None:
@@ -181,6 +211,8 @@ class ChatController:
         self._events_seen = False
         # clock() when the active turn started (None: unknown).
         self._turn_started: Optional[float] = None
+        # Duration and usage of the last finished turn (None: none yet).
+        self._last_turn: Optional[LastTurn] = None
         self._cancel: Optional[threading.Event] = None
         # Export and /model messages are collected here (UI thread only),
         # then shown as notes.
@@ -205,6 +237,15 @@ class ChatController:
         """The active model name as configured (raw; clean it to show it)."""
         with self._lock:
             return self._agent_cfg.model
+
+    @property
+    def last_turn(self) -> Optional[LastTurn]:
+        """Duration and usage of the last finished turn; None before any or after ``/clear``.
+
+        A cancelled, failed or refused turn leaves it unchanged.
+        """
+        with self._lock:
+            return self._last_turn
 
     def lines(self) -> List[Tuple[str, str]]:
         """A copy of the rendered view: ``(style class, text)`` per line."""
@@ -300,6 +341,7 @@ class ChatController:
                 result = RESULT_BUSY
             else:
                 self._history = None
+                self._last_turn = None
                 self._view.clear()
                 self._view.add_note(CONVERSATION_CLEARED)
                 result = RESULT_HANDLED
@@ -442,7 +484,11 @@ class ChatController:
         except Exception as exc:  # never a traceback or exception text on screen
             note = TURN_FAILED.format(name=type(exc).__name__)
         finally:
+            seconds = turn_duration(self._clock, self._turn_started)
             with self._lock:
+                finished = finished_turn(seconds, result)
+                if finished is not None:
+                    self._last_turn = finished
                 self._view.end_turn(result if result is not None else _closing_result())
                 if note is not None:
                     self._view.add_note(note)

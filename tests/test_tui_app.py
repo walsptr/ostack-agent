@@ -1306,7 +1306,7 @@ def test_build_application_layout_and_fragments() -> None:
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
     from prompt_toolkit.output import DummyOutput
 
-    c = _make(FakeTurns("tool"))
+    c = _make(FakeTurns("tool"), clock=_Clock(10.0, 11.5))
     c.submit("q")
     assert c.wait(WAIT)
     c.toggle_last_tool()
@@ -1325,7 +1325,10 @@ def test_build_application_layout_and_fragments() -> None:
     assert all("\x1b" not in t and "hunter2" not in t for t in texts)
     styles = {style for style, _ in fragments}
     assert styles <= set(app_mod._KNOWN_STYLES) | {"", app_mod.STYLE_BANNER}
-    assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [("class:status", STATUS)]
+    # After the turn: the status, then the duration (usage() is zero: no tokens).
+    assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [
+        ("class:status", f"{STATUS}  |  last: 1.5s")
+    ]
     # The banner (DummyOutput: 80 columns, so with the art) comes first.
     banner = banner_lines(__version__, STATUS, 80, app_mod.TUI_TIPS)
     assert [t for s, t in fragments if s == app_mod.STYLE_BANNER] == banner
@@ -1417,3 +1420,172 @@ def test_run_app_removes_on_change_and_maps_keyboard_interrupt(monkeypatch) -> N
         assert app_mod.run_app(c, STATUS, input=inp, output=DummyOutput()) == EXIT_INTERRUPTED
     c.submit("/help")  # the application is gone: no redraw requested
     assert redraws == []
+
+
+# --------------------------------------------------------------------------
+# status bar: last-turn statistics
+# --------------------------------------------------------------------------
+
+
+class _Clock:
+    """Monotonic fake: gives ``values`` in turn, then repeats the last one."""
+
+    def __init__(self, *values: float) -> None:
+        self.values = list(values)
+
+    def __call__(self) -> float:
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+
+def _usage_turn(usage: Usage, answer: str = "answer password=hunter2 sk-leak-1234567890") -> Any:
+    def fake(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        kw["on_event"](TextDelta(answer + "\n"))
+        done = list(messages) + [Message(role=ROLE_ASSISTANT, content=answer)]
+        return TurnResult(
+            messages=tuple(done), text=answer, stop_reason=STOP_DONE, steps=1, usage=usage
+        )
+
+    return fake
+
+
+class _FakeController:
+    def __init__(self, last: Any = None, error: Optional[BaseException] = None) -> None:
+        self._last = last
+        self._error = error
+
+    @property
+    def last_turn(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        return self._last
+
+
+def test_status_bar_text_before_any_turn_is_the_status() -> None:
+    c = _make(FakeTurns())
+    assert app_mod.status_bar_text(c, STATUS) is STATUS
+
+
+def test_status_bar_text_after_turn() -> None:
+    c = _make(_usage_turn(Usage(1234, 567)), clock=_Clock(100.0, 112.34))
+    c.submit("q")
+    assert c.wait(WAIT)
+    assert (
+        app_mod.status_bar_text(c, STATUS)
+        == f"{STATUS}  |  last: 12.3s | tokens: 1234 in / 567 out"
+    )
+
+
+def test_status_bar_text_without_usage_shows_duration_only() -> None:
+    c = _make(_usage_turn(Usage()), clock=_Clock(1.0, 3.5))
+    c.submit("q")
+    assert c.wait(WAIT)
+    text = app_mod.status_bar_text(c, STATUS)
+    assert text == f"{STATUS}  |  last: 2.5s"
+    assert "tokens" not in text
+
+
+def test_status_bar_text_never_shows_provider_text() -> None:
+    c = _make(_usage_turn(Usage(1, 2)), clock=_Clock(1.0, 2.0))
+    c.submit("q")
+    assert c.wait(WAIT)
+    text = app_mod.status_bar_text(c, STATUS)
+    stats = text[len(STATUS) :]
+    assert stats == "  |  last: 1.0s | tokens: 1 in / 2 out"
+    assert "hunter2" not in text and "sk-leak" not in text and "answer" not in text
+
+
+def test_status_bar_text_clear_restores_the_status() -> None:
+    c = _make(_usage_turn(Usage(1, 2)), clock=_Clock(1.0, 2.0))
+    c.submit("q")
+    assert c.wait(WAIT)
+    c.submit("/clear")
+    assert app_mod.status_bar_text(c, STATUS) == STATUS
+
+
+@pytest.mark.parametrize(
+    "controller",
+    [
+        object(),  # no last_turn
+        _FakeController(error=RuntimeError("password=hunter2")),
+        _FakeController(last="last: 99s"),  # not a LastTurn: no free text
+        _FakeController(last=(1.0, Usage(1, 2))),
+        _FakeController(last=app_mod.LastTurn(seconds=None, usage=Usage())),
+        _FakeController(last=app_mod.LastTurn(seconds=float("nan"), usage="tokens")),
+    ],
+)
+def test_status_bar_text_falls_back_to_the_status(controller: Any) -> None:
+    assert app_mod.status_bar_text(controller, STATUS) == STATUS
+
+
+def test_status_bar_text_turn_stats_failure_falls_back(monkeypatch) -> None:
+    def broken(seconds: Any, usage: Any) -> str:
+        raise RuntimeError("password=hunter2")
+
+    monkeypatch.setattr(app_mod, "turn_stats", broken)
+    last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
+    assert app_mod.status_bar_text(_FakeController(last), STATUS) == STATUS
+
+
+def test_status_bar_text_one_line_and_capped() -> None:
+    last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
+    long_status = "a\nb\r" + "x" * 1000
+    text = app_mod.status_bar_text(_FakeController(last), long_status)
+    assert "\n" not in text and "\r" not in text
+    assert len(text) == agent_app.MAX_LINE_CHARS
+    assert text.startswith("a b ")
+    short = app_mod.status_bar_text(_FakeController(last), "s\nt")
+    assert short == "s t  |  last: 1.0s | tokens: 1 in / 2 out"
+
+
+def _status_window(application: Any) -> Any:
+    windows = [w for w in application.layout.find_all_windows() if w.style == app_mod.STYLE_STATUS]
+    assert len(windows) == 1
+    return windows[0].content
+
+
+def test_status_bar_window_shows_statistics_but_banner_never_does() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(_usage_turn(Usage(10, 20)), clock=_Clock(1.0, 4.0))
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    status = _status_window(application)
+
+    def bar() -> List[Tuple[str, str]]:
+        return [(s, t) for s, t, *_ in to_formatted_text(status.text)]
+
+    def banner() -> List[str]:
+        chat = _banner_window(application)
+        return [t for s, t, *_ in to_formatted_text(chat.text) if s == app_mod.STYLE_BANNER]
+
+    # Before the first turn: byte for byte the status text.
+    assert bar() == [(app_mod.STYLE_STATUS, STATUS)]
+    before_banner = banner()
+    c.submit("q")
+    assert c.wait(WAIT)
+    assert bar() == [(app_mod.STYLE_STATUS, f"{STATUS}  |  last: 3.0s | tokens: 10 in / 20 out")]
+    after_banner = banner()
+    assert after_banner == before_banner
+    assert not any("last:" in t or "tokens:" in t for t in after_banner)
+    c.submit("/clear")
+    assert bar() == [(app_mod.STYLE_STATUS, STATUS)]
+
+
+def test_status_bar_window_callable_status_and_no_color() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(_usage_turn(Usage(1, 1)), clock=_Clock(1.0, 2.0))
+    with _pipe_input() as inp:
+        application = app_mod.build_application(
+            c, lambda: "line1\nline2", input=inp, output=DummyOutput(), environ={"NO_COLOR": "1"}
+        )
+    c.submit("q")
+    assert c.wait(WAIT)
+    texts = [t for _, t, *_ in to_formatted_text(_status_window(application).text)]
+    assert texts == ["line1 line2  |  last: 1.0s | tokens: 1 in / 1 out"]
+    attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_STATUS)
+    assert attrs.reverse and attrs.color in (None, "")

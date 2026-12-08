@@ -7,6 +7,7 @@ password below is a fake value that must never appear in a rendered line.
 import ast
 import re
 import time
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -1399,3 +1400,117 @@ def test_os_show_body_and_toggle_unchanged() -> None:
     assert _texts(v) == collapsed + OS_SHOW_OUTPUT.rstrip("\n").split("\n")
     assert v.toggle_last_tool() is False
     assert _texts(v) == collapsed
+
+
+# --------------------------------------------------------------------------
+# turn_stats (status bar statistics of the last turn)
+# --------------------------------------------------------------------------
+
+
+class _IntWithText(int):
+    def __str__(self) -> str:
+        return "password=hunter2"
+
+    __repr__ = __str__
+
+
+class _NotUsage:
+    input_tokens = 5
+    output_tokens = 6
+
+
+def test_turn_stats_full() -> None:
+    stats = view.turn_stats(12.34, Usage(input_tokens=1234, output_tokens=567))
+    assert stats == "last: 12.3s | tokens: 1234 in / 567 out"
+
+
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [
+        (0, "last: 0.0s"),
+        (0.8, "last: 0.8s"),
+        (59.99, "last: 59.9s"),
+        (60, "last: 1m00s"),
+        (125.7, "last: 2m05s"),
+        (3723, "last: 1h02m03s"),
+    ],
+)
+def test_turn_stats_duration_uses_format_duration(seconds: Any, expected: str) -> None:
+    assert view.turn_stats(seconds, Usage()) == expected
+    assert expected == f"last: {view.format_duration(seconds)}"
+
+
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        (Usage(1, 0), "tokens: 1 in / 0 out"),
+        (Usage(0, 2), "tokens: 0 in / 2 out"),
+        (Usage(_IntWithText(3), 4), "tokens: 3 in / 4 out"),
+    ],
+)
+def test_turn_stats_tokens_only(usage: Usage, expected: str) -> None:
+    assert view.turn_stats(None, usage) == expected
+
+
+@pytest.mark.parametrize(
+    "seconds",
+    [None, -0.1, float("nan"), float("inf"), float("-inf"), "12", True, False, [1], 10**400],
+)
+def test_turn_stats_invalid_duration_is_left_out(seconds: Any) -> None:
+    assert view.turn_stats(seconds, Usage(1, 2)) == "tokens: 1 in / 2 out"
+    assert view.turn_stats(seconds, Usage()) is None
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        None,
+        Usage(),
+        Usage(0, 0),
+        _NotUsage(),
+        (1, 2),
+        {"input_tokens": 1, "output_tokens": 2},
+        Usage(-1, 2),
+        Usage(1, -2),
+        Usage(True, 2),
+        Usage(1, False),
+        Usage(1.5, 2),  # type: ignore[arg-type]
+        Usage("1", 2),  # type: ignore[arg-type]
+        Usage(None, 2),  # type: ignore[arg-type]
+    ],
+)
+def test_turn_stats_invalid_or_empty_usage_is_left_out(usage: Any) -> None:
+    assert view.turn_stats(1.0, usage) == "last: 1.0s"
+    assert view.turn_stats(None, usage) is None
+
+
+def test_turn_stats_huge_counts_never_raise_and_are_capped() -> None:
+    # Beyond the int -> str digit limit of newer Pythons: no exception.
+    huge = view.turn_stats(None, Usage(10**5000, 1))
+    assert huge is None or len(huge) <= agent_app.MAX_LINE_CHARS
+    stats = view.turn_stats(1.0, Usage(10**150, 10**150))
+    assert stats is not None and len(stats) <= agent_app.MAX_LINE_CHARS
+    assert stats.startswith("last: 1.0s | tokens: 1")
+
+
+@pytest.mark.parametrize(
+    "seconds, usage",
+    [
+        (1.0, Usage(1, 2)),
+        (None, Usage(10**30, 10**30)),
+        (99999999.0, Usage(5, 0)),
+        (float("nan"), _NotUsage()),
+    ],
+)
+def test_turn_stats_is_one_ascii_line(seconds: Any, usage: Any) -> None:
+    stats = view.turn_stats(seconds, usage)
+    if stats is not None:
+        assert stats.isascii() and stats.isprintable()
+        assert "\n" not in stats and len(stats) <= agent_app.MAX_LINE_CHARS
+        assert re.fullmatch(r"[a-z0-9:. |/hms]+", stats), stats
+
+
+def test_last_turn_is_frozen() -> None:
+    last = view.LastTurn(seconds=1.0, usage=Usage(1, 2))
+    with pytest.raises(FrozenInstanceError):
+        last.seconds = 2.0  # type: ignore[misc]

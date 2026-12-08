@@ -56,7 +56,7 @@ from ostack_agent.tui.controller import (
     TURN_FAILED,
     ChatController,
 )
-from ostack_agent.tui.view import TURN_CANCELLED
+from ostack_agent.tui.view import TURN_CANCELLED, LastTurn
 from tests.test_agent_app import Scripted
 from tests.test_agent_cli import _imported_modules
 
@@ -1043,3 +1043,200 @@ def test_thread_start_failure_closes_turn(monkeypatch) -> None:
     assert provider.calls == []
     _ask(c, "q2")
     assert _texts(c)[-1] == "never"
+
+
+# --------------------------------------------------------------------------
+# last_turn (status bar statistics)
+# --------------------------------------------------------------------------
+
+
+class SeqClock:
+    """Monotonic fake: gives ``values`` in turn, then repeats the last one."""
+
+    def __init__(self, *values: Any) -> None:
+        self.values = list(values)
+
+    def __call__(self) -> Any:
+        value = self.values.pop(0) if len(self.values) > 1 else self.values[0]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+def _turn_fake(
+    stop: str = STOP_DONE, usage: Optional[Usage] = None, raises: Optional[BaseException] = None
+) -> Any:
+    def fake(provider: Any, messages: Any, **kw: Any) -> Any:
+        kw["on_event"](TextDelta("hi\n"))
+        if raises is not None:
+            raise raises
+        return TurnResult(
+            messages=tuple(messages),
+            text="hi",
+            stop_reason=stop,
+            steps=1,
+            usage=usage if usage is not None else Usage(),
+        )
+
+    return fake
+
+
+def test_last_turn_none_before_any_turn() -> None:
+    assert _make().last_turn is None
+
+
+@pytest.mark.parametrize("stop", [STOP_DONE, STOP_MAX_STEPS, STOP_TIMEOUT, STOP_ERROR])
+def test_last_turn_after_finished_turn(stop: str) -> None:
+    usage = Usage(input_tokens=1234, output_tokens=567)
+    c = _make(clock=SeqClock(10.0, 22.5), run_turn=_turn_fake(stop, usage))
+    _ask(c, "q")
+    last = c.last_turn
+    assert isinstance(last, LastTurn)
+    assert last.seconds == pytest.approx(12.5)
+    assert last.usage == usage
+
+
+def test_last_turn_is_immutable() -> None:
+    c = _make(clock=SeqClock(1.0, 2.0), run_turn=_turn_fake(usage=Usage(1, 2)))
+    _ask(c, "q")
+    last = c.last_turn
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        last.seconds = 99.0  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        last.usage.input_tokens = 99  # type: ignore[misc]
+    assert c.last_turn == last
+
+
+def test_last_turn_usage_not_a_usage_is_normalized() -> None:
+    def fake(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        return TurnResult(
+            messages=tuple(messages), text="", stop_reason=STOP_DONE, steps=1, usage=[1, 2]
+        )  # type: ignore[arg-type]
+
+    c = _make(clock=SeqClock(1.0, 2.0), run_turn=fake)
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=1.0, usage=Usage())
+
+
+def _blocking_turn(started: threading.Event) -> Any:
+    def fake(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        kw["on_event"](TextDelta("x\n"))
+        started.set()
+        kw["cancel"].wait(WAIT)
+        return TurnResult(
+            messages=tuple(messages),
+            text="",
+            stop_reason=STOP_CANCELLED,
+            steps=1,
+            usage=Usage(5, 5),
+        )
+
+    return fake
+
+
+def test_last_turn_unchanged_by_cancelled_failed_or_refused_turns() -> None:
+    first = _turn_fake(usage=Usage(3, 4))
+    started = threading.Event()
+    turns = [
+        first,
+        _blocking_turn(started),
+        _turn_fake(raises=RuntimeError("boom")),
+        _turn_fake(raises=ValueError("bad")),
+        lambda provider, messages, **kw: "not a result",
+    ]
+
+    def run_turn(provider: Any, messages: Any, **kw: Any) -> Any:
+        return turns.pop(0)(provider, messages, **kw)
+
+    c = _make(clock=SeqClock(0.0, 2.0, 100.0, 500.0), run_turn=run_turn)
+    _ask(c, "q1")
+    expected = LastTurn(seconds=2.0, usage=Usage(3, 4))
+    assert c.last_turn == expected
+    # Cancelled.
+    assert c.submit("q2") == RESULT_STARTED
+    assert started.wait(WAIT)
+    assert c.cancel()
+    assert c.wait(WAIT)
+    assert c.last_turn == expected
+    # Failed: an exception after an event, a ValueError, a result that is not a TurnResult.
+    for question in ("q3", "q4", "q5"):
+        _ask(c, question)
+        assert c.last_turn == expected
+    # Refused before it starts: no turn thread at all.
+    assert c.submit("x" * 100_000) == RESULT_HANDLED
+    assert c.last_turn == expected
+
+
+@pytest.mark.parametrize(
+    "clock",
+    [
+        SeqClock(10.0, 5.0),  # went backwards
+        SeqClock(10.0, RuntimeError("clock")),  # raises at the end
+        SeqClock(RuntimeError("clock"), 5.0),  # raises at the start
+        SeqClock(10.0, float("nan")),
+        SeqClock(-1e308, 1e308),  # difference overflows to inf
+        SeqClock(1.0, "late"),
+        SeqClock(1.0, True),
+    ],
+)
+def test_last_turn_bad_clock_gives_no_duration(clock: Any) -> None:
+    c = _make(clock=clock, run_turn=_turn_fake(usage=Usage(1, 1)))
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=None, usage=Usage(1, 1))
+
+
+def test_turn_duration_helper() -> None:
+    assert controller_mod.turn_duration(lambda: 5.0, 2.0) == 3.0
+    assert controller_mod.turn_duration(lambda: 5.0, None) is None
+    assert controller_mod.turn_duration(lambda: 1.0, 2.0) is None
+    assert controller_mod.turn_duration(lambda: 1e308, -1e308) is None
+
+
+def test_clear_resets_last_turn() -> None:
+    c = _make(clock=SeqClock(1.0, 2.0), run_turn=_turn_fake(usage=Usage(1, 1)))
+    _ask(c, "q")
+    assert c.last_turn is not None
+    assert c.submit("/clear") == RESULT_HANDLED
+    assert c.last_turn is None
+
+
+def test_clear_while_busy_keeps_last_turn() -> None:
+    started = threading.Event()
+    turns = [_turn_fake(usage=Usage(1, 1)), _blocking_turn(started)]
+
+    def run_turn(provider: Any, messages: Any, **kw: Any) -> Any:
+        return turns.pop(0)(provider, messages, **kw)
+
+    c = _make(clock=SeqClock(1.0, 2.0), run_turn=run_turn)
+    _ask(c, "q")
+    before = c.last_turn
+    assert c.submit("q2") == RESULT_STARTED
+    assert started.wait(WAIT)
+    assert c.submit("/clear") == RESULT_BUSY
+    assert c.last_turn == before
+    c.cancel()
+    assert c.wait(WAIT)
+
+
+def test_last_turn_reads_under_the_lock() -> None:
+    c = _make()
+    held = threading.Event()
+    done = threading.Event()
+
+    def holder() -> None:
+        with c._lock:
+            held.set()
+            done.wait(WAIT)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(WAIT)
+    got: List[Any] = []
+    reader = threading.Thread(target=lambda: got.append(c.last_turn))
+    reader.start()
+    reader.join(0.2)
+    assert reader.is_alive() and got == []
+    done.set()
+    reader.join(WAIT)
+    t.join(WAIT)
+    assert got == [None]

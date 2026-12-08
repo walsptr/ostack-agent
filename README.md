@@ -2201,6 +2201,10 @@ to stderr first.
 - While a turn runs, the last line shows the same progress line as the
   `openai-compat` screen (spinner, elapsed time, `thinking...`,
   `running: <redacted command>` or `writing the answer...`).
+- After a turn finishes, the status bar adds the same statistics as the
+  `openai-compat` screen (`last: <duration> | tokens: <in> in / <out> out`,
+  the token counts reported by `claude` for that turn, left out when it
+  reported none); `/clear` removes them.
 - `/help`, `/clear`, `/export [FILE.md]`, `/model`, `/exit` (or `/quit`)
   work as in the line-based chat above; their messages are shown as notes.
   `/model` (with or without a name) shows the model reported by `claude`
@@ -2290,6 +2294,15 @@ closes).
   (complete lines only, so redaction never sees half a secret). The
   line-based chat, `ask`, `eval`, `/export` and the transcript never show
   it.
+- After a turn finishes, the status bar also shows how long the last turn
+  took and the tokens it used, e.g.
+  `platform: rhosp | cloud: lab | provider: openai-compat | model: m  |  last: 12.3s | tokens: 1234 in / 567 out`.
+  The token part appears only when the provider reported usage (an
+  endpoint that sends no usage shows the duration alone). A turn that ends
+  with an error is still counted; a turn that was cancelled, raised or was
+  refused keeps the values of the last finished turn; `/clear` removes them. Only formatted numbers are added (never text from the model or a
+  tool); the launch banner, the line-based chat, `ask`, `eval`, `/export`
+  and the transcript do not show them.
 - `/help`, `/clear`, `/export [FILE.md]`, `/model [NAME]`, `/exit` (or
   `/quit`) work as in the line-based chat below; their messages are shown
   as notes. `/model NAME` switches to a listed model for the next turn

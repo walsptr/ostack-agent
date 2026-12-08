@@ -21,7 +21,10 @@ example question :data:`~ostack_agent.tui.input.INPUT_PLACEHOLDER` styled
 the style has no colors (:func:`style_rules`). The status is a string
 (shown as is) or a callable without arguments evaluated at every redraw
 (:func:`status_source`: line breaks flattened; when it raises, the last
-text it gave, ``-`` before any, never a traceback).
+text it gave, ``-`` before any, never a traceback). Once a turn has
+finished, the status bar (never the banner) adds the duration and token
+counts of the last turn (:func:`status_bar_text`; formatted numbers only,
+the tokens only when the provider reported usage; ``/clear`` removes them).
 
 Keys (the pure ``*_action`` functions below, testable without
 ``prompt_toolkit``):
@@ -60,6 +63,7 @@ from os import environ as _process_environ
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ostack_agent import __version__
+from ostack_agent.agent_app import MAX_LINE_CHARS
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
@@ -72,6 +76,8 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_DENIED,
     STYLE_TOOL_FAILED,
     STYLE_USER,
+    LastTurn,
+    turn_stats,
 )
 
 EXIT_OK = 0
@@ -127,6 +133,8 @@ _COLOR_PREFIXES = ("ansi", "fg:", "bg:", "#")
 _LINE_BREAKS = str.maketrans({"\n": " ", "\r": " "})
 # Status bar text before a callable status has ever succeeded.
 STATUS_UNKNOWN = "-"
+# Between the status text and the last-turn statistics in the status bar.
+STATUS_STATS_SEPARATOR = "  |  "
 
 Status = Union[str, Callable[[], str]]
 
@@ -352,6 +360,31 @@ def status_source(status: Status) -> Callable[[], str]:
     return current
 
 
+def status_bar_text(controller: Any, status_text: str) -> str:
+    """The status bar: ``status_text``, then the last-turn statistics once known.
+
+    Before any finished turn (or after ``/clear``) this is ``status_text``
+    unchanged. Otherwise ``status_text`` + :data:`STATUS_STATS_SEPARATOR` +
+    :func:`~ostack_agent.tui.view.turn_stats` of
+    ``controller.last_turn``, flattened to one line and cut to
+    :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`. Never raises: a missing
+    or failing ``last_turn``, a value that is not a
+    :class:`~ostack_agent.tui.view.LastTurn` or no statistics give
+    ``status_text``.
+    """
+    try:
+        last = controller.last_turn
+        if not isinstance(last, LastTurn):
+            return status_text
+        stats = turn_stats(last.seconds, last.usage)
+        if stats is None:
+            return status_text
+        line = f"{status_text}{STATUS_STATS_SEPARATOR}{stats}"
+        return line.translate(_LINE_BREAKS)[:MAX_LINE_CHARS]
+    except Exception:  # broken statistics must never break the screen
+        return status_text
+
+
 # -- prompt_toolkit application -------------------------------------------------
 
 
@@ -402,7 +435,10 @@ def build_application(
         always_hide_cursor=True,
     )
     status_bar = Window(
-        FormattedTextControl(lambda: [(STYLE_STATUS, status_text())], focusable=False),
+        FormattedTextControl(
+            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text()))],
+            focusable=False,
+        ),
         height=1,
         style=STYLE_STATUS,
     )

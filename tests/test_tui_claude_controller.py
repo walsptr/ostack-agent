@@ -52,6 +52,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_FAILED,
     STYLE_USER,
     TURN_CANCELLED,
+    LastTurn,
 )
 from tests.test_agent_cli import _imported_modules
 
@@ -896,3 +897,139 @@ def test_only_tui_run_builds_the_claude_controller() -> None:
     text = (PKG / "agent_cli.py").read_text(encoding="utf-8")
     assert "claude_controller" not in text
     assert "ClaudeChatController" in (PKG / "tui" / "run.py").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# last_turn (status bar statistics)
+# --------------------------------------------------------------------------
+
+
+class SeqClock:
+    """Monotonic fake: gives ``values`` in turn, then repeats the last one."""
+
+    def __init__(self, *values: Any) -> None:
+        self.values = list(values)
+
+    def __call__(self) -> Any:
+        value = self.values.pop(0) if len(self.values) > 1 else self.values[0]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+DONE_ITEMS = [TextDelta("answer"), Usage(100, 20), Usage(3, 4), ResultInfo(False, "success", 1)]
+
+
+def test_last_turn_none_before_any_turn() -> None:
+    assert _make(FakeSession()).last_turn is None
+
+
+def test_last_turn_after_finished_turn_uses_claude_turn_usage() -> None:
+    c = _make(FakeSession(DONE_ITEMS), clock=SeqClock(5.0, 17.25))
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=12.25, usage=Usage(103, 24))
+
+
+def test_last_turn_after_error_result_is_recorded() -> None:
+    items = [Usage(7, 8), ResultInfo(True, "error_during_execution", 1)]
+    c = _make(FakeSession(items), clock=SeqClock(1.0, 3.0))
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=2.0, usage=Usage(7, 8))
+
+
+def test_last_turn_without_usage_has_zero_usage() -> None:
+    c = _make(FakeSession([TextDelta("a"), ResultInfo(False, "success", 1)]), clock=SeqClock(1.0))
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=0.0, usage=Usage())
+
+
+def test_last_turn_unchanged_by_cancelled_failed_or_refused_turns() -> None:
+    session_ref: List[FakeSession] = []
+
+    def cancel_now() -> None:
+        session_ref[0].calls[-1][1].set()
+
+    session = FakeSession(
+        DONE_ITEMS,
+        [Usage(50, 50), cancel_now, ProviderError(agent_app.CLAUDE_CANCELLED)],
+        [Usage(60, 60), RuntimeError("boom")],
+        ValueError("not started"),
+        RuntimeError("not started"),
+    )
+    session_ref.append(session)
+    c = _make(session, clock=SeqClock(0.0, 4.0, 90.0))
+    _ask(c, "q1")
+    expected = LastTurn(seconds=4.0, usage=Usage(103, 24))
+    assert c.last_turn == expected
+    for question in ("q2", "q3", "q4", "q5"):
+        _ask(c, question)
+        assert c.last_turn == expected
+    assert _texts(c).count(TURN_CANCELLED) == 1
+    # Refused before it starts.
+    assert c.submit("x" * 100_000) == RESULT_HANDLED
+    assert c.last_turn == expected
+
+
+@pytest.mark.parametrize(
+    "clock",
+    [
+        SeqClock(10.0, 5.0),
+        SeqClock(10.0, RuntimeError("clock")),
+        SeqClock(RuntimeError("clock"), 5.0),
+        SeqClock(10.0, float("inf")),
+        SeqClock(1.0, None),
+    ],
+)
+def test_last_turn_bad_clock_gives_no_duration(clock: Any) -> None:
+    c = _make(FakeSession(DONE_ITEMS), clock=clock)
+    _ask(c, "q")
+    assert c.last_turn == LastTurn(seconds=None, usage=Usage(103, 24))
+
+
+def test_clear_resets_last_turn() -> None:
+    c = _make(FakeSession(DONE_ITEMS), clock=SeqClock(1.0, 2.0))
+    _ask(c, "q")
+    assert c.last_turn is not None
+    assert c.submit("/clear") == RESULT_HANDLED
+    assert c.last_turn is None
+
+
+def test_failed_reset_keeps_last_turn() -> None:
+    class StuckSession(FakeSession):
+        def reset(self) -> None:
+            raise RuntimeError("busy")
+
+    c = _make(StuckSession(DONE_ITEMS), clock=SeqClock(1.0, 2.0))
+    _ask(c, "q")
+    before = c.last_turn
+    assert c.submit("/clear") == RESULT_BUSY
+    assert c.last_turn == before
+
+
+def test_last_turn_reads_under_the_lock() -> None:
+    c = _make(FakeSession())
+    held, done = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with c._lock:
+            held.set()
+            done.wait(WAIT)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(WAIT)
+    got: List[Any] = []
+    reader = threading.Thread(target=lambda: got.append(c.last_turn))
+    reader.start()
+    reader.join(0.2)
+    assert reader.is_alive() and got == []
+    done.set()
+    reader.join(WAIT)
+    t.join(WAIT)
+    assert got == [None]
+
+
+def test_status_bar_after_claude_turn() -> None:
+    c = _make(FakeSession(DONE_ITEMS), clock=SeqClock(1.0, 13.3))
+    _ask(c, "q")
+    assert app_mod.status_bar_text(c, "base") == "base  |  last: 12.3s | tokens: 103 in / 24 out"
