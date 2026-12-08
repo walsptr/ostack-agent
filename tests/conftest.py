@@ -24,6 +24,12 @@ can ever read or write the real ``~/.config/ostack-agent``; tests of the
 store pass ``home`` or install a temporary home. The claude-code path's
 token hook (``agent_app.load_provider_token``) reports "no stored token" by
 default; tests of the token hand-off install their own.
+
+The passwd home lookup of the launcher (``launcher._home_dir``, used for the
+installed Claude CLI at ``~/.local/bin/claude`` and for the user settings
+when ``HOME`` is unset) returns a directory that does not exist, so no test
+picks up a real installed ``claude`` or reads the real user settings; tests
+pass ``home_dir`` to ``preflight`` when they need a home.
 """
 
 import pytest
@@ -84,3 +90,8 @@ def _no_real_token_home(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _no_stored_provider_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_app, "load_provider_token", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_launcher_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(launcher, "_home_dir", lambda uid: "/nonexistent/ostack-test-passwd-home")

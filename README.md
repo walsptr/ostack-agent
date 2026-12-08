@@ -1089,12 +1089,15 @@ inside your network).
 1. Install the Claude CLI for the user `ostack-agent` (offline with
    `sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude`,
    see [step 1](#1-install-on-the-director-or-bastion)) and sign it in
-   (`claude setup-token`, then `ostack-agent login`); `claude` must be on
-   `PATH` (the default RHEL 9 `~/.bashrc` puts `~/.local/bin` on it).
+   (`claude setup-token`, then `ostack-agent login`). The preflight uses
+   `~/.local/bin/claude` below the passwd home directory of the running
+   user (not `$HOME`), whatever `PATH` is after `runuser -l` or `sudo -iu`;
+   only when that path does not exist is `claude` looked up on `PATH`.
+   Auto-update of the Claude CLI is disabled (`DISABLE_AUTOUPDATER=1`).
 2. Set `agent: provider: claude-code` (`base_url`, `api_key_env` and
    `models` are refused; `timeout_s` is the deadline per run).
 3. The preflight is the same as for `ostack ask` (step 7): never root, not
-   `stack`, `claude` on `PATH`, `runtime/claude-settings.json`
+   `stack`, the installed `claude` (or `claude` on `PATH`), `runtime/claude-settings.json`
    byte-identical to this version, no `.claude/settings.local.json`.
 4. The model is chosen by the Claude CLI (its own settings);
    `agent.model` and `agent.max_steps` are not passed to `claude`.
@@ -2006,8 +2009,15 @@ running as root (euid 0) or as the TripleO `stack` user, deploy root
 `.claude/skills` missing, `runtime/claude-settings.json` missing, a symlink
 or not byte-identical to this version (sha256), a
 `.claude/settings.local.json` present, a `.claude/settings.json` that is a
-symlink or not byte-identical to the profile (an exact copy is allowed), or
-no `claude` on `PATH` (the venv `bin` is put first on `PATH`). An invalid
+symlink or not byte-identical to the profile (an exact copy is allowed), an
+installed `~/.local/bin/claude` that is unusable, or no `claude` at all.
+`claude` is `~/.local/bin/claude` below the passwd home directory of the
+running user (never `$HOME`, so a different `PATH` after `runuser -l` or
+`sudo -iu` does not matter); it may be a symlink (the official installer
+links into `~/.local/share/claude/versions/`) but must then resolve to a
+regular, executable file, else the launch is refused instead of falling back
+to another `claude`. Only when that path does not exist is `claude` looked
+up on `PATH` (the venv `bin` is put first on `PATH`). An invalid
 `config.yaml` also exits 1. A `~/.claude/settings.json` of the running user
 that could widen the permissions (or cannot be checked) only prints a
 warning on stderr. `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
@@ -2016,6 +2026,8 @@ the environment of `claude`, with one stderr warning that names them (never
 their values); `OS_CLOUD` and all other variables are passed on, and
 `OSTACK_AGENT_SESSION=1` is added (the nesting guard: with it, or with
 `CLAUDECODE`, already set, both commands exit 1 before any other check).
+`DISABLE_AUTOUPDATER=1` is always set (overriding an inherited value), so the
+Claude CLI never updates itself during a session.
 
 - `ostack chat` replaces itself with `claude --settings
   <deploy-root>/runtime/claude-settings.json`, started in the deploy root.
@@ -2128,11 +2140,13 @@ The server is in ERROR because ...
 ```
 
 - Preflight: exactly the checks of `ostack ask` (never root, not `stack`
-  unless `--allow-user stack`, `claude` on `PATH`, profile byte-identical,
+  unless `--allow-user stack`, installed `~/.local/bin/claude` or `claude`
+  on `PATH`, profile byte-identical,
   no `.claude/settings.local.json`) before any process starts; a failure
   prints one line on stderr and exits 1. The environment of `claude` is the
   one of `ostack ask` (venv `bin` first on `PATH`, `OS_PASSWORD` and the
-  other OpenStack secret variables removed, with a warning naming them).
+  other OpenStack secret variables removed, with a warning naming them,
+  `DISABLE_AUTOUPDATER=1`).
 - The question goes on stdin only, never as an argument (use `--` before a
   question starting with `-`); an empty question or one over 8000
   characters exits 2 without being echoed.

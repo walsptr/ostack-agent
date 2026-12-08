@@ -26,6 +26,10 @@ Security properties:
   :data:`MAX_USER_SETTINGS_BYTES`, and its content is never printed;
 - OpenStack secrets in the environment (:data:`SECRET_ENV_VARS`) are never
   passed to ``claude``; ``ostack`` reads the credential from clouds.yaml;
+- ``claude`` is the installed CLI at :data:`CLAUDE_INSTALL_REL` below the
+  passwd home when that path exists (it must then resolve to a regular,
+  executable file, else the launch is refused), else the one found on
+  ``PATH``; auto-update is disabled (:data:`AUTOUPDATE_ENV_VARS`);
 - every launched session carries :data:`SESSION_ENV_MARKER` in its
   environment, and :func:`nested_session_problem` refuses to start an agent
   session when that marker (or ``CLAUDECODE``, set by Claude Code in its
@@ -65,6 +69,13 @@ USER_SETTINGS_REL = ".claude/settings.json"  # relative to the user's home
 PROFILE_SHA256 = "783990e05c0c187770e1616124fed14f568f64cf6b3497a59ba8010f1f0f035e"
 DEFAULT_DEPLOY_ROOT = "~/ostack-agent"
 CLAUDE_BIN = "claude"
+# The Claude CLI installed for the user, relative to the passwd home of the
+# effective user (never $HOME): runtime/setup-runtime-user.sh and the
+# official installer put it here. preflight prefers it over PATH.
+CLAUDE_INSTALL_REL = ".local/bin/claude"
+# Set in the environment of every launched claude (launch_env), overriding
+# any inherited value: the Claude CLI never updates itself in a session.
+AUTOUPDATE_ENV_VARS = (("DISABLE_AUTOUPDATER", "1"),)
 # Users that may never start the agent. root is refused by euid as well.
 REFUSED_USERS = ("root", "stack")
 # The profile is a small JSON file; refuse to hash anything much larger.
@@ -153,14 +164,17 @@ def launch_env(environ: Mapping[str, str], venv_bin: Optional[str] = None) -> Di
     """Copy of ``environ`` for ``claude``.
 
     ``venv_bin`` is prepended to ``PATH``, every :data:`SECRET_ENV_VARS`
-    entry is removed and :data:`SESSION_ENV_MARKER` is set to ``"1"``.
-    ``environ`` itself is not changed.
+    entry is removed, every :data:`AUTOUPDATE_ENV_VARS` entry is set
+    (overriding an inherited value) and :data:`SESSION_ENV_MARKER` is set
+    to ``"1"``. ``environ`` itself is not changed.
     """
     if venv_bin is None:
         venv_bin = default_venv_bin()
     env = {k: v for k, v in environ.items() if k not in SECRET_ENV_VARS}
     old_path = env.get("PATH", "")
     env["PATH"] = venv_bin + os.pathsep + old_path if old_path else venv_bin
+    for name, value in AUTOUPDATE_ENV_VARS:
+        env[name] = value
     env[SESSION_ENV_MARKER] = "1"
     return env
 
@@ -252,6 +266,45 @@ def _home_dir(uid: int) -> str:
         return pwd.getpwuid(uid).pw_dir
     except KeyError:
         return ""
+
+
+def _installed_claude(
+    passwd_home: str,
+    lstat_fn: Callable[[str], os.stat_result],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+) -> Optional[str]:
+    """Absolute path of the installed Claude CLI, or None when it is absent.
+
+    ``<passwd home>/`` :data:`CLAUDE_INSTALL_REL` must, when it exists (even
+    as a dangling symlink), resolve to a regular executable file; a symlink
+    is followed (the official installer links into its versions directory).
+    Anything else raises :class:`LaunchError` instead of silently using
+    another ``claude`` from ``PATH``. Only the path is ever reported.
+    """
+    if not passwd_home or not os.path.isabs(passwd_home):
+        return None
+    path = os.path.join(os.path.normpath(passwd_home), CLAUDE_INSTALL_REL)
+    try:
+        lstat_fn(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise LaunchError(
+            f"cannot check the installed claude CLI {path}; refusing to start"
+        ) from None
+    try:
+        mode = stat_fn(path).st_mode
+    except OSError:
+        raise LaunchError(
+            f"installed claude CLI {path} is a dangling symlink or cannot be checked; "
+            "reinstall the Claude CLI"
+        ) from None
+    if not stat.S_ISREG(mode):
+        raise LaunchError(f"installed claude CLI {path} is not a regular file; reinstall it")
+    if not access_fn(path, os.X_OK):
+        raise LaunchError(f"installed claude CLI {path} is not executable; reinstall it")
+    return path
 
 
 def _check_project_settings(
@@ -424,20 +477,26 @@ def preflight(
     stat_fn: Callable[[str], os.stat_result] = os.stat,
     lstat_fn: Callable[[str], os.stat_result] = os.lstat,
     read_profile: Callable[[str], bytes] = _read_profile,
-    home_dir: Callable[[int], str] = _home_dir,
+    home_dir: Optional[Callable[[int], str]] = None,
     read_user_settings: Callable[[str], bytes] = _read_user_settings,
+    access_fn: Callable[[str, int], bool] = os.access,
 ) -> Preflight:
     """Run every check before starting ``claude``; raise :class:`LaunchError`.
 
     ``deploy_root`` is the validated ``config.yaml`` value (``None`` means
-    :data:`DEFAULT_DEPLOY_ROOT`). ``claude`` is looked up on the ``PATH``
-    that :func:`launch_env` builds from ``environ`` and ``venv_bin``; the
-    user settings file is looked up below ``HOME`` from ``environ`` (or the
-    passwd home directory when ``HOME`` is unset) and read with
-    ``read_user_settings``.
+    :data:`DEFAULT_DEPLOY_ROOT`). ``claude`` is the installed CLI at
+    :data:`CLAUDE_INSTALL_REL` below the passwd home (``home_dir``, never
+    ``HOME``) when that path exists; only when it does not is ``claude``
+    looked up on the ``PATH`` that :func:`launch_env` builds from
+    ``environ`` and ``venv_bin``. ``home_dir`` defaults to the passwd
+    lookup, resolved at call time. The user settings file is looked up
+    below ``HOME`` from ``environ`` (or the passwd home directory when
+    ``HOME`` is unset) and read with ``read_user_settings``.
     """
     if environ is None:
         environ = os.environ
+    if home_dir is None:
+        home_dir = _home_dir
     euid = geteuid()
     warnings: List[str] = []
     user_warning = _check_user(euid, username(euid), allow_user)
@@ -478,16 +537,19 @@ def preflight(
         )
     _check_project_settings(os.path.join(root, PROJECT_SETTINGS_REL), lstat_fn, read_profile)
 
-    home = environ.get("HOME") or home_dir(euid)
+    passwd_home = home_dir(euid)
+    home = environ.get("HOME") or passwd_home
     settings_warning = _user_settings_warning(home, lstat_fn, read_user_settings)
     if settings_warning:
         warnings.append(settings_warning)
 
-    env = launch_env(environ, venv_bin)
-    claude = which(CLAUDE_BIN, path=env["PATH"])
-    if not claude:
-        raise LaunchError("claude CLI not found on PATH; install Claude Code for this user")
-    if not os.path.isabs(claude):
-        raise LaunchError("claude CLI resolved to a relative path; fix PATH")
+    claude = _installed_claude(passwd_home, lstat_fn, stat_fn, access_fn)
+    if claude is None:
+        env = launch_env(environ, venv_bin)
+        claude = which(CLAUDE_BIN, path=env["PATH"])
+        if not claude:
+            raise LaunchError("claude CLI not found on PATH; install Claude Code for this user")
+        if not os.path.isabs(claude):
+            raise LaunchError("claude CLI resolved to a relative path; fix PATH")
 
     return Preflight(claude=claude, profile=profile, deploy_root=root, warnings=tuple(warnings))

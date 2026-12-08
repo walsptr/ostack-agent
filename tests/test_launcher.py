@@ -19,6 +19,8 @@ import pytest
 
 from ostack_agent import launcher
 from ostack_agent.launcher import (
+    AUTOUPDATE_ENV_VARS,
+    CLAUDE_INSTALL_REL,
     LOCAL_SETTINGS_REL,
     NESTED_ENV_VARS,
     PROFILE_REL,
@@ -788,7 +790,8 @@ def test_source_reads_no_extra_args_env():
     tree = ast.parse(source)
     # The only environment variable names used as string literals are PATH,
     # HOME (user settings lookup), the secret names that are removed and the
-    # nesting-guard names (only tested for presence, never used as arguments).
+    # nesting-guard names (only tested for presence, never used as arguments)
+    # and the auto-update names that are only ever set, never read.
     env_like = {
         node.value
         for node in ast.walk(tree)
@@ -796,7 +799,9 @@ def test_source_reads_no_extra_args_env():
         and isinstance(node.value, str)
         and re.fullmatch(r"[A-Z][A-Z0-9_]+", node.value)
     }
-    assert env_like <= {"PATH", "HOME"} | set(SECRET_ENV_VARS) | set(NESTED_ENV_VARS)
+    allowed = {"PATH", "HOME"} | set(SECRET_ENV_VARS) | set(NESTED_ENV_VARS)
+    allowed |= {name for name, _value in AUTOUPDATE_ENV_VARS}
+    assert env_like <= allowed
     assert "getenv" not in source
     # Every option-like string literal is one of the fixed argv options.
     options = {
@@ -872,6 +877,246 @@ def test_default_venv_bin_does_not_resolve_symlinks(tmp_path, monkeypatch):
     (venv_bin / "python3").symlink_to(real)
     monkeypatch.setattr(sys, "executable", str(venv_bin / "python3"))
     assert launcher.default_venv_bin() == str(venv_bin)
+
+
+# --------------------------------------------------------------------------
+# installed Claude CLI at ~/.local/bin/claude (passwd home, never HOME)
+# --------------------------------------------------------------------------
+
+
+def _install_claude(passwd_home, mode=0o755):
+    path = passwd_home / CLAUDE_INSTALL_REL
+    path.parent.mkdir(parents=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _passwd_home(tmp_path):
+    path = tmp_path / "passwd-home"
+    path.mkdir()
+    return path
+
+
+def test_install_constants():
+    assert CLAUDE_INSTALL_REL == ".local/bin/claude"
+    assert AUTOUPDATE_ENV_VARS == (("DISABLE_AUTOUPDATER", "1"),)
+
+
+def test_installed_claude_preferred_over_which(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    installed = _install_claude(passwd)
+    which = FakeWhich("/usr/bin/claude")
+    pre = run(deploy, which=which, home_dir=lambda uid: str(passwd))
+    assert pre.claude == str(installed)
+    assert os.path.isabs(pre.claude)
+    assert which.calls == []
+
+
+def test_installed_claude_uses_passwd_home_not_environ_home(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    installed = _install_claude(passwd)
+    other = tmp_path / "other-home"
+    _install_claude(other)
+    seen = []
+
+    def home_dir(uid):
+        seen.append(uid)
+        return str(passwd)
+
+    pre = run(
+        deploy,
+        euid=4242,
+        environ={"PATH": "/usr/bin", "HOME": str(other)},
+        home_dir=home_dir,
+    )
+    assert pre.claude == str(installed)
+    assert seen == [4242]
+
+
+def test_installed_claude_symlink_to_executable_accepted(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    target = passwd / ".local" / "share" / "claude" / "versions" / "9.9.9"
+    target.parent.mkdir(parents=True)
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
+    link = passwd / CLAUDE_INSTALL_REL
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    which = FakeWhich()
+    pre = run(deploy, which=which, home_dir=lambda uid: str(passwd))
+    # The symlink path itself is used (not resolved), so an update of the
+    # installer's link is picked up by the next launch.
+    assert pre.claude == str(link)
+    assert which.calls == []
+
+
+def test_installed_claude_missing_falls_back_to_which(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    which = FakeWhich()
+    pre = run(deploy, which=which, home_dir=lambda uid: str(passwd))
+    assert pre.claude == CLAUDE
+    assert which.calls == [("claude", VENV_BIN + os.pathsep + "/usr/bin:/bin")]
+
+
+def test_installed_claude_missing_which_relative_still_rejected(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    with pytest.raises(LaunchError, match="relative"):
+        run(deploy, which=FakeWhich("bin/claude"), home_dir=lambda uid: str(passwd))
+    with pytest.raises(LaunchError, match="claude CLI not found"):
+        run(deploy, which=FakeWhich(None), home_dir=lambda uid: str(passwd))
+
+
+@pytest.mark.parametrize("home_value", ["", "relative/home"])
+def test_installed_claude_unusable_passwd_home_falls_back(deploy, home_value):
+    which = FakeWhich()
+    pre = run(deploy, which=which, home_dir=lambda uid: home_value)
+    assert pre.claude == CLAUDE
+    assert len(which.calls) == 1
+
+
+def test_installed_claude_dangling_symlink_refused(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    link = passwd / CLAUDE_INSTALL_REL
+    link.parent.mkdir(parents=True)
+    link.symlink_to(passwd / "missing-version")
+    which = FakeWhich()
+    with pytest.raises(LaunchError, match="dangling symlink") as info:
+        run(deploy, which=which, home_dir=lambda uid: str(passwd))
+    assert str(link) in str(info.value)
+    assert which.calls == []
+
+
+def test_installed_claude_directory_refused(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    (passwd / CLAUDE_INSTALL_REL).mkdir(parents=True)
+    which = FakeWhich()
+    with pytest.raises(LaunchError, match="not a regular file"):
+        run(deploy, which=which, home_dir=lambda uid: str(passwd))
+    assert which.calls == []
+
+
+def test_installed_claude_not_executable_refused(deploy, tmp_path):
+    passwd = _passwd_home(tmp_path)
+    installed = _install_claude(passwd, mode=0o644)
+    seen = []
+
+    def access_fn(path, mode):
+        seen.append((path, mode))
+        return False
+
+    which = FakeWhich()
+    with pytest.raises(LaunchError, match="not executable") as info:
+        run(deploy, which=which, home_dir=lambda uid: str(passwd), access_fn=access_fn)
+    assert seen == [(str(installed), os.X_OK)]
+    assert "#!/bin/sh" not in str(info.value)
+    assert which.calls == []
+
+
+def _fake_stats(install_path, lstat_result=None, stat_result=None):
+    """lstat/stat fakes: only the install path is faked, the rest is real."""
+
+    def lstat_fn(path):
+        if path == install_path:
+            if isinstance(lstat_result, BaseException):
+                raise lstat_result
+            return lstat_result
+        return os.lstat(path)
+
+    def stat_fn(path):
+        if path == install_path:
+            if isinstance(stat_result, BaseException):
+                raise stat_result
+            return stat_result
+        return os.stat(path)
+
+    return lstat_fn, stat_fn
+
+
+def _mode_result(mode):
+    return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+
+FAKE_PW_HOME = "/nonexistent/fake-passwd"
+FAKE_INSTALL = FAKE_PW_HOME + "/" + CLAUDE_INSTALL_REL
+
+
+def test_fake_install_symlink_to_executable_selected(deploy):
+    lstat_fn, stat_fn = _fake_stats(FAKE_INSTALL, _mode_result(0o120777), _mode_result(0o100755))
+    which = FakeWhich("/usr/bin/claude")
+    pre = run(
+        deploy,
+        which=which,
+        home_dir=lambda uid: FAKE_PW_HOME,
+        lstat_fn=lstat_fn,
+        stat_fn=stat_fn,
+        access_fn=lambda path, mode: path == FAKE_INSTALL and mode == os.X_OK,
+    )
+    assert pre.claude == FAKE_INSTALL
+    assert which.calls == []
+
+
+@pytest.mark.parametrize(
+    "lstat_result, stat_result, access, message",
+    [
+        (PermissionError(13, "denied"), None, True, "cannot check the installed"),
+        (_mode_result(0o120777), FileNotFoundError(2, "gone"), True, "dangling symlink"),
+        (_mode_result(0o120777), PermissionError(13, "denied"), True, "cannot be checked"),
+        (_mode_result(0o100755), _mode_result(0o040755), True, "not a regular file"),
+        (_mode_result(0o100755), _mode_result(0o010644), True, "not a regular file"),
+        (_mode_result(0o100644), _mode_result(0o100644), False, "not executable"),
+    ],
+)
+def test_fake_install_unusable_refused(deploy, lstat_result, stat_result, access, message):
+    lstat_fn, stat_fn = _fake_stats(FAKE_INSTALL, lstat_result, stat_result)
+    which = FakeWhich()
+    with pytest.raises(LaunchError, match=message):
+        run(
+            deploy,
+            which=which,
+            home_dir=lambda uid: FAKE_PW_HOME,
+            lstat_fn=lstat_fn,
+            stat_fn=stat_fn,
+            access_fn=lambda path, mode: access,
+        )
+    assert which.calls == []
+
+
+def test_fake_install_missing_falls_back_to_which(deploy):
+    lstat_fn, stat_fn = _fake_stats(FAKE_INSTALL, FileNotFoundError(2, "absent"), None)
+    which = FakeWhich()
+    pre = run(
+        deploy,
+        which=which,
+        home_dir=lambda uid: FAKE_PW_HOME,
+        lstat_fn=lstat_fn,
+        stat_fn=stat_fn,
+    )
+    assert pre.claude == CLAUDE
+    assert len(which.calls) == 1
+
+
+def test_preflight_home_dir_default_resolved_at_call_time():
+    # conftest replaces launcher._home_dir; the default must pick that up.
+    assert inspect.signature(preflight).parameters["home_dir"].default is None
+
+
+# --------------------------------------------------------------------------
+# env: auto-update disabled
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("inherited", [None, "0", "", "false"])
+def test_launch_env_disables_autoupdater(inherited):
+    environ = {"PATH": "/usr/bin", "OS_PASSWORD": "SECRETVALUE"}
+    if inherited is not None:
+        environ["DISABLE_AUTOUPDATER"] = inherited
+    before = dict(environ)
+    env = launch_env(environ, "/v/bin")
+    assert env["DISABLE_AUTOUPDATER"] == "1"
+    assert "OS_PASSWORD" not in env
+    assert env["OSTACK_AGENT_SESSION"] == "1"
+    assert environ == before
 
 
 # --------------------------------------------------------------------------

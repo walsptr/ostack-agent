@@ -89,6 +89,27 @@ def test_stored_token_is_in_claude_env_only(env, monkeypatch, tmp_path):
     rec.assert_reaped()
 
 
+def test_claude_env_disables_autoupdater_and_token_only_in_oauth(env, monkeypatch, tmp_path):
+    # R3-20b: the claude-code ask path launches claude with auto-update
+    # disabled (overriding an inherited value) and the stored token only in
+    # CLAUDE_CODE_OAUTH_TOKEN.
+    monkeypatch.setenv("DISABLE_AUTOUPDATER", "0")
+    _stored(monkeypatch, TOKEN)
+    record = tmp_path / "record.json"
+    monkeypatch.setenv("FAKE_RECORD", str(record))
+    rec = PopenRecorder()
+    code, _out, err = _run(env, popen=rec)
+    assert code == 0, err
+    call_env = rec.calls[0]["env"]
+    for name, value in launcher.AUTOUPDATE_ENV_VARS:
+        assert call_env[name] == value
+    assert call_env["DISABLE_AUTOUPDATER"] == "1"
+    assert os.environ["DISABLE_AUTOUPDATER"] == "0"
+    assert [name for name, value in call_env.items() if TOKEN in value] == [OAUTH]
+    data = json.loads(record.read_text(encoding="utf-8"))
+    assert "DISABLE_AUTOUPDATER" in data["env"]
+
+
 def test_no_stored_token_keeps_env_as_before(env, monkeypatch):
     monkeypatch.setenv(OAUTH, OPERATOR_TOKEN)
     rec = PopenRecorder()
