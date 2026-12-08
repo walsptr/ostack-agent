@@ -1161,7 +1161,8 @@ Two commands are installed:
   `claude` stream-json run (`ostack-agent [chat]` a chat of resumed runs,
   full-screen on a terminal with the `[tui]` extra) with
   `agent: provider: claude-code`. `ostack-agent eval` scores the agent on
-  recorded scenarios (below). It has no
+  recorded scenarios (below); `ostack-agent login` / `logout` store and
+  remove the provider token (below). It has no
   read commands: `ostack-agent detect` (or
   any other tool command) is a usage error (exit 2).
 - `ostack` is the strictly read-only tool that the skills call (the runtime
@@ -1199,6 +1200,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
+| `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2508,6 +2510,35 @@ eval: 1/1 passed
 and the recorded outputs the model asks for, redacted again) and the
 skill files the model loads; nothing from your cloud. The scenarios in this
 repository are scrubbed fixtures.
+
+### `ostack-agent login` / `ostack-agent logout` (provider token)
+
+`ostack-agent login` stores a provider token for this user; `ostack-agent
+logout` removes it. Run `claude setup-token` as the same user, then run
+`ostack-agent login` and paste the token: on a terminal it is read without
+echo (after one hint line on stderr), otherwise one line is read from stdin
+(at most 4096 bytes). On success it prints `ostack-agent: login saved`;
+`logout` prints `ostack-agent: logged out` or `ostack-agent: not logged in`
+(both exit 0). Errors print one fixed line on stderr and exit 1. The token
+is never printed, and neither command reads `config.yaml` or starts a
+process, so they work before the config exists. Inside an agent session
+both refuse to start (exit 1). (Passing the stored token to `claude` comes
+in a later step; this step only stores it.)
+
+- The file is always `~/.config/ostack-agent/provider-token`, where `~` is
+  the home directory of the user in the passwd database (`HOME` and
+  `XDG_CONFIG_HOME` are ignored).
+- A token must be 20 to 1024 characters of `A-Z a-z 0-9 . _ ~ + / = -`
+  (leading and trailing whitespace of the pasted line is dropped);
+  otherwise nothing is written.
+- `~/.config` and `~/.config/ostack-agent` are created with mode `0700`
+  when missing. An existing `~/.config/ostack-agent` that is a symlink,
+  not a directory, owned by another user or writable by group or others is
+  refused. The file is written atomically (temporary file, `fsync`,
+  rename) with mode `0600`; an existing `provider-token` symlink is
+  refused and left unchanged.
+- `logout` removes only the file (a `provider-token` symlink is unlinked,
+  its target is not touched).
 
 ## Skills
 

@@ -36,7 +36,8 @@ src/ostack_agent/          Python package, two entry points (below)
   tui/line_spinner.py      line-mode chat spinner: stderr TTY only, fixed phase, erased before every write (stdlib)
   providers/openai_compat.py  openai-compat LLM provider (stdlib HTTP, no redirects, verified TLS, size/timeout caps)
   claude_runner.py         runs `claude -p` stream-json (fixed argv, stdin question, deadline/cancel watchdog, always reaped)
-  export.py                only file writer of the agent app: new .md, O_EXCL|O_NOFOLLOW, mode 0600
+  export.py                file writer of `/export`: new .md, O_EXCL|O_NOFOLLOW, mode 0600
+  provider_token.py        the other file writer: provider token in ~/.config/ostack-agent (passwd home, 0700/0600, atomic, stdlib)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -51,17 +52,20 @@ tests/fixtures/<platform>/ captured sample outputs/logs, scrubbed
 ```
 Entry points: `ostack-agent` is the agent application (no arguments or
 `chat` = interactive session, `ask` = one question, `eval` = score the agent
-on recorded fixture scenarios without running any tool; it reuses the launcher of
+on recorded fixture scenarios without running any tool, `login`/`logout` =
+store/remove the provider token pasted by the operator, without reading
+`config.yaml` or running a process; it reuses the launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand with exit 2).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched
 session gets `OSTACK_AGENT_SESSION=1` (`launcher.launch_env`), and every agent
-entry point (`ostack chat`/`ask`, `ostack-agent` with or without `chat`/`ask`/`eval`)
+entry point (`ostack chat`/`ask`, `ostack-agent` with or without
+`chat`/`ask`/`eval`/`login`/`logout`)
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
-`providers/`, `tui/`, nor `export`.
+`providers/`, `tui/`, `export` nor `provider_token`.
 
 `ostack` CLI surface (skills only ever call these):
 - `ostack detect`

@@ -25,7 +25,10 @@ config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
 preflight, argv, cwd, environment and exit codes). ``eval`` replays the fixture scenarios
 (``tests/fixtures/eval/<NAME>/scenario.json``) through the agent loop with
 ``openai-compat`` only (:func:`ostack_agent.agent_app.run_eval_command`);
-it never runs an ``ostack`` command. Any other subcommand is a usage error
+it never runs an ``ostack`` command. ``login`` stores the provider token
+pasted by the operator (:mod:`ostack_agent.provider_token`) and ``logout``
+removes it; both work without ``config.yaml`` and run no process. Any
+other subcommand is a usage error
 (exit 2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
 entry point exits 1 before reading the config
@@ -33,17 +36,19 @@ entry point exits 1 before reading the config
 start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli`,
-:mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals` (and
+:mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals`,
+:mod:`ostack_agent.provider_token` (and
 :mod:`ostack_agent.tui.run` inside :func:`_full_screen_or_line` only); no
 read tool module may import this one.
 """
 
+import getpass
 import sys
 from typing import Any, Callable, List, Optional
 
 import typer
 
-from ostack_agent import __version__, agent_app, cli
+from ostack_agent import __version__, agent_app, cli, provider_token
 from ostack_agent.config import Config
 from ostack_agent.exit_signals import ExitSignals
 
@@ -55,7 +60,8 @@ app = typer.Typer(
     help=(
         "OStack Agent: start the read-only OpenStack operations agent. "
         "Without a command it starts an interactive session (same as 'chat'); "
-        "'eval' scores the agent on recorded fixture scenarios. "
+        "'eval' scores the agent on recorded fixture scenarios; "
+        "'login'/'logout' store/remove the provider token. "
         "The read-only commands (detect, info, events, logs, cp-health, node, os) "
         "are in 'ostack'."
     ),
@@ -264,3 +270,87 @@ def eval_command(
         allow_user=allow_user,
     )
     raise typer.Exit(code=code)
+
+
+LOGIN_HINT = (
+    f"{PROG}: run 'claude setup-token' as this user, then paste the token here (input is hidden)"
+)
+LOGIN_PROMPT = "token: "
+LOGIN_SAVED = f"{PROG}: login saved"
+LOGIN_EMPTY = f"{PROG}: login: no token given"
+LOGIN_TOO_LONG = f"{PROG}: login: input line too long"
+LOGIN_CANCELLED = f"{PROG}: login: cancelled"
+LOGIN_READ_FAILED = f"{PROG}: login: cannot read the token"
+LOGGED_OUT = f"{PROG}: logged out"
+NOT_LOGGED_IN = f"{PROG}: not logged in"
+MAX_LOGIN_LINE_BYTES = 4096
+
+
+def _stdin_isatty() -> bool:
+    """True when stdin is a terminal; never raises."""
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+# Looked up at call time, so tests can replace them.
+stdin_isatty: Callable[[], bool] = _stdin_isatty
+read_hidden: Callable[[str], str] = getpass.getpass
+
+
+def _fail(message: str) -> None:
+    typer.echo(message, err=True, color=False)
+    raise typer.Exit(code=cli.ERROR_EXIT)
+
+
+def _read_token_line() -> str:
+    """One stdin line of at most :data:`MAX_LOGIN_LINE_BYTES` bytes (no echo needed)."""
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is not None:
+        raw = stream.readline(MAX_LOGIN_LINE_BYTES + 1)
+    else:  # a text-only stream
+        raw = sys.stdin.readline(MAX_LOGIN_LINE_BYTES + 1).encode("utf-8", errors="replace")
+    if len(raw.rstrip(b"\r\n")) > MAX_LOGIN_LINE_BYTES:
+        _fail(LOGIN_TOO_LONG)
+    return raw.decode("utf-8", errors="replace")
+
+
+@app.command("login")
+def login() -> None:
+    """Store the provider token (made by 'claude setup-token').
+
+    On a terminal it asks for the token without echo; otherwise it reads one
+    line from stdin. The token is kept in ~/.config/ostack-agent/provider-token
+    (mode 0600) and is never printed. Needs no config.yaml.
+    """
+    cli.refuse_nested_session(PROG)
+    try:
+        if stdin_isatty():
+            typer.echo(LOGIN_HINT, err=True, color=False)
+            text = read_hidden(LOGIN_PROMPT)
+        else:
+            text = _read_token_line()
+    except (EOFError, KeyboardInterrupt):
+        _fail(LOGIN_CANCELLED)
+    except (OSError, ValueError, UnicodeError):
+        _fail(LOGIN_READ_FAILED)
+    token = text.strip()
+    if not token:
+        _fail(LOGIN_EMPTY)
+    try:
+        provider_token.save_token(token)
+    except provider_token.TokenError as exc:
+        _fail(f"{PROG}: {exc}")
+    typer.echo(LOGIN_SAVED, color=False)
+
+
+@app.command("logout")
+def logout() -> None:
+    """Remove the stored provider token. Needs no config.yaml."""
+    cli.refuse_nested_session(PROG)
+    try:
+        removed = provider_token.remove_token()
+    except provider_token.TokenError as exc:
+        _fail(f"{PROG}: {exc}")
+    typer.echo(LOGGED_OUT if removed else NOT_LOGGED_IN, color=False)

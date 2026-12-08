@@ -18,11 +18,15 @@ install recording fakes.
 The nesting-guard variables (``OSTACK_AGENT_SESSION``, ``CLAUDECODE``) are
 removed from every test's environment, so the suite behaves the same when it
 runs inside Claude Code; tests of the guard set them explicitly.
+
+The passwd home lookup of the provider token store fails hard, so no test
+can ever read or write the real ``~/.config/ostack-agent``; tests of the
+store pass ``home`` or install a temporary home.
 """
 
 import pytest
 
-from ostack_agent import agent_app, cli, launcher
+from ostack_agent import agent_app, cli, launcher, provider_token
 from ostack_agent import detect as platform_detect
 from ostack_agent.detect import Detection
 
@@ -64,3 +68,12 @@ def _no_real_openstack(*args, **kwargs):  # type: ignore[no-untyped-def]
 def _no_openstack_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "osc_runner", _no_real_openstack)
     monkeypatch.setattr(cli, "osc_resolve", _no_real_openstack)
+
+
+def _no_real_home():  # type: ignore[no-untyped-def]
+    pytest.fail("a test tried to use the real home of the provider token", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_token_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(provider_token, "passwd_home", _no_real_home)

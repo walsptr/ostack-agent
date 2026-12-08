@@ -165,11 +165,13 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
     commands = {c.name: c.callback for c in agent_cli.app.registered_commands}
     # chat and ask choose between the agent loop (openai-compat) and
     # cli.run_chat / cli.run_ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
-    # eval: tests/test_agent_eval_cli.py.
+    # eval: tests/test_agent_eval_cli.py. login/logout: tests/test_agent_login.py.
     assert commands == {
         "chat": agent_cli.chat,
         "ask": agent_cli.ask,
         "eval": agent_cli.eval_command,
+        "login": agent_cli.login,
+        "logout": agent_cli.logout,
     }
 
 
@@ -255,10 +257,10 @@ def _help_commands(text):
     return [m.group(1) for m in re.finditer(r"^\s{2}(\S+)\s", section, flags=re.M)]
 
 
-def test_help_lists_only_chat_ask_and_eval():
+def test_help_lists_only_agent_commands():
     result = runner.invoke(agent_cli.app, ["--help"])
     assert result.exit_code == 0
-    assert _help_commands(result.stdout) == ["chat", "ask", "eval"]
+    assert _help_commands(result.stdout) == ["chat", "ask", "eval", "login", "logout"]
     flat = " ".join(result.stdout.split())
     assert "are in 'ostack'" in flat
 
@@ -492,7 +494,7 @@ def test_no_tool_module_imports_agent_cli():
 def test_agent_cli_imports_only_typer_cli_and_agent_app():
     for name in _imported_modules(PKG / "agent_cli.py"):
         top = name.split(".")[0]
-        assert top in ("sys", "typer", "typing", "ostack_agent"), name
+        assert top in ("getpass", "sys", "typer", "typing", "ostack_agent"), name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",
@@ -504,6 +506,8 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 # SIGHUP/SIGTERM guard of the claude-code paths (4c-2b-1).
                 "ostack_agent.exit_signals",
                 "ostack_agent.exit_signals.ExitSignals",
+                # Token store of login/logout (M5.2 item 13a).
+                "ostack_agent.provider_token",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",
