@@ -7,6 +7,7 @@ step runs the script's own functions with a fake ``runuser`` that records
 every argv, so the pip command line is locked without root or host changes.
 """
 
+import base64
 import os
 import re
 import shutil
@@ -15,9 +16,11 @@ import subprocess  # nosec B404 - test runs a local script with fixed argv
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "runtime" / "setup-runtime-user.sh"
+VARS_FILE = ROOT / "node-wrapper" / "install-vars.yml"
 BASH = shutil.which("bash") or "/bin/bash"
 NOT_ROOT = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="must run as non-root"
@@ -196,7 +199,11 @@ def test_clouds_yaml_never_read_or_written():
 
 def test_only_validated_public_key_printed():
     assert _lines_with(r"\bcat\b") == []
-    assert _lines_with(r"\bhead\b") == ['pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")']
+    # The agent's .pub is read as the agent; root reads only its own copy.
+    assert _lines_with(r"\bhead\b") == [
+        'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
+        'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
+    ]
     assert 'if [[ ! "$pub" =~ $PUBKEY_RE ]]; then' in CODE
     assert _index('if [[ ! "$pub" =~ $PUBKEY_RE ]]') < _index('say "$pub"')
 
@@ -214,22 +221,86 @@ def _pubkey_matches(value):
     return result.returncode == 0
 
 
-FAKE_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyKeyMaterial0123456789abcd"
+def _fake_blob(seed=1):
+    """Base64 of a well-formed (fake, scrubbed) ed25519 public key blob."""
+    blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(
+        (seed * 7 + i * 13) % 256 for i in range(32)
+    )
+    return base64.b64encode(blob).decode("ascii")
 
 
-@pytest.mark.parametrize(
-    ("value", "ok"),
-    [
-        (f"ssh-ed25519 {FAKE_KEY} ostack-agent-ro", True),
-        (f"ssh-ed25519 {FAKE_KEY}", True),
-        ("ssh-ed25519 AAAA x\x1b[2J", False),
-        ("ssh-ed25519 AAAA ok\nextra line", False),
-        ("ssh-rsa AAAAB3NzaC1yc2E ostack-agent-ro", False),
-        ("-----BEGIN OPENSSH PRIVATE KEY-----", False),
-    ],
-)
-def test_pubkey_pattern(value, ok):
-    assert _pubkey_matches(value) is ok
+FAKE_KEY = _fake_blob()
+FAKE_PUB = f"ssh-ed25519 {FAKE_KEY} ostack-agent-ro"
+PREFIX = "AAAAC3NzaC1lZDI1NTE5AAAAI"
+
+
+class _VarsLoader(yaml.SafeLoader):
+    """SafeLoader that also accepts Ansible's ``!unsafe`` tag on scalars."""
+
+
+_VarsLoader.add_constructor("!unsafe", lambda loader, node: loader.construct_scalar(node))
+
+
+def _install_vars():
+    loader = _VarsLoader(VARS_FILE.read_text(encoding="utf-8"))
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+def _playbook_pubkey_ok(value):
+    return re.fullmatch(_install_vars()["ostack_pubkey_regex"], value) is not None
+
+
+PUBKEY_ACCEPTED = [
+    FAKE_PUB,
+    f"ssh-ed25519 {FAKE_KEY}",
+    f"ssh-ed25519 {_fake_blob(5)} ostack-agent@example-host",
+    f"ssh-ed25519 {_fake_blob(9)} a_b.c-d",
+    f"ssh-ed25519 {PREFIX}{'+/' * 21}A",
+]
+PUBKEY_REJECTED = [
+    "",
+    "ssh-ed25519",
+    f"ssh-ed25519 {FAKE_KEY}\nssh-ed25519 {FAKE_KEY}",
+    f"ssh-ed25519 {FAKE_KEY} ok\nextra line",
+    f"ssh-ed25519 {FAKE_KEY}\n",
+    f"ssh-ed25519 {FAKE_KEY}\r",
+    f"ssh-ed25519 {FAKE_KEY} x\x1b[2J",
+    f"ssh-ed25519 {FAKE_KEY} a\tb",
+    f"ssh-ed25519 {FAKE_KEY} two words",
+    f"ssh-ed25519 {FAKE_KEY} ",
+    f"ssh-ed25519  {FAKE_KEY}",
+    f"ssh-ed25519 {PREFIX}{'A' * 42}",
+    f"ssh-ed25519 {PREFIX}{'A' * 44}",
+    f"ssh-ed25519 {PREFIX}{'A' * 42}=",
+    f"ssh-ed25519 AAAAB3NzaC1yc2EAAAAI{'A' * 48}",
+    "ssh-ed25519 AAAA x",
+    "ssh-rsa AAAAB3NzaC1yc2E ostack-agent-ro",
+    f"ssh-rsa {FAKE_KEY}",
+    f'command="x" ssh-ed25519 {FAKE_KEY}',
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+]
+
+
+@pytest.mark.parametrize("value", PUBKEY_ACCEPTED)
+def test_pubkey_pattern_accepts_and_playbook_agrees(value):
+    assert _pubkey_matches(value) is True
+    # Every key the script publishes must also pass install.yml's check.
+    assert _playbook_pubkey_ok(value) is True
+
+
+@pytest.mark.parametrize("value", PUBKEY_REJECTED)
+def test_pubkey_pattern_rejects(value):
+    assert _pubkey_matches(value) is False
+
+
+def test_pubkey_pattern_is_the_strict_one():
+    assert (
+        "readonly PUBKEY_RE='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}"
+        "( [A-Za-z0-9_.@-]+)?$'"
+    ) in CODE
 
 
 # 5. idempotency guards and deploy list
@@ -263,7 +334,7 @@ def test_failed_venv_setup_removed_and_fails():
     assert CODE[venv + 4].startswith("fail 1 ")
     assert CODE[venv + 7] == "fi"
     assert CODE[venv + 8].startswith("fail 1 ")
-    assert _lines_with(r"\brm\b") == ['as_agent rm -rf -- "$VENV_DIR"']
+    assert _lines_with(r"\brm\b") == ['as_agent rm -rf -- "$VENV_DIR"', 'rm -f -- "$tmp"']
 
 
 def test_existing_user_with_supplementary_group_refused():
@@ -587,3 +658,350 @@ def test_no_extras_non_root_exits_2_without_changes(tmp_path):
     assert "must be run as root" in result.stderr
     assert result.stdout == ""
     assert list(tmp_path.iterdir()) == []
+
+
+# 10. public key copy for install.yml (fake runuser and root commands, no root,
+# no host change). The test replaces only the PUB_DIR constant of its probe
+# with a directory under tmp_path; the script itself has no way to change it.
+
+PUB_DIR = "/var/lib/ostack-agent"
+PUB_FILE = PUB_DIR + "/ostack-ro.pub"
+SSH_PUB = "/home/ostack-agent/.ssh/id_ed25519_ostack_ro.pub"
+READ_PUB = ["runuser", "head", "-c", "1024", "--", SSH_PUB]
+ROOT_WRITES = ("install", "mktemp", "chown", "chmod", "mv")
+
+# Every fake appends "<name>\x1f<argv...>\x1f\n" to FAKE_LOG. runuser answers
+# for the agent's .pub (FAKE_PUB_KIND: file, link or missing; content
+# FAKE_PUB); stat reports FAKE_DIR_UID as the owner of PUB_DIR and root as
+# the owner of the copy; the other root commands act on the tmp_path tree
+# (chown only records, the test does not run as root).
+FAKE_PUB_COMMANDS = r"""
+_log() {
+    printf '%s\037' "$@" >>"$FAKE_LOG"
+    printf '\n' >>"$FAKE_LOG"
+}
+runuser() {
+    shift 8
+    _log runuser "$@"
+    case "$1 $2" in
+        "test -f") [ "$FAKE_PUB_KIND" = file ] ;;
+        "test -L") [ "$FAKE_PUB_KIND" = link ] ;;
+        "head -c") printf '%s\n' "$FAKE_PUB" ;;
+        *) return 1 ;;
+    esac
+}
+stat() {
+    _log stat "$@"
+    case "$2" in
+        %u) printf '%s\n' "$FAKE_DIR_UID" ;;
+        %u:%g:%a) printf '0:0:%s\n' "$(command stat -c %a -- "$4")" ;;
+        *) return 1 ;;
+    esac
+}
+install() {
+    _log install "$@"
+    command mkdir -p -- "${@: -1}"
+    command chmod 0755 -- "${@: -1}"
+}
+mktemp() {
+    _log mktemp "$@"
+    command mktemp "$@"
+}
+chown() {
+    _log chown "$@"
+}
+chmod() {
+    _log chmod "$@"
+    command chmod "$@"
+}
+mv() {
+    _log mv "$@"
+    [ "$FAKE_MV_RC" = 0 ] || return "$FAKE_MV_RC"
+    command mv "$@"
+}
+"""
+
+
+def _publish_probe(pub_dir):
+    raw = SCRIPT.read_text(encoding="utf-8")
+    # Scalar constants (PUBKEY_RE included), not the arrays.
+    constants = re.findall(r"^readonly [A-Z_]+=(?!\().*$", raw, flags=re.MULTILINE)
+    fixed = f"readonly PUB_DIR={PUB_DIR}"
+    assert constants.count(fixed) == 1
+    constants = [f"readonly PUB_DIR={pub_dir}" if c == fixed else c for c in constants]
+    functions = [_raw_function(name) for name in ("say", "fail", "as_agent", "publish_pubkey")]
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            "umask 077",
+            *constants,
+            *functions,
+            FAKE_PUB_COMMANDS,
+            "publish_pubkey",
+        ]
+    )
+
+
+def _run_publish(tmp_path, pub=FAKE_PUB, kind="file", dir_uid="0", mv_rc=0):
+    pub_dir = tmp_path / "var-lib-ostack-agent"
+    log = tmp_path / "calls.log"
+    if log.exists():
+        log.unlink()
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "FAKE_PUB": pub,
+        "FAKE_PUB_KIND": kind,
+        "FAKE_DIR_UID": dir_uid,
+        "FAKE_MV_RC": str(mv_rc),
+    }
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-c", _publish_probe(str(pub_dir)), "probe"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=env,
+        cwd=str(tmp_path),
+    )
+    calls = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            calls.append(line.split("\x1f")[:-1])
+    return result, calls, pub_dir
+
+
+def _root_writes(calls):
+    return [c for c in calls if c[0] in ROOT_WRITES]
+
+
+def test_publish_new_key_reads_as_agent_validates_then_writes(tmp_path):
+    result, calls, pub_dir = _run_publish(tmp_path)
+    assert result.returncode == 0, result.stderr
+    target = pub_dir / "ostack-ro.pub"
+    # Read as the agent first, then every root write.
+    assert calls[:3] == [
+        ["runuser", "test", "-f", SSH_PUB],
+        ["runuser", "test", "-L", SSH_PUB],
+        READ_PUB,
+    ]
+    assert all(c[0] != "runuser" for c in calls[3:])
+    writes = _root_writes(calls)
+    tmp = writes[2][-1]
+    assert writes == [
+        ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", "--", str(pub_dir)],
+        ["mktemp", "--", f"{pub_dir}/.ostack-ro.pub.XXXXXX"],
+        ["chown", "root:root", "--", tmp],
+        ["chmod", "0644", "--", tmp],
+        ["mv", "-f", "-T", "--", tmp, str(target)],
+    ]
+    assert tmp.startswith(f"{pub_dir}/.ostack-ro.pub.")
+    assert target.read_text(encoding="utf-8") == FAKE_PUB + "\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert stat.S_IMODE(pub_dir.stat().st_mode) == 0o755
+    assert sorted(p.name for p in pub_dir.iterdir()) == ["ostack-ro.pub"]
+    lines = result.stdout.splitlines()
+    assert lines[:2] == ["public key for ostack-ro authorized_keys on the nodes:", FAKE_PUB]
+    assert lines[2] == f"public key copy written: {target} (root:root 0644, for install.yml)"
+    assert result.stderr == ""
+
+
+def test_publish_twice_is_unchanged_without_second_write(tmp_path):
+    first, _, pub_dir = _run_publish(tmp_path)
+    assert first.returncode == 0, first.stderr
+    result, calls, _ = _run_publish(tmp_path)
+    assert result.returncode == 0, result.stderr
+    target = pub_dir / "ostack-ro.pub"
+    assert result.stdout.splitlines()[-1] == f"public key copy {target} unchanged"
+    names = [c[0] for c in _root_writes(calls)]
+    assert names == ["install"]
+    assert target.read_text(encoding="utf-8") == FAKE_PUB + "\n"
+
+
+def test_publish_other_key_is_updated_atomically(tmp_path):
+    _run_publish(tmp_path)
+    other = f"ssh-ed25519 {_fake_blob(3)} ostack-agent-ro"
+    result, calls, pub_dir = _run_publish(tmp_path, pub=other)
+    assert result.returncode == 0, result.stderr
+    target = pub_dir / "ostack-ro.pub"
+    assert [c[0] for c in _root_writes(calls)] == ["install", "mktemp", "chown", "chmod", "mv"]
+    assert _root_writes(calls)[-1][:4] == ["mv", "-f", "-T", "--"]
+    assert result.stdout.splitlines()[-1].startswith(f"public key copy updated: {target} ")
+    assert target.read_text(encoding="utf-8") == other + "\n"
+    assert sorted(p.name for p in pub_dir.iterdir()) == ["ostack-ro.pub"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [FAKE_PUB, FAKE_PUB + "\n\n", "\n" + FAKE_PUB + "\n", FAKE_PUB + " \n"],
+)
+def test_publish_rewrites_copy_that_is_not_exactly_the_key(tmp_path, content):
+    pub_dir = tmp_path / "var-lib-ostack-agent"
+    pub_dir.mkdir(mode=0o755)
+    target = pub_dir / "ostack-ro.pub"
+    target.write_text(content, encoding="utf-8")
+    target.chmod(0o644)
+    result, calls, _ = _run_publish(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "public key copy updated" in result.stdout
+    assert target.read_text(encoding="utf-8") == FAKE_PUB + "\n"
+
+
+def test_publish_rewrites_copy_with_wrong_mode(tmp_path):
+    _run_publish(tmp_path)
+    target = tmp_path / "var-lib-ostack-agent" / "ostack-ro.pub"
+    target.chmod(0o600)
+    result, calls, _ = _run_publish(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "public key copy updated" in result.stdout
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+# The .pub is read with $(...), which drops trailing newlines like the one
+# every real .pub file ends with; those values are not "invalid files".
+@pytest.mark.parametrize("pub", [v for v in PUBKEY_REJECTED if not v.endswith("\n")])
+def test_publish_invalid_key_stops_without_writing(tmp_path, pub):
+    result, calls, pub_dir = _run_publish(tmp_path, pub=pub)
+    assert result.returncode == 1
+    assert _root_writes(calls) == []
+    assert not pub_dir.exists()
+    assert result.stdout == ""
+    assert result.stderr == (
+        "setup-runtime-user: /home/ostack-agent/.ssh/id_ed25519_ostack_ro.pub is not a plain"
+        " ssh-ed25519 public key; not printed, not published\n"
+    )
+
+
+def test_publish_invalid_key_keeps_existing_copy(tmp_path):
+    _run_publish(tmp_path)
+    target = tmp_path / "var-lib-ostack-agent" / "ostack-ro.pub"
+    result, calls, _ = _run_publish(tmp_path, pub=f"ssh-rsa {FAKE_KEY}")
+    assert result.returncode == 1
+    assert _root_writes(calls) == []
+    assert target.read_text(encoding="utf-8") == FAKE_PUB + "\n"
+
+
+@pytest.mark.parametrize("kind", ["missing", "link"])
+def test_publish_missing_or_symlinked_pub_writes_nothing(tmp_path, kind):
+    result, calls, pub_dir = _run_publish(tmp_path, kind=kind)
+    assert result.returncode == 0, result.stderr
+    assert READ_PUB not in calls
+    assert _root_writes(calls) == []
+    assert not pub_dir.exists()
+    assert "not printed" in result.stdout
+    assert FAKE_KEY not in result.stdout
+
+
+def _prepare_bad_dir(tmp_path, kind):
+    pub_dir = tmp_path / "var-lib-ostack-agent"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if kind == "symlink":
+        pub_dir.symlink_to(elsewhere)
+    elif kind == "file":
+        pub_dir.write_text("x", encoding="utf-8")
+    elif kind == "dangling":
+        pub_dir.symlink_to(tmp_path / "absent")
+    return elsewhere
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "file"])
+def test_publish_refuses_bad_pub_dir(tmp_path, kind):
+    elsewhere = _prepare_bad_dir(tmp_path, kind)
+    result, calls, _ = _run_publish(tmp_path)
+    assert result.returncode == 1
+    assert _root_writes(calls) == []
+    assert list(elsewhere.iterdir()) == []
+    assert not (tmp_path / "absent").exists()
+    assert "remove it first" in result.stderr
+
+
+def test_publish_refuses_pub_dir_not_owned_by_root(tmp_path):
+    pub_dir = tmp_path / "var-lib-ostack-agent"
+    pub_dir.mkdir(mode=0o700)
+    result, calls, _ = _run_publish(tmp_path, dir_uid="1000")
+    assert result.returncode == 1
+    assert _root_writes(calls) == []
+    assert ["stat", "-c", "%u", "--", str(pub_dir)] in calls
+    assert list(pub_dir.iterdir()) == []
+    assert stat.S_IMODE(pub_dir.stat().st_mode) == 0o700
+    assert "not owned by root" in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory", "fifo"])
+def test_publish_refuses_non_regular_target(tmp_path, kind):
+    pub_dir = tmp_path / "var-lib-ostack-agent"
+    pub_dir.mkdir(mode=0o755)
+    target = pub_dir / "ostack-ro.pub"
+    other = tmp_path / "other.pub"
+    other.write_text("keep\n", encoding="utf-8")
+    if kind == "symlink":
+        target.symlink_to(other)
+    elif kind == "dangling":
+        target.symlink_to(tmp_path / "absent")
+    elif kind == "directory":
+        target.mkdir()
+    else:
+        os.mkfifo(str(target))
+    result, calls, _ = _run_publish(tmp_path)
+    assert result.returncode == 1
+    assert _root_writes(calls) == []
+    assert other.read_text(encoding="utf-8") == "keep\n"
+    assert not (tmp_path / "absent").exists()
+    assert sorted(p.name for p in pub_dir.iterdir()) == ["ostack-ro.pub"]
+    assert "is not a regular file; remove it first" in result.stderr
+
+
+def test_publish_failed_move_removes_temp_file(tmp_path):
+    result, calls, pub_dir = _run_publish(tmp_path, mv_rc=1)
+    assert result.returncode == 1
+    assert [c[0] for c in _root_writes(calls)] == ["install", "mktemp", "chown", "chmod", "mv"]
+    assert list(pub_dir.iterdir()) == []
+    assert "temporary file removed" in result.stderr
+    assert "public key copy written" not in result.stdout
+
+
+def test_publish_paths_are_fixed_constants():
+    assert f"readonly PUB_DIR={PUB_DIR}" in CODE
+    assert 'readonly PUB_FILE="$PUB_DIR/ostack-ro.pub"' in CODE
+    # Assigned once, never from the environment or an argument.
+    assert len(_lines_with(r"\bPUB_DIR=")) == 1
+    assert len(_lines_with(r"\bPUB_FILE=")) == 1
+    assert not re.search(r"\$\{PUB_(DIR|FILE):?[-=+?]", TEXT)
+    assert "export PUB" not in TEXT
+    # The only write to the copy is the final atomic move.
+    assert _lines_with(r'>\s*"?\$PUB_(FILE|DIR)\b') == []
+    writes = _lines_with(r"\b(mv|cp|tee|dd|ln|install|rm)\b.*\$PUB_FILE")
+    assert writes == ['mv -f -T -- "$tmp" "$PUB_FILE"; }; then']
+
+
+def test_publish_runs_after_ssh_key_and_before_final_check():
+    calls = [i for i, line in enumerate(CODE) if line == "publish_pubkey"]
+    assert len(calls) == 1
+    assert _index("ssh-keygen") < calls[0] < _index('if as_agent test -r "$p"; then')
+    assert _index('parse_args "$@"') < calls[0]
+
+
+def test_install_vars_default_is_the_published_copy():
+    assert _install_vars()["ostack_agent_pubkey_file"] == PUB_FILE
+
+
+def test_header_and_help_document_the_copy(tmp_path):
+    header = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    text = " ".join(" ".join(header).replace("#", " ").split())
+    for phrase in (
+        "/var/lib/ostack-agent/ostack-ro.pub",
+        "root:root 0755",
+        "root:root 0644",
+        "read as the agent",
+        "node-wrapper/install.yml",
+    ):
+        assert phrase in text, phrase
+    result = _run(["--help"], tmp_path)
+    assert result.returncode == 0
+    assert f"The agent public key is copied to {PUB_FILE} (root:root 0644)," in result.stdout
+    assert "the default ostack_agent_pubkey_file of node-wrapper/install.yml." in result.stdout

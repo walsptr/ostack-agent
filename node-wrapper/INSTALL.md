@@ -47,13 +47,21 @@ runtime profile denies `ansible` and `ansible-playbook`, and no skill or
 - `ostack_agent_addr`: the IPv4 address of the agent host as the nodes see it
   (one dotted quad, no host name, CIDR or list). It goes into the
   `from="..."` option of the key line (step 3).
-- `ostack_agent_pubkey_file` (`install.yml` only): the absolute path of a file
-  on the director with exactly one line `ssh-ed25519 <key> [comment]`, without
-  key options: the public half of the agent's dedicated key
-  `~/.ssh/id_ed25519_ostack_ro.pub` of `ostack-agent`, copied to the director.
 
 Optional inputs of `install.yml`:
 
+- `-e ostack_agent_pubkey_file=<path>`: the absolute path of a file on the
+  director with exactly one line `ssh-ed25519 <key> [comment]`, without key
+  options: the public half of the agent's dedicated key
+  `~/.ssh/id_ed25519_ostack_ro.pub` of `ostack-agent`. Optional: the default
+  is `/var/lib/ostack-agent/ostack-ro.pub`, the root-owned copy (directory
+  `root:root 0755`, file `root:root 0644`) that
+  `runtime/setup-runtime-user.sh` writes on the agent host, so `stack` can
+  read it without access to the home of `ostack-agent` and nobody copies the
+  key by hand. Set it only when the agent host is not the director (copy the
+  public key to the director first) or the key lives elsewhere; `-e` always
+  wins over the default. The playbook checks the file and its content the
+  same way either way.
 - `-e '{"ostack_skip_ssh_verify": true}'` skips the ssh check at the end
   (`ssh ... ostack-ro@<node> version`) when the agent host is not the
   director. It must be a JSON boolean as written here;
@@ -72,12 +80,10 @@ run with `--check`, then the real run:
 ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
     -e ostack_target_group=Controller \
     -e ostack_agent_addr=192.0.2.10 \
-    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub \
     --check
 ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
     -e ostack_target_group=Controller \
-    -e ostack_agent_addr=192.0.2.10 \
-    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub
+    -e ostack_agent_addr=192.0.2.10
 ```
 
 Repeat with `-e ostack_target_group=Compute` (or the compute role group of
@@ -89,8 +95,18 @@ controller role:
 ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
     -e ostack_target_group=ControllerSriov \
     -e ostack_agent_addr=192.0.2.10 \
-    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub \
     -e ostack_controller_group=ControllerSriov
+```
+
+When the agent host is not the director, copy the agent's public key to the
+director and name it explicitly (together with the ssh check opt-out):
+
+```sh
+ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
+    -e ostack_target_group=Controller \
+    -e ostack_agent_addr=192.0.2.10 \
+    -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub \
+    -e '{"ostack_skip_ssh_verify": true}'
 ```
 
 The recommended order:

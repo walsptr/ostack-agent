@@ -3,12 +3,20 @@
 # truth; tests/test_install_playbook.py checks every value against
 # node-wrapper/INSTALL.md and ostack-node-wrapper.sh.
 #
-# The three required inputs are NOT defined here and have no default:
+# The two required inputs are NOT defined here and have no default:
 #   ostack_target_group       inventory group to install on
 #   ostack_agent_addr         source address of the agent host (key from="...")
-#   ostack_agent_pubkey_file  absolute path of the agent's ed25519 public key
+#
+# Optional input with a default (below): ostack_agent_pubkey_file.
 #
 # Values that contain "{{" are tagged !unsafe so Ansible never templates them.
+
+# Absolute path of the agent's ed25519 public key (install.yml only). The
+# default is the root-owned copy that runtime/setup-runtime-user.sh writes
+# (PUB_FILE there); "-e ostack_agent_pubkey_file=<path>" overrides it. The
+# file and its content are still checked by install.yml (is abs, is file,
+# ostack_pubkey_regex).
+ostack_agent_pubkey_file: /var/lib/ostack-agent/ostack-ro.pub
 
 # Step 1: wrapper.
 ostack_wrapper_src: ostack-node-wrapper.sh

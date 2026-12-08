@@ -20,15 +20,24 @@
 #     script never creates, reads or prints its content (the operator puts the
 #     reader application credential there)
 #   - dedicated ssh key ~/.ssh/id_ed25519_ostack_ro (only the .pub is printed,
-#     and only when it is a plain ssh-ed25519 public key line)
+#     and only when it is one plain ssh-ed25519 public key line)
+#   - publishes that public key for node-wrapper/install.yml (run by stack,
+#     which cannot open the agent's home): the .pub is read as the agent,
+#     validated, then root writes a copy to /var/lib/ostack-agent/ostack-ro.pub
+#     (directory root:root 0755, file root:root 0644, mktemp + mv, rewritten
+#     only when the content differs). A missing .pub or symlink is skipped
+#     and an invalid one stops (exit 1), both without writing anything there;
+#     a symlink, non-directory or non-root-owned /var/lib/ostack-agent or a
+#     non-regular ostack-ro.pub also stops (exit 1) without writing.
 #   - final check: the user must not be able to read the TripleO secrets of
 #     the stack user; prints FAIL and exits 1 otherwise (it never changes
 #     permissions under /home/stack)
 #
 # Everything inside the user's home is created by the user itself (runuser
 # with a clean environment), so root never writes through paths that user
-# controls. The only root writes are useradd and the ownership/mode of the
-# home directory itself.
+# controls. The only root writes are useradd, the ownership/mode of the
+# home directory itself and the public key copy in the root-owned
+# /var/lib/ostack-agent (never a path given by an argument or environment).
 #
 # Options: -h|--help prints usage; --no-extras skips the [osc,tui] extras
 # (at most once). Any other argument is a usage error (value never echoed).
@@ -51,8 +60,13 @@ readonly SSH_KEY="$SSH_DIR/id_ed25519_ostack_ro"
 readonly PYTHON=/usr/bin/python3
 # Optional extras installed by default (fixed order), skipped with --no-extras.
 readonly PIP_EXTRAS='[osc,tui]'
-# The only public key output accepted for printing.
-readonly PUBKEY_RE='^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [A-Za-z0-9_.@-]+)?$'
+# Root-owned copy of the public key, default ostack_agent_pubkey_file of
+# node-wrapper/install.yml (fixed paths, never from arguments or environment).
+readonly PUB_DIR=/var/lib/ostack-agent
+readonly PUB_FILE="$PUB_DIR/ostack-ro.pub"
+# The only public key accepted for printing and publishing: one ed25519 key
+# line; every match also matches ostack_pubkey_regex of install-vars.yml.
+readonly PUBKEY_RE='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}( [A-Za-z0-9_.@-]+)?$'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -86,6 +100,8 @@ usage() {
     say "usage: setup-runtime-user.sh [--no-extras] [-h|--help]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
+    say "The agent public key is copied to $PUB_FILE (root:root 0644),"
+    say "the default ostack_agent_pubkey_file of node-wrapper/install.yml."
     say "  --no-extras  install the package without the [osc,tui] extras"
     say "  -h, --help   show this help and exit"
 }
@@ -153,6 +169,58 @@ setup_venv() {
         say "venv created in $VENV_DIR with ostack-agent installed; extras skipped (--no-extras)"
         say "to add them later, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
     fi
+}
+
+# Print the agent's public key and publish a root-owned copy in PUB_FILE.
+# The .pub is read only as the agent and validated before anything is
+# written; root writes only inside the root-owned PUB_DIR.
+publish_pubkey() {
+    local pub current verb tmp
+    if ! as_agent test -f "$SSH_KEY.pub" || as_agent test -L "$SSH_KEY.pub"; then
+        say "public key $SSH_KEY.pub missing or not a regular file; not printed,"
+        say "  $PUB_FILE not written"
+        return 0
+    fi
+    pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")
+    if [[ ! "$pub" =~ $PUBKEY_RE ]]; then
+        fail 1 "$SSH_KEY.pub is not a plain ssh-ed25519 public key; not printed, not published"
+    fi
+    say "public key for ostack-ro authorized_keys on the nodes:"
+    say "$pub"
+    if [ -L "$PUB_DIR" ]; then
+        fail 1 "$PUB_DIR is a symlink; remove it first"
+    fi
+    if [ -e "$PUB_DIR" ]; then
+        [ -d "$PUB_DIR" ] || fail 1 "$PUB_DIR is not a directory; remove it first"
+        [ "$(stat -c %u -- "$PUB_DIR")" = 0 ] ||
+            fail 1 "$PUB_DIR is not owned by root; fix it manually and rerun"
+    fi
+    if [ -L "$PUB_FILE" ] || { [ -e "$PUB_FILE" ] && [ ! -f "$PUB_FILE" ]; }; then
+        fail 1 "$PUB_FILE is not a regular file; remove it first"
+    fi
+    install -d -o root -g root -m 0755 -- "$PUB_DIR"
+    verb=written
+    if [ -f "$PUB_FILE" ]; then
+        # Exact content (with its newline) and root:root 0644, else rewrite.
+        current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||
+            fail 1 "cannot read $PUB_FILE; nothing written"
+        if [ "${current%x}" = "$pub"$'\n' ] &&
+            [ "$(stat -c %u:%g:%a -- "$PUB_FILE")" = 0:0:644 ]; then
+            say "public key copy $PUB_FILE unchanged"
+            return 0
+        fi
+        verb=updated
+    fi
+    tmp=$(mktemp -- "$PUB_DIR/.ostack-ro.pub.XXXXXX") ||
+        fail 1 "cannot create a temporary file in $PUB_DIR; nothing written"
+    if ! { printf '%s\n' "$pub" >"$tmp" &&
+        chown root:root -- "$tmp" &&
+        chmod 0644 -- "$tmp" &&
+        mv -f -T -- "$tmp" "$PUB_FILE"; }; then
+        rm -f -- "$tmp"
+        fail 1 "writing $PUB_FILE failed; temporary file removed"
+    fi
+    say "public key copy $verb: $PUB_FILE (root:root 0644, for install.yml)"
 }
 
 parse_args "$@"
@@ -250,14 +318,7 @@ else
     as_agent ssh-keygen -q -t ed25519 -N '' -C ostack-agent-ro -f "$SSH_KEY"
     say "ssh key created: $SSH_KEY"
 fi
-if as_agent test -f "$SSH_KEY.pub" && ! as_agent test -L "$SSH_KEY.pub"; then
-    pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")
-    if [[ ! "$pub" =~ $PUBKEY_RE ]]; then
-        fail 1 "$SSH_KEY.pub is not a plain ssh-ed25519 public key; not printed"
-    fi
-    say "public key for ostack-ro authorized_keys on the nodes:"
-    say "$pub"
-fi
+publish_pubkey
 
 # Final check: the user must not read the stack user's TripleO secrets.
 shopt -s nullglob

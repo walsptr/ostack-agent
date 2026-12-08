@@ -36,7 +36,10 @@ VARS_FILE = NODE_WRAPPER / "install-vars.yml"
 PLAYBOOK = NODE_WRAPPER / "install.yml"
 INSTALL = NODE_WRAPPER / "INSTALL.md"
 WRAPPER = NODE_WRAPPER / "ostack-node-wrapper.sh"
-REQUIRED_INPUTS = ("ostack_agent_pubkey_file", "ostack_agent_addr", "ostack_target_group")
+REQUIRED_INPUTS = ("ostack_agent_addr", "ostack_target_group")
+# Optional input with a default in install-vars.yml: the root-owned copy that
+# runtime/setup-runtime-user.sh writes (PUB_FILE there).
+PUBKEY_FILE_DEFAULT = "/var/lib/ostack-agent/ostack-ro.pub"
 FORBIDDEN_MODULES = ("shell", "command", "raw", "script")
 # ansible.builtin.command is allowed only for the read-only "sshd -T" checks,
 # the one ssh "version" check from the agent host and the three log ACL
@@ -393,6 +396,8 @@ def test_validation_tasks_come_first() -> None:
     asserts += " " + str(_check_play()["tasks"])
     for name in REQUIRED_INPUTS:
         assert f"{name} is defined" in asserts
+    assert "ostack_agent_pubkey_file is defined" in asserts
+    assert "ostack_agent_pubkey_file is file" in asserts
     assert "ostack_target_group in groups" in asserts
     assert "ostack_agent_pubkey_file is abs" in asserts
     for regex in ("ostack_pubkey_regex", "ostack_agent_addr_regex", "ostack_group_regex"):
@@ -446,6 +451,70 @@ def test_required_inputs_have_no_default() -> None:
             assert name not in play.get("vars", {})
         assert f"{name} | default" not in PLAYBOOK.read_text(encoding="utf-8")
         assert f"{name}|default" not in PLAYBOOK.read_text(encoding="utf-8")
+
+
+def test_pubkey_file_default_is_the_setup_script_copy() -> None:
+    v = _vars()
+    assert v["ostack_agent_pubkey_file"] == PUBKEY_FILE_DEFAULT
+    setup = SETUP_RUNTIME_USER.read_text(encoding="utf-8")
+    pub_dir = re.search(r"^readonly PUB_DIR=(\S+)$", setup, re.MULTILINE)
+    pub_file = re.search(r'^readonly PUB_FILE="\$PUB_DIR(/\S+)"$', setup, re.MULTILINE)
+    assert pub_dir is not None and pub_file is not None
+    assert pub_dir.group(1) + pub_file.group(1) == PUBKEY_FILE_DEFAULT
+    # Defined only in install-vars.yml (lowest precedence of the two: -e wins),
+    # never as play vars or a "| default" in the playbook.
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    for play in _plays():
+        assert "ostack_agent_pubkey_file" not in play.get("vars", {})
+    assert "ostack_agent_pubkey_file | default" not in text
+    assert "ostack_agent_pubkey_file|default" not in text
+    header = text.split("\n- name:", 1)[0]
+    optional = header.split("# Optional inputs:", 1)[1]
+    assert "-e ostack_agent_pubkey_file=" in optional
+    assert PUBKEY_FILE_DEFAULT in optional
+    required = header.split("# Required inputs (no defaults):", 1)[1].split("# Optional", 1)[0]
+    assert "ostack_agent_pubkey_file" not in required
+
+
+def _pubkey_play(tmp_path: Path) -> Path:
+    """The pubkey validation tasks of the node play, run on localhost only."""
+    tasks = [t for t in _tasks() if "ostack_agent_pubkey" in str(t) and _is_validation(t)]
+    assert [t["name"] for t in tasks] == [
+        "Validate ostack_agent_pubkey_file",
+        "Read the agent public key",
+        "Validate the agent public key",
+    ]
+    play = {
+        "name": "pubkey",
+        "hosts": "localhost",
+        "gather_facts": False,
+        "become": False,
+        "vars_files": [str(VARS_FILE)],
+        "tasks": tasks,
+    }
+    path = tmp_path / "pubkey.yml"
+    path.write_text(yaml.safe_dump([play]), encoding="utf-8")
+    return path
+
+
+def test_pubkey_file_default_used_and_extra_var_wins(tmp_path: Path) -> None:
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not found")
+    if Path(PUBKEY_FILE_DEFAULT).exists():
+        pytest.skip("the default public key copy exists on this host")
+    inv = tmp_path / "inventory"
+    inv.write_text(INVENTORY_OK, encoding="utf-8")
+    base = [str(shutil.which("ansible-playbook")), "-i", str(inv), str(_pubkey_play(tmp_path))]
+    # Default: the (absent here) root-owned copy, so the file check fails.
+    result = _run(base, _ansible_env(tmp_path))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "ostack_agent_pubkey_file must be the absolute path" in result.stdout
+    # -e wins over the install-vars.yml default.
+    key = tmp_path / "agent.pub"
+    key.write_text(_fake_key() + "\n", encoding="utf-8")
+    result = _run([*base, "-e", f"ostack_agent_pubkey_file={key}"], _ansible_env(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.search(r"^localhost\s+: ok=3\s", result.stdout, re.MULTILINE), result.stdout
 
 
 def test_key_is_read_without_logging_and_never_echoed() -> None:

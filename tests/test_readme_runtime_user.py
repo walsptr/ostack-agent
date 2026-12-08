@@ -291,3 +291,27 @@ def test_owner_section_names_os_user_as_main_boundary() -> None:
     flat = _normalized(_subsection("### Server-side read-only on RHOSP 17.1 (cloud owner)"))
     assert "the main boundary on the agent host is the OS user `ostack-agent`" in flat
     assert "The runtime profile is the second layer on top of that user" in flat
+
+
+PUBKEY_COPY_PHRASES = (
+    "`/var/lib/ostack-agent/ostack-ro.pub`",
+    "the public key is read as `ostack-agent`",
+    "directory `root:root 0755`, file `root:root 0644`",
+    "reported `unchanged`",
+    "default public key of `node-wrapper/install.yml`",
+    "without writing the copy",
+)
+
+
+@pytest.mark.parametrize("phrase", PUBKEY_COPY_PHRASES)
+def test_step1_documents_public_key_copy(phrase: str) -> None:
+    step1 = _subsection("### 1. Install")
+    assert _normalized(phrase) in _normalized(step1)
+
+
+def test_readme_public_key_copy_matches_script() -> None:
+    constants = _script_constants()
+    assert constants["PUB_FILE"] == "/var/lib/ostack-agent/ostack-ro.pub"
+    step5 = _normalized(_subsection("### 5. ssh access to the nodes"))
+    assert f"`{constants['PUB_FILE']}` (written in step 1) by default" in step5
+    assert "`-e ostack_agent_pubkey_file=<path>` is only needed" in step5

@@ -6,9 +6,11 @@
 # Required inputs (no defaults):
 #   -e ostack_target_group=<inventory group>
 #   -e ostack_agent_addr=<IPv4 address of the agent host>
-#   -e ostack_agent_pubkey_file=<absolute path of the agent ed25519 .pub file>
 #
-# Optional input:
+# Optional inputs:
+#   -e ostack_agent_pubkey_file=<absolute path of the agent ed25519 .pub file>
+#   default /var/lib/ostack-agent/ostack-ro.pub (install-vars.yml), the
+#   root-owned copy written by runtime/setup-runtime-user.sh.
 #   -e '{"ostack_skip_ssh_verify": true}'  skip the ssh check of step 7 when
 #   the agent host is not this Ansible control node (a real boolean; then
 #   run "ssh ostack-ro@<node> version" as ostack-agent by hand).

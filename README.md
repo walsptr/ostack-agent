@@ -74,6 +74,16 @@ What the script does:
   command to add the extras as `ostack-agent`.
 - Dedicated ssh key `~/.ssh/id_ed25519_ostack_ro`; only its public key is
   printed, for the `ostack-ro` user on the nodes (step 5).
+- Public key copy for Ansible: the public key is read as `ostack-agent`,
+  checked to be one `ssh-ed25519` key line, and then root writes a copy to
+  `/var/lib/ostack-agent/ostack-ro.pub` (directory `root:root 0755`, file
+  `root:root 0644`, written with a temporary file and an atomic rename;
+  rewritten only when the content differs, else reported `unchanged`). That
+  path is the default public key of `node-wrapper/install.yml`, so `stack`
+  needs no access to the home of `ostack-agent` and nobody copies the key by
+  hand. A missing public key is skipped and an invalid one stops the script
+  (exit 1), in both cases without writing the copy; a symlinked,
+  non-directory or non-root-owned `/var/lib/ostack-agent` also stops it.
 - `~/.config/openstack/clouds.yaml`: the script never creates, reads or
   prints its content; the operator fills it (step 3). When the file exists
   it must be a regular file owned by `ostack-agent` (else exit 1; the script
@@ -436,6 +446,9 @@ On each overcloud node, install the read-only wrapper and the `ostack-ro`
 user as described in [node-wrapper/INSTALL.md](node-wrapper/INSTALL.md);
 on RHOSP 17.1 the operator (never the agent) can do that with the playbook in
 [Install with Ansible (recommended)](node-wrapper/INSTALL.md#install-with-ansible-recommended).
+When the agent host is the director, the playbook reads the public key from
+`/var/lib/ostack-agent/ostack-ro.pub` (written in step 1) by default;
+`-e ostack_agent_pubkey_file=<path>` is only needed for a key elsewhere.
 On the agent host, `ostack-agent` uses a dedicated key that is used for
 nothing else: `setup-runtime-user.sh` already created
 `~/.ssh/id_ed25519_ostack_ro` and printed its public key (step 1). Only if

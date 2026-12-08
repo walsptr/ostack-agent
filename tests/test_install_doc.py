@@ -326,7 +326,11 @@ PLAYBOOKS = {
     "node-wrapper/uninstall.yml": "uninstall",
 }
 INVENTORY = "~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml"
-OPTIONAL_INSTALL_VARS = {"ostack_skip_ssh_verify", "ostack_controller_group"}
+OPTIONAL_INSTALL_VARS = {
+    "ostack_skip_ssh_verify",
+    "ostack_controller_group",
+    "ostack_agent_pubkey_file",
+}
 E_KV_RE = re.compile(r"-e ([a-z_]+)=")
 E_JSON_RE = re.compile(r"""-e '\{"([a-z_]+)": [^}]*\}'""")
 REQUIRED_RE = re.compile(r"^#\s+-e ([a-z_]+)=")
@@ -639,3 +643,17 @@ def test_non_utf8_log_names_are_documented() -> None:
     assert "`id -u ostack-ro`" in remove
     assert "`u:<uid>` and `d:u:<uid>`" in remove
     assert "`setfacl -x u:ostack-ro`" not in remove
+
+
+def test_pubkey_file_is_optional_with_the_setup_script_default() -> None:
+    text = _flat(_ansible_part("### Inputs"))
+    optional = text.split("Optional inputs of `install.yml`:", 1)[1]
+    assert "`-e ostack_agent_pubkey_file=<path>`" in optional
+    assert "the default is `/var/lib/ostack-agent/ostack-ro.pub`" in optional
+    assert "`runtime/setup-runtime-user.sh`" in optional
+    assert "`-e` always wins over the default" in optional
+    assert install_vars()["ostack_agent_pubkey_file"] == "/var/lib/ostack-agent/ostack-ro.pub"
+    # The main install commands rely on the default.
+    install = [line for book, line in _playbook_commands() if PLAYBOOKS[book] == "install"]
+    assert sum("ostack_agent_pubkey_file" not in line for line in install) >= 2
+    assert any("ostack_agent_pubkey_file" in line for line in install)
