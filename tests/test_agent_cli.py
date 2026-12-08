@@ -166,12 +166,14 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
     # chat and ask choose between the agent loop (openai-compat) and
     # cli.run_chat / cli.run_ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
     # eval: tests/test_agent_eval_cli.py. login/logout: tests/test_agent_login.py.
+    # status: tests/test_agent_status.py.
     assert commands == {
         "chat": agent_cli.chat,
         "ask": agent_cli.ask,
         "eval": agent_cli.eval_command,
         "login": agent_cli.login,
         "logout": agent_cli.logout,
+        "status": agent_cli.status,
     }
 
 
@@ -260,7 +262,7 @@ def _help_commands(text):
 def test_help_lists_only_agent_commands():
     result = runner.invoke(agent_cli.app, ["--help"])
     assert result.exit_code == 0
-    assert _help_commands(result.stdout) == ["chat", "ask", "eval", "login", "logout"]
+    assert _help_commands(result.stdout) == ["chat", "ask", "eval", "login", "logout", "status"]
     flat = " ".join(result.stdout.split())
     assert "are in 'ostack'" in flat
 
@@ -307,7 +309,9 @@ def test_tool_subcommands_rejected(monkeypatch, args):
     monkeypatch.setattr(cli, "load_config", _fail_hard)
     result = runner.invoke(agent_cli.app, args)
     assert result.exit_code == 2, result.output
-    assert "No such command" in result.output
+    # A fixed line that never repeats the argument (tests/test_agent_status.py).
+    assert result.stdout == ""
+    assert result.stderr == agent_cli.UNKNOWN_COMMAND + "\n"
 
 
 # --------------------------------------------------------------------------
@@ -494,7 +498,10 @@ def test_no_tool_module_imports_agent_cli():
 def test_agent_cli_imports_only_typer_cli_and_agent_app():
     for name in _imported_modules(PKG / "agent_cli.py"):
         top = name.split(".")[0]
-        assert top in ("getpass", "sys", "typer", "typing", "warnings", "ostack_agent"), name
+        # os: the environment of `status`; click: only the fallback for an
+        # older typer without its own copy (AgentGroup's UsageError).
+        allowed = ("getpass", "os", "sys", "typer", "typing", "warnings", "click", "ostack_agent")
+        assert top in allowed, name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",
@@ -503,6 +510,9 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 "ostack_agent.agent_app",
                 "ostack_agent.config",
                 "ostack_agent.config.Config",
+                # `ostack-agent status` (M5.2 item 13c).
+                "ostack_agent.config.ConfigError",
+                "ostack_agent.config.load_config",
                 # SIGHUP/SIGTERM guard of the claude-code paths (4c-2b-1).
                 "ostack_agent.exit_signals",
                 "ostack_agent.exit_signals.ExitSignals",

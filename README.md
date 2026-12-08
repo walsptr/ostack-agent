@@ -1162,16 +1162,21 @@ Two commands are installed:
   full-screen on a terminal with the `[tui]` extra) with
   `agent: provider: claude-code`. `ostack-agent eval` scores the agent on
   recorded scenarios (below); `ostack-agent login` / `logout` store and
-  remove the provider token (below). It has no
+  remove the provider token and `ostack-agent status` shows the provider,
+  the model and the login state (below). It has no
   read commands: `ostack-agent detect` (or
-  any other tool command) is a usage error (exit 2).
+  any other tool command, unknown command or unknown option) is a usage
+  error (exit 2) with the fixed line `ostack-agent: unknown command (see
+  'ostack-agent --help')`; the argument is never repeated, so a token
+  pasted in the wrong place is not printed.
 - `ostack` is the strictly read-only tool that the skills call (the runtime
   profile allows `ostack` without a prompt, never `ostack-agent`). It also
   keeps `ostack chat` and `ostack ask`, which are deprecated: use
   `ostack-agent chat` / `ostack-agent ask` instead.
 
 Inside an agent session (`OSTACK_AGENT_SESSION` or `CLAUDECODE` in the
-environment) `ostack chat`, `ostack ask` and `ostack-agent` refuse to start
+environment) `ostack chat`, `ostack ask` and `ostack-agent` (every
+subcommand, including `login`, `logout` and `status`) refuse to start
 (exit 1, one line on stderr) before reading `config.yaml`; the read
 commands work as usual.
 
@@ -1201,6 +1206,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
+| `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2559,6 +2565,52 @@ variables, and `Read`/`Grep` are limited to the deploy root.
   refused and left unchanged.
 - `logout` removes only the file (a `provider-token` symlink is unlinked,
   its target is not touched).
+
+### `ostack-agent status`
+
+`ostack-agent status` shows which provider and model the agent uses and
+whether a provider token is stored, so you can see what runs before you
+start a session:
+
+```
+$ ostack-agent status
+provider: claude-code
+model: chosen by the Claude CLI
+login: logged in
+```
+
+```
+$ ostack-agent status
+provider: openai-compat
+model: example-model
+api_key_env: OSTACK_LLM_API_KEY (set)
+login: not logged in (run 'ostack-agent login')
+```
+
+- `provider:` is `claude-code` or `openai-compat` from `agent.provider`, or
+  `- (no agent section in config.yaml)` (then `ostack-agent` runs the
+  `ostack chat` / `ostack ask` launcher).
+- `model:` is `agent.model`; with `claude-code` and no `agent.model` the
+  Claude CLI chooses it (`model: chosen by the Claude CLI`).
+- `api_key_env:` (`openai-compat` only) is the name of the variable and
+  whether it is set and not empty; its value is never printed. `base_url`
+  is not printed either (it is treated as a secret everywhere in the
+  output of `ostack-agent`).
+- `login:` is `logged in`, `not logged in (run 'ostack-agent login')` or
+  `stored token unusable (run 'ostack-agent logout' and 'ostack-agent
+  login')`. It is shown for every provider, although only `claude-code`
+  uses the token. `status` only reads the local file; it does not ask
+  `claude` whether the token still works.
+- An invalid or unreadable `config.yaml` is one fixed line `config: not
+  usable (...)` (the error itself is shown by `ostack detect`); the login
+  line still follows.
+
+Every line is fixed ASCII text, redacted and at most 200 characters. The
+token, the key, file paths and the home directory are never printed.
+`status` writes no file and starts no process. Exit code 0, or 1 when
+`config.yaml` or the stored token cannot be used; `status` takes no
+arguments (`ostack-agent status <anything>` exits 2 with one fixed line and
+never echoes the argument).
 
 ## Skills
 

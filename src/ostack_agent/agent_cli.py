@@ -27,9 +27,13 @@ preflight, argv, cwd, environment and exit codes). ``eval`` replays the fixture 
 ``openai-compat`` only (:func:`ostack_agent.agent_app.run_eval_command`);
 it never runs an ``ostack`` command. ``login`` stores the provider token
 pasted by the operator (:mod:`ostack_agent.provider_token`) and ``logout``
-removes it; both work without ``config.yaml`` and run no process. Any
-other subcommand is a usage error
-(exit 2), so the runtime profile only needs ``Bash(ostack:*)``. Inside an agent
+removes it; both work without ``config.yaml`` and run no process.
+``status`` prints the provider, the model and the login state (fixed,
+redacted lines; it reads ``config.yaml`` and the token file, runs no
+process and writes no file). Any other subcommand or unknown option is a
+usage error (exit 2) with the fixed :data:`UNKNOWN_COMMAND` line that never
+repeats the argument (:class:`AgentGroup`), so the runtime profile only
+needs ``Bash(ostack:*)`` and a token typed in the wrong place is not echoed. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
 entry point exits 1 before reading the config
 (:func:`ostack_agent.cli.refuse_nested_session`), so an agent session cannot
@@ -43,26 +47,66 @@ read tool module may import this one.
 """
 
 import getpass
+import os
 import sys
 import warnings
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Mapping, NoReturn, Optional, Tuple
 
 import typer
+from typer.core import TyperGroup
 
 from ostack_agent import __version__, agent_app, cli, provider_token
-from ostack_agent.config import Config
+from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.exit_signals import ExitSignals
+
+try:  # newer typer ships its own copy of click
+    from typer.core import _click as _click_impl
+except ImportError:  # older typer uses click itself
+    import click as _click_impl  # type: ignore[no-redef]
+
+UsageError = _click_impl.exceptions.UsageError
 
 PROG = "ostack-agent"
 TUI_HINT = f"{PROG}: full-screen chat needs the optional extra: pip install 'ostack-agent[tui]'"
+UNKNOWN_COMMAND = f"{PROG}: unknown command (see '{PROG} --help')"
+
+
+class AgentGroup(TyperGroup):
+    """The top-level group: an unknown command or option is never echoed.
+
+    click reports ``No such command 'X'`` / ``No such option: X`` with the
+    argument in the message; a token pasted as ``ostack-agent <TOKEN>`` would
+    then be printed. Every usage error of the top level (not of a
+    subcommand) prints :data:`UNKNOWN_COMMAND` on stderr instead and exits 2.
+    """
+
+    def parse_args(self, ctx: Any, args: List[str]) -> List[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except UsageError:
+            _unknown_command()
+
+    def resolve_command(self, ctx: Any, args: List[str]) -> Tuple[Optional[str], Any, List[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except UsageError:
+            _unknown_command()
+
+
+def _unknown_command() -> NoReturn:
+    typer.echo(UNKNOWN_COMMAND, err=True, color=False)
+    raise typer.Exit(code=cli.USAGE_EXIT)
+
 
 app = typer.Typer(
     name="ostack-agent",
+    cls=AgentGroup,
     help=(
         "OStack Agent: start the read-only OpenStack operations agent. "
         "Without a command it starts an interactive session (same as 'chat'); "
         "'eval' scores the agent on recorded fixture scenarios; "
-        "'login'/'logout' store/remove the provider token. "
+        "'login'/'logout' store/remove the provider token; "
+        "'status' shows the provider, the model and the login state. "
         "The read-only commands (detect, info, events, logs, cp-health, node, os) "
         "are in 'ostack'."
     ),
@@ -390,3 +434,95 @@ def logout(ctx: typer.Context) -> None:
     except provider_token.TokenError as exc:
         _fail(f"{PROG}: {exc}")
     typer.echo(LOGGED_OUT if removed else NOT_LOGGED_IN, color=False)
+
+
+STATUS_NO_ARGUMENTS = f"{PROG}: status: takes no arguments"
+STATUS_NO_AGENT = "provider: - (no agent section in config.yaml)"
+STATUS_CONFIG_UNUSABLE = (
+    "config: not usable (config.yaml is invalid or unreadable; 'ostack detect' shows why)"
+)
+STATUS_PROVIDER = "provider: {provider}"
+STATUS_MODEL = "model: {model}"
+STATUS_MODEL_CLAUDE = "model: chosen by the Claude CLI"
+STATUS_MODEL_NONE = "model: -"
+STATUS_KEY_ENV = "api_key_env: {name} ({state})"
+STATUS_KEY_ENV_NONE = "api_key_env: - (not configured)"
+STATUS_LOGGED_IN = "login: logged in"
+STATUS_NOT_LOGGED_IN = f"login: not logged in (run '{PROG} login')"
+STATUS_TOKEN_UNUSABLE = f"login: stored token unusable (run '{PROG} logout' and '{PROG} login')"
+
+
+def _config_lines(cfg: Config, environ: Mapping[str, str]) -> List[str]:
+    """Provider, model and (openai-compat) key variable lines; no secret values."""
+    agent_cfg = cfg.agent
+    if agent_cfg is None:
+        return [STATUS_NO_AGENT]
+    lines = [STATUS_PROVIDER.format(provider=agent_cfg.provider)]
+    if agent_cfg.model:
+        lines.append(STATUS_MODEL.format(model=agent_cfg.model))
+    elif agent_cfg.provider == agent_app.CLAUDE_CODE_PROVIDER:
+        lines.append(STATUS_MODEL_CLAUDE)
+    else:
+        lines.append(STATUS_MODEL_NONE)
+    if agent_cfg.provider == agent_app.PROVIDER_NAME:
+        name = agent_cfg.api_key_env
+        if name:
+            state = "set" if environ.get(name) else "not set"
+            lines.append(STATUS_KEY_ENV.format(name=name, state=state))
+        else:
+            lines.append(STATUS_KEY_ENV_NONE)
+    return lines
+
+
+def status_lines(environ: Mapping[str, str]) -> Tuple[int, List[str]]:
+    """``(exit code, lines)`` of ``ostack-agent status``.
+
+    Reads ``config.yaml`` (:func:`ostack_agent.config.load_config`) and the
+    token file (:func:`ostack_agent.provider_token.load_token`); runs no
+    process and writes nothing. Never shows a token, the key value, the
+    ``base_url``, a path or the text of a config error. Exit code 0 when the
+    config is valid and the token state is known, else 1.
+    """
+    code = agent_app.OK_EXIT
+    secrets: List[str] = []
+    try:
+        cfg = load_config()
+    except ConfigError:
+        code = cli.ERROR_EXIT
+        lines = [STATUS_CONFIG_UNUSABLE]
+    else:
+        lines = _config_lines(cfg, environ)
+        if cfg.agent is not None:
+            secrets = agent_app.agent_secrets(cfg.agent, environ)
+    try:
+        token = provider_token.load_token()
+    except provider_token.TokenError:
+        code = cli.ERROR_EXIT
+        lines.append(STATUS_TOKEN_UNUSABLE)
+    else:
+        if token is not None and len(token) >= agent_app.MIN_SCRUB_CHARS:
+            secrets.append(token)
+        lines.append(STATUS_NOT_LOGGED_IN if token is None else STATUS_LOGGED_IN)
+    secrets.sort(key=len, reverse=True)
+    shown = [agent_app.display_line(line, secrets=secrets) for line in lines]
+    # Fixed ASCII lines only: anything else would come from outside this module.
+    return code, [line if line.isascii() else "?" for line in shown]
+
+
+@app.command("status", context_settings=_NO_ARGS_SETTINGS)
+def status(ctx: typer.Context) -> None:
+    """Show the provider, the model and the login state.
+
+    Reads config.yaml and the stored token file only: it runs no process
+    (claude is not asked whether the token still works) and writes nothing.
+    The token, the provider key, base_url and file paths are never printed;
+    for openai-compat only the name of agent.api_key_env and whether it is
+    set. Exit code 0, or 1 when config.yaml or the stored token cannot be
+    used. Takes no arguments.
+    """
+    _refuse_arguments(ctx, STATUS_NO_ARGUMENTS)
+    cli.refuse_nested_session(PROG)
+    code, lines = status_lines(os.environ)
+    for line in lines:
+        typer.echo(line, color=False)
+    raise typer.Exit(code=code)

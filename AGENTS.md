@@ -54,14 +54,17 @@ Entry points: `ostack-agent` is the agent application (no arguments or
 `chat` = interactive session, `ask` = one question, `eval` = score the agent
 on recorded fixture scenarios without running any tool, `login`/`logout` =
 store/remove the provider token pasted by the operator, without reading
-`config.yaml` or running a process; it reuses the launcher of
-`ostack chat`/`ostack ask` and rejects every tool subcommand with exit 2).
+`config.yaml` or running a process, `status` = provider, model and login
+state from `config.yaml` and the token file, no process, no write, never a
+secret or path; it reuses the launcher of
+`ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
+command or option with exit 2 and a fixed line that never echoes it).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched
 session gets `OSTACK_AGENT_SESSION=1` (`launcher.launch_env`), and every agent
 entry point (`ostack chat`/`ask`, `ostack-agent` with or without
-`chat`/`ask`/`eval`/`login`/`logout`)
+`chat`/`ask`/`eval`/`login`/`logout`/`status`)
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
