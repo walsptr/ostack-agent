@@ -206,7 +206,11 @@ from ostack_agent.exit_signals import SignalInterrupt
 from ostack_agent.export import ExportError, write_export
 from ostack_agent.providers.claude_code import (
     BASH_TOOL_NAME,
+    NOTICE_LOGIN,
+    NOTICE_PROVIDER_ERROR,
+    NOTICE_USAGE_LIMIT,
     STREAM_ENDED_EARLY,
+    ProviderNotice,
     ResultInfo,
     SessionInfo,
     ToolResultView,
@@ -270,6 +274,22 @@ CLAUDE_CHAT_HELP = (
 NOT_OPENAI_COMPAT = f"{PROG}: agent.provider is not {PROVIDER_NAME}"
 NOT_CLAUDE_CODE = f"{PROG}: agent.provider is not {CLAUDE_CODE_PROVIDER}"
 CLAUDE_RUN_ERROR = "claude-code: the run ended with an error ({subtype})"
+# The neutral messages that replace a message of the Claude CLI itself
+# (ProviderNotice): fixed ASCII, never the CLI text, a CLI command, a plan,
+# a reset time, a URL or a credential.
+PROVIDER_LOGIN_MESSAGE = (
+    f"{PROG}: provider login is missing or no longer valid; "
+    f"run '{PROG} login' (check with '{PROG} status')"
+)
+PROVIDER_USAGE_LIMIT_MESSAGE = (
+    f"{PROG}: provider usage limit reached; try again later or contact the account owner"
+)
+PROVIDER_ERROR_MESSAGE = f"{PROG}: the provider returned an error; try again later"
+NOTICE_MESSAGES = {
+    NOTICE_LOGIN: PROVIDER_LOGIN_MESSAGE,
+    NOTICE_USAGE_LIMIT: PROVIDER_USAGE_LIMIT_MESSAGE,
+    NOTICE_PROVIDER_ERROR: PROVIDER_ERROR_MESSAGE,
+}
 # The fixed message of a cancelled claude-code turn (for the full-screen chat,
 # which must not import the runner itself).
 CLAUDE_CANCELLED = claude_runner.CANCELLED
@@ -1028,12 +1048,23 @@ class ClaudeTurn:
         self.usage = Usage()
         self.result: Optional[ResultInfo] = None
         self.error: Optional[str] = None
+        # The neutral message of the first ProviderNotice (None without one).
+        self.notice: Optional[str] = None
         # /export: the tool calls and results as shown.
         self.tools: List[Message] = []
 
     def add(self, item: Any, aliases: PathAliases) -> None:
-        """Record one stream item (:class:`SessionInfo` and others are ignored)."""
-        if isinstance(item, ToolUseView):
+        """Record one stream item (:class:`SessionInfo` and others are ignored).
+
+        After a :class:`ProviderNotice` no text or tool item is recorded:
+        nothing of that run is an answer.
+        """
+        if isinstance(item, ProviderNotice):
+            if self.notice is None:
+                self.notice = NOTICE_MESSAGES.get(item.kind, PROVIDER_ERROR_MESSAGE)
+        elif self.notice is not None and isinstance(item, (ToolUseView, ToolResultView, TextDelta)):
+            return
+        elif isinstance(item, ToolUseView):
             self.tools.append(claude_tool_call_message(item, aliases))
             self.final_start = len(self.texts)
         elif isinstance(item, ToolResultView):
@@ -1066,7 +1097,17 @@ class ClaudeTurn:
         return self.texts[-1] if self.texts else ""
 
     def stop(self) -> Tuple[str, Optional[str]]:
-        """Stop reason and its fixed message (None when done)."""
+        """Stop reason and its fixed message (None when done).
+
+        A timeout or a cancel keeps its own message; otherwise the neutral
+        message of a :class:`ProviderNotice` wins over every other error
+        (exit status, error ``result``, stream ended early).
+        """
+        if self.error in (claude_runner.TIMED_OUT, claude_runner.CANCELLED):
+            reason = STOP_TIMEOUT if self.error == claude_runner.TIMED_OUT else STOP_ERROR
+            return reason, self.error
+        if self.notice is not None:
+            return STOP_ERROR, self.notice
         if self.error is not None:
             reason = STOP_TIMEOUT if self.error == claude_runner.TIMED_OUT else STOP_ERROR
             return reason, self.error
@@ -1114,8 +1155,12 @@ def claude_tool_result_message(view: ToolResultView, aliases: PathAliases) -> Me
 
 
 def stops_turn(item: Any) -> bool:
-    """True for a ``result`` that is an error (the chat stops the turn there)."""
-    return isinstance(item, ResultInfo) and item.is_error
+    """True for a ``result`` that is an error or a message of the CLI itself.
+
+    The chat stops the turn there (nothing after a :class:`ProviderNotice`
+    is shown).
+    """
+    return isinstance(item, ProviderNotice) or (isinstance(item, ResultInfo) and item.is_error)
 
 
 class _ClaudeRenderer:
@@ -1139,8 +1184,9 @@ class _ClaudeRenderer:
         """Print ``stream`` on stderr and collect the rest into ``turn``.
 
         With ``stop_on_error_result`` the iteration stops at a ``result``
-        that is an error, so the caller's ``close()`` ends the turn early
-        and the session keeps the id of the last turn that completed.
+        that is an error or a :class:`ProviderNotice`, so the caller's
+        ``close()`` ends the turn early and the session keeps the id of the
+        last turn that completed.
         """
         console = self.console
         for item in stream:
@@ -1265,19 +1311,19 @@ def _ask_claude_code(
         stop_reason, _text = _print_claude_answer(console, turn, final_only=True)
         return OK_EXIT if stop_reason == STOP_DONE else ERROR_EXIT
     stop_reason, message = turn.stop()
-    console.out(
-        json.dumps(
-            {
-                "text": answer_text(turn.final_answer()),
-                "stop_reason": stop_reason,
-                "steps": turn.result.num_turns if turn.result is not None else 0,
-                "usage": {
-                    "input_tokens": turn.usage.input_tokens,
-                    "output_tokens": turn.usage.output_tokens,
-                },
-            }
-        )
-    )
+    record: Dict[str, Any] = {
+        "text": answer_text(turn.final_answer()),
+        "stop_reason": stop_reason,
+        "steps": turn.result.num_turns if turn.result is not None else 0,
+        "usage": {
+            "input_tokens": turn.usage.input_tokens,
+            "output_tokens": turn.usage.output_tokens,
+        },
+    }
+    if turn.notice is not None:
+        # Only for a message of the CLI itself: the fixed neutral message.
+        record["error"] = turn.notice
+    console.out(json.dumps(record))
     if message is not None:
         console.err(TURN_STOPPED.format(reason=stop_reason) + ": " + console.line(message))
     return OK_EXIT if stop_reason == STOP_DONE else ERROR_EXIT

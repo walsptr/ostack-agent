@@ -27,17 +27,27 @@ from ostack_agent.providers.claude_code import (
     INVALID_RESUME,
     MAX_BLOCKS,
     MAX_LINE_BYTES,
+    MAX_NOTICE_TEXT_CHARS,
     MAX_SUMMARY_CHARS,
     MAX_TOTAL_BYTES,
+    NOTICE_ERROR_KINDS,
+    NOTICE_KINDS,
+    NOTICE_LOGIN,
+    NOTICE_PROVIDER_ERROR,
+    NOTICE_TEXT_MARKERS,
+    NOTICE_USAGE_LIMIT,
     OUTPUT_TOO_LARGE,
     SESSION_CHANGED,
     STREAM_ENDED_EARLY,
+    SYNTHETIC_MODEL,
     UNKNOWN_MODEL,
     ClaudeStreamState,
+    ProviderNotice,
     ResultInfo,
     SessionInfo,
     ToolResultView,
     ToolUseView,
+    notice_kind,
     stream_argv,
 )
 from tests.test_agent_cli import _imported_modules
@@ -831,8 +841,9 @@ def test_fixture_truncated_ends_early() -> None:
 def test_fixtures_are_scrubbed() -> None:
     files = sorted(FIXTURES.glob("*.jsonl"))
     # session_escape.jsonl: wiring part 3a; session_paths.jsonl: part 3b;
-    # session_progress/no_final_text/no_tool/no_text.jsonl: M5.2 item 10 (R3-13).
-    assert len(files) == 8
+    # session_progress/no_final_text/no_tool/no_text.jsonl: M5.2 item 10 (R3-13);
+    # session_cli_login/usage_limit/api_error.jsonl: M5.2 item 13e.
+    assert len(files) == 11
     for path in files:
         text = path.read_text(encoding="utf-8")
         # The only secret-shaped value is the deliberate fake one.
@@ -855,3 +866,165 @@ def test_module_imports() -> None:
     text = MODULE.read_text(encoding="utf-8")
     for word in ("subprocess", "Popen", "shell=", "os.environ", "open("):
         assert word not in text
+
+
+# --------------------------------------------------------------------------
+# 8. messages of the Claude CLI itself (M5.2 item 13e)
+# --------------------------------------------------------------------------
+
+
+def _synthetic(text: Any, error: Any = None, model: Any = SYNTHETIC_MODEL) -> bytes:
+    message: Dict[str, Any] = {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    if model is not None:
+        message["model"] = model
+    data: Dict[str, Any] = {"type": "assistant", "message": message, "session_id": SID}
+    if error is not None:
+        data["error"] = error
+    return _line(data)
+
+
+RAW_CLI_TEXTS = (
+    "Invalid API key",
+    "Please run /login",
+    "usage limit reached|1700000000",
+    "1700000000",
+    "API Error: 500",
+    "Internal server error",
+    "authentication_failed",
+)
+
+
+def test_notice_kinds_fixed() -> None:
+    assert NOTICE_KINDS == {"login", "usage_limit", "provider_error"}
+    assert set(NOTICE_ERROR_KINDS.values()) <= NOTICE_KINDS
+    assert [kind for kind, _ in NOTICE_TEXT_MARKERS] == [NOTICE_LOGIN, NOTICE_USAGE_LIMIT]
+    assert SYNTHETIC_MODEL == "<synthetic>"
+    assert MAX_NOTICE_TEXT_CHARS == 2000
+    assert dataclasses.fields(ProviderNotice)[0].name == "kind"
+    assert len(dataclasses.fields(ProviderNotice)) == 1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ProviderNotice("login").kind = "x"  # type: ignore[misc]
+    # Not an agent loop event either.
+    assert ProviderNotice not in typing.get_args(provider_mod.Event)
+
+
+@pytest.mark.parametrize(
+    "error, kind",
+    [
+        ("authentication_failed", NOTICE_LOGIN),
+        ("rate_limit", NOTICE_USAGE_LIMIT),
+        ("billing_error", NOTICE_USAGE_LIMIT),
+        ("invalid_request", NOTICE_PROVIDER_ERROR),
+        ("server_error", NOTICE_PROVIDER_ERROR),
+        ("unknown", NOTICE_PROVIDER_ERROR),
+        ("", NOTICE_PROVIDER_ERROR),
+        ("AUTHENTICATION_FAILED", NOTICE_PROVIDER_ERROR),
+    ],
+)
+def test_notice_kind_error_key_first(error: str, kind: str) -> None:
+    # The error key decides even when the text says something else.
+    assert notice_kind(error, "Claude AI usage limit reached|1700000000 /login") == kind
+
+
+@pytest.mark.parametrize(
+    "text, kind",
+    [
+        ("Invalid API key \u00b7 Please run /login", NOTICE_LOGIN),
+        ("OAuth token has expired", NOTICE_LOGIN),
+        ("Authentication failed", NOTICE_LOGIN),
+        ("Claude AI usage limit reached|1700000000", NOTICE_USAGE_LIMIT),
+        ("RATE LIMIT exceeded", NOTICE_USAGE_LIMIT),
+        ("Credit balance is too low", NOTICE_USAGE_LIMIT),
+        ("API Error: 500 Internal server error", NOTICE_PROVIDER_ERROR),
+        ("", NOTICE_PROVIDER_ERROR),
+    ],
+)
+def test_notice_kind_text_markers(text: str, kind: str) -> None:
+    assert notice_kind(None, text) == kind
+
+
+def test_notice_kind_bounded_and_non_text() -> None:
+    late = "x" * MAX_NOTICE_TEXT_CHARS + " /login"
+    assert notice_kind(None, late) == NOTICE_PROVIDER_ERROR
+    assert notice_kind(None, "x" * (MAX_NOTICE_TEXT_CHARS - 6) + "/login") == NOTICE_LOGIN
+    assert notice_kind(None, None) == NOTICE_PROVIDER_ERROR
+    assert notice_kind(None, 5) == NOTICE_PROVIDER_ERROR
+    assert notice_kind({"type": "x"}, "usage limit") == NOTICE_USAGE_LIMIT
+    # Linear time on a large adversarial text (no regex, clipped first).
+    assert notice_kind(None, "/logi" * 200000) == NOTICE_PROVIDER_ERROR
+
+
+@pytest.mark.parametrize(
+    "line, kind",
+    [
+        (_synthetic("Invalid API key \u00b7 Please run /login"), NOTICE_LOGIN),
+        (_synthetic("Claude AI usage limit reached|1700000000"), NOTICE_USAGE_LIMIT),
+        (_synthetic("API Error: 500 Internal server error"), NOTICE_PROVIDER_ERROR),
+        (_synthetic("anything", error="authentication_failed", model="m"), NOTICE_LOGIN),
+        (_synthetic("anything", error="rate_limit", model=None), NOTICE_USAGE_LIMIT),
+        (_synthetic("Please run /login", error="server_error"), NOTICE_PROVIDER_ERROR),
+    ],
+)
+def test_cli_message_is_one_notice_never_text(line: bytes, kind: str) -> None:
+    items = _started().feed(line)
+    assert items == [ProviderNotice(kind=kind)]
+    assert not any(isinstance(item, TextDelta) for item in items)
+    for raw in RAW_CLI_TEXTS:
+        assert raw not in repr(items)
+
+
+def test_cli_message_odd_shapes_still_one_notice() -> None:
+    state = _started()
+    for message in (None, "text", {"model": SYNTHETIC_MODEL, "content": "Please run /login"}):
+        data = {"type": "assistant", "message": message, "session_id": SID, "error": "x"}
+        assert state.feed(_line(data)) == [ProviderNotice(NOTICE_PROVIDER_ERROR)]
+    data = {
+        "type": "assistant",
+        "message": {"model": SYNTHETIC_MODEL, "content": "Please run /login"},
+        "session_id": SID,
+    }
+    assert state.feed(_line(data)) == [ProviderNotice(NOTICE_LOGIN)]
+    blocks = [{"type": "tool_use"}, "junk", {"type": "text", "text": "credit balance low"}]
+    data = {"type": "assistant", "message": {"model": SYNTHETIC_MODEL, "content": blocks}}
+    assert state.feed(_line(data)) == [ProviderNotice(NOTICE_USAGE_LIMIT)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Run /login is not something ostack-agent offers.",
+        "The usage limit of the project quota is reached.",
+        "Check the API key of the service user.",
+    ],
+)
+def test_model_text_mentioning_login_stays_text(text: str) -> None:
+    state = _started()
+    assert state.feed(_synthetic(text, model="claude-model-fixture")) == [TextDelta(text)]
+    assert state.feed(_assistant([{"type": "text", "text": text}])) == [TextDelta(text)]
+    # A non-string error key does not make a model line a CLI message.
+    line = _line(
+        {
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            "session_id": SID,
+            "error": {"kind": "x"},
+        }
+    )
+    assert state.feed(line) == [TextDelta(text)]
+
+
+@pytest.mark.parametrize(
+    "name, kind",
+    [
+        ("session_cli_login.jsonl", NOTICE_LOGIN),
+        ("session_cli_usage_limit.jsonl", NOTICE_USAGE_LIMIT),
+        ("session_cli_api_error.jsonl", NOTICE_PROVIDER_ERROR),
+    ],
+)
+def test_cli_message_fixtures(name: str, kind: str) -> None:
+    items = _parse_file(name)
+    assert [type(item) for item in items] == [SessionInfo, ProviderNotice, Usage, ResultInfo]
+    assert items[1] == ProviderNotice(kind)
+    assert items[3].is_error is True
+    for raw in RAW_CLI_TEXTS:
+        assert raw not in repr(items)

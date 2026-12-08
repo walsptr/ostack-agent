@@ -1053,6 +1053,11 @@ def test_agent_app_imports():
         "ostack_agent.providers.claude_code.SessionInfo",
         "ostack_agent.providers.claude_code.ToolResultView",
         "ostack_agent.providers.claude_code.ToolUseView",
+        # Messages of the Claude CLI itself (M5.2 item 13e).
+        "ostack_agent.providers.claude_code.NOTICE_LOGIN",
+        "ostack_agent.providers.claude_code.NOTICE_PROVIDER_ERROR",
+        "ostack_agent.providers.claude_code.NOTICE_USAGE_LIMIT",
+        "ostack_agent.providers.claude_code.ProviderNotice",
     }
 
 

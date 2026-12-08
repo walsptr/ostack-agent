@@ -19,7 +19,11 @@ This module is pure: no process, no file and no network access. Starting
   ``cwd``, tool and MCP lists, ``apiKeySource``, ... are never emitted);
 - ``assistant`` -> :class:`~ostack_agent.agent.provider.TextDelta` per text
   block, :class:`ToolUseView` per ``tool_use`` block (the per-message
-  ``usage`` is ignored, it would be counted twice);
+  ``usage`` is ignored, it would be counted twice); a message written by
+  the CLI itself (``message.model == "<synthetic>"`` or a top-level string
+  ``error`` key: login, usage limit, API error) -> exactly one
+  :class:`ProviderNotice` with a fixed ``kind`` and nothing else (its text
+  is never emitted, see :func:`notice_kind`);
 - ``user`` -> :class:`ToolResultView` per ``tool_result`` block (redacted,
   capped like the in-process ``ostack`` tool);
 - ``result`` -> :class:`~ostack_agent.agent.provider.Usage` then
@@ -62,6 +66,26 @@ INVALID_RESUME = "claude-code: invalid resume session id"
 RESULT_SUBTYPES = frozenset(("success", "error_max_turns", "error_during_execution"))
 RESULT_SUBTYPE_OTHER = "other"
 
+# A message written by the Claude CLI itself (not by the model).
+SYNTHETIC_MODEL = "<synthetic>"
+NOTICE_LOGIN = "login"
+NOTICE_USAGE_LIMIT = "usage_limit"
+NOTICE_PROVIDER_ERROR = "provider_error"
+NOTICE_KINDS = frozenset((NOTICE_LOGIN, NOTICE_USAGE_LIMIT, NOTICE_PROVIDER_ERROR))
+# The top-level ``error`` key of newer CLI versions, by kind.
+NOTICE_ERROR_KINDS = {
+    "authentication_failed": NOTICE_LOGIN,
+    "rate_limit": NOTICE_USAGE_LIMIT,
+    "billing_error": NOTICE_USAGE_LIMIT,
+}
+# Without an ``error`` key: case-insensitive substrings of the (clipped)
+# text, checked in this order; anything else is a provider error.
+NOTICE_TEXT_MARKERS = (
+    (NOTICE_LOGIN, ("/login", "api key", "oauth token", "authentication")),
+    (NOTICE_USAGE_LIMIT, ("usage limit", "rate limit", "credit balance")),
+)
+MAX_NOTICE_TEXT_CHARS = 2000
+
 _UUID_GROUPS = (8, 4, 4, 4, 12)
 _LOWER_HEX = frozenset("0123456789abcdef")
 
@@ -101,7 +125,20 @@ class ResultInfo:
     num_turns: int
 
 
-StreamItem = Union[TextDelta, Usage, SessionInfo, ToolUseView, ToolResultView, ResultInfo]
+@dataclass(frozen=True)
+class ProviderNotice:
+    """A message of the Claude CLI itself (login, usage limit, error).
+
+    Only the fixed ``kind`` (one of :data:`NOTICE_KINDS`) is kept: the text
+    and the ``error`` value of the line are never stored.
+    """
+
+    kind: str
+
+
+StreamItem = Union[
+    TextDelta, Usage, SessionInfo, ToolUseView, ToolResultView, ResultInfo, ProviderNotice
+]
 
 
 class _Invalid(Exception):
@@ -200,7 +237,61 @@ def _tool_result(block: Mapping[str, Any]) -> ToolResultView:
     )
 
 
+def _is_notice(data: Mapping[str, Any]) -> bool:
+    """True for an ``assistant`` line written by the CLI itself, not the model."""
+    if type(data.get("error")) is str:
+        return True
+    message = data.get("message")
+    return type(message) is dict and message.get("model") == SYNTHETIC_MODEL
+
+
+def _notice_text(message: Any) -> str:
+    """The text blocks of a CLI message, joined and clipped ("" for any other shape)."""
+    if type(message) is not dict:
+        return ""
+    content = message.get("content")
+    if type(content) is str:
+        return content[:MAX_NOTICE_TEXT_CHARS]
+    if type(content) is not list:
+        return ""
+    parts: List[str] = []
+    size = 0
+    for block in content[:MAX_BLOCKS]:
+        if type(block) is dict and block.get("type") == "text":
+            text = block.get("text")
+            if type(text) is str:
+                parts.append(text[: MAX_NOTICE_TEXT_CHARS - size])
+                size += len(parts[-1])
+                if size >= MAX_NOTICE_TEXT_CHARS:
+                    break
+    return "\n".join(parts)[:MAX_NOTICE_TEXT_CHARS]
+
+
+def notice_kind(error: Any, text: Any) -> str:
+    """The fixed kind of a CLI message (pure, bounded, no regex).
+
+    A string ``error`` value decides first (:data:`NOTICE_ERROR_KINDS`,
+    any other value is :data:`NOTICE_PROVIDER_ERROR`); without one, the
+    first :data:`NOTICE_TEXT_MARKERS` entry with a substring in the
+    lowercased text clipped to :data:`MAX_NOTICE_TEXT_CHARS` wins.
+    """
+    if type(error) is str:
+        return NOTICE_ERROR_KINDS.get(error, NOTICE_PROVIDER_ERROR)
+    if type(text) is not str:
+        return NOTICE_PROVIDER_ERROR
+    lowered = text[:MAX_NOTICE_TEXT_CHARS].lower()
+    for kind, markers in NOTICE_TEXT_MARKERS:
+        if any(marker in lowered for marker in markers):
+            return kind
+    return NOTICE_PROVIDER_ERROR
+
+
 def _assistant(data: Mapping[str, Any]) -> List[StreamItem]:
+    if _is_notice(data):
+        # Never a TextDelta: the CLI text (e.g. "run /login") is not an answer.
+        return [
+            ProviderNotice(kind=notice_kind(data.get("error"), _notice_text(data.get("message"))))
+        ]
     items: List[StreamItem] = []
     for block in _blocks(data.get("message")):
         kind = block["type"]

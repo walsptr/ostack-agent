@@ -2107,7 +2107,11 @@ The server is in ERROR because ...
   is never lost). `--json` prints one object with exactly
   `text` (the same final answer), `stop_reason` (`done`, `error` or `timeout`), `steps` (the number
   of turns `claude` reports, 0 if none) and `usage` (`input_tokens`,
-  `output_tokens`); no session id, working directory or model.
+  `output_tokens`); no session id, working directory or model. Only when
+  the run stopped on a message of the Claude CLI itself (login, usage
+  limit, provider error, see "Provider messages" below) the object also
+  has `error` with that fixed neutral message; `text` then holds only an
+  answer the model wrote before that message, and is usually empty.
 - The run is stopped after `agent.timeout_s` seconds. `agent.model` and
   `agent.max_steps` are not passed to `claude` on this path.
 - Exit codes: 0 when `claude` reports success; 1 when the run timed out,
@@ -2585,6 +2589,27 @@ variables, and `Read`/`Grep` are limited to the deploy root.
   refused and left unchanged.
 - `logout` removes only the file (a `provider-token` symlink is unlinked,
   its target is not touched).
+
+**Provider messages.** When the login is invalid, a usage limit is reached
+or the provider API fails, the Claude CLI writes its own message (for
+example one telling you to run a Claude command that does not exist in
+`ostack-agent`) instead of an answer. With `agent: provider: claude-code`
+that text is never shown, in `ostack-agent ask` (stdout, stderr and
+`--json`), in both chats or in `/export`: the turn stops (exit 1 for
+`ask`) with `ostack-agent: turn stopped (error): ` followed by one of
+these fixed messages:
+
+| Message | Meaning |
+|---|---|
+| `ostack-agent: provider login is missing or no longer valid; run 'ostack-agent login' (check with 'ostack-agent status')` | the provider refused the login: no token, or the stored token expired or was revoked; create a new one with `claude setup-token` and store it with `ostack-agent login` |
+| `ostack-agent: provider usage limit reached; try again later or contact the account owner` | the usage, rate or credit limit of the Claude account was reached (the reset time is not shown) |
+| `ostack-agent: the provider returned an error; try again later` | any other message of the CLI itself (for example an API error) |
+
+A message is recognized by the `"<synthetic>"` model of the CLI or by its
+`error` field; an answer of the model that merely mentions a login or a
+limit is shown as usual. A timeout or a cancel keeps its own message. The
+older `ostack chat` / `ostack ask` launchers hand the terminal to `claude`
+directly and are not affected.
 
 ### `ostack-agent status`
 

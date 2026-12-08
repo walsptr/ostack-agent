@@ -36,7 +36,9 @@ Input rules are those of the line-based claude-code chat:
 A turn runs in one daemon thread named :data:`THREAD_NAME`: ``session.turn``
 gets a fresh ``threading.Event`` as ``cancel``, the iterator is always
 closed (``contextlib.closing``) and the iteration stops at a ``result``
-that is an error, when ``cancel`` is set, or on a ``ProviderError``. Every
+that is an error or a message of the Claude CLI itself
+(``ProviderNotice``: the stop line is its fixed neutral message, its text
+is never shown), when ``cancel`` is set, or on a ``ProviderError``. Every
 item is shown through :class:`~ostack_agent.tui.view.ChatView` (texts
 joined like the line-based chat with the deploy root and ``$HOME`` aliased
 as in ``/export``, tool uses and results as tool blocks,
