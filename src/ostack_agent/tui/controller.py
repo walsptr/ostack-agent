@@ -3,7 +3,9 @@
 :class:`ChatController` owns one :class:`~ostack_agent.tui.view.ChatView`,
 the conversation history and at most one running turn. A UI calls
 :meth:`~ChatController.submit` with each input line, :meth:`cancel` for
-Ctrl-C, :meth:`lines` to draw, :meth:`progress` for the progress line
+Ctrl-C and Esc, :meth:`add_note` for a static note of the UI (e.g. the
+Ctrl-D confirmation), :meth:`lines` to draw, :meth:`progress` for the
+progress line
 (``(phase, elapsed seconds)`` of the running turn from the injected
 monotonic ``clock``, None when idle) and :meth:`toggle_last_tool` to expand
 the last tool block; ``on_change()`` (optional, set at construction or later
@@ -239,6 +241,10 @@ class ChatController:
         """Install (or remove with None) the redraw callback."""
         _check_on_change(on_change)
         self._on_change = on_change
+
+    def add_note(self, text: str) -> None:
+        """Add one static note line (cleaned, redacted and scrubbed by the view)."""
+        self._notes((text,))
 
     def toggle_last_tool(self) -> Optional[bool]:
         """Expand or collapse the last tool block (None when there is none)."""

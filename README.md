@@ -996,7 +996,7 @@ version, the status line (platform, cloud, provider, model; redacted, the
 provider key and `base_url` replaced, deploy root and home shown as `.` and
 `~`) and a tips line. In the full-screen chat it stays at the top of the chat
 pane (also after `/clear`) and follows the terminal width; its tips name
-`/help`, Ctrl-C (cancel the turn) and Ctrl-D (exit). The line-based chat
+`/help`, Esc or Ctrl-C (cancel the turn) and Ctrl-D twice (exit). The line-based chat
 writes it once on stderr before the ready line, never on stdout, with the
 tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
 line is wider than the terminal, and with a non-empty `NO_COLOR` environment
@@ -2185,11 +2185,12 @@ message and exits 1 without opening the screen, and preflight warnings
 (and the notice of OpenStack secret variables not passed to `claude`) go
 to stderr first.
 
-- Enter sends the line; Ctrl-C cancels the running turn (`claude` and its
-  process group are ended and reaped, the session id is unchanged) or,
-  with no turn running, leaves with exit code 130; Ctrl-D on an empty
-  input leaves with exit code 0; Ctrl-T opens or closes the last tool
-  block.
+- Enter sends the line; Esc or Ctrl-C cancels the running turn (`claude`
+  and its process group are ended and reaped, the session id is unchanged)
+  and shows the note `cancelled - back to the input`; with no turn running
+  Esc does nothing and Ctrl-C leaves with exit code 130; Ctrl-D on an empty
+  input asks `press Ctrl-D again to exit` and a second Ctrl-D right after
+  it leaves with exit code 0; Ctrl-T opens or closes the last tool block.
 - While a turn runs, the last line shows the same progress line as the
   `openai-compat` screen (spinner, elapsed time, `thinking...`,
   `running: <redacted command>` or `writing the answer...`).
@@ -2235,10 +2236,18 @@ are printed on stderr before the screen opens (visible again when it
 closes).
 
 - Enter sends the line (a question or a command).
-- Ctrl-C cancels the running turn (the conversation stays as before the
-  question); with no turn running it leaves with exit code 130.
-- Ctrl-D on an empty input leaves with exit code 0 (a running turn is
-  cancelled first).
+- Esc or Ctrl-C cancels the running turn (the conversation stays as before
+  the question); the turn ends with one note, `cancelled - back to the
+  input` (the same for both providers), and the next question can be sent
+  right away. With no turn running Esc does nothing (the input is kept) and
+  Ctrl-C leaves with exit code 130.
+- Ctrl-D on an empty input does not leave at once: it adds the note
+  `press Ctrl-D again to exit`, and a second Ctrl-D right after it (the
+  input still empty) leaves with exit code 0 (a running turn is cancelled
+  first). Any other key in between (typing, Enter, Esc, ...) cancels the
+  request, so the next Ctrl-D asks again. On a non-empty input Ctrl-D
+  deletes the character under the cursor. `/exit` and `/quit` leave at
+  once. The line-based chat keeps Ctrl-D (end of input) as a direct exit.
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines).
 - While a turn runs, the last line of the conversation shows its progress:

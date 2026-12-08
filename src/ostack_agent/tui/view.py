@@ -50,7 +50,10 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   as the line-based chat prints it, plus ``[answer truncated]``), with the
   static line :data:`LIVE_REPLACED` after a segment whose live view
   diverged; a turn that did not finish adds the stop line of the line-based
-  chat (``turn stopped (<reason>)[: <error>]``). With ``answer`` (the
+  chat (``turn stopped (<reason>)[: <error>]``), except a cancelled turn
+  (``stop_reason`` ``cancelled``, any provider), which adds the one static
+  note :data:`TURN_CANCELLED` instead (its error is never shown). With
+  ``answer`` (the
   ``claude-code`` chat), the answer segments of the turn are replaced by
   one answer block after the turn's tool blocks: the final lines of
   ``answer`` as a whole, exactly as the line-based chat prints it.
@@ -67,7 +70,7 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 from ostack_agent.agent.live_text import LiveText
-from ostack_agent.agent.loop import STOP_DONE, ToolOutput, TurnResult
+from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, ToolOutput, TurnResult
 from ostack_agent.agent.provider import (
     LOAD_SKILL_TOOL_NAME,
     READ_REFERENCE_TOOL_NAME,
@@ -100,6 +103,9 @@ MAX_TOOL_BODY_LINES = 200
 MORE_LINES = "[{count} more lines]"
 LIVE_REPLACED = "[live view replaced by the final answer]"
 EMPTY_VALUE = "-"
+# The one note of a cancelled turn (both providers; the line-based chat keeps
+# its own stop line).
+TURN_CANCELLED = "cancelled - back to the input"
 TAB = "    "
 
 # Phases of a running turn (ChatView.phase).
@@ -358,7 +364,9 @@ class ChatView:
         # Every segment was closed (lines = final lines) by _close_segment.
         for block in self._turn_answers:
             block.replaced = block.live.diverged
-        if result.stop_reason != STOP_DONE:
+        if result.stop_reason == STOP_CANCELLED:
+            self._blocks.append(_NoteBlock(TURN_CANCELLED))
+        elif result.stop_reason != STOP_DONE:
             reason = display_line(str(result.stop_reason), secrets=self._secrets)
             line = TURN_STOPPED.format(reason=reason)
             if result.error:

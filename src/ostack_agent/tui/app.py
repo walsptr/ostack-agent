@@ -28,8 +28,14 @@ Keys (the pure ``*_action`` functions below, testable without
   cleared;
 - Ctrl-C: cancels the running turn (the application stays open); when idle
   exits 130, like Ctrl-C at the prompt of the line-based chat;
-- Ctrl-D on an empty input: exits 0 like EOF (an active turn is cancelled
-  and waited for first); otherwise deletes the character under the cursor;
+- Esc: cancels the running turn; when idle does nothing (never exits, the
+  input is kept). Not eager, so a later ``escape`` key sequence (Alt+Enter)
+  can still be bound;
+- Ctrl-D on an empty input: the first press adds the note
+  :data:`EXIT_CONFIRM_NOTE` and arms :class:`ExitConfirm`; a second Ctrl-D
+  right after it (still an empty input) exits 0 (an active turn is
+  cancelled and waited for first). Any other key in between disarms it.
+  On a non-empty input Ctrl-D deletes the character under the cursor;
 - Ctrl-T: expands or collapses the last tool block.
 
 Every change of the view (also from the turn thread) asks for a redraw
@@ -86,8 +92,9 @@ STYLE_RULES = {
     "input": "",
 }
 
-# Only the keys that exist today (Esc comes with the interrupt key work).
-TUI_TIPS = "/help for commands, Ctrl-C cancels a turn, Ctrl-D exits"
+TUI_TIPS = "/help for commands, Esc or Ctrl-C cancels a turn, Ctrl-D twice exits"
+# The note of the first Ctrl-D on an empty input (ExitConfirm armed).
+EXIT_CONFIRM_NOTE = "press Ctrl-D again to exit"
 NO_COLOR_ENV = "NO_COLOR"
 # Style words of a color (prompt_toolkit names, fg:/bg: and #rrggbb).
 _COLOR_PREFIXES = ("ansi", "fg:", "bg:", "#")
@@ -140,10 +147,57 @@ def interrupt_action(controller: ChatController) -> Action:
     return Action(exit_code=EXIT_INTERRUPTED)
 
 
-def eof_action(controller: ChatController, text: str) -> Optional[Action]:
-    """Ctrl-D: exit 0 on an empty input (turn cancelled first); else None."""
+def escape_action(controller: ChatController) -> Action:
+    """Esc: cancel the running turn; nothing at all when idle (never exits)."""
+    controller.cancel()
+    return Action()
+
+
+class ExitConfirm:
+    """The Ctrl-D exit confirmation: two Ctrl-D in a row on an empty input.
+
+    Pure state, no clock: :meth:`eof` is called for a Ctrl-D on an empty
+    input, :meth:`key_done` after every key press (the Ctrl-D ones too);
+    any key press other than such a Ctrl-D disarms it.
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self._eof_pressed = False
+
+    def eof(self) -> bool:
+        """Ctrl-D on an empty input: True to exit (armed), else arm and False."""
+        self._eof_pressed = True
+        if self.armed:
+            self.armed = False
+            return True
+        self.armed = True
+        return False
+
+    def key_done(self) -> None:
+        """After one key press: disarm unless it was a Ctrl-D on an empty input."""
+        if not self._eof_pressed:
+            self.armed = False
+        self._eof_pressed = False
+
+    def disarm(self) -> None:
+        """Forget a first Ctrl-D (the next one asks for confirmation again)."""
+        self.armed = False
+        self._eof_pressed = False
+
+
+def eof_action(controller: ChatController, text: str, confirm: ExitConfirm) -> Optional[Action]:
+    """Ctrl-D: None on a non-empty input (disarmed); else ask, or exit 0 when confirmed.
+
+    The first Ctrl-D on an empty input adds :data:`EXIT_CONFIRM_NOTE`; the
+    confirmed one cancels the active turn, waits for it (bounded) and exits 0.
+    """
     if text:
+        confirm.disarm()
         return None
+    if not confirm.eof():
+        controller.add_note(EXIT_CONFIRM_NOTE)
+        return Action()
     finish(controller)
     return Action(exit_code=EXIT_OK)
 
@@ -305,6 +359,7 @@ def build_application(
         style=STYLE_STATUS,
     )
     buffer = Buffer(multiline=False)
+    confirm = ExitConfirm()
     input_line = Window(BufferControl(buffer=buffer), height=1, style=STYLE_INPUT)
 
     bindings = KeyBindings()
@@ -326,9 +381,14 @@ def build_application(
     def _interrupt(event: Any) -> None:
         apply(event, interrupt_action(controller))
 
+    # Not eager: an ``escape`` sequence (Alt+Enter) can still be bound later.
+    @bindings.add("escape")
+    def _escape(event: Any) -> None:
+        apply(event, escape_action(controller))
+
     @bindings.add("c-d", eager=True)
     def _eof(event: Any) -> None:
-        action = eof_action(controller, buffer.text)
+        action = eof_action(controller, buffer.text, confirm)
         if action is None:
             buffer.delete()
             return
@@ -348,6 +408,9 @@ def build_application(
         input=input,
         output=output,
     )
+    # Runs after every key press (also typed text): any key but a confirming
+    # Ctrl-D disarms the exit confirmation.
+    app.key_processor.after_key_press += lambda _sender: confirm.key_done()
     holder.append(app)
     controller.set_on_change(app.invalidate)
     return app

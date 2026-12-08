@@ -26,13 +26,16 @@ from ostack_agent.agent.provider import ROLE_ASSISTANT, Message, TextDelta, Tool
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui import app as app_mod
 from ostack_agent.tui.app import (
+    EXIT_CONFIRM_NOTE,
     EXIT_INTERRUPTED,
     EXIT_OK,
     EXIT_WAIT_S,
     Action,
+    ExitConfirm,
     chat_fragments,
     enter_action,
     eof_action,
+    escape_action,
     finish,
     interrupt_action,
     toggle_action,
@@ -46,6 +49,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL,
     STYLE_TOOL_BODY,
     STYLE_USER,
+    TURN_CANCELLED,
 )
 from ostack_agent.tui.view import status_line as view_status_line
 from tests.test_agent_app import Scripted
@@ -249,7 +253,8 @@ def test_enter_exit_cancels_and_waits_for_active_turn() -> None:
     # The bounded wait already happened: the turn thread is gone.
     assert not c.busy
     assert not any(t.name == THREAD_NAME and t.is_alive() for t in threading.enumerate())
-    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    assert TURN_CANCELLED in _texts(c)
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") not in _texts(c)
 
 
 def test_interrupt_cancels_running_turn_and_stays_open() -> None:
@@ -259,7 +264,8 @@ def test_interrupt_cancels_running_turn_and_stays_open() -> None:
     assert turns.started.wait(WAIT)
     assert interrupt_action(c) == Action()
     assert c.wait(WAIT)
-    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    assert TURN_CANCELLED in _texts(c)
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") not in _texts(c)
     # History unchanged by the cancelled turn: the next turn starts afresh.
     enter_action(c, "q2")
     assert c.wait(WAIT)
@@ -271,9 +277,15 @@ def test_interrupt_idle_exits_130() -> None:
     assert interrupt_action(c) == Action(exit_code=EXIT_INTERRUPTED)
 
 
-def test_eof_empty_idle_exits_0() -> None:
+def test_eof_empty_idle_asks_then_exits_0() -> None:
     c = _make(FakeTurns())
-    assert eof_action(c, "") == Action(exit_code=EXIT_OK)
+    confirm = ExitConfirm()
+    assert eof_action(c, "", confirm) == Action()
+    assert _texts(c) == [EXIT_CONFIRM_NOTE]
+    confirm.key_done()  # the first Ctrl-D keeps it armed
+    assert confirm.armed
+    assert eof_action(c, "", confirm) == Action(exit_code=EXIT_OK)
+    assert _texts(c) == [EXIT_CONFIRM_NOTE]
 
 
 def test_eof_empty_cancels_active_turn_first() -> None:
@@ -281,9 +293,15 @@ def test_eof_empty_cancels_active_turn_first() -> None:
     c = _make(turns)
     enter_action(c, "q1")
     assert turns.started.wait(WAIT)
-    assert eof_action(c, "") == Action(exit_code=EXIT_OK)
+    confirm = ExitConfirm()
+    assert eof_action(c, "", confirm) == Action()
+    # Only asked: the turn still runs.
+    assert c.busy
+    confirm.key_done()
+    assert eof_action(c, "", confirm) == Action(exit_code=EXIT_OK)
     assert not c.busy
-    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    assert TURN_CANCELLED in _texts(c)
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") not in _texts(c)
 
 
 def test_eof_with_text_does_nothing() -> None:
@@ -291,10 +309,111 @@ def test_eof_with_text_does_nothing() -> None:
     c = _make(turns)
     enter_action(c, "q1")
     assert turns.started.wait(WAIT)
-    assert eof_action(c, "partial") is None
+    assert eof_action(c, "partial", ExitConfirm()) is None
     assert c.busy
     assert interrupt_action(c) == Action()
     assert c.wait(WAIT)
+
+
+def test_escape_cancels_running_turn_then_a_new_turn_is_accepted() -> None:
+    turns = FakeTurns("block", "answer")
+    c = _make(turns)
+    enter_action(c, "q1")
+    assert turns.started.wait(WAIT)
+    assert escape_action(c) == Action(exit_code=None, clear_input=False)
+    assert c.wait(WAIT)
+    assert not c.busy
+    texts = _texts(c)
+    assert texts.count(TURN_CANCELLED) == 1 and texts[-1] == TURN_CANCELLED
+    # Back to the input: the next question starts a turn (history unchanged).
+    assert enter_action(c, "q2") == Action(clear_input=True)
+    assert c.wait(WAIT)
+    assert _texts(c)[-1] == "the answer"
+    assert turns.calls == [2, 2]
+
+
+def test_escape_idle_does_nothing() -> None:
+    c = _make(FakeTurns())
+    assert escape_action(c) == Action(exit_code=None, clear_input=False)
+    assert _texts(c) == []
+    assert not c.busy
+
+
+def test_interrupt_and_escape_give_the_same_cancel_note() -> None:
+    for action in (interrupt_action, escape_action):
+        turns = FakeTurns("block")
+        c = _make(turns)
+        enter_action(c, "q1")
+        assert turns.started.wait(WAIT)
+        assert action(c) == Action()
+        assert c.wait(WAIT)
+        assert _texts(c) == ["q1", "thinking", TURN_CANCELLED]
+
+
+def test_exit_confirm_pure_state() -> None:
+    confirm = ExitConfirm()
+    assert confirm.armed is False
+    assert confirm.eof() is False and confirm.armed
+    confirm.key_done()  # after the first Ctrl-D: still armed
+    assert confirm.armed
+    assert confirm.eof() is True and not confirm.armed
+    confirm.key_done()
+    assert not confirm.armed
+
+
+def test_exit_confirm_any_other_key_disarms() -> None:
+    confirm = ExitConfirm()
+    confirm.eof()
+    confirm.key_done()
+    confirm.key_done()  # another key (typed text, Enter, Esc, Ctrl-T ...)
+    assert not confirm.armed
+    assert confirm.eof() is False  # asks again
+    confirm.disarm()
+    assert not confirm.armed
+    assert confirm.eof() is False
+
+
+def test_eof_with_text_disarms_and_asks_again() -> None:
+    c = _make(FakeTurns())
+    confirm = ExitConfirm()
+    assert eof_action(c, "", confirm) == Action()
+    confirm.key_done()
+    assert eof_action(c, "x", confirm) is None  # deletes a character instead
+    confirm.key_done()
+    assert not confirm.armed
+    assert eof_action(c, "", confirm) == Action()
+    assert _texts(c) == [EXIT_CONFIRM_NOTE, EXIT_CONFIRM_NOTE]
+
+
+def test_eof_then_enter_disarms() -> None:
+    c = _make(FakeTurns())
+    confirm = ExitConfirm()
+    eof_action(c, "", confirm)
+    confirm.key_done()
+    assert enter_action(c, "") == Action(clear_input=True)
+    confirm.key_done()  # the Enter key press
+    assert eof_action(c, "", confirm) == Action()
+    assert _texts(c).count(EXIT_CONFIRM_NOTE) == 2
+
+
+@pytest.mark.parametrize("line", ["/exit", "/quit"])
+def test_exit_commands_need_no_confirmation(line: str) -> None:
+    c = _make(FakeTurns())
+    assert enter_action(c, line) == Action(exit_code=EXIT_OK, clear_input=True)
+    assert EXIT_CONFIRM_NOTE not in _texts(c)
+
+
+def test_exit_confirm_note_is_fixed_ascii() -> None:
+    assert EXIT_CONFIRM_NOTE == "press Ctrl-D again to exit"
+    assert EXIT_CONFIRM_NOTE.isascii()
+
+
+def test_line_mode_help_unchanged() -> None:
+    # The line-based chats keep Ctrl-D (EOF) as a direct exit.
+    for help_lines in (agent_app.CHAT_HELP, agent_app.CLAUDE_CHAT_HELP):
+        assert "  /exit             leave (also /quit or Ctrl-D)" in help_lines
+        joined = " ".join(help_lines)
+        assert "Esc" not in joined and "twice" not in joined
 
 
 def test_toggle_action_toggles_last_tool() -> None:
@@ -392,8 +511,10 @@ def test_chat_fragments_with_banner_then_empty_line() -> None:
 
 def test_tui_tips_name_only_existing_keys() -> None:
     tips = app_mod.TUI_TIPS
-    assert "/help" in tips and "Ctrl-C" in tips and "Ctrl-D" in tips
-    assert "Esc" not in tips
+    assert tips == "/help for commands, Esc or Ctrl-C cancels a turn, Ctrl-D twice exits"
+    assert tips.isascii()
+    source = APP.read_text(encoding="utf-8")
+    assert "Esc comes with the interrupt key work" not in source
 
 
 @pytest.mark.parametrize("environ", [{}, {"NO_COLOR": ""}, {"OTHER": "1"}])
@@ -716,7 +837,8 @@ def test_e2e_ctrl_c_cancels_turn_and_keeps_history() -> None:
         send("/exit\r")
 
     assert _drive(c, script) == EXIT_OK
-    assert agent_app.TURN_STOPPED.format(reason="cancelled") in _texts(c)
+    assert TURN_CANCELLED in _texts(c)
+    assert agent_app.TURN_STOPPED.format(reason="cancelled") not in _texts(c)
     # q2 was cancelled: q3 continues from the history of q1 only.
     assert turns.calls == [2, 4, 4]
 
@@ -726,9 +848,16 @@ def test_e2e_ctrl_c_idle_exits_130() -> None:
     assert _drive(c, lambda send: send("\x03")) == EXIT_INTERRUPTED
 
 
-def test_e2e_ctrl_d_empty_exits_0() -> None:
+def test_e2e_ctrl_d_twice_on_empty_input_exits_0() -> None:
     c = _make(FakeTurns())
-    assert _drive(c, lambda send: send("\x04")) == EXIT_OK
+
+    def script(send: Callable[[str], None]) -> None:
+        send("\x04")
+        assert _until(lambda: _texts(c) == [EXIT_CONFIRM_NOTE])
+        send("\x04")
+
+    assert _drive(c, script) == EXIT_OK
+    assert _texts(c) == [EXIT_CONFIRM_NOTE]
 
 
 def test_e2e_exit_command_and_input_cleared() -> None:
@@ -750,6 +879,9 @@ def test_e2e_exit_with_active_turn_cancels_and_waits() -> None:
     def script(send: Callable[[str], None]) -> None:
         send("q1\r")
         assert turns.started.wait(WAIT)
+        send("\x04")
+        assert _until(lambda: EXIT_CONFIRM_NOTE in _texts(c))
+        assert c.busy
         send("\x04")
 
     assert _drive(c, script) == EXIT_OK
@@ -799,6 +931,124 @@ def test_e2e_screen_shows_literal_markup_without_escape_or_secret() -> None:
     assert "hunter2" not in shown
     assert "\x1b[31m" not in shown
     assert STATUS in shown
+
+
+def _drive_app(c: ChatController, script: Callable[[Any], None]) -> Tuple[int, Any]:
+    """Like :func:`_drive` with a short escape timeout; the code and the application."""
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    errors: List[BaseException] = []
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+        application.ttimeoutlen = 0.05
+        application.timeoutlen = 0.05
+
+        def feeder() -> None:
+            try:
+                script(inp.send_text)
+            except BaseException as exc:  # reported after the app exits
+                errors.append(exc)
+                inp.send_text("\x03\x03")
+
+        thread = threading.Thread(target=feeder, name="test-feeder", daemon=True)
+        thread.start()
+        try:
+            code = application.run()
+        finally:
+            finish(c)
+            c.set_on_change(None)
+        thread.join(WAIT)
+    assert not errors, errors
+    return code, application
+
+
+def test_escape_binding_exists_and_is_not_eager() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    found = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.Escape,)]
+    assert len(found) == 1
+    assert found[0].eager() is False
+    ctrl_d = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.ControlD,)]
+    assert len(ctrl_d) == 1
+
+
+def test_e2e_escape_cancels_turn_then_new_question() -> None:
+    turns = FakeTurns("block", "answer")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q1\r")
+        assert turns.started.wait(WAIT)
+        send("\x1b")
+        assert _until(lambda: not c.busy and TURN_CANCELLED in _texts(c))
+        send("q2\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("/exit\r")
+
+    code, _ = _drive_app(c, script)
+    assert code == EXIT_OK
+    assert _texts(c) == ["q1", "thinking", TURN_CANCELLED, "q2", "the answer"]
+    assert turns.calls == [2, 2]
+
+
+def test_e2e_escape_idle_keeps_input_and_stays_open() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("abc")
+        send("\x1b")
+        time.sleep(0.3)  # past the escape timeout: Esc alone was handled
+        send("\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("/exit\r")
+
+    code, _ = _drive_app(c, script)
+    assert code == EXIT_OK
+    assert _texts(c) == ["abc", "the answer"]
+
+
+def test_e2e_ctrl_d_other_key_disarms() -> None:
+    c = _make(FakeTurns())
+
+    def script(send: Callable[[str], None]) -> None:
+        send("\x04")
+        assert _until(lambda: _texts(c) == [EXIT_CONFIRM_NOTE])
+        send("a")
+        send("\x7f")  # backspace: the input is empty again
+        send("\x04")  # asks again instead of exiting
+        assert _until(lambda: _texts(c) == [EXIT_CONFIRM_NOTE] * 2)
+        send("\r")  # Enter on the empty input disarms too
+        send("\x04")
+        assert _until(lambda: _texts(c) == [EXIT_CONFIRM_NOTE] * 3)
+        send("\x04")
+
+    code, _ = _drive_app(c, script)
+    assert code == EXIT_OK
+    assert _texts(c) == [EXIT_CONFIRM_NOTE] * 3
+
+
+def test_e2e_ctrl_d_with_text_deletes_under_cursor() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("abc")
+        send("\x1b[D")  # left: the cursor is on "c"
+        send("\x04")
+        send("\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("/quit\r")
+
+    code, _ = _drive_app(c, script)
+    assert code == EXIT_OK
+    assert _texts(c) == ["ab", "the answer"]
 
 
 def test_build_application_layout_and_fragments() -> None:

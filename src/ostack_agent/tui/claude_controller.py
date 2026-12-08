@@ -2,7 +2,7 @@
 
 :class:`ClaudeChatController` has the interface of
 :class:`~ostack_agent.tui.controller.ChatController` (``submit``,
-``cancel``, ``wait``, ``lines``, ``progress``, ``toggle_last_tool``,
+``cancel``, ``wait``, ``lines``, ``progress``, ``add_note``, ``toggle_last_tool``,
 ``set_on_change``, ``busy`` and the same ``RESULT_*`` values; the elapsed
 time of ``progress`` comes from the injected monotonic ``clock``), so
 :mod:`ostack_agent.tui.app` drives either one. The Claude session is
@@ -226,6 +226,10 @@ class ClaudeChatController:
         """Install (or remove with None) the redraw callback."""
         _check_on_change(on_change)
         self._on_change = on_change
+
+    def add_note(self, text: str) -> None:
+        """Add one static note line (cleaned, redacted and scrubbed by the view)."""
+        self._notes((text,))
 
     def toggle_last_tool(self) -> Optional[bool]:
         """Expand or collapse the last tool block (None when there is none)."""

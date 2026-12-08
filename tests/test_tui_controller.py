@@ -56,6 +56,7 @@ from ostack_agent.tui.controller import (
     TURN_FAILED,
     ChatController,
 )
+from ostack_agent.tui.view import TURN_CANCELLED
 from tests.test_agent_app import Scripted
 from tests.test_agent_cli import _imported_modules
 
@@ -394,7 +395,8 @@ def test_cancel_stops_turn_and_keeps_history() -> None:
     assert c.wait(WAIT)
     assert not c.busy
     texts = _texts(c)
-    assert texts[-1] == agent_app.TURN_STOPPED.format(reason=STOP_CANCELLED)
+    assert texts[-1] == TURN_CANCELLED
+    assert agent_app.TURN_STOPPED.format(reason=STOP_CANCELLED) not in texts
     assert "after release" not in texts
     assert c.cancel() is False
     # The cancelled turn left no history: the next turn starts fresh.
@@ -414,7 +416,7 @@ def test_exit_while_busy_cancels_first() -> None:
     assert c.submit("/exit") == RESULT_EXIT
     provider.release.set()
     assert c.wait(WAIT)
-    assert _texts(c)[-1] == agent_app.TURN_STOPPED.format(reason=STOP_CANCELLED)
+    assert _texts(c)[-1] == TURN_CANCELLED
 
 
 def test_clear_while_busy_does_not_clear() -> None:

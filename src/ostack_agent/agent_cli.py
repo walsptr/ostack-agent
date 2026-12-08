@@ -183,11 +183,11 @@ def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     With 'agent: provider: openai-compat' (the in-process agent) or 'agent:
     provider: claude-code' (claude -p stream-json turns of one resumed
     session) in config.yaml: full-screen on a terminal when the optional
-    extra is installed (pip install 'ostack-agent[tui]'; Enter sends,
-    Ctrl-C cancels the turn or leaves, Ctrl-D leaves, Ctrl-T opens the last
-    tool block, /clear, /export), line-based otherwise (/help lists the
-    commands). Otherwise exactly 'ostack chat' (claude with the read-only
-    profile).
+    extra is installed (pip install 'ostack-agent[tui]'; Enter sends, Esc
+    or Ctrl-C cancels the turn, Ctrl-C when idle leaves, Ctrl-D twice
+    leaves, Ctrl-T opens the last tool block, /clear, /export), line-based
+    otherwise (/help lists the commands). Otherwise exactly 'ostack chat'
+    (claude with the read-only profile).
     """
     _chat(allow_user)
 

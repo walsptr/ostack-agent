@@ -43,6 +43,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_BODY,
     STYLE_TOOL_STATUS,
     STYLE_USER,
+    TURN_CANCELLED,
     ChatView,
     Command,
     parse_command,
@@ -437,7 +438,6 @@ class _Lines:
     [
         (STOP_TIMEOUT, None),
         (STOP_MAX_STEPS, None),
-        (STOP_CANCELLED, None),
         (STOP_ERROR, "provider error (URLError)"),
         (STOP_ERROR, f"provider error at {FAKE_URL} password=hunter2"),
     ],
@@ -452,6 +452,33 @@ def test_stop_line_matches_report_stop(reason: str, error: Optional[str]) -> Non
     v.end_turn(result)
     assert v.render()[-1] == (STYLE_NOTE, err.lines[0])
     _assert_clean(v)
+
+
+@pytest.mark.parametrize(
+    "error", [None, "claude-code: cancelled", f"cancelled at {FAKE_URL} password=hunter2"]
+)
+def test_cancelled_turn_adds_one_fixed_note(error: Optional[str]) -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta("partial line\n"))
+    v.end_turn(_result("partial", STOP_CANCELLED, error))
+    notes = [text for style, text in v.render() if style == STYLE_NOTE]
+    assert notes == [TURN_CANCELLED]
+    assert TURN_CANCELLED == "cancelled - back to the input"
+    assert TURN_CANCELLED.isascii()
+    assert not any("turn stopped" in text for _, text in v.render())
+    _assert_clean(v)
+    # The view accepts the next turn.
+    v.begin_turn("q2")
+    assert v.turn_active
+
+
+def test_line_mode_cancel_line_is_unchanged() -> None:
+    err = _Lines()
+    console = agent_app.Console(_Lines(), err, SECRETS)
+    agent_app._report_stop(console, _result("", STOP_CANCELLED))
+    assert err.lines == ["ostack-agent: turn stopped (cancelled)"]
+    assert agent_app.TURN_STOPPED == "ostack-agent: turn stopped ({reason})"
 
 
 def test_done_adds_no_stop_line() -> None:

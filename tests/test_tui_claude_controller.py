@@ -51,6 +51,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_BODY,
     STYLE_TOOL_STATUS,
     STYLE_USER,
+    TURN_CANCELLED,
 )
 from tests.test_agent_cli import _imported_modules
 
@@ -308,14 +309,18 @@ def test_app_actions_work_with_claude_controller() -> None:
     assert app_mod.toggle_action(c) == app_mod.Action()
     assert STYLE_TOOL_BODY in [s for s, _ in c.lines()]
     assert app_mod.interrupt_action(c) == app_mod.Action(exit_code=app_mod.EXIT_INTERRUPTED)
-    assert app_mod.eof_action(c, "text") is None
+    confirm = app_mod.ExitConfirm()
+    assert app_mod.eof_action(c, "text", confirm) is None
     app_mod.enter_action(c, "q2")
     assert started.wait(WAIT)
     assert app_mod.interrupt_action(c) == app_mod.Action()
     gate.set()
     assert c.wait(WAIT)
-    action = app_mod.eof_action(c, "")
+    assert app_mod.eof_action(c, "", confirm) == app_mod.Action()
+    assert _texts(c)[-1] == app_mod.EXIT_CONFIRM_NOTE
+    action = app_mod.eof_action(c, "", confirm)
     assert action == app_mod.Action(exit_code=app_mod.EXIT_OK)
+    assert app_mod.escape_action(c) == app_mod.Action()
     assert app_mod.enter_action(c, "/exit") == app_mod.Action(
         exit_code=app_mod.EXIT_OK, clear_input=True
     )
@@ -555,7 +560,8 @@ def test_iterator_closed_on_cancel_and_turn_not_recorded(tmp_path: Path) -> None
     assert stream.closed == 1
     # The cancel is seen before the next item is shown: "late" never is.
     assert "late" not in " ".join(_texts(c))
-    assert _texts(c)[-1] == "ostack-agent: turn stopped (cancelled): claude-code: cancelled"
+    assert _texts(c)[-1] == TURN_CANCELLED
+    assert not any("claude-code: cancelled" in t for t in _texts(c))
     assert agent_app.CLAUDE_CANCELLED == "claude-code: cancelled"
     c.submit(f"/export {tmp_path / 'x.md'}")
     assert _texts(c)[-1] == agent_app.NOTHING_TO_EXPORT
@@ -572,7 +578,7 @@ def test_cancel_reported_by_provider_error() -> None:
     session_ref.append(session)
     c = _make(session)
     _ask(c, "q")
-    assert _texts(c) == ["q", "ostack-agent: turn stopped (cancelled): claude-code: cancelled"]
+    assert _texts(c) == ["q", TURN_CANCELLED]
     assert session.streams[0].closed == 1
 
 
