@@ -511,6 +511,68 @@ def test_bad_provider_object_exits_1(env):
     assert err[-1] == "ostack-agent: cannot start the turn (TypeError)"
 
 
+def _two_step_provider() -> Scripted:
+    return Scripted(
+        [
+            [
+                TextDelta("Checking "),
+                TextDelta("\x1b[31mthe\x1b[0m platform, password=hunter2\nfirst."),
+                _call("ostack", {"argv": ["detect"]}),
+                Usage(10, 2),
+            ],
+            [TextDelta("The platform is rhosp."), Usage(20, 5)],
+        ]
+    )
+
+
+def test_step_text_before_tool_call_goes_to_stderr_only(env):
+    # R3-13: text of a step followed by a tool call is progress, never the answer.
+    cfg = _config(env)
+    code, out, err = _run(cfg, factory=Factory(_two_step_provider()))
+    assert code == 0, err
+    assert out == ["The platform is rhosp."]
+    assert err == [
+        "provider: openai-compat, model: example-model",
+        "  ... Checking the platform, password=*** first.",
+        "> ostack detect",
+        "  exit_code 0, 1 lines",
+    ]
+    joined = "\n".join(out + err)
+    assert "hunter2" not in joined and "\x1b" not in joined
+    assert all(len(line) <= agent_app.MAX_LINE_CHARS for line in err)
+
+
+def test_step_text_before_tool_call_json(env):
+    cfg = _config(env)
+    code, out, err = _run(cfg, factory=Factory(_two_step_provider()), json_out=True)
+    assert code == 0 and len(out) == 1
+    data = json.loads(out[0])
+    assert data["text"] == "The platform is rhosp."
+    assert data["steps"] == 2
+    assert "  ... Checking the platform, password=*** first." in err
+    assert "Checking" not in out[0] and "hunter2" not in "\n".join(out + err)
+
+
+def test_one_progress_line_per_step_and_blank_text_skipped(env):
+    cfg = _config(env)
+    provider = Scripted(
+        [
+            [TextDelta("step one " + "x" * 400), _call("ostack", {"argv": ["detect"]}, "a")],
+            [TextDelta(" \n "), _call("ostack", {"argv": ["detect"]}, "b")],
+            [_call("ostack", {"argv": ["detect"]}, "c")],
+            [TextDelta("done")],
+        ]
+    )
+    code, out, err = _run(cfg, factory=Factory(provider))
+    assert code == 0, err
+    assert out == ["done"]
+    progress = [line for line in err if line.startswith(agent_app.PROGRESS_PREFIX)]
+    assert len(progress) == 1
+    assert progress[0].startswith("  ... step one xxx")
+    assert len(progress[0]) == agent_app.MAX_LINE_CHARS
+    assert err.index(progress[0]) == 1 and err[2] == "> ostack detect"
+
+
 # --------------------------------------------------------------------------
 # 6. --json
 # --------------------------------------------------------------------------

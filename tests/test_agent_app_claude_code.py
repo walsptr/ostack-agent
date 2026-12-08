@@ -19,6 +19,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import agent_app, agent_cli, cli, launcher
+from ostack_agent.agent.provider import TextDelta
 from ostack_agent.config import load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from ostack_agent.providers.claude_code import ToolResultView, ToolUseView
@@ -323,12 +324,12 @@ def test_render_basic_session(env):
     assert code == 0
     assert err == [
         "provider: claude-code, model: claude-model-fixture",
+        "  ... Checking the server status.",
         "> ostack info server 11111111-2222-4333-8444-555555555555",
         "  exit ok, 3 lines",
     ]
-    assert out == [
-        "Checking the server status.\n\nThe server is in ERROR after a failed connection."
-    ]
+    # Only the text after the last tool use is the answer (R3-13).
+    assert out == ["The server is in ERROR after a failed connection."]
     joined = "\n".join(out + err)
     assert SID_BASIC not in joined
     assert "/home/agent" not in joined
@@ -346,13 +347,15 @@ def test_render_escapes_and_secrets(env, monkeypatch):
     assert "example.invalid" not in joined
     assert "skill" not in "\n".join(out)  # tool output is never printed
     assert len(out) == 1
-    assert out[0].startswith("Checking the logs.\n\nThe link shows password=")
+    assert out[0].startswith("The link shows password=")
     assert out[0].endswith("in the log.Done")
+    assert "Checking" not in out[0]
     assert err[0] == "provider: claude-code, model: claude-model-fixture"
-    assert err[1].startswith("> ostack logs nova-api --since 1h")
-    assert "password=" in err[1]
-    assert err[2].startswith("> Read {")
-    assert err[3:] == ["  exit ok, 3 lines", "  exit ok, 1 lines"]
+    assert err[1] == "  ... Checking the logs."
+    assert err[2].startswith("> ostack logs nova-api --since 1h")
+    assert "password=" in err[2]
+    assert err[3].startswith("> Read {")
+    assert err[4:] == ["  exit ok, 3 lines", "  exit ok, 1 lines"]
     assert all(len(line) <= agent_app.MAX_LINE_CHARS for line in err)
 
 
@@ -376,9 +379,7 @@ def test_nonzero_exit_prints_partial_text_then_error(env, monkeypatch):
     rec = PopenRecorder()
     code, out, err = _run(env, popen=rec)
     assert code == 1
-    assert out == [
-        "Checking the server status.\n\nThe server is in ERROR after a failed connection."
-    ]
+    assert out == ["The server is in ERROR after a failed connection."]
     assert err[-1] == "ostack-agent: turn stopped (error): claude-code: exited with status 4"
     rec.assert_reaped()
 
@@ -474,7 +475,7 @@ def test_json_output_keys(env):
     assert code == 0 and len(out) == 1
     data = json.loads(out[0])
     assert data == {
-        "text": "Checking the server status.\n\nThe server is in ERROR after a failed connection.",
+        "text": "The server is in ERROR after a failed connection.",
         "stop_reason": "done",
         "steps": 3,
         "usage": {"input_tokens": 2100, "output_tokens": 65},
@@ -497,3 +498,136 @@ def test_json_output_on_error_and_timeout(env, monkeypatch):
     code, out, _err = _run(env, json_out=True)
     assert code == 1
     assert json.loads(out[0])["stop_reason"] == "timeout"
+
+
+# --------------------------------------------------------------------------
+# 7. ask: only the final answer on stdout, progress on stderr (R3-13)
+# --------------------------------------------------------------------------
+
+ANSWER_C1 = "Root cause: the compute node lost its connection."
+ANSWER_C2 = "Next step: check the compute service."
+PROGRESS_A = "  ... Looking at the server first."
+
+
+def _fixture(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setenv("FAKE_FIXTURE", str(FIXTURES / f"{name}.jsonl"))
+
+
+def test_ask_prints_only_text_after_last_tool_use(env, monkeypatch):
+    _fixture(monkeypatch, "session_progress")
+    rec = PopenRecorder()
+    code, out, err = _run(env, popen=rec)
+    assert code == 0
+    # C1 and C2 (after the last tool use) joined as before; A and B are not answers.
+    assert out == [agent_app.answer_text(ANSWER_C1 + "\n\n" + ANSWER_C2)]
+    assert out == [ANSWER_C1 + "\n\n" + ANSWER_C2]
+    assert "Looking at the server" not in out[0] and "logs" not in out[0]
+    assert err == [
+        "provider: claude-code, model: claude-model-fixture",
+        PROGRESS_A,
+        "> ostack info server 11111111-2222-4333-8444-555555555555",
+        "  exit ok, 1 lines",
+        "  ... Now the logs, password=*** seen.",
+        "> ostack logs nova-compute --since 1h",
+        "  exit ok, 2 lines",
+    ]
+    rec.assert_reaped()
+
+
+def test_ask_progress_lines_redacted_and_clean(env, monkeypatch):
+    _fixture(monkeypatch, "session_progress")
+    code, out, err = _run(env)
+    assert code == 0
+    joined = "\n".join(out + err)
+    assert FAKE_SECRET not in joined
+    assert "\x1b" not in joined and "\x07" not in joined
+    assert "evil-title" not in joined
+    progress = [line for line in err if line.startswith(agent_app.PROGRESS_PREFIX)]
+    assert len(progress) == 2
+    assert all(len(line) <= agent_app.MAX_LINE_CHARS for line in err)
+
+
+def test_ask_json_text_is_final_answer_only(env, monkeypatch):
+    _fixture(monkeypatch, "session_progress")
+    code, out, err = _run(env, json_out=True)
+    assert code == 0 and len(out) == 1
+    data = json.loads(out[0])
+    assert data == {
+        "text": ANSWER_C1 + "\n\n" + ANSWER_C2,
+        "stop_reason": "done",
+        "steps": 5,
+        "usage": {"input_tokens": 1000, "output_tokens": 50},
+    }
+    assert PROGRESS_A in err
+    assert FAKE_SECRET not in out[0] + "\n".join(err)
+
+
+def test_ask_without_tool_use_prints_every_text(env, monkeypatch):
+    _fixture(monkeypatch, "session_no_tool")
+    code, out, err = _run(env)
+    assert code == 0
+    assert out == ["The cloud is RHOSP 17.1.\n\nNo tool was needed."]
+    assert err == ["provider: claude-code, model: claude-model-fixture"]
+    code, out, _err = _run(env, json_out=True)
+    assert json.loads(out[0])["text"] == "The cloud is RHOSP 17.1.\n\nNo tool was needed."
+
+
+def test_ask_without_text_after_last_tool_use_falls_back_to_last_text(env, monkeypatch):
+    _fixture(monkeypatch, "session_no_final_text")
+    code, out, err = _run(env)
+    assert code == 0
+    assert out == ["The server is in ERROR; checking the logs."]
+    # Printed as progress first (it was followed by a tool use), then as the answer.
+    assert "  ... The server is in ERROR; checking the logs." in err
+    code, out, _err = _run(env, json_out=True)
+    assert json.loads(out[0])["text"] == "The server is in ERROR; checking the logs."
+
+
+def test_ask_without_any_text_prints_nothing(env, monkeypatch):
+    _fixture(monkeypatch, "session_no_text")
+    code, out, err = _run(env)
+    assert code == 0 and out == []
+    assert not any(line.startswith(agent_app.PROGRESS_PREFIX) for line in err)
+    code, out, _err = _run(env, json_out=True)
+    assert json.loads(out[0])["text"] == ""
+
+
+def test_claude_turn_final_answer_rules():
+    aliases: agent_app.PathAliases = ()
+    use = ToolUseView(id="t", name="Bash", summary="ostack detect")
+    res = ToolResultView("t", False, "rhosp")
+
+    def turn_of(*items: Any) -> agent_app.ClaudeTurn:
+        turn = agent_app.ClaudeTurn()
+        for item in items:
+            turn.add(item, aliases)
+        return turn
+
+    text = TextDelta
+    turn = turn_of(text("A"), use, res, text("B"), use, res, text("C"))
+    assert turn.final_answer() == "C" and turn.raw_answer() == "A\n\nB\n\nC"
+    assert turn_of(text("A"), use, res, text("C1"), text("C2")).final_answer() == "C1\n\nC2"
+    assert turn_of(text("A"), text("B")).final_answer() == "A\n\nB"
+    assert turn_of(text("A"), use, res, text("B"), use, res).final_answer() == "B"
+    assert turn_of(use, res).final_answer() == ""
+    assert turn_of().final_answer() == ""
+
+
+def test_progress_line_is_capped_redacted_and_one_line():
+    line = agent_app.progress_line("first\nsecond password=hunter2 " + "x" * 500)
+    assert line.startswith(agent_app.PROGRESS_PREFIX + "first second password=***")
+    assert "\n" not in line and len(line) == agent_app.MAX_LINE_CHARS
+    assert agent_app.progress_line(" \n\t") == ""
+    assert agent_app.progress_line("\x1b[2J") == ""
+
+
+def test_chat_renderer_does_not_print_progress():
+    # The line-based chat keeps printing every text as the answer (unchanged).
+    lines: List[str] = []
+    console = agent_app.Console(lambda t: None, lines.append, ())
+    renderer = agent_app._ClaudeRenderer(console, ())
+    turn = agent_app.ClaudeTurn()
+    use = ToolUseView(id="t", name="Bash", summary="ostack detect")
+    renderer.render(iter([TextDelta("A"), use]), turn)
+    assert lines == ["> ostack detect"]
+    assert turn.raw_answer() == "A"

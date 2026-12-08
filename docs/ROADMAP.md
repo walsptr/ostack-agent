@@ -576,6 +576,7 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   integration test). **R3-7 Done.**
 - R3-13 (Low): `ostack-agent ask` prints progress text ("Sedang menelusuri
   ...") before the final answer; covered by M5.2 item 10.
+  **Done** (see M5.2 item 10).
 - R3-14 (Low): `ostack chat`/`ostack ask` print a deprecation note pointing to
   `ostack-agent` (stderr). Acceptance: test.
   **Done** (one fixed stderr line from the `ostack` typer commands only,
@@ -628,6 +629,11 @@ The lab TUI works but feels not interactive enough. Items (operator request):
 9. Line mode (without the `[tui]` extra) also gets a simple banner and spinner.
 10. Progress text never appears in the final output of `ask`; in `ask`,
     progress goes to stderr only (R3-13).
+    **Done** (`claude-code`: stdout and `--json` `text` are the texts after
+    the last tool use, falling back to the last text; `openai-compat`: the
+    text of a step followed by a tool call; both print each progress text as
+    one cleaned, redacted `  ... ` line on stderr before the next tool line;
+    chat, TUI and `/export` unchanged).
 11. TUI tool block for `ostack os` (M5.1 R3-17): the header shows resource +
     name/ID + status (e.g. "▸ ostack os server show web-01  ACTIVE  0.8s"),
     body = redacted output, collapsible.

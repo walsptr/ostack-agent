@@ -1974,6 +1974,7 @@ $ ostack-agent ask "is the control plane healthy?"
 provider: openai-compat, model: example-model
 > load_skill check-control-plane
   exit_code 0, 120 lines
+  ... Loading the health check first.
 > ostack cp-health
   exit_code 0, 14 lines
 The control plane is healthy: ...
@@ -1981,11 +1982,14 @@ The control plane is healthy: ...
 
 - stderr: one header line (provider and model; never `base_url`), then one
   line per tool call (`> ostack <argv>`, `> load_skill <name>`,
-  `> read_reference <path>`) and its exit code and line count. Tool output
-  itself is not printed. Every line is cleaned of escape and control
-  characters, redacted and capped at 200 characters.
-- stdout: the answer, printed once when the turn ends (cleaned and
-  redacted as a whole; no live streaming yet). `--json` prints one object
+  `> read_reference <path>`) and its exit code and line count. Text the
+  model writes in a step that then calls a tool is progress, not the
+  answer: it is printed as one `  ... <text>` line before that step's first
+  tool line. Tool output itself is not printed. Every line is cleaned of
+  escape and control characters, redacted and capped at 200 characters.
+- stdout: only the final answer (the text of the last step), printed once
+  when the turn ends (cleaned and redacted as a whole; no live streaming
+  yet); progress text never goes to stdout. `--json` prints one object
   with exactly `text`, `stop_reason`, `steps` and
   `usage` (`input_tokens`, `output_tokens`).
 - The key and the full `base_url` are never printed; any line that would
@@ -2030,8 +2034,10 @@ displays what `claude` reports.
 ```
 $ ostack-agent ask "why is server <id> in ERROR?"
 provider: claude-code, model: <model reported by claude>
+  ... Checking the server first.
 > ostack info server <id>
   exit ok, 12 lines
+  ... The server is in ERROR; checking its actions.
 > ostack events server <id>
   exit ok, 6 lines
 The server is in ERROR because ...
@@ -2049,12 +2055,17 @@ The server is in ERROR because ...
 - stderr: one header `provider: claude-code, model: <model>` (never the
   session id or the working directory), one line per tool use (`> <command>`
   for `Bash`, `> <tool> <input>` for other tools) and one line per result
-  (`  exit ok|error, N lines`). Tool output itself is not printed. Every
-  line is cleaned of escape and control characters, redacted and capped at
-  200 characters. The stderr of `claude` itself is discarded (never shown).
-- stdout: the answer text, printed once after the run (cleaned and redacted
-  as a whole; no live streaming). `--json` prints one object with exactly
-  `text`, `stop_reason` (`done`, `error` or `timeout`), `steps` (the number
+  (`  exit ok|error, N lines`). Each text block `claude` writes before a
+  tool use is progress: one `  ... <text>` line before that tool line.
+  Tool output itself is not printed. Every line is cleaned of escape and
+  control characters, redacted and capped at 200 characters. The stderr of
+  `claude` itself is discarded (never shown).
+- stdout: only the final answer, printed once after the run (cleaned and
+  redacted as a whole; no live streaming): the text blocks after the last
+  tool use, joined by a blank line (all text blocks when no tool was used;
+  the last text block when none follows the last tool use, so the answer
+  is never lost). `--json` prints one object with exactly
+  `text` (the same final answer), `stop_reason` (`done`, `error` or `timeout`), `steps` (the number
   of turns `claude` reports, 0 if none) and `usage` (`input_tokens`,
   `output_tokens`); no session id, working directory or model.
 - The run is stopped after `agent.timeout_s` seconds. `agent.model` and

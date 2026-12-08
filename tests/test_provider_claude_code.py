@@ -827,8 +827,9 @@ def test_fixture_truncated_ends_early() -> None:
 
 def test_fixtures_are_scrubbed() -> None:
     files = sorted(FIXTURES.glob("*.jsonl"))
-    # session_escape.jsonl: wiring part 3a; session_paths.jsonl: part 3b.
-    assert len(files) == 4
+    # session_escape.jsonl: wiring part 3a; session_paths.jsonl: part 3b;
+    # session_progress/no_final_text/no_tool/no_text.jsonl: M5.2 item 10 (R3-13).
+    assert len(files) == 8
     for path in files:
         text = path.read_text(encoding="utf-8")
         # The only secret-shaped value is the deliberate fake one.

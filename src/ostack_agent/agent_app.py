@@ -291,6 +291,9 @@ SESSION_NOT_STARTED = f"{PROG}: cannot start the session ({{name}})"
 SESSION_CLOSED = "claude-code: the session is closed"
 UNKNOWN_TOOL_LINE = "> (unknown tool)"
 INVALID_ARGUMENTS = "(invalid arguments)"
+# `ostack-agent ask`: the prefix of a progress line on stderr (assistant
+# text that was followed by a tool call or tool use, so not the answer).
+PROGRESS_PREFIX = "  ... "
 # claude-code /export: the argument key of a recorded tool call, the first
 # line of a recorded tool result and the note of a turn that stopped.
 CLAUDE_EXPORT_INPUT_KEY = "input"
@@ -367,6 +370,16 @@ def tool_call_line(call: ToolCall, secrets: Sequence[str] = ()) -> str:
     else:
         return UNKNOWN_TOOL_LINE
     return display_line(f"> {call.name} {shown}", secrets=secrets)
+
+
+def progress_line(text: str, secrets: Sequence[str] = ()) -> str:
+    """The stderr line of one progress text ("" when it is blank after cleaning).
+
+    The text is cleaned, redacted and cut by :func:`display_line` so the
+    whole line, prefix included, is at most :data:`MAX_LINE_CHARS` long.
+    """
+    shown = display_line(text, MAX_LINE_CHARS - len(PROGRESS_PREFIX), secrets)
+    return PROGRESS_PREFIX + shown if shown.strip() else ""
 
 
 def tool_output_line(output: ToolOutput) -> str:
@@ -577,15 +590,35 @@ def _turn(
     agent_cfg: AgentConfig,
     messages: Sequence[Message],
     clock: Callable[[], float],
+    progress: bool = False,
 ) -> TurnResult:
-    """One turn with the tool lines on stderr (TypeError/ValueError if not started)."""
+    """One turn with the tool lines on stderr (TypeError/ValueError if not started).
+
+    With ``progress`` (``ask`` only) the text of a step that is followed by
+    a tool call is printed on stderr as one :func:`progress_line` before
+    the first tool call line of that step; the text of the last step (the
+    answer) is never printed here.
+    """
+    pending: List[str] = []
+
+    def flush() -> None:
+        if pending:
+            line = progress_line("".join(pending), console.secrets)
+            del pending[:]
+            if line:
+                console.err(line)
 
     def on_event(event: Any) -> None:
         if isinstance(event, ToolCall):
+            flush()
             console.err(tool_call_line(event, console.secrets))
         elif isinstance(event, ToolOutput):
+            flush()
             console.err(tool_output_line(event))
-        # TextDelta: not printed live; the whole answer is redacted at the end.
+        elif progress and isinstance(event, TextDelta):
+            # Kept until the step shows whether it calls a tool.
+            pending.append(event.text)
+        # Otherwise TextDelta is not printed live; the answer is redacted at the end.
 
     return run_turn(
         provider,
@@ -694,7 +727,9 @@ def _ask(
         return ERROR_EXIT
     provider, skills = ready
     try:
-        result = _turn(console, provider, skills, agent_cfg, build_messages(question), clock)
+        result = _turn(
+            console, provider, skills, agent_cfg, build_messages(question), clock, progress=True
+        )
     except (TypeError, ValueError) as exc:
         console.err(TURN_NOT_STARTED.format(name=type(exc).__name__))
         return ERROR_EXIT
@@ -850,6 +885,8 @@ class ClaudeTurn:
 
     def __init__(self) -> None:
         self.texts: List[str] = []
+        # Index in ``texts`` of the first text after the last tool use.
+        self.final_start = 0
         self.usage = Usage()
         self.result: Optional[ResultInfo] = None
         self.error: Optional[str] = None
@@ -860,6 +897,7 @@ class ClaudeTurn:
         """Record one stream item (:class:`SessionInfo` and others are ignored)."""
         if isinstance(item, ToolUseView):
             self.tools.append(claude_tool_call_message(item, aliases))
+            self.final_start = len(self.texts)
         elif isinstance(item, ToolResultView):
             self.tools.append(claude_tool_result_message(item, aliases))
         elif isinstance(item, TextDelta):
@@ -872,6 +910,22 @@ class ClaudeTurn:
     def raw_answer(self) -> str:
         """The answer texts joined as the line-based chat joins them."""
         return "\n\n".join(self.texts)
+
+    def progress_texts(self) -> List[str]:
+        """The texts received since the last tool use (not yet known to be the answer)."""
+        return self.texts[self.final_start :]
+
+    def final_answer(self) -> str:
+        """The answer of ``ask``: the texts after the last tool use, joined.
+
+        Without any tool use this is :meth:`raw_answer`. When no text
+        follows the last tool use, the last text received is the answer
+        (it is never lost); without any text it is "".
+        """
+        tail = self.progress_texts()
+        if tail:
+            return "\n\n".join(tail)
+        return self.texts[-1] if self.texts else ""
 
     def stop(self) -> Tuple[str, Optional[str]]:
         """Stop reason and its fixed message (None when done)."""
@@ -935,9 +989,11 @@ class _ClaudeRenderer:
     by :meth:`ClaudeTurn.add`.
     """
 
-    def __init__(self, console: Console, aliases: PathAliases) -> None:
+    def __init__(self, console: Console, aliases: PathAliases, progress: bool = False) -> None:
         self.console = console
         self.aliases = aliases
+        # ``ask`` only: texts followed by a tool use go to stderr as progress lines.
+        self.progress = progress
         self.header_shown = False
         self.model: Optional[str] = None
 
@@ -957,6 +1013,11 @@ class _ClaudeRenderer:
                     console.err(f"provider: {CLAUDE_CODE_PROVIDER}, model: " + self.model)
                     self.header_shown = True
             elif isinstance(item, ToolUseView):
+                if self.progress:
+                    for text in turn.progress_texts():
+                        line = progress_line(text, console.secrets)
+                        if line:
+                            console.err(line)
                 console.err(tool_use_line(item, console.secrets, self.aliases))
             elif isinstance(item, ToolResultView):
                 console.err(tool_result_line(item))
@@ -986,17 +1047,22 @@ def _claude_prepare(
     return pre, launcher.launch_env(os.environ)
 
 
-def _renderer(console: Console, pre: launcher.Preflight) -> _ClaudeRenderer:
-    return _ClaudeRenderer(console, path_aliases(pre.deploy_root, os.path.expanduser("~")))
+def _renderer(console: Console, pre: launcher.Preflight, progress: bool = False) -> _ClaudeRenderer:
+    aliases = path_aliases(pre.deploy_root, os.path.expanduser("~"))
+    return _ClaudeRenderer(console, aliases, progress=progress)
 
 
-def _print_claude_answer(console: Console, turn: ClaudeTurn) -> Tuple[str, str]:
+def _print_claude_answer(
+    console: Console, turn: ClaudeTurn, final_only: bool = False
+) -> Tuple[str, str]:
     """Print the answer (if any) and the stop line (if any).
 
-    Return the stop reason and the answer exactly as printed ("" if none).
+    ``final_only`` (``ask``) prints :meth:`ClaudeTurn.final_answer`
+    instead of every text of the turn. Return the stop reason and the
+    answer exactly as printed ("" if none).
     """
     stop_reason, message = turn.stop()
-    text = answer_text(turn.raw_answer())
+    text = answer_text(turn.final_answer() if final_only else turn.raw_answer())
     if text:
         console.out(text)
     if message is not None:
@@ -1035,19 +1101,19 @@ def _ask_claude_code(
     turn = ClaudeTurn()
     with contextlib.closing(stream):
         try:
-            _renderer(console, pre).render(stream, turn)
+            _renderer(console, pre, progress=True).render(stream, turn)
         except ProviderError as exc:
             # Fixed messages of the runner and the parser (no output, no path).
             turn.error = str(exc)
 
     if not json_out:
-        stop_reason, _text = _print_claude_answer(console, turn)
+        stop_reason, _text = _print_claude_answer(console, turn, final_only=True)
         return OK_EXIT if stop_reason == STOP_DONE else ERROR_EXIT
     stop_reason, message = turn.stop()
     console.out(
         json.dumps(
             {
-                "text": answer_text(turn.raw_answer()),
+                "text": answer_text(turn.final_answer()),
                 "stop_reason": stop_reason,
                 "steps": turn.result.num_turns if turn.result is not None else 0,
                 "usage": {
