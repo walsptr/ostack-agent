@@ -241,18 +241,34 @@ def save_token(token: str, home: Optional[str] = None) -> None:
         raise TokenError(ERR_WRITE)
     try:
         _check_target(dir_fd)
-        _write_atomic(dir_fd, data)
+        write_atomic(dir_fd, TOKEN_FILE, data)
     finally:
         _close(dir_fd)
 
 
-def _write_atomic(dir_fd: int, data: bytes) -> None:
+def open_app_dir(home: Optional[str] = None, create: bool = False) -> Optional[int]:
+    """Descriptor of the verified ``~/.config/ostack-agent`` (None when missing).
+
+    Shared with the config.yaml writer so both writers apply the same directory
+    rules. The caller closes the descriptor. Raises :class:`TokenError`
+    (``ERR_HOME``, ``ERR_DIR`` or ``ERR_WRITE``).
+    """
+    return _app_dir(_home(home), create)
+
+
+def write_atomic(dir_fd: int, name: str, data: bytes) -> None:
+    """Atomically replace ``name`` in ``dir_fd`` with ``data`` (mode 0600).
+
+    ``tempfile.mkstemp`` in the same directory, write, ``fsync``,
+    ``os.replace``; the temporary file never stays behind. Raises
+    :class:`TokenError` (``ERR_WRITE``).
+    """
     dir_path = f"/proc/self/fd/{dir_fd}"
     if not os.path.isdir(dir_path):
         # Without /proc the verified descriptor cannot name the directory.
         raise TokenError(ERR_WRITE)
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".provider-token.", dir=dir_path)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{name}.", dir=dir_path)
     except OSError:
         raise TokenError(ERR_WRITE) from None
     tmp_name = os.path.basename(tmp_path)
@@ -264,7 +280,7 @@ def _write_atomic(dir_fd: int, data: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp_name, TOKEN_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         done = True
         try:
             os.fsync(dir_fd)

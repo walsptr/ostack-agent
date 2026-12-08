@@ -697,4 +697,34 @@ def test_only_agent_cli_and_agent_app_import_the_store():
         if rel != "provider_token.py" and "provider_token" in text:
             importers.append(rel)
     # agent_app: the claude-code path reads the stored token (M5.2 item 13b).
-    assert sorted(importers) == ["agent_app.py", "agent_cli.py"]
+    # config_writer: shares the directory rules and the atomic write (R3-21b).
+    assert sorted(importers) == ["agent_app.py", "agent_cli.py", "config_writer.py"]
+
+
+# --------------------------------------------------------------------------
+# shared helpers used by the config.yaml writer (R3-21b)
+# --------------------------------------------------------------------------
+
+
+def test_open_app_dir_without_create_returns_none(home):
+    assert pt.open_app_dir(home, create=False) is None
+    assert _tree(home) == []
+
+
+def test_open_app_dir_and_write_atomic_other_name(home):
+    fd = pt.open_app_dir(home, create=True)
+    try:
+        pt.write_atomic(fd, "other.yaml", b"x: 1\n")
+    finally:
+        os.close(fd)
+    assert (_app(home) / "other.yaml").read_bytes() == b"x: 1\n"
+    assert _mode(_app(home) / "other.yaml") == 0o600
+    assert _tree(_app(home)) == ["other.yaml"]
+
+
+def test_open_app_dir_unsafe_is_refused(home):
+    _app(home).mkdir(parents=True)
+    os.chmod(_app(home), 0o777)  # noqa: S103 - unsafe on purpose
+    with pytest.raises(TokenError) as info:
+        pt.open_app_dir(home, create=True)
+    assert str(info.value) == pt.ERR_DIR

@@ -511,6 +511,40 @@ controller, so an empty log search on one controller is not evidence. With a
 controller missing from the inventory, "no matching log lines" means unknown,
 not ruled out.
 
+On RHOSP 17.1 the file can be generated from the TripleO Ansible inventory
+instead. The writer runs as the agent user and reads the JSON of
+`ansible-inventory --list` (run by the `stack` user) on stdin; a wrapper
+script that does this for you is planned. Pipe it, do not save the listing
+to a file: the inventory holds passwords.
+
+```bash
+# as stack on the director: preview (prints config.yaml, writes nothing)
+ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
+  | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
+      preview --cloud overcloud-reader
+# write ~ostack-agent/.config/ostack-agent/config.yaml
+# (add --log-timezone +07:00 for non-UTC nodes, --force to replace a file)
+ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
+  | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
+      write --cloud overcloud-reader
+```
+
+Hosts of the `Controller` group
+become `roles: [controller]`, hosts of `Compute*` groups (`Compute`,
+`ComputeInstanceHA`, ...) `roles: [compute]`; other roles are left out and a
+custom `Controller*` group gives a warning on stderr. The address is the
+`ctlplane_ip` host variable only (unspecified, loopback, multicast and
+link-local addresses are refused); no other host variable is read, so
+passwords in the inventory never reach the file. `write` stores exactly the
+`preview` output in `~/.config/ostack-agent/config.yaml` of the agent user
+(home from the passwd database, never `$HOME` or `$OSTACK_CONFIG`; directory
+0700, file 0600, atomic replace). It never replaces an existing file without
+`--force`; with `--force` the old file is first copied to
+`config.yaml.bak.<UTC timestamp>` in the same directory, and nothing is
+changed when that copy fails. A symlinked or foreign-owned `config.yaml` is
+always refused. Input is capped at 8 MiB. Exit 0 = done, 1 = error (one fixed
+line, values are never echoed), 2 = usage error.
+
 ### 5. ssh access to the nodes
 
 On each overcloud node, install the read-only wrapper and the `ostack-ro`

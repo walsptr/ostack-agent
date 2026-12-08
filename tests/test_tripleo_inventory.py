@@ -280,6 +280,52 @@ def test_invalid_ctlplane_ip_stops_without_echo(value):
     )
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0.0.0.0",  # noqa: S104 - a refused address, nothing binds
+        "::",
+        "127.0.0.1",
+        "127.1.2.3",
+        "::1",
+        "224.0.0.1",
+        "239.1.2.3",
+        "ff02::1",
+        "169.254.10.20",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.1.1",
+        "::ffff:0.0.0.0",
+    ],
+)
+def test_unusable_ctlplane_ip_stops_without_echo(value):
+    inventory = _minimal(Controller=["overcloud-controller-0"])
+    inventory["_meta"]["hostvars"]["overcloud-controller-0"]["ctlplane_ip"] = value
+    with pytest.raises(InventoryError) as info:
+        build_config(inventory, cloud="overcloud")
+    assert str(info.value) == (
+        "inventory: host overcloud-controller-0 has an unusable ctlplane_ip "
+        "(unspecified, loopback, multicast or link-local address)"
+    )
+    assert value not in str(info.value)
+
+
+@pytest.mark.parametrize("value", ["192.0.2.10", "10.0.0.5", "2001:db8::5", "::ffff:192.0.2.10"])
+def test_usable_ctlplane_ip_is_accepted(value):
+    inventory = _minimal(Controller=["overcloud-controller-0"])
+    inventory["_meta"]["hostvars"]["overcloud-controller-0"]["ctlplane_ip"] = value
+    (node,) = build_config(inventory, cloud="overcloud").nodes
+    assert node.address == str(ipaddress.ip_address(value))
+
+
+def test_check_params_is_public():
+    ti.check_params("overcloud", "UTC")
+    with pytest.raises(InventoryError):
+        ti.check_params("-bad", "UTC")
+    with pytest.raises(InventoryError):
+        ti.check_params("overcloud", "Not/AZone")
+
+
 def test_address_uses_ctlplane_ip_only():
     inventory = _minimal(Controller=["overcloud-controller-0"])
     hostvars = inventory["_meta"]["hostvars"]["overcloud-controller-0"]

@@ -18,7 +18,8 @@ Mapping (strict, nothing is guessed):
   not mapped but each gives one fixed warning.
 
 The node address is the ``ctlplane_ip`` hostvar only (a valid IPv4/IPv6
-address). No other hostvar is ever read, so secrets in the hostvars cannot
+address; unspecified, loopback, multicast and link-local addresses, also
+IPv4-mapped, are refused). No other hostvar is ever read, so secrets in the hostvars cannot
 reach the output. Errors are fixed texts: a host name is shown only when it
 is a valid config node name, and raw values are never echoed.
 """
@@ -157,12 +158,29 @@ def _address(name: str, hostvars: Dict[Any, Any]) -> str:
     if not isinstance(value, str) or "%" in value:
         raise error
     try:
-        return str(ipaddress.ip_address(value))
+        address = ipaddress.ip_address(value)
     except ValueError:
         raise error from None
+    if _unusable(address):
+        raise InventoryError(
+            f"inventory: host {shown} has an unusable ctlplane_ip "
+            "(unspecified, loopback, multicast or link-local address)"
+        )
+    return str(address)
 
 
-def _check_params(cloud: Any, log_timezone: Any) -> None:
+def _unusable(address: Any) -> bool:
+    """True for an address no node can be reached at over ssh."""
+    mapped = getattr(address, "ipv4_mapped", None)
+    candidates = (address, mapped) if mapped is not None else (address,)
+    return any(
+        ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+        for ip in candidates
+    )
+
+
+def check_params(cloud: Any, log_timezone: Any) -> None:
+    """Validate ``cloud`` and ``log_timezone``; raises :class:`InventoryError`."""
     # parse_config treats None as "absent": both values are required here.
     try:
         if not isinstance(cloud, str):
@@ -185,7 +203,7 @@ def _check_params(cloud: Any, log_timezone: Any) -> None:
 
 def build_config(inventory: Any, *, cloud: str, log_timezone: str = "UTC") -> InventoryConfig:
     """Map the TripleO inventory to config nodes; raises :class:`InventoryError`."""
-    _check_params(cloud, log_timezone)
+    check_params(cloud, log_timezone)
     groups, hostvars = _groups(inventory)
 
     controllers = _resolve_hosts(groups, [CONTROLLER_GROUP])
