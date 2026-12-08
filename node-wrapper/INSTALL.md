@@ -38,7 +38,12 @@ runtime profile denies `ansible` and `ansible-playbook`, and no skill or
 - `ostack_target_group`: one inventory group that exists and is not empty,
   for example `Controller`, `Compute` or a custom role such as
   `ControllerSriov` (on RHOSO 18, the group of EDPM compute nodes, see
-  below). Not `all`, `ungrouped` or a pattern.
+  below). Not `all`, `ungrouped` or a pattern. The group names come from
+  the TripleO roles of the stack, so they differ between clouds: a TripleO
+  inventory may name the compute group `ComputeInstanceHA` (Instance HA) or
+  after another custom role instead of `Compute`. Any role group that exists
+  and is not empty works. List the groups of the inventory read-only with
+  `ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --graph`.
 - `ostack_agent_addr`: the IPv4 address of the agent host as the nodes see it
   (one dotted quad, no host name, CIDR or list). It goes into the
   `from="..."` option of the key line (step 3).
@@ -75,8 +80,10 @@ ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml no
     -e ostack_agent_pubkey_file=/home/stack/id_ed25519_ostack_ro.pub
 ```
 
-Repeat with `-e ostack_target_group=Compute` (and every other role whose
-nodes the agent should reach). For a custom controller role:
+Repeat with `-e ostack_target_group=Compute` (or the compute role group of
+the inventory, for example `-e ostack_target_group=ComputeInstanceHA`, and
+every other role whose nodes the agent should reach). For a custom
+controller role:
 
 ```sh
 ansible-playbook -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml node-wrapper/install.yml \
@@ -118,7 +125,13 @@ the acl module did, which also changes the group bits that `ls -l` shows.
 runs in `--check`; there the task "Report the log ACL entries of the
 read-only user to add" prints only the number of paths and shows `changed`
 when there is anything to add. A second run selects 0 paths and runs no
-`setfacl`.
+`setfacl`. A log path whose name is not valid UTF-8 (or that getfacl prints
+with an escape the filter does not know) is skipped by the filter and gets
+no ACL entry; check such a path by hand with
+`getfacl --absolute-names --physical /var/log/containers/<service>/<file>`
+and, if the agent must read it, grant the entry by hand with
+`setfacl --physical -m u:ostack-ro:rX -- <path>` (on a directory also
+`setfacl --physical -d -m u:ostack-ro:rX -- <path>`).
 
 ### Remove
 
@@ -153,7 +166,18 @@ directory (also in `--check`) and `setfacl --physical -x u:ostack-ro` (and
 that have an entry of `ostack-ro`. `setfacl` has no recursive option there,
 never follows a symlink and never runs in `--check`; there the task "Report
 the log ACL entries of the read-only user to remove" prints only the number
-of paths and shows `changed` when there is anything to remove.
+of paths and shows `changed` when there is anything to remove. A log path
+whose name is not valid UTF-8 (or that getfacl prints with an escape the
+filter does not know) is skipped by the filter and keeps its ACL entry of
+`ostack-ro`. `uninstall.yml` deletes the `ostack-ro` user after the ACL step,
+so find and remove such entries by hand **before** running `uninstall.yml`:
+find them with
+`getfacl --absolute-names --physical --recursive --skip-base /var/log/containers/<service>`
+and remove them with `setfacl --physical -x u:ostack-ro -- <path>` (on a
+directory also `setfacl --physical -x d:u:ostack-ro -- <path>` for the default
+entry). After `uninstall.yml`, getfacl shows the numeric uid instead of the
+name and `u:ostack-ro` no longer resolves: note the uid first with
+`id -u ostack-ro` and then use `u:<uid>` and `d:u:<uid>` instead.
 
 ### Nodes where the Match block was added by hand
 

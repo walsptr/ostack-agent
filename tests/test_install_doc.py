@@ -570,3 +570,57 @@ def test_readme_points_to_ansible_section() -> None:
     section = _flat(readme[start : readme.index("\n### ", start + 1)])
     assert "node-wrapper/INSTALL.md#install-with-ansible-recommended" in section
     assert "never the agent" in section
+
+
+INVENTORY_CMD_RE = re.compile(r"`(ansible-inventory [^`]*)`")
+NON_UTF8_NOTE = (
+    "A log path whose name is not valid UTF-8 (or that getfacl prints with an escape"
+    " the filter does not know) is skipped by the filter"
+)
+
+
+def test_tripleo_compute_group_names() -> None:
+    # M5.1 R3-15: TripleO role groups differ between clouds.
+    inputs = _flat(_ansible_part("### Inputs"))
+    assert "`ComputeInstanceHA`" in inputs
+    assert "Any role group that exists and is not empty works" in inputs
+    install = _flat(_ansible_part("### Install"))
+    assert "Repeat with `-e ostack_target_group=Compute`" in install
+    assert "`-e ostack_target_group=ComputeInstanceHA`" in install
+
+
+def test_inventory_group_listing_is_read_only() -> None:
+    commands = INVENTORY_CMD_RE.findall(_flat(_ansible_part("### Inputs")))
+    assert commands
+    for command in commands:
+        words = command.split()
+        assert words[:3] == ["ansible-inventory", "-i", INVENTORY], command
+        options = [w for w in words[3:] if w.startswith("-")]
+        assert options, command
+        assert set(options) <= {"--graph", "--list"}, command
+        # No --output file and no shell redirection ("<stack>" is the placeholder).
+        assert "--output" not in command, command
+        assert not any(w.startswith((">", "|")) or w.endswith(">") for w in words[3:]), command
+    # Never in a sh block (only the playbook commands are run blocks).
+    blocks = re.findall(r"^```sh\n(.*?)^```", _ansible(), re.MULTILINE | re.DOTALL)
+    for block in blocks:
+        assert not re.search(r"^\s*ansible-inventory\b", block, re.MULTILINE), block
+
+
+def test_non_utf8_log_names_are_documented() -> None:
+    install = _flat(_ansible_part("### Install"))
+    assert NON_UTF8_NOTE + " and gets no ACL entry" in install
+    assert "`getfacl --absolute-names --physical /var/log/containers/<service>/<file>`" in install
+    assert "`setfacl --physical -m u:ostack-ro:rX -- <path>`" in install
+    assert "on a directory also `setfacl --physical -d -m u:ostack-ro:rX -- <path>`" in install
+    remove = _flat(_ansible_part("### Remove"))
+    assert NON_UTF8_NOTE + " and keeps its ACL entry of `ostack-ro`" in remove
+    assert "`getfacl --absolute-names --physical --recursive --skip-base" in remove
+    assert "`setfacl --physical -x u:ostack-ro -- <path>`" in remove
+    assert "on a directory also `setfacl --physical -x d:u:ostack-ro -- <path>`" in remove
+    # The user is deleted after the ACL step: by hand before uninstall.yml, or by uid.
+    assert "deletes the `ostack-ro` user after the ACL step" in remove
+    assert "**before** running `uninstall.yml`" in remove
+    assert "`id -u ostack-ro`" in remove
+    assert "`u:<uid>` and `d:u:<uid>`" in remove
+    assert "`setfacl -x u:ostack-ro`" not in remove

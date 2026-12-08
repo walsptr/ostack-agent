@@ -967,6 +967,7 @@ def _vanished(tool: str) -> Dict[str, str]:
 
 
 def _norm(value: Any) -> Any:
+    # Whitespace is collapsed; the line feed of the join is checked by a separate assertion.
     if isinstance(value, str):
         return " ".join(value.split())
     if isinstance(value, list):

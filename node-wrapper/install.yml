@@ -375,10 +375,9 @@
     # that still lack the "rX" entry (access) or the default "rX" entry
     # (directories) of the read-only user. No side effect, so it is not
     # gated: without the user the lookups above are skipped (empty lists).
-    # A double-quoted YAML scalar, so "\n" is a real line feed between the
-    # getfacl outputs (in a folded ">-" scalar it would stay a backslash and
-    # an "n", gluing the last record of one output to the first "# file:"
-    # line of the next one).
+    # A double-quoted YAML scalar, so "\n" is already a real line feed in
+    # YAML between the getfacl outputs of the service directories (no
+    # reliance on Jinja turning '\n' in a string literal into a line feed).
     - name: Select the paths without log ACL entries of the read-only user
       ansible.builtin.set_fact:
         ostack_log_acl_paths: "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')

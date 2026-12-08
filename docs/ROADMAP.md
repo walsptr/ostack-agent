@@ -583,6 +583,8 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   `cli.run_ask`, which print no note).
 - R3-15 (Low, doc): INSTALL.md example group `Compute`; note that TripleO
   inventories may name it `ComputeInstanceHA` (any role group works).
+  **Done** (INSTALL.md: `ComputeInstanceHA` example, any role group, read-only
+  `ansible-inventory --graph`; non-UTF-8 log names skipped by the ACL filter).
 - R3-4 follow-ups (Low, from review): stale read before the adopt copy,
   `{{` in sshd_config not tested end to end, wildcard `Match User ostack-*`,
   CRLF, long lines.
