@@ -2283,6 +2283,18 @@ closes).
   30 lines` (only a single plain token of at most 32 characters; nothing
   for `list`, `--json` or a failed call). A long command is shortened so
   the resource status, duration and exit status stay visible.
+- Answers are shown with simple markdown block styling (the full-screen
+  chat only): `#` headings in bold without the `#` markers, bullets
+  (`-`, `*`, `+`) as `- ` with their indentation, code blocks (between
+  ```` ``` ```` or `~~~` fences) in their own style with the text exactly as
+  written, `>` quotes shown as `| text`, and horizontal rules (`---`,
+  `* * *`, `___`) as a line of `-`. A line that contains the redaction
+  marker `***` is never shown as a rule (`* ***` stays a bullet
+  `- ***`). The styling also applies while the answer streams
+  (complete lines only) and happens after redaction; `/export`, the
+  transcript, `ask`, `eval` and the line-based chat keep the raw markdown.
+  Inline markup (`**bold**`, `` `code` ``, links) and aligned tables are
+  not rendered yet (planned next).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines, below the compact line).
 - While a turn runs, the last line of the conversation shows its progress:

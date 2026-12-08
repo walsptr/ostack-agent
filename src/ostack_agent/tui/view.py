@@ -76,7 +76,12 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
 
 :meth:`ChatView.render` returns ``(style class, text)`` pairs, one per
 display line; no text holds a line break or a control character (a tab is
-shown as spaces). :func:`status_line` and :func:`parse_command` give the
+shown as spaces). The lines of each answer block are styled by
+:func:`~ostack_agent.tui.markdown.style_lines` (headings, bullets, code
+blocks, quotes, rules; one of :data:`ANSWER_STYLES`), separately per block
+and on the already redacted lines, and every styled text is scrubbed once
+more; the stored lines (and so ``/export`` and the transcript) stay raw.
+:func:`status_line` and :func:`parse_command` give the
 status bar and the slash commands with the rules of the line-based chat;
 :func:`turn_stats` gives the statistics of the last finished turn
 (:class:`LastTurn`: duration and token counts, formatted numbers only) that
@@ -119,6 +124,15 @@ from ostack_agent.agent_app import (
     tool_use_line,
 )
 from ostack_agent.redact import redact_text
+from ostack_agent.tui.markdown import (
+    STYLE_ANSWER,
+    STYLE_MD_CODE,
+    STYLE_MD_CODE_FENCE,
+    STYLE_MD_HEADING,
+    STYLE_MD_QUOTE,
+    STYLE_MD_RULE,
+    style_lines,
+)
 from ostack_agent.tui.progress import format_elapsed
 
 MAX_TOOL_BODY_LINES = 200
@@ -163,7 +177,15 @@ SHELL_CHARS = frozenset("|;&<>$`(){}*?[]\\'\"~!#=")
 
 # Style classes of the rendered lines.
 STYLE_USER = "class:user"
-STYLE_ANSWER = "class:answer"
+# STYLE_ANSWER and STYLE_MD_* come from tui.markdown (answer lines).
+ANSWER_STYLES = (
+    STYLE_ANSWER,
+    STYLE_MD_HEADING,
+    STYLE_MD_CODE,
+    STYLE_MD_CODE_FENCE,
+    STYLE_MD_QUOTE,
+    STYLE_MD_RULE,
+)
 STYLE_TOOL = "class:tool"
 STYLE_TOOL_FAILED = "class:tool-failed"
 STYLE_TOOL_DENIED = "class:tool-denied"
@@ -614,7 +636,12 @@ class ChatView:
             if isinstance(block, _UserBlock):
                 out.append((STYLE_USER, block.line))
             elif isinstance(block, _AnswerBlock):
-                out.extend((STYLE_ANSWER, line) for line in block.lines)
+                # Block markdown styling per answer block (fence state never
+                # crosses blocks); every styled text is scrubbed once more.
+                out.extend(
+                    (style, _shown(text, self._secrets)[:MAX_LINE_CHARS])
+                    for style, text in style_lines(block.lines, MAX_LINE_CHARS)
+                )
                 if block.replaced:
                     out.append((STYLE_NOTE, LIVE_REPLACED))
             elif isinstance(block, _ToolBlock):

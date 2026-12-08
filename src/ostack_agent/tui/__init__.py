@@ -10,6 +10,9 @@ Modules:
 
 - :mod:`ostack_agent.tui.view`: the pure chat view model (blocks, redacted
   display lines, command parsing); no I/O and no UI library.
+- :mod:`ostack_agent.tui.markdown`: the pure markdown block styling of
+  answer lines (headings, bullets, code blocks, quotes, rules); standard
+  library only, no I/O and no UI library.
 - :mod:`ostack_agent.tui.progress`: the pure progress line (ASCII spinner,
   elapsed time, phase) shown while a turn runs; no I/O and no UI library.
 - :mod:`ostack_agent.tui.input`: the pure input helpers (in-memory input

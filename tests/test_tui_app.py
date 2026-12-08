@@ -496,6 +496,25 @@ def test_every_view_style_has_a_rule() -> None:
     assert app_mod.STYLE_RULES["banner"] == "bold ansicyan"
 
 
+def test_every_markdown_style_has_a_rule() -> None:
+    from ostack_agent.tui import markdown as md
+    from ostack_agent.tui.view import ANSWER_STYLES
+
+    assert set(md.MD_STYLES) <= set(ANSWER_STYLES)
+    for style in ANSWER_STYLES:
+        assert style.split(":", 1)[1] in app_mod.STYLE_RULES
+        assert chat_fragments([(style, "x")]) == [(style, "x")]
+    # Every md-* rule is used by the view (no stale rule).
+    md_rules = {name for name in app_mod.STYLE_RULES if name.startswith("md-")}
+    assert md_rules == {style.split(":", 1)[1] for style in md.MD_STYLES}
+    mono = app_mod.style_rules({"NO_COLOR": "1"})
+    # Without color the heading stays bold and code stays apart (italic).
+    assert mono["md-heading"] == "bold"
+    assert mono["md-code"] == "italic"
+    for name in md_rules:
+        assert any(w.startswith("ansi") for w in app_mod.STYLE_RULES[name].split()), name
+
+
 # --------------------------------------------------------------------------
 # launch banner (M5.2 item 1)
 # --------------------------------------------------------------------------

@@ -915,6 +915,8 @@ _ALLOWED_PACKAGE = (
     "ostack_agent.redact",
     # Pure progress-line helpers (format_elapsed), standard library only.
     "ostack_agent.tui.progress",
+    # Pure markdown block styling of answers, standard library only.
+    "ostack_agent.tui.markdown",
 )
 
 

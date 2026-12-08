@@ -69,7 +69,7 @@ from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
 from ostack_agent.tui.progress import progress_line
 from ostack_agent.tui.view import (
-    STYLE_ANSWER,
+    ANSWER_STYLES,
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
@@ -98,18 +98,26 @@ STYLE_PLAIN = ""
 _KNOWN_STYLES = frozenset(
     (
         STYLE_USER,
-        STYLE_ANSWER,
         STYLE_TOOL,
         STYLE_TOOL_FAILED,
         STYLE_TOOL_DENIED,
         STYLE_TOOL_BODY,
         STYLE_NOTE,
     )
+    + ANSWER_STYLES
 )
 STYLE_RULES = {
     "banner": "bold ansicyan",
     "user": "bold",
     "answer": "",
+    # Markdown blocks of an answer (tui.markdown). Monochrome: the heading
+    # stays bold, code is italic, the fence/quote/rule keep their ASCII
+    # markers (```, "| ", "----").
+    "md-heading": "bold ansimagenta",
+    "md-code": "italic ansigreen",
+    "md-code-fence": "ansibrightblack",
+    "md-quote": "ansiyellow",
+    "md-rule": "ansibrightblack",
     "tool": "ansicyan",
     # Monochrome (NO_COLOR) keeps the three tool states apart: plain, bold,
     # bold underline.
