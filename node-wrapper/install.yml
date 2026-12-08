@@ -25,9 +25,13 @@
 # sudoers file (part 2a), the log ACLs (part 2b), the sshd Match block with
 # its checks (part 3a) and, last, the end-to-end check from the agent host
 # (part 3b). Every task uses an ansible.builtin module, except the ACL tasks
-# (ansible.posix.acl, shipped with tripleo-ansible on the director), and is
-# idempotent. The ansible.builtin.command tasks have a fixed argv (no shell)
-# and only read: "/usr/sbin/sshd -T" on the node (also in check mode), and
+# of the log root and the service directories (ansible.posix.acl, shipped
+# with tripleo-ansible on the director), and is idempotent. The
+# ansible.builtin.command tasks have a fixed argv (no shell). Two of them
+# change ACLs: "/usr/bin/setfacl --physical -m" (and "-d -m") on batches of
+# listed log paths, without recursion and never in check mode. The others
+# only read: "/usr/bin/getfacl" on the service log directories and
+# "/usr/sbin/sshd -T" on the node (both also in check mode), and
 # "/usr/bin/ssh ... -l ostack-ro -- <node> version" on localhost as the
 # agent user with its default key (become root, then "/usr/sbin/runuser -u
 # ostack-agent -- /usr/bin/env -i HOME=... PATH=..."; the read-only wrapper
@@ -240,12 +244,15 @@
 
     # Step 5: log ACLs. Only "x" on the log root; "rX" plus default "rX" on
     # each service directory that exists as a real directory (missing ones are
-    # skipped, never created), and "rX" on its current content. No recursive
-    # mode and no symlink is followed: find lists entries one by one and acl
-    # acts on each path with follow: false. Owners and modes are not touched.
-    # In check mode the user task does not create the user, and the acl module
-    # rejects an unknown user, so a read-only getent lookup (run in check mode
-    # too) skips the ACL tasks in check mode while the user does not exist.
+    # skipped, never created), both with the acl module (follow: false), and
+    # "rX" (default "rX" on subdirectories) on its current content, only on
+    # the paths that lack it: read with one find and one getfacl per service
+    # directory, changed with setfacl -m in batches of 200 paths. No
+    # recursive setfacl and no symlink is followed. Owners are not touched.
+    # In check mode the user task does not create the user, and setfacl
+    # rejects an unknown user, so a read-only getent lookup (run in check
+    # mode too) skips the ACL tasks in check mode while the user does not
+    # exist.
     - name: Look up the read-only user
       ansible.builtin.getent:
         database: passwd
@@ -307,6 +314,13 @@
         - item.stat.isdir
         - not item.stat.islnk
 
+    # The current content of each service directory, without following
+    # symlinks: one read-only find per directory for the entry types, and one
+    # read-only getfacl per directory for the current ACLs (also in check
+    # mode; physical walk; LC_ALL=C keeps its "# file:" lines and messages
+    # fixed). A file that vanishes during the walk (log rotation) is not an
+    # error: rc 1 is accepted only when every stderr line is "No such file or
+    # directory".
     - name: Find the current content of the service log directories
       ansible.builtin.find:
         paths: "{{ ostack_log_root }}/{{ item.item }}"
@@ -319,43 +333,121 @@
       loop_control:
         label: "{{ item.item }}"
       when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - item.stat.exists
         - item.stat.isdir
         - not item.stat.islnk
       register: ostack_log_find
 
-    - name: Grant read access on the current log files and subdirectories
-      ansible.posix.acl:
-        path: "{{ item.path }}"
-        etype: user
-        entity: "{{ ostack_ro_user }}"
-        permissions: rX
-        state: present
-        follow: false
-      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+    - name: Read the log ACLs of the current log files and subdirectories
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/getfacl
+          - --absolute-names
+          - --physical
+          - --recursive
+          - --
+          - "{{ ostack_log_root }}/{{ item.item }}"
+      environment:
+        LC_ALL: C
+      loop: "{{ ostack_log_dir_stat.results }}"
       loop_control:
-        label: "{{ item.path }}"
+        label: "{{ item.item }}"
+      register: ostack_log_getfacl
+      changed_when: false
+      check_mode: false
+      failed_when:
+        - ostack_log_getfacl.rc != 0
+        - >-
+          ostack_log_getfacl.rc != 1 or ostack_log_getfacl.stderr_lines | length == 0
+          or ostack_log_getfacl.stderr_lines | reject('match', ostack_acl_vanished_regex)
+          | list | length > 0
       when:
         - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
-        - not item.islnk
-        - item.isdir or item.isreg
+        - item.stat.exists
+        - item.stat.isdir
+        - not item.stat.islnk
+      vars:
+        ostack_acl_vanished_regex: '\Agetfacl: .*: No such file or directory\Z'
+
+    # Pure filter (filter_plugins/ostack_acl.py): the real directories and
+    # regular files strictly below the log root (in both getfacl and find)
+    # that still lack the "rX" entry (access) or the default "rX" entry
+    # (directories) of the read-only user. No side effect, so it is not
+    # gated: without the user the lookups above are skipped (empty lists).
+    # A double-quoted YAML scalar, so "\n" is a real line feed between the
+    # getfacl outputs (in a folded ">-" scalar it would stay a backslash and
+    # an "n", gluing the last record of one output to the first "# file:"
+    # line of the next one).
+    - name: Select the paths without log ACL entries of the read-only user
+      ansible.builtin.set_fact:
+        ostack_log_acl_paths: "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')
+          | map(attribute='stdout') | join('\n')
+          | ostack_acl_grant_paths(ostack_log_find.results | selectattr('files', 'defined')
+          | map(attribute='files') | flatten(levels=1), ostack_ro_user, ostack_log_root) }}"
+
+    # Only the number of paths is printed. In check mode this task reports
+    # "changed" when entries would be added (setfacl never runs there).
+    - name: Report the log ACL entries of the read-only user to add
+      ansible.builtin.debug:
+        var: ostack_log_acl_count
+      vars:
+        ostack_log_acl_count:
+          access: "{{ ostack_log_acl_paths.access | length }}"
+          default: "{{ ostack_log_acl_paths.default | length }}"
+      changed_when:
+        - ansible_check_mode
+        - (ostack_log_acl_paths.access + ostack_log_acl_paths.default) | length > 0
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+
+    # Batches of 200 paths per setfacl (argv list, no shell). No recursive
+    # mode: only the listed paths change. --physical makes setfacl refuse a
+    # path that became a symlink since getfacl, so no target is changed.
+    # "-m" recalculates the mask, like the acl module did.
+    - name: Grant read access on the current log files and subdirectories
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/setfacl', '--physical', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--'] + item }}"
+      environment:
+        LC_ALL: C
+      loop: "{{ ostack_log_acl_paths.access | batch(200) | list }}"
+      loop_control:
+        label: "{{ item | length }} paths"
+      register: ostack_log_setfacl
+      changed_when: true
+      failed_when:
+        - ostack_log_setfacl.rc != 0
+        - >-
+          ostack_log_setfacl.rc != 1 or ostack_log_setfacl.stderr_lines | length == 0
+          or ostack_log_setfacl.stderr_lines | reject('match', ostack_acl_vanished_regex)
+          | list | length > 0
+      when:
+        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - not ansible_check_mode
+      vars:
+        ostack_acl_vanished_regex: '\Asetfacl: .*: No such file or directory\Z'
 
     - name: Grant default read access on the current log subdirectories
-      ansible.posix.acl:
-        path: "{{ item.path }}"
-        etype: user
-        entity: "{{ ostack_ro_user }}"
-        permissions: rX
-        default: true
-        state: present
-        follow: false
-      loop: "{{ ostack_log_find.results | selectattr('files', 'defined') | map(attribute='files') | flatten(levels=1) }}"
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/setfacl', '--physical', '-d', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--'] + item }}"
+      environment:
+        LC_ALL: C
+      loop: "{{ ostack_log_acl_paths.default | batch(200) | list }}"
       loop_control:
-        label: "{{ item.path }}"
+        label: "{{ item | length }} paths"
+      register: ostack_log_setfacl_default
+      changed_when: true
+      failed_when:
+        - ostack_log_setfacl_default.rc != 0
+        - >-
+          ostack_log_setfacl_default.rc != 1 or ostack_log_setfacl_default.stderr_lines | length == 0
+          or ostack_log_setfacl_default.stderr_lines | reject('match', ostack_acl_vanished_regex)
+          | list | length > 0
       when:
         - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
-        - not item.islnk
-        - item.isdir
+        - not ansible_check_mode
+      vars:
+        ostack_acl_vanished_regex: '\Asetfacl: .*: No such file or directory\Z'
 
     # Step 6: two exact-argv sudo rules, controllers only (compute and EDPM
     # nodes never get a sudoers file).

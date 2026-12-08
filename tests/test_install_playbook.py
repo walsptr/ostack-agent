@@ -7,8 +7,10 @@ steps in ``node-wrapper/INSTALL.md`` and the log map of the wrapper, and
 the read-only user, its key file, the log ACLs, (controllers only) the
 sudoers file and the sshd Match block exactly as INSTALL.md does, and last
 check the wrapper ``version`` over ssh as the agent user. The only command
-tasks run the read-only ``/usr/sbin/sshd -T`` and ``/usr/bin/ssh ...
-version`` with a fixed argv. The agent itself never runs ansible.
+tasks run the read-only ``/usr/sbin/sshd -T``, ``/usr/bin/ssh ... version``
+and ``/usr/bin/getfacl`` with a fixed argv, and ``/usr/bin/setfacl
+--physical -m`` on batches of log paths (M5.1 R3-7b). The agent itself never
+runs ansible.
 """
 
 import base64
@@ -36,8 +38,9 @@ INSTALL = NODE_WRAPPER / "INSTALL.md"
 WRAPPER = NODE_WRAPPER / "ostack-node-wrapper.sh"
 REQUIRED_INPUTS = ("ostack_agent_pubkey_file", "ostack_agent_addr", "ostack_target_group")
 FORBIDDEN_MODULES = ("shell", "command", "raw", "script")
-# ansible.builtin.command is allowed only for the read-only "sshd -T" checks
-# and the one ssh "version" check from the agent host.
+# ansible.builtin.command is allowed only for the read-only "sshd -T" checks,
+# the one ssh "version" check from the agent host and the three log ACL
+# command tasks (getfacl, setfacl -m in batches; see _is_acl_command).
 SSHD_T_MODULE = "ansible.builtin.command"
 SSHD_BIN = "/usr/sbin/sshd"
 SSH_BIN = "/usr/bin/ssh"
@@ -405,9 +408,10 @@ def test_modules_are_builtin_and_no_shell() -> None:
         module = _module(task)
         assert module.startswith("ansible.builtin.") or module == ACL_MODULE, module
         if module == SSHD_T_MODULE:
-            # The exceptions: read-only "/usr/sbin/sshd -T" and the ssh
-            # "version" check, each with a fixed argv.
-            assert _is_sshd_t(task) or _is_ssh_version(task), task
+            # The exceptions: read-only "/usr/sbin/sshd -T", the ssh
+            # "version" check and the log ACL getfacl/setfacl tasks, each with
+            # a fixed argv.
+            assert _is_sshd_t(task) or _is_ssh_version(task) or _is_acl_command(task), task
         else:
             assert module.rsplit(".", 1)[-1] not in FORBIDDEN_MODULES
     for name in FORBIDDEN_MODULES:
@@ -420,14 +424,16 @@ def test_modules_are_builtin_and_no_shell() -> None:
         assert not re.search(rf"ansible\.(?:builtin|legacy)\.{name}\b", text), name
     shells = re.findall(r"^\s*shell:.*$", text, re.MULTILINE)
     assert shells == ['        shell: "{{ ostack_ro_shell }}"']
-    # Every "command" key anywhere is the FQCN task key of an sshd -T task or
-    # of the one ssh version task.
+    # Every "command" key anywhere is the FQCN task key of an sshd -T task,
+    # of the one ssh version task or of the three log ACL command tasks.
     commands = re.findall(
         r"^.*(?<![\w.-])(?:ansible\.(?:builtin|legacy)\.)?command:.*$", text, re.MULTILINE
     )
     assert len(_sshd_t_tasks()) == 3
     assert len([t for t in _all_tasks() if _is_ssh_version(t)]) == 1
-    assert commands == ["      ansible.builtin.command:"] * (len(_sshd_t_tasks()) + 1)
+    assert len([t for t in _all_tasks() if _is_acl_command(t)]) == len(LOG_ACL_COMMANDS)
+    expected = len(_sshd_t_tasks()) + 1 + len(LOG_ACL_COMMANDS)
+    assert commands == ["      ansible.builtin.command:"] * expected
     for word in ("ansible.legacy.", "cmd:", "_raw_params", "free_form", "creates:", "removes:"):
         assert word not in text, word
 
@@ -687,7 +693,15 @@ def test_idempotent_and_check_mode_structure() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8")
     # Log lookups (stat/find without checksum) are read-only and run in check
     # mode too, so the ACL tasks can report what they would change.
-    lookups = [t for t in _tasks() if str(t.get("register", "")).startswith("ostack_log_")]
+    # The log ACL command tasks (getfacl, setfacl) and the count report have
+    # their own check mode rules (test_log_acl_*); updated deliberately for
+    # R3-7b.
+    acl_own = [_task_named(n) for n in LOG_ACL_COMMANDS + (LOG_REPORT_NAME,)]
+    lookups = [
+        t
+        for t in _tasks()
+        if str(t.get("register", "")).startswith("ostack_log_") and t not in acl_own
+    ]
     assert len(lookups) == 3
     for task in lookups:
         module = _module(task)
@@ -696,15 +710,20 @@ def test_idempotent_and_check_mode_structure() -> None:
             assert _body(task) == USER_LOOKUP
         else:
             assert _body(task)["get_checksum"] is False
-        assert "when" not in task or NOT_CHECK_MODE not in str(task["when"])
+        # Never skipped in check mode, except (find) while the user does not
+        # exist yet: the user gate, as on every content ACL task (R3-7b).
+        when = task.get("when", [])
+        assert [w for w in when if NOT_CHECK_MODE in w] in ([], [USER_GATE]), task
     # The sshd and ssh check tasks have their own check mode rules
     # (test_sshd_* and test_ssh_version_*).
-    own = _sshd_precheck_tasks() + _sshd_tasks() + _verify_tasks()
+    own = _sshd_precheck_tasks() + _sshd_tasks() + _verify_tasks() + acl_own
     registered = [
         t["register"] for t in _tasks() if "register" in t and t not in lookups and t not in own
     ]
     assert registered
     for task in _tasks():
+        if task in acl_own:
+            continue
         assert task.get("changed_when") is not True
         assert "changed_when" not in task or task["changed_when"] is False
         if _is_sshd_t(task):
@@ -731,8 +750,8 @@ def test_idempotent_and_check_mode_structure() -> None:
 LOG_DIR_PATH = "{{ ostack_log_root }}/{{ item.item }}"
 STAT_RESULTS = "{{ ostack_log_dir_stat.results }}"
 FOUND_FILES = (
-    "{{ ostack_log_find.results | selectattr('files', 'defined') "
-    "| map(attribute='files') | flatten(levels=1) }}"
+    "ostack_log_find.results | selectattr('files', 'defined') "
+    "| map(attribute='files') | flatten(levels=1)"
 )
 # In check mode the user task does not create the user and setfacl rejects
 # an unknown user, so every acl task is skipped in check mode until it exists.
@@ -743,8 +762,89 @@ USER_GATE = (
 )
 EXISTING_DIR_WHEN = ["item.stat.exists", "item.stat.isdir", "not item.stat.islnk"]
 ACL_TASK_MODULES = frozenset(
-    (ACL_MODULE, "ansible.builtin.stat", "ansible.builtin.find", "ansible.builtin.getent")
+    (
+        ACL_MODULE,
+        "ansible.builtin.stat",
+        "ansible.builtin.find",
+        "ansible.builtin.getent",
+        "ansible.builtin.command",
+        "ansible.builtin.set_fact",
+        "ansible.builtin.debug",
+    )
 )
+# The current content below the service directories (M5.1 R3-7b): one find
+# and one read-only getfacl per service directory, a pure filter, a count
+# report and setfacl -m in batches, instead of two acl tasks per found file.
+GETFACL_BIN = "/usr/bin/getfacl"
+SETFACL_BIN = "/usr/bin/setfacl"
+ACL_BATCH = 200
+LOG_FIND_NAME = "Find the current content of the service log directories"
+LOG_GETFACL_NAME = "Read the log ACLs of the current log files and subdirectories"
+LOG_SELECT_NAME = "Select the paths without log ACL entries of the read-only user"
+LOG_REPORT_NAME = "Report the log ACL entries of the read-only user to add"
+LOG_SETFACL_NAME = "Grant read access on the current log files and subdirectories"
+LOG_SETFACL_DEFAULT_NAME = "Grant default read access on the current log subdirectories"
+LOG_ACL_COMMANDS = (LOG_GETFACL_NAME, LOG_SETFACL_NAME, LOG_SETFACL_DEFAULT_NAME)
+LOG_GETFACL_ARGV = [
+    GETFACL_BIN,
+    "--absolute-names",
+    "--physical",
+    "--recursive",
+    "--",
+    LOG_DIR_PATH,
+]
+LOG_SETFACL_ARGV = {
+    LOG_SETFACL_NAME: (
+        "{{ ['/usr/bin/setfacl', '--physical', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--'] + item }}"
+    ),
+    LOG_SETFACL_DEFAULT_NAME: (
+        "{{ ['/usr/bin/setfacl', '--physical', '-d', '-m', 'u:' ~ ostack_ro_user ~ ':rX',"
+        " '--'] + item }}"
+    ),
+}
+LOG_SELECT_EXPR = (
+    "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')"
+    " | map(attribute='stdout') | join('\n')"
+    f" | ostack_acl_grant_paths({FOUND_FILES}, ostack_ro_user, ostack_log_root) }}}}"
+)
+LC_C = {"LC_ALL": "C"}
+
+
+def _task_named(name: str) -> Dict[str, Any]:
+    (task,) = [t for t in _tasks() if t.get("name") == name]
+    return task
+
+
+def _is_acl_command(task: Dict[str, Any]) -> bool:
+    """Only the fixed getfacl argv or one of the two setfacl list expressions."""
+    body = task.get(SSHD_T_MODULE)
+    if not isinstance(body, dict) or set(body) != {"argv"}:
+        return False
+    name = task.get("name")
+    if name == LOG_GETFACL_NAME:
+        return body["argv"] == LOG_GETFACL_ARGV
+    return name in LOG_SETFACL_ARGV and body["argv"] == LOG_SETFACL_ARGV[name]
+
+
+def _norm(value: Any) -> Any:
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [_norm(v) for v in value]
+    return value
+
+
+def _acl_failed_when(register: str) -> List[str]:
+    return [
+        f"{register}.rc != 0",
+        f"{register}.rc != 1 or {register}.stderr_lines | length == 0"
+        f" or {register}.stderr_lines | reject('match', ostack_acl_vanished_regex)"
+        " | list | length > 0",
+    ]
+
+
+def _acl_vanished(tool: str) -> Dict[str, str]:
+    return {"ostack_acl_vanished_regex": rf"\A{tool}: .*: No such file or directory\Z"}
 
 
 def _log_tasks() -> List[Dict[str, Any]]:
@@ -758,13 +858,22 @@ def _acls() -> List[Dict[str, Any]]:
 def test_log_acl_tasks_are_contiguous_and_ordered() -> None:
     tasks = _node_tasks()
     log = _log_tasks()
-    assert len(log) == 8
+    assert len(log) == 11
     # The user lookup comes first, so every acl task can read it.
     assert _module(log[0]) == "ansible.builtin.getent"
     assert _body(log[0]) == USER_LOOKUP
     assert log[0]["register"] == "ostack_log_user"
     first = tasks.index(log[0])
     assert tasks[first : first + len(log)] == log
+    # The content tasks come last, in this order.
+    assert [t["name"] for t in log[-6:]] == [
+        LOG_FIND_NAME,
+        LOG_GETFACL_NAME,
+        LOG_SELECT_NAME,
+        LOG_REPORT_NAME,
+        LOG_SETFACL_NAME,
+        LOG_SETFACL_DEFAULT_NAME,
+    ]
     key = _one("ansible.builtin.copy", "dest", _ref("ostack_key_file"))
     sudoers = _one("ansible.builtin.copy", "dest", _ref("ostack_sudoers_file"))
     assert tasks.index(key) < first
@@ -783,16 +892,67 @@ def test_log_acl_modules_only_posix_acl_and_builtin() -> None:
     non_builtin = {_module(t) for t in _tasks() if not _module(t).startswith("ansible.builtin.")}
     assert non_builtin == {ACL_MODULE}
     text = PLAYBOOK.read_text(encoding="utf-8")
-    for word in ("recursive:", "follow: true", "follow: yes", "setfacl", "getfacl"):
+    for word in ("recursive:", "follow: true", "follow: yes"):
         assert word not in text, word
     # "recurse" only appears on the find task (listing, not acl recursion).
     recurse = [t for t in _tasks() if {"recurse", "recursive"} & set(_params(t))]
     assert [_module(t) for t in recurse] == ["ansible.builtin.find"]
 
 
+def test_acl_tasks_never_recurse_or_follow() -> None:
+    # Updated deliberately for R3-7b: getfacl and setfacl appear, but only in
+    # the three ACL command tasks; "--recursive" only on the read-only
+    # getfacl, never on setfacl; no acl task per found file.
+    for task in _tasks():
+        flat = str(task)
+        if task["name"] not in LOG_ACL_COMMANDS:
+            assert GETFACL_BIN not in flat and SETFACL_BIN not in flat, task["name"]
+            assert "getfacl" not in str(task.get(SSHD_T_MODULE, "")), task["name"]
+        if task["name"] != LOG_GETFACL_NAME:
+            assert "--recursive" not in flat and "'-R'" not in flat, task["name"]
+    code = "\n".join(
+        line
+        for line in PLAYBOOK.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    # Literal binaries, each exactly once, never a variable.
+    assert code.count(GETFACL_BIN) == 1
+    assert code.count(SETFACL_BIN) == 2
+    for name, argv in LOG_SETFACL_ARGV.items():
+        assert _task_named(name)[SSHD_T_MODULE]["argv"] == argv
+        assert argv.startswith("{{ ['" + SETFACL_BIN + "', '--physical', ")
+        assert argv.endswith(", '--'] + item }}")
+        for flag in (
+            "-R",
+            "--recursive",
+            "-L",
+            "--logical",
+            "-b",
+            "--remove-all",
+            "-k",
+            "--remove-default",
+            "--restore",
+            "-M",
+            "--modify-file",
+            "-X",
+            "--remove-file",
+            "-x",
+            "--remove",
+            "-n",
+            "--no-mask",
+        ):
+            assert f"'{flag}'" not in argv, (name, flag)
+        assert "--set" not in argv
+        assert "'-m'" in argv
+    for task in _acls():
+        assert "item.path" not in str(task)
+        assert "ostack_log_find" not in str(task)
+        assert task.get("loop") in (None, STAT_RESULTS)
+
+
 def test_log_acl_entries() -> None:
     acls = _acls()
-    assert len(acls) == 5
+    assert len(acls) == 3
     for task in acls:
         body = _body(task)
         assert body["entity"] == _ref("ostack_ro_user")
@@ -820,17 +980,22 @@ def test_log_acl_touches_only_the_configured_dirs() -> None:
     assert _body(stat)["follow"] is False
     assert stat["register"] == "ostack_log_dir_stat"
     (find,) = [t for t in _log_tasks() if _module(t) == "ansible.builtin.find"]
-    body = _body(find)
-    assert body["paths"] == LOG_DIR_PATH
-    assert body["recurse"] is True
-    assert body["follow"] is False
-    assert body["file_type"] == "any"
-    assert body["hidden"] is True
+    assert find["name"] == LOG_FIND_NAME
+    assert _body(find) == {
+        "paths": LOG_DIR_PATH,
+        "recurse": True,
+        "file_type": "any",
+        "hidden": True,
+        "follow": False,
+        "get_checksum": False,
+    }
     assert find["register"] == "ostack_log_find"
     assert find["loop"] == STAT_RESULTS
-    assert find["when"] == EXISTING_DIR_WHEN
+    assert find["loop_control"] == {"label": "{{ item.item }}"}
+    assert find["when"] == [USER_GATE] + EXISTING_DIR_WHEN
     paths = {_body(t)["path"] for t in _acls()}
-    assert paths == {_ref("ostack_log_root"), LOG_DIR_PATH, "{{ item.path }}"}
+    assert paths == {_ref("ostack_log_root"), LOG_DIR_PATH}
+    assert _task_named(LOG_GETFACL_NAME)[SSHD_T_MODULE]["argv"][-1] == LOG_DIR_PATH
     # The log root and its subdirectories appear nowhere else.
     for task in _tasks():
         if task not in _log_tasks():
@@ -847,18 +1012,101 @@ def test_log_acl_service_dirs_access_and_default() -> None:
         assert "default" not in _body(task) or _body(task)["default"] is True
 
 
-def test_log_acl_existing_content() -> None:
-    content = [t for t in _acls() if _body(t)["path"] == "{{ item.path }}"]
-    assert len(content) == 2
-    for task in content:
-        assert " ".join(task["loop"].split()) == " ".join(FOUND_FILES.split())
-        assert "not item.islnk" in task["when"]
-        assert task["when"][0] == USER_GATE
-    (access,) = [t for t in content if not _body(t).get("default")]
-    (default,) = [t for t in content if _body(t).get("default")]
-    assert _body(default)["default"] is True
-    assert access["when"] == [USER_GATE, "not item.islnk", "item.isdir or item.isreg"]
-    assert default["when"] == [USER_GATE, "not item.islnk", "item.isdir"]
+def test_log_getfacl_task_is_read_only_and_gated() -> None:
+    task = _task_named(LOG_GETFACL_NAME)
+    assert set(task) == {
+        "name",
+        SSHD_T_MODULE,
+        "environment",
+        "loop",
+        "loop_control",
+        "register",
+        "changed_when",
+        "check_mode",
+        "failed_when",
+        "when",
+        "vars",
+    }
+    # Fixed argv list with an absolute binary; never free-form or shell.
+    assert task[SSHD_T_MODULE] == {"argv": LOG_GETFACL_ARGV}
+    assert task["environment"] == LC_C
+    assert task["check_mode"] is False
+    assert task["changed_when"] is False
+    assert task["loop"] == STAT_RESULTS
+    assert task["loop_control"] == {"label": "{{ item.item }}"}
+    assert task["register"] == "ostack_log_getfacl"
+    assert task["when"] == [USER_GATE] + EXISTING_DIR_WHEN
+    assert _norm(task["failed_when"]) == _acl_failed_when("ostack_log_getfacl")
+    assert task["vars"] == _acl_vanished("getfacl")
+
+
+def test_log_select_task_uses_the_pure_filter() -> None:
+    task = _task_named(LOG_SELECT_NAME)
+    assert set(task) == {"name", "ansible.builtin.set_fact"}
+    body = task["ansible.builtin.set_fact"]
+    assert list(body) == ["ostack_log_acl_paths"]
+    value = body["ostack_log_acl_paths"]
+    assert _norm(value) == _norm(LOG_SELECT_EXPR)
+    # The outputs are joined with a real line feed (double-quoted YAML), never
+    # with a backslash and an "n" (what a folded scalar would keep).
+    assert "join('\n')" in value
+    assert "\\n" not in value
+    filters = NODE_WRAPPER / "filter_plugins" / "ostack_acl.py"
+    assert "def ostack_acl_grant_paths(" in filters.read_text(encoding="utf-8")
+
+
+def test_log_report_task_counts_only() -> None:
+    task = _task_named(LOG_REPORT_NAME)
+    assert set(task) == {"name", "ansible.builtin.debug", "vars", "changed_when", "when"}
+    assert task["ansible.builtin.debug"] == {"var": "ostack_log_acl_count"}
+    assert task["vars"] == {
+        "ostack_log_acl_count": {
+            "access": "{{ ostack_log_acl_paths.access | length }}",
+            "default": "{{ ostack_log_acl_paths.default | length }}",
+        }
+    }
+    assert task["changed_when"] == [
+        "ansible_check_mode",
+        "(ostack_log_acl_paths.access + ostack_log_acl_paths.default) | length > 0",
+    ]
+    assert task["when"] == [USER_GATE]
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "register"),
+    (
+        (LOG_SETFACL_NAME, "access", "ostack_log_setfacl"),
+        (LOG_SETFACL_DEFAULT_NAME, "default", "ostack_log_setfacl_default"),
+    ),
+)
+def test_log_setfacl_tasks_are_batched_and_never_in_check_mode(
+    name: str, kind: str, register: str
+) -> None:
+    task = _task_named(name)
+    assert set(task) == {
+        "name",
+        SSHD_T_MODULE,
+        "environment",
+        "loop",
+        "loop_control",
+        "register",
+        "changed_when",
+        "failed_when",
+        "when",
+        "vars",
+    }
+    # argv is one list expression: fixed binary and options, "--", then the
+    # batch of paths (never a string that could be split or a shell).
+    assert task[SSHD_T_MODULE] == {"argv": LOG_SETFACL_ARGV[name]}
+    assert task["environment"] == LC_C
+    assert task["loop"] == f"{{{{ ostack_log_acl_paths.{kind} | batch({ACL_BATCH}) | list }}}}"
+    assert task["loop_control"] == {"label": "{{ item | length }} paths"}
+    assert task["register"] == register
+    assert task["changed_when"] is True
+    assert "check_mode" not in task
+    assert task["when"] == [USER_GATE, NOT_CHECK_MODE]
+    assert _norm(task["failed_when"]) == _acl_failed_when(register)
+    assert task["vars"] == _acl_vanished("setfacl")
 
 
 @pytest.mark.parametrize(
@@ -1035,6 +1283,7 @@ def _acl_run_setup(tmp_path: Path, user: str) -> Any:
             "ANSIBLE_LOCAL_TEMP": str(tmp_path / "tmp"),
             "ANSIBLE_REMOTE_TEMP": str(tmp_path / "tmp"),
             "ANSIBLE_NOCOLOR": "1",
+            "ANSIBLE_FILTER_PLUGINS": str(NODE_WRAPPER / "filter_plugins"),
         }
     )
     extra = json.dumps({"ostack_log_root": str(t["root"]), "ostack_ro_user": user})
@@ -1069,6 +1318,9 @@ def test_log_acl_check_mode_with_missing_user(tmp_path: Path) -> None:
     assert _changed(check.stdout) == 0, check.stdout
     assert _getfacl(*trees) == acl_before
     assert not t["missing"].exists() and not t["missing"].is_symlink()
+    # find, getfacl, the report and setfacl never run without the user.
+    for name in (LOG_FIND_NAME,) + LOG_ACL_COMMANDS + (LOG_REPORT_NAME,):
+        assert not _ran(_task_section(check.stdout, name)), (name, check.stdout)
     # Outside check mode a missing user is still an error (never skipped).
     real = _run(argv, env)
     assert real.returncode != 0
@@ -1137,6 +1389,223 @@ def test_log_acl_tasks_run_on_a_tmp_tree(tmp_path: Path) -> None:
     assert again.returncode == 0, again.stdout + again.stderr
     assert _changed(again.stdout) == 0, again.stdout
     assert _getfacl(*trees) == converged
+
+
+def _task_section(stdout: str, name: str) -> str:
+    """Output lines of one task of an ansible-playbook run."""
+    after = stdout.split(f"TASK [{name}]", 1)[1]
+    after = after.split("\n", 1)[1]
+    return re.split(r"^(?:TASK \[|PLAY RECAP)", after, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+def _ran(section: str) -> bool:
+    return re.search(r"^(?:ok|changed|failed|fatal):", section, re.MULTILINE) is not None
+
+
+def _setfacl_test(*args: str) -> None:
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [str(shutil.which("setfacl")), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+ODD_NAMES = (
+    "a b.log",
+    "tab\tx.log",
+    "nl\nx.log",
+    "-start.log",
+    "{{ 7*7 }}.log",
+    "back\\slash.log",
+    "lit\\040x.log",
+    "\u00fc.log",
+)
+
+
+def _walk_real(root: Path) -> List[Path]:
+    """Every path below root that is not a symlink (root excluded)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            if not path.is_symlink():
+                found.append(path)
+    return found
+
+
+def test_log_acl_content_in_batches_with_odd_names(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, argv, env = _acl_run_setup(tmp_path, me)
+    many = t["real"] / "many"
+    deep = many / "sub dir" / "-deep"
+    deep.mkdir(parents=True)
+    for index in range(260):
+        (many / f"{index:03d}.log.gz").write_text("x\n", encoding="utf-8")
+    (deep / "deep.log").write_text("x\n", encoding="utf-8")
+    for name in ODD_NAMES:
+        (t["real"] / name).write_text("x\n", encoding="utf-8")
+    odd_dir = t["real"] / "{{ 7*7 }} dir\n"
+    odd_dir.mkdir()
+    (odd_dir / "in.log").write_text("x\n", encoding="utf-8")
+    (many / "outside-dir-link").symlink_to(t["outside_dir"], target_is_directory=True)
+    (many / "outside-file-link").symlink_to(t["target"])
+    for path in _walk_real(t["real"]):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    trees = (t["root"], t["outside"])
+    acl_before = _getfacl(*trees)
+    owners_before = _owners_modes(*trees)
+    outside_before = _getfacl(t["outside"])
+
+    check = _run(argv + ["--check"], env)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert _getfacl(*trees) == acl_before
+    report = _task_section(check.stdout, LOG_REPORT_NAME)
+    # In check mode the service directories are not granted yet, but their
+    # content still counts; only counts are printed, never paths.
+    assert "changed: [localhost]" in report, report
+    assert "many" not in report and ".log" not in report, report
+    for name in (LOG_SETFACL_NAME, LOG_SETFACL_DEFAULT_NAME):
+        assert not _ran(_task_section(check.stdout, name)), name
+
+    first = _run(argv, env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    access = _task_section(first.stdout, LOG_SETFACL_NAME)
+    assert f"(item={ACL_BATCH} paths)" in access, access
+    assert access.count("changed: [localhost]") == 2, access
+    named = f"user:{me}:"
+    real_dirs = [
+        t["root"] / d
+        for d in _vars()["ostack_log_dirs"]
+        if (t["root"] / d).is_dir() and not (t["root"] / d).is_symlink()
+    ]
+    content = [p for d in real_dirs for p in _walk_real(d)]
+    assert len(content) > 270
+    for path in content:
+        entries = _entries(path)
+        if path.is_dir():
+            assert named + "r-x" in entries, path
+            assert "default:" + named + "r-x" in entries, path
+        else:
+            assert named + "r--" in entries, path
+            assert not any(e.startswith("default:") for e in entries), path
+    for name in ODD_NAMES:
+        assert named + "r--" in _entries(t["real"] / name), name
+    # Symlink targets outside the tree never change; nothing outside the
+    # service directories gets an entry; owners and modes are unchanged.
+    assert _getfacl(t["outside"]) == outside_before
+    for path in (t["other"], t["other"] / "other.log"):
+        assert not any(e.startswith(named) for e in _entries(path)), path
+    assert _owners_modes(*trees) == owners_before
+
+    # Idempotent: the second run selects 0 paths and runs no setfacl.
+    converged = _getfacl(*trees)
+    second = _run(argv, env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _changed(second.stdout) == 0, second.stdout
+    report = _task_section(second.stdout, LOG_REPORT_NAME)
+    assert re.search(r'"access": "?0"?,', report) and re.search(r'"default": "?0"?\s', report), (
+        report
+    )
+    for name in (LOG_SETFACL_NAME, LOG_SETFACL_DEFAULT_NAME):
+        assert not _ran(_task_section(second.stdout, name)), name
+    again = _run(argv + ["--check"], env)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 0, again.stdout
+    assert _getfacl(*trees) == converged
+
+
+def test_log_acl_restores_a_restrictive_mask(tmp_path: Path) -> None:
+    # A file created with a mode that leaves no group bits gets the inherited
+    # entry with a mask of "---" (effective nothing): it is selected again and
+    # "setfacl -m" recalculates the mask, like the acl module did.
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, argv, env = _acl_run_setup(tmp_path, me)
+    first = _run(argv, env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    masked = t["real"] / "masked.log"
+    masked.write_text("x\n", encoding="utf-8")
+    _setfacl_test("-m", f"u:{me}:r--", str(masked))
+    _setfacl_test("-n", "-m", "m::---", str(masked))
+    assert "mask::---" in _entries(masked)
+    again = _run(argv, env)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 1, again.stdout
+    # "rX" may add "x" here (the inherited group entry has "x"), exactly as
+    # the acl module's "setfacl -m" did; "r" is what matters.
+    entries = _entries(masked)
+    (entry,) = [e for e in entries if e.startswith(f"user:{me}:")]
+    (mask,) = [e for e in entries if e.startswith("mask::")]
+    assert entry.split(":")[2].startswith("r") and mask.startswith("mask::r"), entries
+    third = _run(argv, env)
+    assert _changed(third.stdout) == 0, third.stdout
+
+
+def _single_task_run(tmp_path: Path, name: str, extra: Dict[str, Any]) -> Any:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    entry = ["x", "990", "990", "ro", "/nonexistent", "/bin/bash"]
+    vars_ = {
+        "ostack_ro_user": me,
+        "ostack_log_user": {"ansible_facts": {"getent_passwd": {me: entry}}},
+    }
+    vars_.update(extra)
+    return _sshd_run(tmp_path, [_task_named(name)], vars_)
+
+
+def test_log_getfacl_tolerates_only_vanished_paths(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = _acl_run_setup(tmp_path, me)
+    stat = {"exists": True, "isdir": True, "islnk": False}
+    gone = {"results": [{"item": "gone", "stat": stat}, {"item": t["real"].name, "stat": stat}]}
+    run = _single_task_run(
+        tmp_path, LOG_GETFACL_NAME, {"ostack_log_root": str(t["root"]), "ostack_log_dir_stat": gone}
+    )
+    for args in ((), ("--check",)):
+        result = run(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _changed(result.stdout) == 0, result.stdout
+    if os.geteuid() == 0:
+        return
+    # Any other error (here an unreadable subdirectory) fails the play.
+    locked = t["real"] / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        result = run()
+        assert result.returncode != 0, result.stdout
+        assert "Permission denied" in result.stdout, result.stdout
+    finally:
+        locked.chmod(0o755)
+
+
+def test_log_setfacl_tolerates_vanished_paths_and_refuses_symlinks(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = _acl_run_setup(tmp_path, me)
+    kept = t["real"] / "kept.log"
+    kept.write_text("x\n", encoding="utf-8")
+    paths = {"access": [str(t["real"] / "gone.log"), str(kept)], "default": []}
+    result = _single_task_run(tmp_path, LOG_SETFACL_NAME, {"ostack_log_acl_paths": paths})()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"user:{me}:r--" in _entries(kept)
+    # A path that became a symlink since getfacl: setfacl --physical refuses
+    # it, the target outside the tree is unchanged and the task fails.
+    target_before = _getfacl(t["target"])
+    link = t["real"] / "link.log"
+    assert link.is_symlink()
+    paths = {"access": [str(link)], "default": []}
+    result = _single_task_run(tmp_path, LOG_SETFACL_NAME, {"ostack_log_acl_paths": paths})()
+    assert result.returncode != 0, result.stdout
+    assert _getfacl(t["target"]) == target_before
+    # Check mode never runs setfacl.
+    paths = {"access": [str(kept)], "default": [str(t["sub"])]}
+    for name in (LOG_SETFACL_NAME, LOG_SETFACL_DEFAULT_NAME):
+        before = _getfacl(t["root"])
+        check = _single_task_run(tmp_path, name, {"ostack_log_acl_paths": paths})("--check")
+        assert check.returncode == 0, check.stdout + check.stderr
+        assert not _ran(_task_section(check.stdout, name)), check.stdout
+        assert _getfacl(t["root"]) == before
 
 
 def _render_playbook(tmp_path: Path) -> Path:
@@ -2211,7 +2680,11 @@ def test_ssh_verify_tasks_sequence() -> None:
 
 def test_ssh_version_is_the_only_ssh_command_and_uses_no_key_file() -> None:
     text = PLAYBOOK.read_text(encoding="utf-8")
-    ssh = [t for t in _all_tasks() if _module(t) == SSHD_T_MODULE and not _is_sshd_t(t)]
+    ssh = [
+        t
+        for t in _all_tasks()
+        if _module(t) == SSHD_T_MODULE and not _is_sshd_t(t) and not _is_acl_command(t)
+    ]
     assert len(ssh) == 1 and _is_ssh_version(ssh[0])
     # /usr/bin/ssh is a literal in the playbook, never a variable.
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))

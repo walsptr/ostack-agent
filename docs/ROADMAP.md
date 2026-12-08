@@ -567,7 +567,10 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   **R3-7a Done** (`uninstall.yml`: read-only `getfacl` per service directory,
   pure filter `ostack_acl_entry_paths` in `filter_plugins/ostack_acl.py`,
   `setfacl --physical -x` in batches of 200 without `-R`, check-mode report
-  task; see DECISIONS). R3-7b (`install.yml`, same pattern) is next.
+  task; see DECISIONS). **R3-7b Done** (`install.yml`: read-only `find` +
+  `getfacl` per service directory, pure filter `ostack_acl_grant_paths`,
+  `setfacl --physical -m` / `-d -m` in batches of 200 without `-R`,
+  check-mode report task). **R3-7 Done.**
 - R3-13 (Low): `ostack-agent ask` prints progress text ("Sedang menelusuri
   ...") before the final answer; covered by M5.2 item 10.
 - R3-14 (Low): `ostack chat`/`ostack ask` print a deprecation note pointing to

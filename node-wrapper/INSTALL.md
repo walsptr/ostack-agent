@@ -103,6 +103,23 @@ The recommended order:
    sudoers syntax with `visudo -cf`). Then check from the agent host with
    step 8 (`ssh ostack-ro@<node> version` and the `ostack` commands).
 
+The log ACLs of step 5 go in a few steps, so thousands of rotated `*.gz`
+files do not mean thousands of tasks: `ansible.posix.acl` on the log root
+(`x`) and on each service directory (`rX` and default `rX`), then, per
+service directory, one read-only `find` (entry types, symlinks not followed)
+and one read-only `getfacl --absolute-names --physical --recursive` (both
+also in `--check`), and `setfacl --physical -m u:ostack-ro:rX` (and
+`-d -m u:ostack-ro:rX` on subdirectories) in batches of 200 paths, only on
+the regular files and real directories that still lack the entry. An entry
+whose `#effective:` permissions are cut by the ACL mask (a file created with
+no group read bit) counts as missing: `setfacl -m` recalculates the mask, as
+the acl module did, which also changes the group bits that `ls -l` shows.
+`setfacl` has no recursive option there, never follows a symlink and never
+runs in `--check`; there the task "Report the log ACL entries of the
+read-only user to add" prints only the number of paths and shows `changed`
+when there is anything to add. A second run selects 0 paths and runs no
+`setfacl`.
+
 ### Remove
 
 `uninstall.yml` takes the same group and agent address, no public key:

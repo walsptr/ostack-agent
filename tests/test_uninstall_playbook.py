@@ -893,12 +893,13 @@ def test_acl_tasks_mirror_install_step_5() -> None:
         # "the user exists" (in every mode).
         assert ins["when"][0] == inst.USER_GATE
         assert un["when"] == [USER_EXISTS] + ins["when"][1:], un_name
-    # Same set of (path, default) as install.yml, except the found content
-    # of install.yml ({{ item.path }}), which getfacl + setfacl cover here.
+    # Same set of (path, default) as install.yml; the content below the
+    # service directories is handled by getfacl + setfacl in both playbooks
+    # (R3-7a here, R3-7b in install.yml).
     paths = {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in _acls()}
     install = {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in inst._acls()}
-    assert paths == {p for p in install if p[0] != "{{ item.path }}"}
-    assert install - paths == {("{{ item.path }}", False), ("{{ item.path }}", True)}
+    assert paths == install
+    assert "{{ item.path }}" not in {p for p, _ in install}
 
 
 def test_acl_tasks_never_recurse_or_follow() -> None:
