@@ -947,7 +947,7 @@ GETFACL_ARGV = [
 SETFACL_ARGV = "{{ ['/usr/bin/setfacl', '--physical', '-x', '%s' ~ ostack_ro_user, '--'] + item }}"
 SELECT_EXPR = (
     "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')"
-    " | map(attribute='stdout') | join('\\n')"
+    " | map(attribute='stdout') | join('\n')"
     " | ostack_acl_entry_paths(ostack_ro_user, ostack_log_root) }}"
 )
 LC_C = {"LC_ALL": "C"}
@@ -1007,10 +1007,47 @@ def test_select_task_uses_the_pure_filter() -> None:
     assert set(task) == {"name", "ansible.builtin.set_fact"}
     body = task["ansible.builtin.set_fact"]
     assert list(body) == ["ostack_log_acl_paths"]
-    assert _norm(body["ostack_log_acl_paths"]) == SELECT_EXPR
+    value = body["ostack_log_acl_paths"]
+    assert _norm(value) == _norm(SELECT_EXPR)
+    # The getfacl outputs are joined with a real line feed (double-quoted
+    # YAML), never with a backslash and an "n" (what a folded scalar keeps).
+    assert "join('\n')" in value
+    assert "\\n" not in value
     filters = inst.FILTER_PLUGINS / "ostack_acl.py"
     assert filters.is_file()
     assert "def ostack_acl_entry_paths(" in filters.read_text(encoding="utf-8")
+
+
+RAW_JOIN_NL = "join('\\n')"
+
+
+def _scalars(node: yaml.Node) -> Iterator[yaml.ScalarNode]:
+    if isinstance(node, yaml.ScalarNode):
+        yield node
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            yield from _scalars(item)
+    elif isinstance(node, yaml.MappingNode):
+        for key, item in node.value:
+            yield from _scalars(key)
+            yield from _scalars(item)
+
+
+@pytest.mark.parametrize("playbook", [inst.PLAYBOOK, PLAYBOOK], ids=["install", "uninstall"])
+def test_join_newline_only_in_double_quoted_scalars(playbook: Path) -> None:
+    text = playbook.read_text(encoding="utf-8")
+    raw = text.count(RAW_JOIN_NL)
+    assert raw > 0
+    found = 0
+    for node in _scalars(yaml.compose(text)):
+        if "join('\n')" in node.value:
+            # Only a double-quoted scalar turns the escape into a real newline.
+            assert node.style == '"', node.start_mark
+            found += node.value.count("join('\n')")
+        # A folded/literal/plain scalar would keep a backslash and an "n".
+        assert RAW_JOIN_NL not in node.value, node.start_mark
+    # Every join('\n') written in the file is one of the scalars above.
+    assert found == raw
 
 
 def test_report_task_counts_only() -> None:
@@ -1463,6 +1500,76 @@ def test_acl_removal_of_more_than_one_batch(tmp_path: Path) -> None:
         assert again.returncode == 0, again.stdout + again.stderr
         assert inst._changed(again.stdout) == 0, again.stdout
     assert inst._getfacl(*trees) == converged
+
+
+def _getfacl_files(path: Path) -> List[Path]:
+    """Paths in the order of the playbook's getfacl run on one directory."""
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [
+            str(shutil.which("getfacl")),
+            "--absolute-names",
+            "--physical",
+            "--recursive",
+            "--skip-base",
+            "--",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    assert result.returncode == 0, result.stderr
+    prefix = "# file: "
+    return [
+        Path(line[len(prefix) :]) for line in result.stdout.splitlines() if line.startswith(prefix)
+    ]
+
+
+def test_acl_removal_across_service_directories(tmp_path: Path) -> None:
+    """The getfacl outputs of several directories are never glued together."""
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = inst._acl_run_setup(tmp_path, me)
+    dirs = [
+        t["root"] / d
+        for d in inst._vars()["ostack_log_dirs"]
+        if (t["root"] / d).is_dir() and not (t["root"] / d).is_symlink()
+    ]
+    assert len(dirs) >= 2
+    for path in dirs:
+        for index in range(3):
+            (path / f"svc-{index}.log").write_text("x\n", encoding="utf-8")
+        _setfacl("-R", "-P", "-m", f"u:{me}:rX", str(path))
+        _setfacl("-R", "-P", "-d", "-m", f"u:{me}:rX", str(path))
+    first_dir, second_dir = dirs[0], dirs[1]
+    # The last record of the first output and the first record of the second
+    # one meet at the join: both must still be parsed as separate records.
+    last_of_first = _getfacl_files(first_dir)[-1]
+    first_of_second = _getfacl_files(second_dir)[0]
+    named = f"user:{me}:"
+    paths = dirs + [p for d in dirs for p in d.rglob("*") if not p.is_symlink()]
+    assert last_of_first in paths and first_of_second in paths
+    assert last_of_first.is_relative_to(first_dir) and first_of_second.is_relative_to(second_dir)
+    for path in paths:
+        assert named + ("r--" if path.is_file() else "r-x") in inst._entries(path), path
+
+    run = inst._sshd_run(
+        tmp_path, _acl_slice(), {"ostack_log_root": str(t["root"]), "ostack_ro_user": me}
+    )
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert inst._changed(first.stdout) > 0, first.stdout
+    for path in [last_of_first, first_of_second] + paths:
+        entries = inst._entries(path)
+        assert not any(e.startswith((named, "default:" + named)) for e in entries), path
+
+    again = run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert inst._changed(again.stdout) == 0, again.stdout
+    report = _task_output(again.stdout, REPORT_NAME)
+    assert re.search(r'"access": "?0"?,', report), report
+    assert re.search(r'"default": "?0"?\s', report), report
 
 
 def _one_task_run(tmp_path: Path, name: str, extra: Dict[str, Any]) -> Any:

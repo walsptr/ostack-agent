@@ -360,12 +360,14 @@
     # Pure filter (filter_plugins/ostack_acl.py): the paths strictly below the
     # log root with an access or a default entry of the read-only user. No
     # side effect, so it also runs when the user does not exist (empty lists).
+    # A double-quoted YAML scalar like install.yml, so "\n" is already a real
+    # line feed in YAML between the getfacl outputs of the service
+    # directories (no reliance on the Jinja string-literal escape).
     - name: Select the paths with log ACL entries of the read-only user
       ansible.builtin.set_fact:
-        ostack_log_acl_paths: >-
-          {{ ostack_log_getfacl.results | selectattr('stdout', 'defined')
-             | map(attribute='stdout') | join('\n')
-             | ostack_acl_entry_paths(ostack_ro_user, ostack_log_root) }}
+        ostack_log_acl_paths: "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')
+          | map(attribute='stdout') | join('\n')
+          | ostack_acl_entry_paths(ostack_ro_user, ostack_log_root) }}"
 
     # Only the number of paths is printed. In check mode this task reports
     # "changed" when entries would be removed (setfacl never runs there).
