@@ -2307,6 +2307,20 @@ closes).
   `` `code` ``, links) is not rendered yet (planned next).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines, below the compact line).
+- Scrolling the conversation: PageUp/PageDown move one page (the height of
+  the chat pane; 10 lines before the first draw), Shift+Up/Shift+Down one
+  line, Home goes to the top of the conversation and End back to the
+  bottom. Home and End scroll only when the input is empty; while you are
+  typing they move the cursor of the input as before. Up/Down without
+  Shift stay the input history. The chat follows new lines only while it
+  is at the bottom: once scrolled up, the streaming answer and new tool
+  blocks never move what you are reading, and when new lines arrive below
+  the pane shows one line `v new messages - End to jump` (bold, yellow;
+  bold only with `NO_COLOR`; cut to the terminal width). End, or scrolling
+  down to the last line, follows again and removes it. Sending a question
+  or command (Enter on a non-empty input) also jumps back to the bottom,
+  and `/clear` resets the scroll. Mouse wheel scrolling is not supported
+  yet.
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,

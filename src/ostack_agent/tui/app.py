@@ -9,7 +9,11 @@ Screen: the chat pane (the launch banner of
 each redraw, with :data:`TUI_TIPS` and the status text, then an empty line,
 then the lines of :meth:`ChatController.lines`; each line a plain text
 fragment with a fixed style per ``class:*``, never parsed as HTML or ANSI,
-following the bottom line; ``/clear`` keeps the banner; while a turn runs
+following the bottom line unless scrolled up with the keys below
+(:class:`~ostack_agent.tui.scroll.ChatScroll`: while scrolled up, added
+lines never move the view, and once lines were added below the pane shows
+one :func:`~ostack_agent.tui.scroll.marker_line` styled
+:data:`STYLE_SCROLL_MARKER`); ``/clear`` keeps the banner; while a turn runs
 the pane ends with one progress line styled :data:`STYLE_PROGRESS`:
 :func:`ostack_agent.tui.progress.progress_line` of
 :meth:`ChatController.progress`, spinner frame, elapsed time and phase, cut
@@ -49,7 +53,14 @@ Keys (the pure ``*_action`` functions below, testable without
   right after it (still an empty input) exits 0 (an active turn is
   cancelled and waited for first). Any other key in between disarms it.
   On a non-empty input Ctrl-D deletes the character under the cursor;
-- Ctrl-T: expands or collapses the last tool block.
+- Ctrl-T: expands or collapses the last tool block;
+- PageUp/PageDown: scroll the chat pane by one page (the rows of the pane
+  at its last render, :data:`~ostack_agent.tui.scroll.PAGE_ROWS_FALLBACK`
+  before any); Shift+Up/Shift+Down: by one line; Home/End: to the top /
+  back to the bottom (following again, the marker gone), only on an empty
+  input (else they move the cursor of the input). Reaching the last line
+  follows again. Enter with a non-blank input goes back to the bottom;
+  ``/clear`` resets the scroll (:func:`scroll_after_enter`).
 
 Every change of the view (also from the turn thread) asks for a redraw
 with ``Application.invalidate``; the application also redraws every
@@ -68,8 +79,11 @@ from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
 from ostack_agent.tui.progress import progress_line
+from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, ChatScroll, marker_line
 from ostack_agent.tui.view import (
     ANSWER_STYLES,
+    CMD_CLEAR,
+    CMD_EMPTY,
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
@@ -77,6 +91,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_FAILED,
     STYLE_USER,
     LastTurn,
+    parse_command,
     turn_stats,
 )
 
@@ -92,6 +107,7 @@ STYLE_BANNER = "class:banner"
 STYLE_INPUT = "class:input"
 STYLE_PROGRESS = "class:progress"
 STYLE_PLACEHOLDER = "class:placeholder"
+STYLE_SCROLL_MARKER = "class:scroll-marker"
 STYLE_PLAIN = ""
 
 # Fixed style per view class; anything else is shown unstyled.
@@ -130,6 +146,8 @@ STYLE_RULES = {
     "tool-body": "ansibrightblack",
     "note": "italic ansibrightblack",
     "progress": "bold ansigreen",
+    # Bold also without color: the marker stands out from the conversation.
+    "scroll-marker": "bold ansiyellow",
     "status": "reverse",
     "input": "",
     "placeholder": "italic ansibrightblack",
@@ -302,18 +320,27 @@ def chat_fragments(
     lines: List[Tuple[str, str]],
     banner: Sequence[str] = (),
     progress: Optional[str] = None,
+    marker: Optional[str] = None,
+    last_row: Optional[int] = None,
 ) -> List[Tuple[str, str]]:
     """Plain ``(style, text)`` fragments of the chat pane, one line each.
 
     ``banner`` lines (styled :data:`STYLE_BANNER`) and one empty line come
-    first when given; a ``progress`` line (styled :data:`STYLE_PROGRESS`)
-    comes last when it is not None; :func:`chat_rows` counts the lines.
+    first when given, then ``lines``; with ``last_row`` only these rows up
+    to that index are kept (the view of a scrolled-up pane). A ``marker``
+    line (styled :data:`STYLE_SCROLL_MARKER`) and then a ``progress`` line
+    (styled :data:`STYLE_PROGRESS`) come last when not None;
+    :func:`chat_rows` counts the lines.
     """
     rows: List[Tuple[str, str]] = [(STYLE_BANNER, str(text)) for text in banner]
     if rows:
         rows.append((STYLE_PLAIN, ""))
     for style, text in lines:
         rows.append((style if style in _KNOWN_STYLES else STYLE_PLAIN, str(text)))
+    if last_row is not None:
+        rows = rows[: max(last_row, 0) + 1]
+    if marker is not None:
+        rows.append((STYLE_SCROLL_MARKER, str(marker)))
     if progress is not None:
         rows.append((STYLE_PROGRESS, str(progress)))
     out: List[Tuple[str, str]] = []
@@ -325,10 +352,17 @@ def chat_fragments(
 
 
 def chat_rows(
-    lines: List[Tuple[str, str]], banner: Sequence[str] = (), progress: Optional[str] = None
+    lines: List[Tuple[str, str]],
+    banner: Sequence[str] = (),
+    progress: Optional[str] = None,
+    marker: Optional[str] = None,
+    last_row: Optional[int] = None,
 ) -> int:
-    """Number of lines :func:`chat_fragments` shows (banner, empty line, progress)."""
-    return len(lines) + (len(banner) + 1 if banner else 0) + (1 if progress is not None else 0)
+    """Number of lines :func:`chat_fragments` shows for the same arguments."""
+    body = len(lines) + (len(banner) + 1 if banner else 0)
+    if last_row is not None:
+        body = min(body, max(last_row, 0) + 1)
+    return body + (1 if marker is not None else 0) + (1 if progress is not None else 0)
 
 
 def progress_text(controller: Any, columns: int) -> Optional[str]:
@@ -347,6 +381,32 @@ def progress_text(controller: Any, columns: int) -> Optional[str]:
         return progress_line(phase, elapsed, columns)
     except Exception:  # a broken progress source must never break the screen
         return None
+
+
+def pane_rows(window: Any) -> int:
+    """Rows of the chat pane at its last render; :data:`PAGE_ROWS_FALLBACK` when unknown.
+
+    Never raises: no window, no render yet or a broken value give the fallback.
+    """
+    try:
+        rows = window.render_info.window_height
+    except Exception:  # not rendered yet (render_info None) or not a window
+        return PAGE_ROWS_FALLBACK
+    if isinstance(rows, int) and not isinstance(rows, bool) and rows > 0:
+        return rows
+    return PAGE_ROWS_FALLBACK
+
+
+def scroll_after_enter(scroll: ChatScroll, text: str) -> None:
+    """Enter: ``/clear`` resets the scroll, any other non-blank input goes to the bottom.
+
+    A blank input keeps the view where it is.
+    """
+    kind = parse_command(text).kind if isinstance(text, str) else CMD_EMPTY
+    if kind == CMD_CLEAR:
+        scroll.reset()
+    elif kind != CMD_EMPTY:
+        scroll.bottom()
 
 
 def status_source(status: Status) -> Callable[[], str]:
@@ -407,11 +467,14 @@ def build_application(
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,
     environ: Optional[Mapping[str, str]] = None,
+    scroll: Optional[ChatScroll] = None,
 ) -> Any:
     """Build the full-screen ``Application`` (needs ``prompt_toolkit``).
 
     ``environ`` (default: the process environment) only decides
-    :func:`style_rules` (``NO_COLOR``).
+    :func:`style_rules` (``NO_COLOR``); ``scroll`` (default: a new
+    :class:`~ostack_agent.tui.scroll.ChatScroll`) is the scroll state of
+    the chat pane.
     """
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
@@ -426,19 +489,40 @@ def build_application(
     from prompt_toolkit.styles import Style
 
     status_text = status_source(status)
-    state = {"rows": 0}
+    state: Dict[str, Any] = {"rows": 0, "page": PAGE_ROWS_FALLBACK, "top": False}
     holder: List[Any] = []
+    # Only changed from the event loop (render and key handlers), never
+    # from the turn thread: no lock needed.
+    if scroll is None:
+        scroll = ChatScroll()
+    chat_window: List[Any] = []
 
     def chat_text() -> List[Tuple[str, str]]:
         lines = controller.lines()
         columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
         banner = banner_lines(__version__, status_text(), columns, TUI_TIPS)
         progress = progress_text(controller, columns)
-        state["rows"] = chat_rows(lines, banner, progress)
-        return chat_fragments(lines, banner, progress)
+        total = chat_rows(lines, banner)
+        free = pane_rows(chat_window[0] if chat_window else None)
+        free -= 1 if progress is not None else 0
+        scroll.update(total, max(free, 1))
+        if scroll.has_new:
+            # One row less for the conversation: the marker takes it.
+            free -= 1
+            scroll.update(total, max(free, 1))
+        marker = marker_line(columns) if scroll.has_new else None
+        last_row = None if scroll.follow else scroll.position
+        state["page"] = max(free, 1)
+        state["top"] = scroll.at_top
+        state["rows"] = chat_rows(lines, banner, progress, marker, last_row)
+        return chat_fragments(lines, banner, progress, marker, last_row)
 
     def chat_cursor() -> Point:
-        # The cursor on the last line keeps the pane scrolled to the bottom.
+        # The cursor on the last shown line keeps that line at the bottom of
+        # the pane (rows below the scroll position are not given at all); at
+        # the top page it is on the first line so row 0 is always shown.
+        if state["top"]:
+            return Point(x=0, y=0)
         return Point(x=0, y=max(state["rows"] - 1, 0))
 
     chat = Window(
@@ -446,6 +530,7 @@ def build_application(
         wrap_lines=True,
         always_hide_cursor=True,
     )
+    chat_window.append(chat)
     status_bar = Window(
         FormattedTextControl(
             lambda: [(STYLE_STATUS, status_bar_text(controller, status_text()))],
@@ -480,7 +565,9 @@ def build_application(
     def _enter(event: Any) -> None:
         text = buffer.text
         buffer.reset()  # cleared even if submit raises
-        apply(event, enter_action(controller, text, history))
+        action = enter_action(controller, text, history)
+        scroll_after_enter(scroll, text)
+        apply(event, action)
 
     @bindings.add("escape", "enter")
     def _newline(event: Any) -> None:
@@ -506,6 +593,35 @@ def build_application(
         text = history.following()
         if text is not None:
             show(text)
+
+    # Scroll of the chat pane. Up/Down without Shift stay the input keys.
+    @bindings.add("pageup")
+    def _page_up(event: Any) -> None:
+        scroll.page_up(state["page"])
+
+    @bindings.add("pagedown")
+    def _page_down(event: Any) -> None:
+        scroll.page_down(state["page"])
+
+    @bindings.add("s-up")
+    def _line_up(event: Any) -> None:
+        scroll.line_up()
+
+    @bindings.add("s-down")
+    def _line_down(event: Any) -> None:
+        scroll.line_down()
+
+    # Home/End scroll only on an empty input; else the default bindings
+    # move the cursor of the input as before.
+    input_empty = Condition(lambda: buffer.text == "")
+
+    @bindings.add("home", filter=input_empty)
+    def _top(event: Any) -> None:
+        scroll.top()
+
+    @bindings.add("end", filter=input_empty)
+    def _bottom(event: Any) -> None:
+        scroll.bottom()
 
     @bindings.add("tab")
     def _complete(event: Any) -> None:

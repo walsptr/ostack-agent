@@ -44,6 +44,7 @@ from ostack_agent.tui.app import (
 from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
 from ostack_agent.tui.input import INPUT_MAX_ROWS, INPUT_PLACEHOLDER, InputHistory
+from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, ChatScroll, marker_line
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -981,15 +982,19 @@ def test_e2e_screen_shows_literal_markup_without_escape_or_secret() -> None:
 
 
 def _drive_app(
-    c: ChatController, script: Callable[[Any], None], holder: Optional[List[Any]] = None
+    c: ChatController,
+    script: Callable[[Any], None],
+    holder: Optional[List[Any]] = None,
+    **build_kw: Any,
 ) -> Tuple[int, Any]:
     """Like :func:`_drive` with a short escape timeout; the code and the application."""
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.output import DummyOutput
 
     errors: List[BaseException] = []
+    build_kw.setdefault("output", DummyOutput())
     with _pipe_input() as inp:
-        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+        application = app_mod.build_application(c, STATUS, input=inp, **build_kw)
         application.ttimeoutlen = 0.05
         application.timeoutlen = 0.05
         if holder is not None:
@@ -1612,3 +1617,240 @@ def test_status_bar_window_callable_status_and_no_color() -> None:
     assert texts == ["line1 line2  |  last: 1.0s | tokens: 1 in / 1 out"]
     attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_STATUS)
     assert attrs.reverse and attrs.color in (None, "")
+
+
+# --------------------------------------------------------------------------
+# chat scroll (keyboard) and the "new messages" marker
+# --------------------------------------------------------------------------
+
+
+def test_chat_fragments_marker_and_last_row() -> None:
+    lines = [(STYLE_ANSWER, f"l{i}") for i in range(5)]
+    fragments = chat_fragments(lines, ["B"], "P", marker="M", last_row=3)
+    texts = [t for _, t in fragments if t != "\n"]
+    # banner, empty line, l0, l1 (rows 0..3), then the marker and the progress.
+    assert texts == ["B", "", "l0", "l1", "M", "P"]
+    assert (app_mod.STYLE_SCROLL_MARKER, "M") in fragments
+    assert app_mod.chat_rows(lines, ["B"], "P", "M", 3) == 6
+    # Without last_row every row; a last_row past the end changes nothing.
+    assert app_mod.chat_rows(lines, ["B"]) == 7
+    assert chat_fragments(lines, ["B"], last_row=99) == chat_fragments(lines, ["B"])
+    assert app_mod.chat_rows(lines, ["B"], last_row=99) == 7
+    # The marker text is flattened like every other line.
+    assert (app_mod.STYLE_SCROLL_MARKER, "a b") in chat_fragments([], marker="a\nb")
+
+
+def test_scroll_marker_style_rule_and_no_color() -> None:
+    assert app_mod.STYLE_SCROLL_MARKER == "class:scroll-marker"
+    assert "scroll-marker" in app_mod.STYLE_RULES
+    plain = app_mod.style_rules({"NO_COLOR": "1"})["scroll-marker"]
+    assert plain == "bold"
+
+
+def test_pane_rows_fallback() -> None:
+    class Info:
+        def __init__(self, rows: Any) -> None:
+            self.window_height = rows
+
+    class Win:
+        def __init__(self, info: Any) -> None:
+            self.render_info = info
+
+    assert app_mod.pane_rows(Win(Info(33))) == 33
+    for bad in (0, -1, True, None, "20"):
+        assert app_mod.pane_rows(Win(Info(bad))) == PAGE_ROWS_FALLBACK
+    assert app_mod.pane_rows(Win(None)) == PAGE_ROWS_FALLBACK
+    assert app_mod.pane_rows(None) == PAGE_ROWS_FALLBACK
+
+
+def test_scroll_after_enter() -> None:
+    def scrolled() -> ChatScroll:
+        s = ChatScroll()
+        s.update(100)
+        s.page_up(30)
+        s.update(110)
+        return s
+
+    for blank in ("", "   ", "\n"):
+        s = scrolled()
+        app_mod.scroll_after_enter(s, blank)
+        assert not s.follow and s.position == 69 and s.has_new
+    for sent in ("why?", "/help", "/export x.md", "/nope"):
+        s = scrolled()
+        app_mod.scroll_after_enter(s, sent)
+        assert s.follow and s.position == 109 and not s.has_new
+    s = scrolled()
+    app_mod.scroll_after_enter(s, " /clear ")
+    assert s.follow and s.total == 0 and s.position == 0
+
+
+def test_scroll_bindings_exist() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    keys = [tuple(b.keys) for b in application.key_bindings.bindings]
+    for key in (Keys.PageUp, Keys.PageDown, Keys.ShiftUp, Keys.ShiftDown, Keys.Home, Keys.End):
+        assert keys.count((key,)) == 1, key
+    # Up/Down without Shift stay the input keys (one binding each).
+    assert keys.count((Keys.Up,)) == 1 and keys.count((Keys.Down,)) == 1
+
+
+class _Stream:
+    """``run_turn`` fake: ``first`` answer lines, then ``more`` lines once asked.
+
+    Waits for the cancel at the end (the turn keeps running meanwhile).
+    """
+
+    def __init__(self, first: int = 80, more: int = 20) -> None:
+        self.first = first
+        self.more = more
+        self.started = threading.Event()
+        self.go_on = threading.Event()
+        self.emitted = threading.Event()
+
+    def __call__(self, provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        on_event, cancel = kw["on_event"], kw["cancel"]
+        for i in range(self.first):
+            on_event(TextDelta(f"line {i}\n"))
+        self.started.set()
+        if self.go_on.wait(WAIT):
+            for i in range(self.more):
+                on_event(TextDelta(f"more {i}\n"))
+        self.emitted.set()
+        cancel.wait(WAIT)
+        return _result(messages, STOP_CANCELLED)
+
+
+def _chat_window(application: Any) -> Any:
+    return list(application.layout.find_all_windows())[0]
+
+
+def _shown_line(application: Any, index: int) -> List[Tuple[str, str]]:
+    """The non-empty fragments of one line of the last rendered chat pane."""
+    info = _chat_window(application).render_info
+    if info is None:
+        return []
+    content = info.ui_content
+    if index < 0:
+        index += content.line_count
+    return [(f[0], f[1]) for f in content.get_line(index) if f[1]]
+
+
+def _last_shown_style(application: Any) -> Optional[str]:
+    fragments = _shown_line(application, -1)
+    return fragments[0][0] if fragments else None
+
+
+PAGE_UP = "\x1b[5~"
+PAGE_DOWN = "\x1b[6~"
+SHIFT_UP = "\x1b[1;2A"
+SHIFT_DOWN = "\x1b[1;2B"
+HOME = "\x1b[H"
+END = "\x1b[F"
+
+
+def test_e2e_page_up_keeps_position_while_streaming_then_end() -> None:
+    turns = _Stream()
+    c = _make(turns)
+    scroll = ChatScroll()
+    holder: List[Any] = []
+    seen: dict = {}
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert turns.started.wait(WAIT)
+        assert _until(lambda: scroll.total > 80 and scroll.follow)
+        send(PAGE_UP)
+        assert _until(lambda: not scroll.follow)
+        position = scroll.position
+        seen["page_up"] = (position, scroll.total)
+        send(PAGE_DOWN)
+        send(PAGE_UP)
+        assert _until(lambda: scroll.position == position and not scroll.follow)
+        # The turn keeps streaming: the position stays, the marker shows.
+        turns.go_on.set()
+        assert turns.emitted.wait(WAIT)
+        assert _until(lambda: scroll.total >= seen["page_up"][1] + 20)
+        assert _until(lambda: _last_shown_style(holder[0]) == app_mod.STYLE_PROGRESS)
+        assert scroll.position == position and scroll.has_new
+        window = _chat_window(holder[0])
+        assert _until(lambda: window.render_info.ui_content.line_count == position + 3)
+        info = window.render_info
+        marker = _shown_line(holder[0], position + 1)
+        assert marker == [(app_mod.STYLE_SCROLL_MARKER, marker_line(80))]
+        # The kept row is the last conversation row shown, the progress below.
+        assert info.last_visible_line() == position + 2
+        send(END)
+        assert _until(lambda: scroll.follow and not scroll.has_new)
+        assert _until(lambda: window.render_info.ui_content.line_count == scroll.total + 1)
+        assert all(
+            _shown_line(holder[0], i)[:1] != [(app_mod.STYLE_SCROLL_MARKER, marker_line(80))]
+            for i in range(window.render_info.ui_content.line_count)
+        )
+        seen["end"] = scroll.position
+        send("\x03")  # cancel the turn
+        assert _until(lambda: not c.busy)
+        send("/exit\r")
+
+    code, _ = _drive_app(c, script, holder, scroll=scroll)
+    assert code == EXIT_OK
+    position, total = seen["page_up"]
+    # One page: the 40 rows of DummyOutput less the status bar, the input
+    # and the progress line.
+    assert position == total - 1 - (40 - 2 - 1)
+    assert seen["end"] >= total - 1
+    texts = "\n".join(_texts(c))
+    assert "more 19" in texts
+
+
+def test_e2e_shift_arrows_home_end_and_clear() -> None:
+    def tall(provider: Any, messages: Any, **kw: Any) -> TurnResult:
+        for i in range(80):
+            kw["on_event"](TextDelta(f"line {i}\n"))
+        done = list(messages) + [Message(role=ROLE_ASSISTANT, content="x")]
+        return _result(done)
+
+    c = _make(tall)
+    scroll = ChatScroll()
+    holder: List[Any] = []
+    seen: List[Any] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert _until(lambda: not c.busy and scroll.total > 80 and scroll.follow)
+        last = scroll.position
+        send(SHIFT_UP)
+        assert _until(lambda: scroll.position == last - 1 and not scroll.follow)
+        send(SHIFT_DOWN)
+        assert _until(lambda: scroll.follow and scroll.position == last)
+        # Home/End with text in the input move the input cursor only.
+        buffer = holder[0].current_buffer
+        send("abc")
+        send(HOME)
+        assert _until(lambda: buffer.text == "abc" and buffer.cursor_position == 0)
+        send(END)
+        assert _until(lambda: buffer.cursor_position == 3)
+        seen.append(scroll.follow)
+        send("\x15")  # Ctrl-U: clear the input
+        assert _until(lambda: buffer.text == "")
+        # On an empty input Home goes to the top of the chat (row 0 shown).
+        send(HOME)
+        assert _until(lambda: scroll.at_top)
+        assert _until(lambda: _chat_window(holder[0]).render_info.first_visible_line() == 0)
+        send(END)
+        assert _until(lambda: scroll.follow)
+        send(PAGE_UP)
+        assert _until(lambda: not scroll.follow)
+        # /clear resets the scroll to follow.
+        send("/clear\r")
+        assert _until(lambda: scroll.follow and len(_texts(c)) == 1)
+        assert "line 79" not in _texts(c)
+        send("\x03")
+
+    code, _ = _drive_app(c, script, holder, scroll=scroll)
+    assert code == EXIT_INTERRUPTED
+    assert seen == [True]
