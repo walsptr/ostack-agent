@@ -494,7 +494,7 @@ def test_no_tool_module_imports_agent_cli():
 def test_agent_cli_imports_only_typer_cli_and_agent_app():
     for name in _imported_modules(PKG / "agent_cli.py"):
         top = name.split(".")[0]
-        assert top in ("getpass", "sys", "typer", "typing", "ostack_agent"), name
+        assert top in ("getpass", "sys", "typer", "typing", "warnings", "ostack_agent"), name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",

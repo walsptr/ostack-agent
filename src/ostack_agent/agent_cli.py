@@ -44,6 +44,7 @@ read tool module may import this one.
 
 import getpass
 import sys
+import warnings
 from typing import Any, Callable, List, Optional
 
 import typer
@@ -281,6 +282,10 @@ LOGIN_EMPTY = f"{PROG}: login: no token given"
 LOGIN_TOO_LONG = f"{PROG}: login: input line too long"
 LOGIN_CANCELLED = f"{PROG}: login: cancelled"
 LOGIN_READ_FAILED = f"{PROG}: login: cannot read the token"
+LOGIN_NO_ARGUMENTS = (
+    f"{PROG}: login: the token is read from the terminal or stdin, not from arguments"
+)
+LOGOUT_NO_ARGUMENTS = f"{PROG}: logout: takes no arguments"
 LOGGED_OUT = f"{PROG}: logged out"
 NOT_LOGGED_IN = f"{PROG}: not logged in"
 MAX_LOGIN_LINE_BYTES = 4096
@@ -304,6 +309,30 @@ def _fail(message: str) -> None:
     raise typer.Exit(code=cli.ERROR_EXIT)
 
 
+def _refuse_arguments(ctx: typer.Context, message: str) -> None:
+    """Exit 2 with the fixed ``message`` when any extra argument was given.
+
+    The command accepts (and ignores) unknown arguments and options so that
+    click never prints them in a usage error: a token pasted on the command
+    line must never be echoed.
+    """
+    if ctx.args:
+        typer.echo(message, err=True, color=False)
+        raise typer.Exit(code=cli.USAGE_EXIT)
+
+
+def _read_hidden_strict(prompt: str) -> str:
+    """:data:`read_hidden` with its echoing fallback turned into an error.
+
+    ``getpass`` warns (``GetPassWarning``) and then reads with echo when it
+    cannot turn echo off; here that warning is raised instead, before any
+    input is read. The warning filter is changed only inside this call.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return read_hidden(prompt)
+
+
 def _read_token_line() -> str:
     """One stdin line of at most :data:`MAX_LOGIN_LINE_BYTES` bytes (no echo needed)."""
     stream = getattr(sys.stdin, "buffer", None)
@@ -316,24 +345,30 @@ def _read_token_line() -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-@app.command("login")
-def login() -> None:
+# Extra arguments are collected (never parsed or echoed) and refused.
+_NO_ARGS_SETTINGS = {"allow_extra_args": True, "ignore_unknown_options": True}
+
+
+@app.command("login", context_settings=_NO_ARGS_SETTINGS)
+def login(ctx: typer.Context) -> None:
     """Store the provider token (made by 'claude setup-token').
 
     On a terminal it asks for the token without echo; otherwise it reads one
     line from stdin. The token is kept in ~/.config/ostack-agent/provider-token
-    (mode 0600) and is never printed. Needs no config.yaml.
+    (mode 0600) and is never printed. Needs no config.yaml. Takes no
+    arguments (a token given as an argument is refused, never echoed).
     """
+    _refuse_arguments(ctx, LOGIN_NO_ARGUMENTS)
     cli.refuse_nested_session(PROG)
     try:
         if stdin_isatty():
             typer.echo(LOGIN_HINT, err=True, color=False)
-            text = read_hidden(LOGIN_PROMPT)
+            text = _read_hidden_strict(LOGIN_PROMPT)
         else:
             text = _read_token_line()
     except (EOFError, KeyboardInterrupt):
         _fail(LOGIN_CANCELLED)
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, getpass.GetPassWarning):
         _fail(LOGIN_READ_FAILED)
     token = text.strip()
     if not token:
@@ -345,9 +380,10 @@ def login() -> None:
     typer.echo(LOGIN_SAVED, color=False)
 
 
-@app.command("logout")
-def logout() -> None:
-    """Remove the stored provider token. Needs no config.yaml."""
+@app.command("logout", context_settings=_NO_ARGS_SETTINGS)
+def logout(ctx: typer.Context) -> None:
+    """Remove the stored provider token. Needs no config.yaml. Takes no arguments."""
+    _refuse_arguments(ctx, LOGOUT_NO_ARGUMENTS)
     cli.refuse_nested_session(PROG)
     try:
         removed = provider_token.remove_token()

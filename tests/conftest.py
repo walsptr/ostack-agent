@@ -21,7 +21,9 @@ runs inside Claude Code; tests of the guard set them explicitly.
 
 The passwd home lookup of the provider token store fails hard, so no test
 can ever read or write the real ``~/.config/ostack-agent``; tests of the
-store pass ``home`` or install a temporary home.
+store pass ``home`` or install a temporary home. The claude-code path's
+token hook (``agent_app.load_provider_token``) reports "no stored token" by
+default; tests of the token hand-off install their own.
 """
 
 import pytest
@@ -77,3 +79,8 @@ def _no_real_home():  # type: ignore[no-untyped-def]
 @pytest.fixture(autouse=True)
 def _no_real_token_home(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider_token, "passwd_home", _no_real_home)
+
+
+@pytest.fixture(autouse=True)
+def _no_stored_provider_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_app, "load_provider_token", lambda: None)

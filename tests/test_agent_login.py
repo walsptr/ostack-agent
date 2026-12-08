@@ -256,11 +256,101 @@ def test_nesting_guard_first(home, monkeypatch, marker, args):
     assert _tree(home) == before
 
 
-@pytest.mark.parametrize("args", [["login", "extra"], ["logout", "extra"], ["login", TOKEN]])
-def test_extra_arguments_are_usage_errors(home, args):
-    result = runner.invoke(agent_cli.app, args)
+class _NoRead:
+    """stdin that fails the test when read."""
+
+    def __getattr__(self, name):
+        pytest.fail("stdin was read", pytrace=False)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["extra"],
+        [TOKEN],
+        ["--", TOKEN],
+        [f"--token={TOKEN}"],
+        ["-t", TOKEN],
+        [TOKEN, "second", TOKEN],
+        ["--help-not", TOKEN],
+    ],
+)
+@pytest.mark.parametrize("tty", [False, True])
+def test_login_arguments_refused_without_echo(home, monkeypatch, extra, tty):
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: tty)
+    monkeypatch.setattr(agent_cli, "_read_token_line", _fail_hard)
+    monkeypatch.setattr(agent_cli.sys, "stdin", _NoRead())
+    result = runner.invoke(agent_cli.app, ["login", *extra])
     assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == agent_cli.LOGIN_NO_ARGUMENTS + "\n"
+    _no_token_in(result)
     assert _tree(home) == []
+
+
+@pytest.mark.parametrize("extra", [["extra"], [TOKEN], [f"--x={TOKEN}"]])
+def test_logout_arguments_refused_without_echo(home, extra):
+    provider_token.save_token(TOKEN, str(home))
+    before = _tree(home)
+    result = runner.invoke(agent_cli.app, ["logout", *extra])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == agent_cli.LOGOUT_NO_ARGUMENTS + "\n"
+    _no_token_in(result)
+    assert _tree(home) == before
+
+
+def test_login_without_arguments_after_double_dash_still_reads(home):
+    result = runner.invoke(agent_cli.app, ["login", "--"], input=TOKEN + "\n")
+    assert result.exit_code == 0
+    assert provider_token.load_token(str(home)) == TOKEN
+
+
+# --------------------------------------------------------------------------
+# getpass falling back to echoed input
+# --------------------------------------------------------------------------
+
+
+def test_getpass_warning_is_a_read_failure(home, monkeypatch):
+    import getpass
+    import warnings
+
+    filters_before = list(warnings.filters)
+    reached = []
+
+    def echoing_getpass(prompt):
+        # What getpass does when it cannot turn echo off: warn, then read
+        # with echo. The warning must stop it before anything is read.
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning, 2)
+        reached.append(prompt)
+        return TOKEN
+
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "read_hidden", echoing_getpass)
+    result = runner.invoke(agent_cli.app, ["login"])
+    assert result.exit_code == 1
+    assert result.stderr == agent_cli.LOGIN_HINT + "\n" + agent_cli.LOGIN_READ_FAILED + "\n"
+    assert result.stdout == ""
+    assert reached == []
+    _no_token_in(result)
+    assert _tree(home) == []
+    # The filter was changed only for the call.
+    assert warnings.filters == filters_before
+
+
+def test_other_warnings_do_not_fail_login(home, monkeypatch):
+    import warnings
+
+    def noisy_getpass(prompt):
+        warnings.warn("unrelated", RuntimeWarning, 2)
+        return TOKEN
+
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "read_hidden", noisy_getpass)
+    with pytest.warns(RuntimeWarning):
+        result = runner.invoke(agent_cli.app, ["login"])
+    assert result.exit_code == 0, result.output
+    assert provider_token.load_token(str(home)) == TOKEN
 
 
 def test_login_help_does_not_read_or_write(home):

@@ -689,11 +689,12 @@ def test_module_runs_no_process():
             assert node.id not in ("subprocess", "print", "open"), node.id
 
 
-def test_only_agent_cli_imports_the_store():
+def test_only_agent_cli_and_agent_app_import_the_store():
     importers = []
     for path in PKG.rglob("*.py"):
         rel = path.relative_to(PKG).as_posix()
         text = path.read_text(encoding="utf-8")
         if rel != "provider_token.py" and "provider_token" in text:
             importers.append(rel)
-    assert importers == ["agent_cli.py"]
+    # agent_app: the claude-code path reads the stored token (M5.2 item 13b).
+    assert sorted(importers) == ["agent_app.py", "agent_cli.py"]

@@ -1018,6 +1018,8 @@ def test_agent_app_imports():
         "ostack_agent.config",
         "ostack_agent.exit_signals",
         "ostack_agent.export",
+        # Stored provider token of the claude-code path (M5.2 item 13b).
+        "ostack_agent.provider_token",
         "ostack_agent.providers.claude_code",
         "ostack_agent.providers.openai_compat",
         "ostack_agent.redact",

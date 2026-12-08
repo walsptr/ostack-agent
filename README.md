@@ -1200,7 +1200,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
-| `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed |
+| `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2522,8 +2522,28 @@ echo (after one hint line on stderr), otherwise one line is read from stdin
 (both exit 0). Errors print one fixed line on stderr and exit 1. The token
 is never printed, and neither command reads `config.yaml` or starts a
 process, so they work before the config exists. Inside an agent session
-both refuse to start (exit 1). (Passing the stored token to `claude` comes
-in a later step; this step only stores it.)
+both refuse to start (exit 1). Neither takes an argument: `ostack-agent
+login <anything>` exits 2 with one fixed line and never echoes the argument
+(paste the token at the prompt or on stdin instead). On a terminal where
+echo cannot be turned off, `login` fails with `ostack-agent: login: cannot
+read the token` instead of reading the token with echo.
+
+The stored token is used automatically by `ostack-agent ask` and
+`ostack-agent chat` (line-based and full-screen) with `agent: provider:
+claude-code`: it is passed to the `claude` process only through its
+environment as `CLAUDE_CODE_OAUTH_TOKEN` (never in argv; the environment of
+`ostack-agent` itself is not changed), replacing a
+`CLAUDE_CODE_OAUTH_TOKEN` already set in your environment. Without a stored
+token the environment of `claude` is unchanged. A stored token that cannot
+be read safely (for example a file with group or other permission bits)
+stops the run with `ostack-agent: the stored provider token cannot be
+used; ...` (exit 1) and `claude` is not started. If the token ever shows up
+in a line, the status bar or an `/export` file it is replaced by `***`.
+The `openai-compat` provider, `ostack-agent eval` and the older `ostack
+chat` / `ostack ask` launchers never read the token file. Tools that
+`claude` runs (`ostack`) inherit its environment; the only shell command
+of the runtime profile is `ostack`, which never prints environment
+variables, and `Read`/`Grep` are limited to the deploy root.
 
 - The file is always `~/.config/ostack-agent/provider-token`, where `~` is
   the home directory of the user in the passwd database (`HOME` and

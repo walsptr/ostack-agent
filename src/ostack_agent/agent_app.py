@@ -70,7 +70,13 @@ prints a fixed message and the session goes on.
 ``ask`` with ``claude-code``: the full launcher preflight (``claude`` on
 ``PATH``, profile hash, no ``settings.local.json``, never root or
 ``stack``) runs before any process; the environment is
-:func:`ostack_agent.launcher.launch_env` (no OpenStack secret variables).
+:func:`ostack_agent.launcher.launch_env` (no OpenStack secret variables)
+plus, when ``ostack-agent login`` stored a provider token
+(:func:`load_provider_token`), ``CLAUDE_CODE_OAUTH_TOKEN`` set to it (never
+in argv; the process environment of ``ostack-agent`` is not changed). The
+stored token is also a scrubbed secret of every line shown and of
+``/export``. A stored token that cannot be read (unsafe file, no home)
+prints :data:`PROVIDER_TOKEN_UNUSABLE` and ``claude`` is not started.
 The tools are run by the Claude CLI under ``runtime/claude-settings.json``,
 not by the in-process allowlist; this module only displays them. stderr:
 one header ``provider: claude-code, model: <model>`` (never the session id
@@ -159,7 +165,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 import typer
 
-from ostack_agent import __version__, claude_runner, cli, launcher
+from ostack_agent import __version__, claude_runner, cli, launcher, provider_token
 from ostack_agent.agent.evaluate import (
     MAX_SCENARIO_CHARS,
     NAME_PATTERN,
@@ -267,6 +273,13 @@ CLAUDE_RUN_ERROR = "claude-code: the run ended with an error ({subtype})"
 # The fixed message of a cancelled claude-code turn (for the full-screen chat,
 # which must not import the runner itself).
 CLAUDE_CANCELLED = claude_runner.CANCELLED
+# Environment variable of claude that carries the token stored by
+# `ostack-agent login` (claude-code path only; never in argv).
+OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105  # nosec B105  # an env variable name
+PROVIDER_TOKEN_UNUSABLE = (
+    f"{PROG}: the stored provider token cannot be used; "
+    f"run '{PROG} logout' and '{PROG} login' again"
+)
 DROPPED_ENV_NOTICE = (
     "WARNING: not passing {names} to claude; "
     "ostack reads the credential from clouds.yaml (OS_CLOUD)"
@@ -324,6 +337,16 @@ ClaudePreflightFn = Callable[[Optional[str], Optional[str]], launcher.Preflight]
 # no test ever starts a real claude; nothing else should replace them.
 claude_preflight: ClaudePreflightFn = launcher.preflight
 claude_popen: Optional[Callable[..., Any]] = None
+
+
+def load_provider_token() -> Optional[str]:
+    """The token stored by ``ostack-agent login``, None when there is none.
+
+    Raises :class:`ostack_agent.provider_token.TokenError` (fixed message)
+    when a stored token cannot be read safely. Only the claude-code path
+    calls it (looked up at call time; tests/conftest.py replaces it).
+    """
+    return provider_token.load_token()
 
 
 def agent_loop_config() -> Optional[Config]:
@@ -1147,7 +1170,12 @@ def _claude_prepare(
     console: Console,
     preflight: ClaudePreflightFn,
 ) -> Optional[Tuple[launcher.Preflight, Mapping[str, str]]]:
-    """Full launcher preflight and the clean ``claude`` environment; None on failure."""
+    """Full launcher preflight and the clean ``claude`` environment; None on failure.
+
+    With a stored provider token the environment carries it as
+    :data:`OAUTH_TOKEN_ENV` and ``console.secrets``
+    gains it (callers pass ``console.secrets`` on to every display).
+    """
     try:
         pre = preflight(cfg.deploy_root, allow_user)
     except launcher.LaunchError as exc:
@@ -1159,7 +1187,19 @@ def _claude_prepare(
     if dropped:
         # Names only, never values (same notice as `ostack ask`).
         console.err(DROPPED_ENV_NOTICE.format(names=", ".join(dropped)))
-    return pre, launcher.launch_env(os.environ)
+    try:
+        token = load_provider_token()
+    except provider_token.TokenError:
+        # Fail closed: never fall back to another login silently.
+        console.err(PROVIDER_TOKEN_UNUSABLE)
+        return None
+    env = launcher.launch_env(os.environ)
+    if token is not None:
+        # Only in the environment of claude, never in argv; scrubbed from
+        # every line shown and from /export.
+        env[OAUTH_TOKEN_ENV] = token
+        console.secrets = console.secrets + (token,)
+    return pre, env
 
 
 def _renderer(console: Console, pre: launcher.Preflight, progress: bool = False) -> _ClaudeRenderer:
@@ -1282,7 +1322,9 @@ def run_chat_claude_code(
         if ready is None:
             return ERROR_EXIT
         session, aliases = ready
-        chat_banner(console, columns, cfg, CLAUDE_CODE_PROVIDER, agent_cfg.model, (), aliases)
+        chat_banner(
+            console, columns, cfg, CLAUDE_CODE_PROVIDER, agent_cfg.model, console.secrets, aliases
+        )
         console.err(CHAT_READY)
         exporter = Exporter(
             console,
@@ -1359,8 +1401,9 @@ def setup_claude_session(
     The full launcher preflight runs once (its warnings and the notice of
     the dropped environment names go to ``console.err``), then one
     :class:`~ostack_agent.claude_runner.ClaudeCodeSession` is made with
-    :func:`ostack_agent.launcher.launch_env`. Failures print the fixed
-    message of the line-based chat. Returns the session (as
+    :func:`ostack_agent.launcher.launch_env` (plus the stored provider
+    token, see :func:`_claude_prepare`; ``console.secrets`` then holds it).
+    Failures print the fixed message of the line-based chat. Returns the session (as
     :class:`ClosableClaudeSession`) and the path aliases of the deploy root
     and ``$HOME``. Starts no process.
     """

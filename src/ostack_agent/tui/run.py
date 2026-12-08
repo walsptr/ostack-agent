@@ -27,6 +27,9 @@ claude-code`` with the setup of the line-based claude-code chat
 (:func:`~ostack_agent.agent_app.setup_claude_session`) and a
 :class:`~ostack_agent.tui.claude_controller.ClaudeChatController`; the
 session is always closed and the last turn waited for when it returns.
+A provider token stored by ``ostack-agent login`` (added to the console
+secrets by that setup) is scrubbed from the chat view, the status bar and
+``/export``.
 This module starts no process itself (the session is made by
 :mod:`ostack_agent.agent_app`).
 
@@ -193,14 +196,16 @@ def run_tui_claude_code(
         if ready is None:
             return ERROR_EXIT
         session, aliases = ready
+        # The stored provider token (if any) was added by setup_claude_session.
+        secrets = console.secrets
         made: List[AppController] = []
 
         def make() -> Tuple[AppController, Status]:
-            controller = ClaudeChatController(session, cfg, agent_cfg, (), aliases, now=now)
+            controller = ClaudeChatController(session, cfg, agent_cfg, secrets, aliases, now=now)
 
             def status() -> str:
                 model = controller.model or agent_cfg.model
-                line = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, model)
+                line = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, model, secrets)
                 return alias_paths(line, aliases)
 
             return controller, status
