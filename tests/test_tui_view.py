@@ -977,13 +977,16 @@ def test_no_other_module_imports_tui() -> None:
             continue
         if rel == "agent_app.py":
             # The line-based chat banner: two lazy imports inside chat_banner
-            # only (tests/test_agent_app.py proves it).
+            # only, and the line-mode spinner inside default_line_spinner only
+            # (tests/test_agent_app.py proves it).
             names = {n for n in _imported_modules(path) if _imports_tui(n)}
             assert names == {
                 "ostack_agent.tui.banner",
                 "ostack_agent.tui.banner.banner_lines",
                 "ostack_agent.tui.view",
                 "ostack_agent.tui.view.status_line",
+                "ostack_agent.tui.line_spinner",
+                "ostack_agent.tui.line_spinner.make_line_spinner",
             }, names
             continue
         for name in _imported_modules(path):

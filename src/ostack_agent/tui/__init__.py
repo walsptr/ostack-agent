@@ -15,6 +15,10 @@ Modules:
   library only, no I/O and no UI library.
 - :mod:`ostack_agent.tui.progress`: the pure progress line (ASCII spinner,
   elapsed time, phase) shown while a turn runs; no I/O and no UI library.
+- :mod:`ostack_agent.tui.line_spinner`: the spinner of the line-based chat
+  (one stderr line while a turn runs, only when stderr is a terminal and
+  ``TERM`` is not ``dumb``; fixed phase, no ANSI escapes, erased before
+  every other write); standard library only, no UI library.
 - :mod:`ostack_agent.tui.input`: the pure input helpers (in-memory input
   history, slash-command completion, input height, placeholder); no I/O
   and no UI library.

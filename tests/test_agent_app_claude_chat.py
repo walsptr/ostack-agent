@@ -14,6 +14,7 @@ import functools
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 
 from ostack_agent import __version__, agent_app, agent_cli, claude_runner, cli, export, launcher
 from ostack_agent.config import load_config
+from ostack_agent.exit_signals import SignalInterrupt
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from ostack_agent.providers.claude_code import ToolUseView, stream_argv
 from ostack_agent.tui.banner import ASCII_ART, banner_lines
@@ -1021,3 +1023,87 @@ def test_ask_prints_no_banner(env, monkeypatch):
     assert code == 0 and out
     assert f"ostack-agent {__version__}" not in err + out
     assert not any(art in err + out for art in ASCII_ART)
+
+
+# --------------------------------------------------------------------------
+# line-mode spinner (stderr TTY only)
+# --------------------------------------------------------------------------
+
+
+def _spin_chat(env: Dict[str, Any], lines: Sequence[Any], probe: Any, **kw: Any) -> int:
+    script = Script(lines)
+
+    def read_line(prompt: str) -> str:
+        probe.log.append(("read", probe.active()))
+        return script(prompt)
+
+    return agent_app.run_chat_claude_code(
+        load_config(),
+        read_line=read_line,
+        out=probe.out,
+        err=kw.pop("err", probe.err),
+        preflight=_preflight(env),
+        popen=kw.pop("popen", PlanPopen()),
+        columns=lambda: CHAT_COLUMNS,
+        spinner_factory=probe,
+        **kw,
+    )
+
+
+def test_spinner_runs_during_each_claude_turn_only(env):
+    from tests.test_agent_app_chat import assert_screen_clean
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    rec = PlanPopen()
+    code = _spin_chat(env, [QUESTION, QUESTION], probe, popen=rec)
+    assert code == 0
+    assert len(probe.spinners) == 2
+    probe.assert_all_stopped()
+    assert [item for item in probe.log if item[0] == "read"] == [("read", False)] * 3
+    assert_screen_clean(probe.log)
+    assert [text for kind, text in probe.log if kind == "out"] == [BASIC_ANSWER] * 2
+    rec.assert_reaped()
+
+
+def test_claude_chat_injected_err_uses_no_default_spinner(env, monkeypatch):
+    monkeypatch.setattr(agent_app, "default_line_spinner", lambda: pytest.fail("no spinner"))
+    code, out, _err = _chat(env, [QUESTION])
+    assert code == 0 and out == [BASIC_ANSWER]
+
+
+@pytest.mark.parametrize(
+    "error, expected_code, expected_err",
+    [
+        (None, 0, "ostack-agent: turn stopped (error)"),
+        (KeyboardInterrupt(), 0, "ostack-agent: interrupted"),
+        (SignalInterrupt(signal.SIGTERM), 128 + signal.SIGTERM, "ostack-agent: interrupted"),
+        (ValueError("v"), 0, "ostack-agent: cannot start the turn (ValueError)"),
+        (RuntimeError("r"), 0, "ostack-agent: cannot start the turn (RuntimeError)"),
+        (agent_app.OutputFailed(), 1, None),
+    ],
+)
+def test_spinner_stopped_on_every_claude_turn_end(
+    env, monkeypatch, error, expected_code, expected_err
+):
+    from tests.test_agent_app_chat import assert_screen_clean
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+
+    def turn(session: Any, renderer: Any, question: str) -> List[Any]:
+        assert probe.active()
+        renderer.console.err("> ostack info server")
+        if error is not None:
+            raise error
+        renderer.console.err("ostack-agent: turn stopped (error)")
+        return []
+
+    monkeypatch.setattr(agent_app, "_claude_chat_turn", turn)
+    code = _spin_chat(env, [QUESTION], probe, popen=_never)
+    assert code == expected_code
+    probe.assert_all_stopped()
+    assert_screen_clean(probe.log)
+    errs = [text for kind, text in probe.log if kind == "err"]
+    if expected_err is not None:
+        assert expected_err in errs

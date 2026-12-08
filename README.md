@@ -2118,7 +2118,8 @@ With `agent: provider: claude-code`, `ostack-agent` (no arguments) and
 `ostack-agent chat [--allow-user NAME]` start a chat whose questions are
 turns of one Claude session: full-screen on a terminal when the `[tui]`
 extra is installed (see **Full-screen claude-code chat** below), otherwise
-line-based (prompt `> ` on stderr). Each turn
+line-based (prompt `> ` on stderr, with the same stderr-only spinner as
+the line-based `openai-compat` chat while a turn runs). Each turn
 is one `claude -p ... --output-format stream-json --verbose` run, rendered
 exactly like [`ostack-agent ask`](#ostack-agent-ask-with-claude-code); the
 header `provider: claude-code, model: ...` is printed once per chat. As on
@@ -2355,6 +2356,15 @@ The control plane is healthy: ...
 
 - The `> ` prompt, the tool lines and all messages go to stderr; stdout
   holds only the answers (cleaned and redacted, once per turn).
+- Spinner: while a turn runs, the line-based chat of both providers shows
+  one line `| 12s  working` (ASCII frame, elapsed time, a fixed word; never
+  model or tool text) on stderr only, never on stdout. It is erased before
+  every other line and after the turn (with `\r` and spaces, no ANSI
+  escapes), it is never shown at the `> ` prompt, and it is never wider
+  than the terminal. It appears only when stderr is a terminal and `TERM`
+  is not `dumb`: with stderr redirected or piped not one extra byte is
+  written. `ostack-agent ask`, `eval`, `/export` and the full-screen chat
+  have no such spinner.
 - Commands (the whole line, surrounding spaces ignored): `/help` lists
   them, `/clear` starts a new conversation, `/export [FILE.md]` saves it
   (below), `/model [NAME]` shows or switches the model (below), `/exit` or

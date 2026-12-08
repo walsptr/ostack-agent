@@ -1022,8 +1022,9 @@ def test_agent_app_imports():
         "ostack_agent.providers.openai_compat",
         "ostack_agent.redact",
     )
-    # The version of the banner, and the two lazy banner imports of
-    # chat_banner (test_agent_app_imports_tui_only_in_chat_banner).
+    # The version of the banner, the two lazy banner imports of chat_banner
+    # and the lazy spinner import of default_line_spinner
+    # (test_agent_app_imports_tui_only_in_chat_banner).
     exact = {
         "ostack_agent",
         "ostack_agent.__version__",
@@ -1031,6 +1032,8 @@ def test_agent_app_imports():
         "ostack_agent.tui.banner.banner_lines",
         "ostack_agent.tui.view",
         "ostack_agent.tui.view.status_line",
+        "ostack_agent.tui.line_spinner",
+        "ostack_agent.tui.line_spinner.make_line_spinner",
     }
     for name in package - exact:
         assert name.startswith(allowed_prefixes), name
@@ -1063,9 +1066,10 @@ def test_agent_app_imports_tui_only_in_chat_banner():
             for node in ast.walk(func):
                 if isinstance(node, ast.ImportFrom) and "tui" in (node.module or "").split("."):
                     lazy.append((func.name, node.module, [a.name for a in node.names]))
-    assert lazy == [
+    assert sorted(lazy) == [
         ("chat_banner", "ostack_agent.tui.banner", ["banner_lines"]),
         ("chat_banner", "ostack_agent.tui.view", ["status_line"]),
+        ("default_line_spinner", "ostack_agent.tui.line_spinner", ["make_line_spinner"]),
     ]
 
 

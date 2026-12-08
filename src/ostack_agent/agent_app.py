@@ -155,7 +155,7 @@ import time
 import unicodedata
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import typer
 
@@ -426,13 +426,20 @@ class OutputFailed(Exception):
 
 
 class Console:
-    """The two output streams with the last-layer scrub and failure tracking."""
+    """The two output streams with the last-layer scrub and failure tracking.
+
+    :attr:`spinner` (line-mode chat only, set for one turn by
+    :func:`turn_spinner`): every write first erases the spinner line, under
+    the same lock as its redraw.
+    """
 
     def __init__(self, out: Writer, err: Writer, secrets: Sequence[str]) -> None:
         self._out = out
         self._err = err
         self.secrets: Tuple[str, ...] = tuple(secrets)
         self.failed = False
+        # A tui.line_spinner.LineSpinner (not imported here: lazy import only).
+        self.spinner: Optional[Any] = None
 
     def line(self, text: str, limit: int = MAX_LINE_CHARS) -> str:
         return display_line(text, limit, self.secrets)
@@ -453,8 +460,13 @@ class Console:
     def _write(self, writer: Writer, text: str) -> None:
         if self.failed:
             raise OutputFailed()
+        spinner = self.spinner
         try:
-            writer(_scrub(text, self.secrets))
+            if spinner is None:
+                writer(_scrub(text, self.secrets))
+            else:
+                with spinner.hold():
+                    writer(_scrub(text, self.secrets))
         except OSError:
             # BrokenPipeError and other write errors: never a traceback.
             self.failed = True
@@ -505,6 +517,57 @@ def stderr_columns() -> int:
         return os.get_terminal_size(sys.stderr.fileno()).columns
     except (AttributeError, ValueError, OSError):  # no stderr, closed, not a terminal
         return BANNER_FALLBACK_COLUMNS
+
+
+# Makes the tui.line_spinner.LineSpinner of one turn, or None.
+SpinnerFactory = Callable[[], Optional[Any]]
+
+
+def _raw_stderr(text: str) -> None:
+    """Spinner writer: ``text`` on stderr as is (no newline), flushed."""
+    sys.stderr.write(text)
+    sys.stderr.flush()
+
+
+def _stderr_isatty() -> bool:
+    return sys.stderr.isatty()
+
+
+def default_line_spinner() -> Optional[Any]:
+    """The spinner of a line-mode chat turn: stderr on a terminal, ``TERM`` not dumb."""
+    # Imported here only: the line-based chat is the one user of tui.line_spinner.
+    from ostack_agent.tui.line_spinner import make_line_spinner
+
+    return make_line_spinner(_raw_stderr, stderr_columns, isatty=_stderr_isatty, environ=os.environ)
+
+
+def _spinner_factory(
+    spinner_factory: Optional[SpinnerFactory], err: Optional[Writer]
+) -> Optional[SpinnerFactory]:
+    """The given factory; else the default one only with the default stderr writer."""
+    if spinner_factory is not None:
+        return spinner_factory
+    return default_line_spinner if err is None else None
+
+
+@contextlib.contextmanager
+def turn_spinner(console: Console, factory: Optional[SpinnerFactory]) -> Iterator[None]:
+    """Show a spinner on stderr during one chat turn (when ``factory`` makes one).
+
+    Started on entry, stopped and erased on every exit (also exceptions);
+    :attr:`Console.spinner` is set only in between.
+    """
+    spinner = factory() if factory is not None else None
+    if spinner is None:
+        yield
+        return
+    console.spinner = spinner
+    try:
+        spinner.start()
+        yield
+    finally:
+        spinner.stop()
+        console.spinner = None
 
 
 def _read_line(prompt: str) -> str:
@@ -1191,15 +1254,18 @@ def run_chat_claude_code(
     popen: Optional[Callable[..., Any]] = None,
     now: Optional[Clock] = None,
     columns: Optional[Columns] = None,
+    spinner_factory: Optional[SpinnerFactory] = None,
 ) -> int:
     """Line-based chat through one :class:`ClaudeCodeSession`; return the exit code.
 
     The full launcher preflight and the environment are made once, before
     the first prompt; each question is one session turn (resumed after the
     first completed one). ``now`` is the wall clock of ``/export``;
-    ``columns`` the banner width (default :func:`stderr_columns`). Defaults
-    as in :func:`run_ask_claude_code` and :func:`run_chat`.
+    ``columns`` the banner width (default :func:`stderr_columns`);
+    ``spinner_factory`` as in :func:`run_chat`. Defaults as in
+    :func:`run_ask_claude_code` and :func:`run_chat`.
     """
+    spinner = _spinner_factory(spinner_factory, err)
     if preflight is None:
         preflight = claude_preflight
     if popen is None:
@@ -1226,7 +1292,7 @@ def run_chat_claude_code(
             provider=CLAUDE_CODE_PROVIDER,
         )
         renderer = _ClaudeRenderer(console, aliases)
-        return _claude_chat_loop(console, session, renderer, read_line, exporter)
+        return _claude_chat_loop(console, session, renderer, read_line, exporter, spinner)
     except KeyboardInterrupt as exc:
         console.err_quietly(INTERRUPTED)
         return interrupted_exit(exc)
@@ -1368,6 +1434,7 @@ def _claude_chat_loop(
     renderer: _ClaudeRenderer,
     read_line: LineReader,
     exporter: "Exporter",
+    spinner: Optional[SpinnerFactory] = None,
 ) -> int:
     history = ShownHistory()
     while True:
@@ -1406,7 +1473,8 @@ def _claude_chat_loop(
             console.err(f"{PROG} chat: {problem}")
             continue
         try:
-            messages = _claude_chat_turn(session, renderer, text)
+            with turn_spinner(console, spinner):
+                messages = _claude_chat_turn(session, renderer, text)
         except SignalInterrupt:
             raise  # hangup/terminate: claude is reaped, the chat ends
         except KeyboardInterrupt:
@@ -1603,6 +1671,7 @@ def run_chat(
     clock: Callable[[], float] = time.monotonic,
     now: Optional[Clock] = None,
     columns: Optional[Columns] = None,
+    spinner_factory: Optional[SpinnerFactory] = None,
 ) -> int:
     """Line-based chat with the agent loop; return the exit code.
 
@@ -1610,8 +1679,12 @@ def run_chat(
     the end of input; the default (looked up at call time) writes
     ``prompt`` to stderr and reads stdin. ``now`` is the wall clock of
     ``/export`` (default: the current UTC time), ``columns`` the banner width
-    (default :func:`stderr_columns`). Other defaults as in :func:`run_ask`.
+    (default :func:`stderr_columns`). ``spinner_factory()`` makes the
+    spinner of one turn or None (default: :func:`default_line_spinner` with
+    the default stderr writer, none with an injected ``err``). Other
+    defaults as in :func:`run_ask`.
     """
+    spinner = _spinner_factory(spinner_factory, err)
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     if read_line is None:
         read_line = _read_line
@@ -1640,6 +1713,7 @@ def run_chat(
             clock,
             exporter,
             model_provider_for(agent_cfg, environ, provider_factory),
+            spinner,
         )
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
@@ -1657,6 +1731,7 @@ def _chat_loop(
     clock: Callable[[], float],
     exporter: "Exporter",
     model_provider: Optional[ModelProvider] = None,
+    spinner: Optional[SpinnerFactory] = None,
 ) -> int:
     """The line-based openai-compat chat; ``model_provider(name)`` builds the
     provider for ``/model NAME`` (None: ``/model`` only lists)."""
@@ -1706,7 +1781,8 @@ def _chat_loop(
             console.err(CONVERSATION_TOO_LONG)
             continue
         try:
-            result = _turn(console, provider, skills, agent_cfg, messages, clock)
+            with turn_spinner(console, spinner):
+                result = _turn(console, provider, skills, agent_cfg, messages, clock)
             answer = _answer(result)
             if answer:
                 console.out(answer)

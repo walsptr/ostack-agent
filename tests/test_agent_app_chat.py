@@ -924,3 +924,280 @@ def test_chat_banner_called_only_by_the_line_chats():
                 ):
                     callers.append(func.name)
     assert sorted(callers) == ["run_chat", "run_chat_claude_code"]
+
+
+# --------------------------------------------------------------------------
+# line-mode spinner (stderr TTY only)
+# --------------------------------------------------------------------------
+
+
+def assert_screen_clean(log: Sequence[Tuple[str, Any]]) -> None:
+    """Every chat write and every read happens with no spinner line on screen."""
+    from tests.test_line_spinner import is_erase
+
+    shown = False
+    for kind, text in log:
+        if kind == "spin":
+            shown = not is_erase(text)
+        else:
+            assert not shown, f"{kind} {text!r} written over the spinner line"
+
+
+def _spin_chat(
+    cfg: Config, lines: Sequence[Any], factory: Any, probe: Any, **kw: Any
+) -> Tuple[int, List[Tuple[str, Any]]]:
+    reader = Lines(lines)
+
+    def read_line(prompt: str) -> str:
+        probe.log.append(("read", probe.active()))
+        return reader(prompt)
+
+    kw.setdefault("err", probe.err)
+    code = agent_app.run_chat(
+        cfg,
+        read_line=read_line,
+        provider_factory=factory,
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        out=probe.out,
+        columns=lambda: CHAT_COLUMNS,
+        spinner_factory=probe,
+        **kw,
+    )
+    return code, probe.log
+
+
+def _tool_turns() -> Scripted:
+    return Scripted(
+        [
+            [TextDelta("checking"), _call("ostack", {"argv": ["detect"]}, "c1")],
+            [TextDelta("all good")],
+            [TextDelta("computes fine")],
+        ]
+    )
+
+
+def test_spinner_runs_during_each_turn_only(env):
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    code, log = _spin_chat(_config(env), [Q1, Q2], Factory(_tool_turns()), probe)
+    assert code == 0
+    assert len(probe.spinners) == 2  # one per turn
+    probe.assert_all_stopped()
+    # Never while waiting for input.
+    assert [item for item in log if item[0] == "read"] == [("read", False)] * 3
+    assert_screen_clean(log)
+    assert [text for kind, text in log if kind == "out"] == ["all good", "computes fine"]
+    # The tool lines were written while the spinner ran (erased first).
+    tool = log.index(("err", "> ostack detect"))
+    assert log[tool - 1][0] == "spin"
+    assert log[tool - 2][0] == "spin"  # the frame drawn at start, then its erase
+
+
+def test_spinner_line_is_fixed_and_never_secret(env):
+    from tests.test_line_spinner import SpinnerProbe, frame
+
+    probe = SpinnerProbe()
+    provider = Scripted([[TextDelta("token " + FAKE_KEY)]])
+    _spin_chat(_config(env), [Q1], Factory(provider), probe)
+    spins = [text for kind, text in probe.log if kind == "spin"]
+    assert spins[0] == frame(0)
+    assert not any(FAKE_KEY in text or "token" in text for text in spins)
+    assert not any("\x1b" in text for text in spins)
+
+
+@pytest.mark.parametrize(
+    "tty, environ", [(False, {"TERM": "xterm"}), (False, {}), (True, {"TERM": "dumb"})]
+)
+def test_no_tty_or_dumb_term_output_identical(env, tty, environ):
+    from ostack_agent.tui.line_spinner import make_line_spinner
+
+    made: List[Any] = []
+
+    def factory() -> Any:
+        spinner = make_line_spinner(
+            lambda text: pytest.fail("no spinner write"),
+            lambda: CHAT_COLUMNS,
+            isatty=lambda: tty,
+            environ=environ,
+        )
+        made.append(spinner)
+        return spinner
+
+    cfg = _config(env)
+    plain = _chat(cfg, [Q1, Q2], Factory(_tool_turns()))
+    spun = _chat(cfg, [Q1, Q2], Factory(_tool_turns()), spinner_factory=factory)
+    assert made == [None, None]
+    assert spun[:3] == plain[:3]
+
+
+def test_injected_err_uses_no_default_spinner(env, monkeypatch):
+    monkeypatch.setattr(agent_app, "default_line_spinner", lambda: pytest.fail("no spinner"))
+    code, out, _err, _r = _chat(_config(env), [Q1], Factory(_answers("ok")))
+    assert code == 0 and out == ["ok"]
+
+
+def test_default_streams_use_default_spinner(env, monkeypatch, capsys):
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    monkeypatch.setattr(agent_app, "default_line_spinner", probe)
+    code = agent_app.run_chat(
+        _config(env),
+        read_line=Lines([Q1]),
+        provider_factory=Factory(_answers("ok")),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        columns=lambda: CHAT_COLUMNS,
+    )
+    assert code == 0
+    assert len(probe.spinners) == 1
+    probe.assert_all_stopped()
+    assert capsys.readouterr().out == "ok\n"
+
+
+def _clock_jumps() -> Any:
+    state = {"now": 0.0}
+
+    def clock() -> float:
+        state["now"] += 10_000.0
+        return state["now"]
+
+    return clock
+
+
+@pytest.mark.parametrize(
+    "case, extra, expected_err",
+    [
+        ("done", "", None),
+        ("error", "", "ostack-agent: turn stopped (error)"),
+        ("max_steps", "  max_steps: 1\n", "ostack-agent: turn stopped (max_steps)"),
+        ("timeout", "", "ostack-agent: turn stopped (timeout)"),
+        ("interrupt", "", "ostack-agent: interrupted"),
+    ],
+)
+def test_spinner_stopped_on_every_turn_end(env, case, extra, expected_err):
+    from tests.test_line_spinner import SpinnerProbe
+
+    steps: Dict[str, List[Any]] = {
+        "done": [[TextDelta("ok")]],
+        "error": [RuntimeError("boom")],
+        "max_steps": [[_call("ostack", {"argv": ["detect"]}, "c1")]],
+        "timeout": [[_call("ostack", {"argv": ["detect"]}, "c1")], [TextDelta("late")]],
+        "interrupt": [KeyboardInterrupt()],
+    }
+    kw: Dict[str, Any] = {"clock": _clock_jumps()} if case == "timeout" else {}
+    probe = SpinnerProbe()
+    code, log = _spin_chat(
+        _config(env, extra=extra), [Q1], Factory(Scripted(steps[case])), probe, **kw
+    )
+    assert code == 0
+    probe.assert_all_stopped()
+    assert_screen_clean(log)
+    errs = [text for kind, text in log if kind == "err"]
+    if expected_err is not None:
+        assert any(text.startswith(expected_err) for text in errs), errs
+    # After the turn: the next read finds no spinner.
+    assert log[-1] == ("read", False)
+
+
+@pytest.mark.parametrize("error", [TypeError("x"), ValueError("y")])
+def test_spinner_stopped_when_turn_not_started(env, monkeypatch, error):
+    from tests.test_line_spinner import SpinnerProbe
+
+    def turn(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(agent_app, "_turn", turn)
+    probe = SpinnerProbe()
+    code, log = _spin_chat(_config(env), [Q1], Factory(_answers("ok")), probe)
+    assert code == 1
+    probe.assert_all_stopped()
+    assert_screen_clean(log)
+    assert ("err", f"ostack-agent: cannot start the turn ({type(error).__name__})") in log
+
+
+def test_spinner_stopped_on_output_failure(env):
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+
+    def err(text: str) -> None:
+        if text.startswith("> ostack"):
+            raise BrokenPipeError()
+        probe.err(text)
+
+    code, log = _spin_chat(_config(env), [Q1, Q2], Factory(_tool_turns()), probe, err=err)
+    assert code == 1
+    probe.assert_all_stopped()
+    assert len(probe.spinners) == 1
+    assert ("read", False) == [item for item in log if item[0] == "read"][-1]
+
+
+def test_spinner_write_failure_keeps_chat_running(env):
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    real = probe.__call__
+
+    def factory() -> Any:
+        spinner = real()
+
+        def broken(text: str) -> None:
+            raise OSError("eio")
+
+        spinner._write = broken  # type: ignore[assignment]
+        return spinner
+
+    reader = Lines([Q1, Q2])
+    out: List[str] = []
+    errs: List[str] = []
+    code = agent_app.run_chat(
+        _config(env),
+        read_line=reader,
+        provider_factory=Factory(_tool_turns()),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        out=out.append,
+        err=errs.append,
+        columns=lambda: CHAT_COLUMNS,
+        spinner_factory=factory,
+    )
+    assert code == 0
+    assert out == ["all good", "computes fine"]
+    assert not probe.active()
+
+
+def test_ask_and_eval_never_make_a_spinner(env, monkeypatch, capsys):
+    from tests.test_agent_eval_cli import EVAL_DIR, NAME
+    from tests.test_agent_eval_cli import _provider as _eval_provider
+
+    def never(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("no spinner outside the line-mode chat")
+
+    from ostack_agent.tui import line_spinner
+
+    for name in ("default_line_spinner", "turn_spinner"):
+        monkeypatch.setattr(agent_app, name, never)
+    monkeypatch.setattr(line_spinner, "make_line_spinner", never)
+    monkeypatch.setattr(line_spinner.LineSpinner, "start", never)
+    cfg = _config(env)
+    code = agent_app.run_ask(
+        cfg,
+        Q1,
+        provider_factory=Factory(_answers("ok")),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )
+    assert code == 0
+    code = agent_app.run_eval_command(
+        [NAME],
+        scenario_dir=str(EVAL_DIR),
+        provider_factory=Factory(_eval_provider()),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "\r" not in captured.err

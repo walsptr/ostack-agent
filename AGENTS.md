@@ -33,6 +33,7 @@ src/ostack_agent/          Python package, two entry points (below)
   tui/controller.py        UI-less chat controller: one turn thread, cancel, history, slash commands
   tui/claude_controller.py UI-less claude-code chat controller: injected session, same interface
   tui/progress.py          pure TUI progress line: ASCII spinner, elapsed time, phase (no UI library)
+  tui/line_spinner.py      line-mode chat spinner: stderr TTY only, fixed phase, erased before every write (stdlib)
   providers/openai_compat.py  openai-compat LLM provider (stdlib HTTP, no redirects, verified TLS, size/timeout caps)
   claude_runner.py         runs `claude -p` stream-json (fixed argv, stdin question, deadline/cancel watchdog, always reaped)
   export.py                only file writer of the agent app: new .md, O_EXCL|O_NOFOLLOW, mode 0600
