@@ -1,0 +1,174 @@
+{
+  "CephStorage": {
+    "hosts": [
+      "overcloud-cephstorage-0"
+    ]
+  },
+  "Compute": {
+    "hosts": [
+      "overcloud-novacompute-0",
+      "overcloud-novacompute-1"
+    ]
+  },
+  "ComputeInstanceHA": {
+    "hosts": [
+      "overcloud-computeinstanceha-0"
+    ]
+  },
+  "Controller": {
+    "hosts": [
+      "overcloud-controller-0",
+      "overcloud-controller-1",
+      "overcloud-controller-2"
+    ],
+    "vars": {
+      "keystone_admin_token": "FAKE-keystone-token-0003",
+      "mysql_root_password": "FAKE-mysql-root-pw-0001",
+      "ssh_private_key": "FAKE-private-key-0004",
+      "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+    }
+  },
+  "Undercloud": {
+    "hosts": [
+      "undercloud"
+    ]
+  },
+  "_meta": {
+    "hostvars": {
+      "overcloud-cephstorage-0": {
+        "ansible_host": "198.51.100.40",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-cephstorage-0.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.40",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.40",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-computeinstanceha-0": {
+        "ansible_host": "2001:db8:1::30",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-computeinstanceha-0.ctlplane.example.com",
+        "ctlplane_ip": "2001:db8::30",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "2001:db8:2::30",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-controller-0": {
+        "ansible_host": "198.51.100.10",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-controller-0.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.10",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.10",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-controller-1": {
+        "ansible_host": "198.51.100.11",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-controller-1.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.11",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.11",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-controller-2": {
+        "ansible_host": "198.51.100.12",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-controller-2.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.12",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.12",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-novacompute-0": {
+        "ansible_host": "198.51.100.20",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-novacompute-0.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.20",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.20",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "overcloud-novacompute-1": {
+        "ansible_host": "198.51.100.21",
+        "ansible_ssh_user": "tripleo-admin",
+        "ctlplane_hostname": "overcloud-novacompute-1.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.21",
+        "deploy_server_id": "00000000-0000-4000-8000-000000000000",
+        "internal_api_ip": "203.0.113.21",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      },
+      "undercloud": {
+        "ansible_connection": "local",
+        "ansible_host": "localhost",
+        "ctlplane_hostname": "undercloud.ctlplane.example.com",
+        "ctlplane_ip": "192.0.2.1",
+        "keystone_admin_token": "FAKE-keystone-token-0003",
+        "mysql_root_password": "FAKE-mysql-root-pw-0001",
+        "ssh_private_key": "FAKE-private-key-0004",
+        "transport_url": "rabbit://guest:FAKE-rabbit-pw-0002@overcloud-controller-0.internalapi.example.com:5672/?ssl=0"
+      }
+    }
+  },
+  "all": {
+    "children": [
+      "ungrouped",
+      "Undercloud",
+      "overcloud",
+      "allovercloud",
+      "mysql",
+      "nova_compute",
+      "ceph_osd"
+    ]
+  },
+  "allovercloud": {
+    "children": [
+      "overcloud"
+    ]
+  },
+  "ceph_osd": {
+    "children": [
+      "CephStorage"
+    ]
+  },
+  "mysql": {
+    "children": [
+      "Controller"
+    ]
+  },
+  "nova_compute": {
+    "children": [
+      "Compute",
+      "ComputeInstanceHA"
+    ]
+  },
+  "overcloud": {
+    "children": [
+      "CephStorage",
+      "Compute",
+      "ComputeInstanceHA",
+      "Controller"
+    ]
+  }
+}
