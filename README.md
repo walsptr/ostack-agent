@@ -2190,6 +2190,9 @@ to stderr first.
   with no turn running, leaves with exit code 130; Ctrl-D on an empty
   input leaves with exit code 0; Ctrl-T opens or closes the last tool
   block.
+- While a turn runs, the last line shows the same progress line as the
+  `openai-compat` screen (spinner, elapsed time, `thinking...`,
+  `running: <redacted command>` or `writing the answer...`).
 - `/help`, `/clear`, `/export [FILE.md]`, `/model`, `/exit` (or `/quit`)
   work as in the line-based chat above; their messages are shown as notes.
   `/model` (with or without a name) shows the model reported by `claude`
@@ -2238,6 +2241,15 @@ closes).
   cancelled first).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines).
+- While a turn runs, the last line of the conversation shows its progress:
+  an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
+  does (`thinking...`, `reading skill <name>`, `reading reference <path>`,
+  `running: <command>` with the same redacted command as the tool block,
+  `writing the answer...`). It moves even when nothing else changes and
+  disappears when the turn ends. The answer still appears line by line
+  (complete lines only, so redaction never sees half a secret). The
+  line-based chat, `ask`, `eval`, `/export` and the transcript never show
+  it.
 - `/help`, `/clear`, `/export [FILE.md]`, `/model [NAME]`, `/exit` (or
   `/quit`) work as in the line-based chat below; their messages are shown
   as notes. `/model NAME` switches to a listed model for the next turn

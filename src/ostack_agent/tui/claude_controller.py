@@ -2,8 +2,9 @@
 
 :class:`ClaudeChatController` has the interface of
 :class:`~ostack_agent.tui.controller.ChatController` (``submit``,
-``cancel``, ``wait``, ``lines``, ``toggle_last_tool``, ``set_on_change``,
-``busy`` and the same ``RESULT_*`` values), so
+``cancel``, ``wait``, ``lines``, ``progress``, ``toggle_last_tool``,
+``set_on_change``, ``busy`` and the same ``RESULT_*`` values; the elapsed
+time of ``progress`` comes from the injected monotonic ``clock``), so
 :mod:`ostack_agent.tui.app` drives either one. The Claude session is
 injected (duck-typed: ``turn(question, *, cancel)`` returning an iterator
 of stream items, and ``reset()``); this module starts no process itself.
@@ -50,6 +51,7 @@ No terminal, no UI library, no child process, no network access.
 
 import contextlib
 import threading
+import time
 from datetime import datetime
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -87,6 +89,9 @@ from ostack_agent.tui.controller import (
     RESULT_IGNORED,
     RESULT_STARTED,
     TURN_FAILED,
+    Progress,
+    clock_value,
+    turn_elapsed,
 )
 from ostack_agent.tui.view import (
     CMD_CLEAR,
@@ -158,6 +163,7 @@ class ClaudeChatController:
         *,
         now: Optional[Clock] = None,
         on_change: Optional[Callable[[], None]] = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not callable(getattr(session, "turn", None)) or not callable(
             getattr(session, "reset", None)
@@ -168,6 +174,9 @@ class ClaudeChatController:
         self._aliases = checked_aliases(aliases)
         self._view = ChatView(self._secrets, self._aliases)
         self._session = session
+        self._clock = clock
+        # clock() when the active turn started (None: unknown).
+        self._turn_started: Optional[float] = None
         self._on_change = on_change
         self._lock = threading.Lock()
         self._history = ShownHistory()
@@ -204,6 +213,14 @@ class ClaudeChatController:
         """A copy of the rendered view: ``(style class, text)`` per line."""
         with self._lock:
             return list(self._view.render())
+
+    def progress(self) -> Progress:
+        """``(phase, elapsed seconds)`` of the running turn; None when idle."""
+        with self._lock:
+            phase = self._view.phase
+            if phase is None:
+                return None
+            return phase, turn_elapsed(self._clock, self._turn_started)
 
     def set_on_change(self, on_change: Optional[Callable[[], None]]) -> None:
         """Install (or remove with None) the redraw callback."""
@@ -325,6 +342,7 @@ class ClaudeChatController:
             self._view.add_note(QUESTION_REFUSED.format(problem=problem))
             return RESULT_HANDLED
         cancel = threading.Event()
+        self._turn_started = clock_value(self._clock)
         self._view.begin_turn(text)
         thread = threading.Thread(
             target=self._run, args=(text, cancel), name=THREAD_NAME, daemon=True

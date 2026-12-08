@@ -9,7 +9,11 @@ Screen: the chat pane (the launch banner of
 each redraw, with :data:`TUI_TIPS` and the status text, then an empty line,
 then the lines of :meth:`ChatController.lines`; each line a plain text
 fragment with a fixed style per ``class:*``, never parsed as HTML or ANSI,
-following the bottom line; ``/clear`` keeps the banner), one status bar
+following the bottom line; ``/clear`` keeps the banner; while a turn runs
+the pane ends with one progress line styled :data:`STYLE_PROGRESS`:
+:func:`ostack_agent.tui.progress.progress_line` of
+:meth:`ChatController.progress`, spinner frame, elapsed time and phase, cut
+to the width), one status bar
 line and one input line. With a non-empty ``NO_COLOR`` environment variable
 the style has no colors (:func:`style_rules`). The status is a string
 (shown as is) or a callable without arguments evaluated at every redraw
@@ -29,7 +33,9 @@ Keys (the pure ``*_action`` functions below, testable without
 - Ctrl-T: expands or collapses the last tool block.
 
 Every change of the view (also from the turn thread) asks for a redraw
-with ``Application.invalidate``. No child process, no network access, no
+with ``Application.invalidate``; the application also redraws every
+:data:`REFRESH_INTERVAL_S` seconds so the spinner and the elapsed time move
+without any event. No child process, no network access, no
 file access.
 """
 
@@ -40,6 +46,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ostack_agent import __version__
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
+from ostack_agent.tui.progress import progress_line
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -53,10 +60,13 @@ EXIT_OK = 0
 EXIT_INTERRUPTED = 130
 # Bounded wait for a cancelled turn when the application exits.
 EXIT_WAIT_S = 10.0
+# Periodic redraw: the spinner and the elapsed time move without events.
+REFRESH_INTERVAL_S = 0.25
 
 STYLE_STATUS = "class:status"
 STYLE_BANNER = "class:banner"
 STYLE_INPUT = "class:input"
+STYLE_PROGRESS = "class:progress"
 STYLE_PLAIN = ""
 
 # Fixed style per view class; anything else is shown unstyled.
@@ -71,6 +81,7 @@ STYLE_RULES = {
     "tool-status": "ansiyellow",
     "tool-body": "ansibrightblack",
     "note": "italic ansibrightblack",
+    "progress": "bold ansigreen",
     "status": "reverse",
     "input": "",
 }
@@ -169,18 +180,23 @@ def output_columns(output: Any) -> int:
 
 
 def chat_fragments(
-    lines: List[Tuple[str, str]], banner: Sequence[str] = ()
+    lines: List[Tuple[str, str]],
+    banner: Sequence[str] = (),
+    progress: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
     """Plain ``(style, text)`` fragments of the chat pane, one line each.
 
     ``banner`` lines (styled :data:`STYLE_BANNER`) and one empty line come
-    first when given; :func:`chat_rows` counts the lines.
+    first when given; a ``progress`` line (styled :data:`STYLE_PROGRESS`)
+    comes last when it is not None; :func:`chat_rows` counts the lines.
     """
     rows: List[Tuple[str, str]] = [(STYLE_BANNER, str(text)) for text in banner]
     if rows:
         rows.append((STYLE_PLAIN, ""))
     for style, text in lines:
         rows.append((style if style in _KNOWN_STYLES else STYLE_PLAIN, str(text)))
+    if progress is not None:
+        rows.append((STYLE_PROGRESS, str(progress)))
     out: List[Tuple[str, str]] = []
     for index, (style, text) in enumerate(rows):
         if index:
@@ -189,9 +205,29 @@ def chat_fragments(
     return out
 
 
-def chat_rows(lines: List[Tuple[str, str]], banner: Sequence[str] = ()) -> int:
-    """Number of lines :func:`chat_fragments` shows (banner and its empty line included)."""
-    return len(lines) + (len(banner) + 1 if banner else 0)
+def chat_rows(
+    lines: List[Tuple[str, str]], banner: Sequence[str] = (), progress: Optional[str] = None
+) -> int:
+    """Number of lines :func:`chat_fragments` shows (banner, empty line, progress)."""
+    return len(lines) + (len(banner) + 1 if banner else 0) + (1 if progress is not None else 0)
+
+
+def progress_text(controller: Any, columns: int) -> Optional[str]:
+    """The progress line of the running turn for ``columns`` columns; None when idle.
+
+    Never raises: a controller without ``progress`` or a failing one shows
+    no progress line.
+    """
+    try:
+        current = controller.progress()
+        if not isinstance(current, tuple) or len(current) != 2:
+            return None
+        phase, elapsed = current
+        if not isinstance(phase, str):
+            return None
+        return progress_line(phase, elapsed, columns)
+    except Exception:  # a broken progress source must never break the screen
+        return None
 
 
 def status_source(status: Status) -> Callable[[], str]:
@@ -250,8 +286,9 @@ def build_application(
         lines = controller.lines()
         columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
         banner = banner_lines(__version__, status_text(), columns, TUI_TIPS)
-        state["rows"] = chat_rows(lines, banner)
-        return chat_fragments(lines, banner)
+        progress = progress_text(controller, columns)
+        state["rows"] = chat_rows(lines, banner, progress)
+        return chat_fragments(lines, banner, progress)
 
     def chat_cursor() -> Point:
         # The cursor on the last line keeps the pane scrolled to the bottom.
@@ -307,6 +344,7 @@ def build_application(
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=True,
         mouse_support=False,
+        refresh_interval=REFRESH_INTERVAL_S,
         input=input,
         output=output,
     )

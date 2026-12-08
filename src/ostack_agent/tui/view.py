@@ -33,6 +33,16 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   ``str``, an exit code that is not an ``int``; an output that is not a
   ``str`` gives an empty body), other event types and events outside a
   turn are ignored (no exception, nothing shown);
+- :attr:`ChatView.phase` names what the running turn does, for the
+  progress line of the full-screen chat: :data:`PHASE_THINKING` after
+  ``begin_turn`` and after each tool result that reaches a tool block,
+  :data:`PHASE_WRITING` after a non-empty text delta, and for a tool block
+  ``reading skill <name>`` (``load_skill``), ``reading reference <path>``
+  (``read_reference``) or ``running: <command>``, always derived from the
+  tool block header (already cleaned, redacted and scrubbed; never the raw
+  model arguments), cleaned, redacted and scrubbed once more and cut to
+  :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`; ``None`` outside a turn.
+  Events that show nothing leave it unchanged;
 - ``add_note(text)`` adds one static note line (cleaned, redacted and
   scrubbed like every other line), during a turn or between turns;
 - ``end_turn(result)`` finishes the last segment; every answer segment then
@@ -58,7 +68,12 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 
 from ostack_agent.agent.live_text import LiveText
 from ostack_agent.agent.loop import STOP_DONE, ToolOutput, TurnResult
-from ostack_agent.agent.provider import TextDelta, ToolCall
+from ostack_agent.agent.provider import (
+    LOAD_SKILL_TOOL_NAME,
+    READ_REFERENCE_TOOL_NAME,
+    TextDelta,
+    ToolCall,
+)
 from ostack_agent.agent.transcript import clean_text
 from ostack_agent.agent_app import (
     CLEAR_COMMAND,
@@ -86,6 +101,15 @@ MORE_LINES = "[{count} more lines]"
 LIVE_REPLACED = "[live view replaced by the final answer]"
 EMPTY_VALUE = "-"
 TAB = "    "
+
+# Phases of a running turn (ChatView.phase).
+PHASE_THINKING = "thinking..."
+PHASE_WRITING = "writing the answer..."
+PHASE_SKILL = "reading skill {name}"
+PHASE_REFERENCE = "reading reference {path}"
+PHASE_RUNNING = "running: {command}"
+# Tool block headers start with this prefix (agent_app.tool_call_line/tool_use_line).
+HEADER_PREFIX = "> "
 
 # Style classes of the rendered lines.
 STYLE_USER = "class:user"
@@ -269,6 +293,12 @@ class ChatView:
         self._segment: Optional[_AnswerBlock] = None
         self._turn_answers: List[_AnswerBlock] = []
         self._turn_tools: List[_ToolBlock] = []
+        self._phase: Optional[str] = None
+
+    @property
+    def phase(self) -> Optional[str]:
+        """What the running turn does (one redacted line); None outside a turn."""
+        return self._phase if self._active else None
 
     @property
     def turn_active(self) -> bool:
@@ -289,6 +319,7 @@ class ChatView:
         line = _shown(display_line(question, secrets=self._secrets), self._secrets)
         self._blocks.append(_UserBlock(line))
         self._active = True
+        self._phase = PHASE_THINKING
         self._segment = None
         self._turn_answers = []
         self._turn_tools = []
@@ -334,6 +365,7 @@ class ChatView:
                 line += ": " + display_line(str(result.error), secrets=self._secrets)
             self._blocks.append(_NoteBlock(_shown(line, self._secrets)))
         self._active = False
+        self._phase = None
         self._segment = None
         self._turn_answers = []
         self._turn_tools = []
@@ -350,6 +382,7 @@ class ChatView:
         if self._active:
             raise RuntimeError(TURN_ACTIVE)
         self._blocks = []
+        self._phase = None
 
     def toggle_tool(self, index: int) -> bool:
         """Expand or collapse tool block ``index`` (0 = first); the new state.
@@ -406,6 +439,7 @@ class ChatView:
             self._turn_answers.append(self._segment)
         segment = self._segment
         segment.lines.extend(_shown(line, self._secrets) for line in segment.live.feed(delta))
+        self._phase = PHASE_WRITING
 
     def _close_segment(self) -> None:
         segment = self._segment
@@ -435,6 +469,8 @@ class ChatView:
         block = _ToolBlock(call_id=call_id, header=header)
         self._blocks.append(block)
         self._turn_tools.append(block)
+        name = call.name if isinstance(call.name, str) else None
+        self._phase = self._tool_phase(header, name)
 
     def _tool_output(self, output: ToolOutput) -> None:
         if not isinstance(output.tool_call_id, str):
@@ -446,6 +482,7 @@ class ChatView:
             if block.status is None and block.call_id == output.tool_call_id:
                 block.status = _shown(tool_output_line(output), self._secrets)
                 block.body = self._tool_body(output.output)
+                self._phase = PHASE_THINKING
                 return
 
     def _tool_use(self, view: ToolUseView) -> None:
@@ -457,6 +494,7 @@ class ChatView:
         block = _ToolBlock(call_id=call_id, header=header)
         self._blocks.append(block)
         self._turn_tools.append(block)
+        self._phase = self._tool_phase(header, None)
 
     def _tool_result(self, view: ToolResultView) -> None:
         if not isinstance(view.tool_use_id, str) or not isinstance(view.is_error, bool):
@@ -468,7 +506,25 @@ class ChatView:
                 if isinstance(output, str):
                     output = alias_paths(output, self._aliases)
                 block.body = self._tool_body(output)
+                self._phase = PHASE_THINKING
                 return
+
+    def _tool_phase(self, header: str, name: Optional[str]) -> str:
+        """The phase of a tool block from its shown ``header`` (never raw arguments).
+
+        ``name`` is the tool name of an openai-compat call (None for a
+        claude-code tool use): only it selects the skill/reference wording.
+        """
+        rest = header[len(HEADER_PREFIX) :] if header.startswith(HEADER_PREFIX) else header
+        phase = PHASE_RUNNING.format(command=rest)
+        for tool, template, key in (
+            (LOAD_SKILL_TOOL_NAME, PHASE_SKILL, "name"),
+            (READ_REFERENCE_TOOL_NAME, PHASE_REFERENCE, "path"),
+        ):
+            start = tool + " "
+            if name == tool and rest.startswith(start):
+                phase = template.format(**{key: rest[len(start) :]})
+        return _shown(display_line(phase, secrets=self._secrets), self._secrets)
 
     def _tool_body(self, output: Any) -> List[str]:
         if not isinstance(output, str):

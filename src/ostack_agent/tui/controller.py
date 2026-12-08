@@ -3,8 +3,10 @@
 :class:`ChatController` owns one :class:`~ostack_agent.tui.view.ChatView`,
 the conversation history and at most one running turn. A UI calls
 :meth:`~ChatController.submit` with each input line, :meth:`cancel` for
-Ctrl-C, :meth:`lines` to draw and :meth:`toggle_last_tool` to expand the
-last tool block; ``on_change()`` (optional, set at construction or later
+Ctrl-C, :meth:`lines` to draw, :meth:`progress` for the progress line
+(``(phase, elapsed seconds)`` of the running turn from the injected
+monotonic ``clock``, None when idle) and :meth:`toggle_last_tool` to expand
+the last tool block; ``on_change()`` (optional, set at construction or later
 with :meth:`~ChatController.set_on_change`) is called after every change of
 the view, outside the lock, from the UI thread or the turn thread (its
 exceptions are swallowed: a broken redraw never ends a turn).
@@ -53,6 +55,7 @@ last turn thread, including its final ``on_change``, has finished.
 No terminal, no UI library, no child process, no network access.
 """
 
+import math
 import threading
 import time
 from datetime import datetime
@@ -108,6 +111,33 @@ QUESTION_REFUSED = f"{PROG} chat: {{problem}}"
 
 RunTurn = Callable[..., TurnResult]
 Clock = Callable[[], datetime]
+Progress = Optional[Tuple[str, float]]
+
+
+def clock_value(clock: Callable[[], float]) -> Optional[float]:
+    """``clock()`` as a finite float; None when it raises or gives anything else."""
+    try:
+        value = clock()
+    except Exception:  # a broken clock must never break a turn or a redraw
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:  # an int too big for a float
+        return None
+    return value if math.isfinite(value) else None
+
+
+def turn_elapsed(clock: Callable[[], float], started: Optional[float]) -> float:
+    """Seconds since ``started`` by ``clock`` (0.0 when unknown, negative or not finite)."""
+    now = clock_value(clock)
+    if now is None or started is None:
+        return 0.0
+    elapsed = now - started
+    if not math.isfinite(elapsed):  # e.g. 1e308 - -1e308
+        return 0.0
+    return max(elapsed, 0.0)
 
 
 def _check_on_change(on_change: Any) -> None:
@@ -161,6 +191,8 @@ class ChatController:
         self._last_thread: Optional[threading.Thread] = None
         # True once the active turn delivered an event to the view.
         self._events_seen = False
+        # clock() when the active turn started (None: unknown).
+        self._turn_started: Optional[float] = None
         self._cancel: Optional[threading.Event] = None
         # Export and /model messages are collected here (UI thread only),
         # then shown as notes.
@@ -190,6 +222,18 @@ class ChatController:
         """A copy of the rendered view: ``(style class, text)`` per line."""
         with self._lock:
             return list(self._view.render())
+
+    def progress(self) -> Progress:
+        """``(phase, elapsed seconds)`` of the running turn; None when idle.
+
+        The phase is :attr:`ChatView.phase` (one redacted line); the elapsed
+        time comes from the injected ``clock`` (0.0 when it fails).
+        """
+        with self._lock:
+            phase = self._view.phase
+            if phase is None:
+                return None
+            return phase, turn_elapsed(self._clock, self._turn_started)
 
     def set_on_change(self, on_change: Optional[Callable[[], None]]) -> None:
         """Install (or remove with None) the redraw callback."""
@@ -352,6 +396,7 @@ class ChatController:
             return RESULT_HANDLED
         cancel = threading.Event()
         self._events_seen = False
+        self._turn_started = clock_value(self._clock)
         self._view.begin_turn(text)
         # The turn keeps the provider and limits it started with.
         thread = threading.Thread(
