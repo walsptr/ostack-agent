@@ -58,7 +58,9 @@ store/remove the provider token pasted by the operator, without reading
 state from `config.yaml` and the token file, no process, no write, never a
 secret or path; it reuses the launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
-command or option with exit 2 and a fixed line that never echoes it).
+command or option with exit 2 and a fixed line that never echoes it; every
+usage error of `chat`/`ask`/`eval` is also exit 2 with a fixed line, before
+the nesting guard).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched

@@ -1168,7 +1168,15 @@ Two commands are installed:
   any other tool command, unknown command or unknown option) is a usage
   error (exit 2) with the fixed line `ostack-agent: unknown command (see
   'ostack-agent --help')`; the argument is never repeated, so a token
-  pasted in the wrong place is not printed.
+  pasted in the wrong place is not printed. Every usage error of `chat`,
+  `ask` and `eval` (an extra argument, an unknown option, an invalid or
+  missing option value, `ask` without a question) is the same kind of
+  fixed line, for example `ostack-agent chat: invalid arguments (see
+  'ostack-agent chat --help')` (exit 2, nothing on stdout); an invalid
+  `eval` scenario name (an unknown `eval` option is read as a name) prints
+  `ostack-agent eval: invalid scenario name (...)`. Usage errors are
+  reported before the nesting check below, before `config.yaml` or the
+  token is read and before any process starts.
 - `ostack` is the strictly read-only tool that the skills call (the runtime
   profile allows `ostack` without a prompt, never `ostack-agent`). It also
   keeps `ostack chat` and `ostack ask`, which are deprecated: use
@@ -2533,6 +2541,18 @@ login <anything>` exits 2 with one fixed line and never echoes the argument
 (paste the token at the prompt or on stdin instead). On a terminal where
 echo cannot be turned off, `login` fails with `ostack-agent: login: cannot
 read the token` instead of reading the token with echo.
+
+**Whose login this is.** The token belongs to the Claude account of the
+operator who runs `claude setup-token`; every `claude-code` session started
+by this OS user (`ostack-agent`) runs on that account. The token is stored
+per OS user, only for the `ostack-agent` user, in
+`~/.config/ostack-agent/provider-token` with mode `600`. Where your data
+goes is always visible: the provider and the model are shown in the start
+banner, in the status bar of the full-screen chat and by `ostack-agent
+status`. When several operators share the `ostack-agent` user, they all use
+the account of that one token: shared use needs a plan or account whose
+terms allow it (for example a team or organization account), not a
+personal subscription.
 
 The stored token is used automatically by `ostack-agent ask` and
 `ostack-agent chat` (line-based and full-screen) with `agent: provider:

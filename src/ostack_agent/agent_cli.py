@@ -33,7 +33,10 @@ redacted lines; it reads ``config.yaml`` and the token file, runs no
 process and writes no file). Any other subcommand or unknown option is a
 usage error (exit 2) with the fixed :data:`UNKNOWN_COMMAND` line that never
 repeats the argument (:class:`AgentGroup`), so the runtime profile only
-needs ``Bash(ostack:*)`` and a token typed in the wrong place is not echoed. Inside an agent
+needs ``Bash(ostack:*)`` and a token typed in the wrong place is not echoed.
+A usage error of ``chat``, ``ask`` or ``eval`` is the fixed
+:func:`invalid_arguments` line of that command (:class:`AgentCommand`),
+also exit 2 and before the nesting guard. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
 entry point exits 1 before reading the config
 (:func:`ostack_agent.cli.refuse_nested_session`), so an agent session cannot
@@ -50,25 +53,57 @@ import getpass
 import os
 import sys
 import warnings
-from typing import Any, Callable, List, Mapping, NoReturn, Optional, Tuple
+from typing import Any, Callable, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 import typer
-from typer.core import TyperGroup
+from typer.core import TyperCommand, TyperGroup
 
 from ostack_agent import __version__, agent_app, cli, provider_token
 from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.exit_signals import ExitSignals
 
-try:  # newer typer ships its own copy of click
-    from typer.core import _click as _click_impl
-except ImportError:  # older typer uses click itself
-    import click as _click_impl  # type: ignore[no-redef]
 
-UsageError = _click_impl.exceptions.UsageError
+def usage_error_classes(modules: Sequence[Any]) -> Tuple[type, ...]:
+    """The distinct ``exceptions.UsageError`` classes of the click ``modules``.
+
+    Newer typer ships its own copy of click (``typer.core._click``) whose
+    ``UsageError`` is not the class of ``click`` itself; both are caught
+    when both exist. A module without that class (or ``None``) is skipped;
+    the order is kept and a class is listed once.
+    """
+    found: List[type] = []
+    for module in modules:
+        exceptions = getattr(module, "exceptions", None)
+        cls = getattr(exceptions, "UsageError", None)
+        if isinstance(cls, type) and issubclass(cls, Exception) and cls not in found:
+            found.append(cls)
+    return tuple(found)
+
+
+def click_modules() -> List[Any]:
+    """The importable click modules: typer's own copy first, then ``click``."""
+    modules: List[Any] = []
+    try:  # newer typer ships its own copy of click
+        from typer.core import _click as typer_click
+
+        modules.append(typer_click)
+    except ImportError:  # older typer uses click itself
+        pass
+    try:
+        import click
+
+        modules.append(click)
+    except ImportError:  # newer typer does not need click
+        pass
+    return modules
+
+
+USAGE_ERRORS: Tuple[type, ...] = usage_error_classes(click_modules())
 
 PROG = "ostack-agent"
 TUI_HINT = f"{PROG}: full-screen chat needs the optional extra: pip install 'ostack-agent[tui]'"
 UNKNOWN_COMMAND = f"{PROG}: unknown command (see '{PROG} --help')"
+INVALID_ARGUMENTS = "{prog} {command}: invalid arguments (see '{prog} {command} --help')"
 
 
 class AgentGroup(TyperGroup):
@@ -83,18 +118,48 @@ class AgentGroup(TyperGroup):
     def parse_args(self, ctx: Any, args: List[str]) -> List[str]:
         try:
             return super().parse_args(ctx, args)
-        except UsageError:
-            _unknown_command()
+        except USAGE_ERRORS:
+            _usage_error(UNKNOWN_COMMAND)
 
     def resolve_command(self, ctx: Any, args: List[str]) -> Tuple[Optional[str], Any, List[str]]:
         try:
             return super().resolve_command(ctx, args)
-        except UsageError:
-            _unknown_command()
+        except USAGE_ERRORS:
+            _usage_error(UNKNOWN_COMMAND)
 
 
-def _unknown_command() -> NoReturn:
-    typer.echo(UNKNOWN_COMMAND, err=True, color=False)
+#: The subcommands parsed by :class:`AgentCommand` (their fixed names).
+ARGUMENT_CHECKED_COMMANDS = ("chat", "ask", "eval")
+
+
+def invalid_arguments(command: str) -> str:
+    """The fixed usage error line of the subcommand ``command`` (a constant)."""
+    if command not in ARGUMENT_CHECKED_COMMANDS:
+        return UNKNOWN_COMMAND
+    return INVALID_ARGUMENTS.format(prog=PROG, command=command)
+
+
+class AgentCommand(TyperCommand):
+    """A subcommand whose usage errors never repeat the arguments.
+
+    click reports ``Got unexpected extra argument (X)``, ``No such option:
+    X`` or ``Invalid value ...`` with the argument in the message; a token
+    pasted as ``ostack-agent chat <TOKEN>`` would then be printed. Every
+    usage error while parsing the arguments prints the fixed
+    :func:`invalid_arguments` line of this command on stderr instead and
+    exits 2, before the command runs (so before the nesting guard, the
+    config, the token and any process).
+    """
+
+    def parse_args(self, ctx: Any, args: List[str]) -> List[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except USAGE_ERRORS:
+            _usage_error(invalid_arguments(str(self.name)))
+
+
+def _usage_error(line: str) -> NoReturn:
+    typer.echo(line, err=True, color=False)
     raise typer.Exit(code=cli.USAGE_EXIT)
 
 
@@ -227,7 +292,7 @@ def _chat(allow_user: Optional[str]) -> None:
     cli.run_chat(allow_user=allow_user)
 
 
-@app.command("chat")
+@app.command("chat", cls=AgentCommand)
 def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     """Start an interactive agent session.
 
@@ -243,7 +308,7 @@ def chat(allow_user: Optional[str] = cli.AllowUserOpt) -> None:
     _chat(allow_user)
 
 
-@app.command("ask")
+@app.command("ask", cls=AgentCommand)
 def ask(
     question: str = typer.Argument(
         ..., help="The question (use -- before a leading '-'); never passed as an option."
@@ -282,7 +347,7 @@ EvalNamesArg = typer.Argument(
 )
 
 
-@app.command("eval", context_settings={"ignore_unknown_options": True})
+@app.command("eval", cls=AgentCommand, context_settings={"ignore_unknown_options": True})
 def eval_command(
     names: Optional[List[str]] = EvalNamesArg,
     scenario_dir: str = typer.Option(
@@ -306,6 +371,10 @@ def eval_command(
     scenario content and the loaded skills are sent to the provider. Exit
     code 0 when every scenario passed, 1 otherwise.
     """
+    # A bad name (also an unknown option, collected as a name) is a usage
+    # error: refused before the nesting guard, never echoed.
+    if not all(agent_app.valid_scenario_name(name) for name in names or []):
+        _usage_error(agent_app.EVAL_BAD_NAME)
     cli.refuse_nested_session(PROG)
     code = agent_app.run_eval_command(
         names or [],
