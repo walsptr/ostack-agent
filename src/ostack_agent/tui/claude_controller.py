@@ -172,7 +172,7 @@ class ClaudeChatController:
         _check_on_change(on_change)
         self._secrets: Tuple[str, ...] = checked_secrets(secrets)
         self._aliases = checked_aliases(aliases)
-        self._view = ChatView(self._secrets, self._aliases)
+        self._view = ChatView(self._secrets, self._aliases, clock=clock)
         self._session = session
         self._clock = clock
         # clock() when the active turn started (None: unknown).

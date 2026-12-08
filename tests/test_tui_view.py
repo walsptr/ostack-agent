@@ -13,7 +13,7 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 from ostack_agent import agent_app, cli
-from ostack_agent.agent import live_text
+from ostack_agent.agent import live_text, tools
 from ostack_agent.agent.loop import (
     STOP_CANCELLED,
     STOP_DONE,
@@ -41,7 +41,8 @@ from ostack_agent.tui.view import (
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
-    STYLE_TOOL_STATUS,
+    STYLE_TOOL_DENIED,
+    STYLE_TOOL_FAILED,
     STYLE_USER,
     TURN_CANCELLED,
     ChatView,
@@ -270,20 +271,17 @@ def test_tool_block_collapsed_by_default_then_expanded() -> None:
     assert v.render()[-1] == (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS))
     output = ToolOutput("c1", 0, "ID   Name\n1    web-1\n")
     v.on_event(output)
-    status = agent_app.tool_output_line(output)
-    assert v.render()[1:] == [
-        (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS)),
-        (STYLE_TOOL_STATUS, status),
-    ]
+    # No clock: one compact line without a duration.
+    compact = agent_app.tool_call_line(call, SECRETS) + "  exit 0, 2 lines"
+    assert v.render()[1:] == [(STYLE_TOOL, compact)]
     assert v.toggle_tool(0) is True
     assert v.render()[1:] == [
-        (STYLE_TOOL, agent_app.tool_call_line(call, SECRETS)),
-        (STYLE_TOOL_STATUS, status),
+        (STYLE_TOOL, compact),
         (STYLE_TOOL_BODY, "ID   Name"),
         (STYLE_TOOL_BODY, "1    web-1"),
     ]
     assert v.toggle_last_tool() is False
-    assert len(v.render()) == 3
+    assert len(v.render()) == 2
 
 
 def test_tool_header_never_shows_raw_model_data() -> None:
@@ -304,13 +302,11 @@ def test_tool_output_attaches_by_id() -> None:
     v.on_event(ToolOutput("a", 0, "ay\n"))
     v.toggle_tool(0)
     v.toggle_tool(1)
-    assert _texts(v)[1:] == [
-        "> ostack info server",
-        "  exit_code 0, 1 lines",
-        "ay",
-        "> ostack detect",
-        "  exit_code 1, 1 lines",
-        "bee",
+    assert v.render()[1:] == [
+        (STYLE_TOOL, "> ostack info server  exit 0, 1 lines"),
+        (STYLE_TOOL_BODY, "ay"),
+        (STYLE_TOOL_FAILED, "> ostack detect  exit 1, 1 lines"),
+        (STYLE_TOOL_BODY, "bee"),
     ]
 
 
@@ -338,7 +334,7 @@ def test_second_output_for_the_same_id_is_ignored() -> None:
     v.on_event(ToolOutput("c1", 0, "one\n"))
     v.on_event(ToolOutput("c1", 3, "two\n"))
     v.toggle_last_tool()
-    assert _texts(v)[2:] == ["  exit_code 0, 1 lines", "one"]
+    assert _texts(v)[1:] == ["> ostack info server  exit 0, 1 lines", "one"]
 
 
 def test_non_text_tool_output_has_an_empty_body() -> None:
@@ -347,7 +343,7 @@ def test_non_text_tool_output_has_an_empty_body() -> None:
     v.on_event(_call("c1"))
     v.on_event(ToolOutput("c1", 0, b"bytes"))  # type: ignore[arg-type]
     v.toggle_last_tool()
-    assert _texts(v)[1:] == ["> ostack info server", "  exit_code 0, 0 lines"]
+    assert _texts(v)[1:] == ["> ostack info server  exit 0, 0 lines"]
 
 
 def test_tool_body_is_redacted_cut_and_capped() -> None:
@@ -377,13 +373,202 @@ def test_tool_body_is_redacted_cut_and_capped() -> None:
     _assert_clean(v)
 
 
+class FakeClock:
+    """A monotonic clock the test moves by hand."""
+
+    def __init__(self, now: Any = 100.0) -> None:
+        self.now = now
+
+    def __call__(self) -> Any:
+        if isinstance(self.now, BaseException):
+            raise self.now
+        return self.now
+
+
+def test_compact_tool_line_with_duration() -> None:
+    clock = FakeClock()
+    v = ChatView(SECRETS, clock=clock)
+    v.begin_turn("q")
+    call = _call("c1", ["cp-health"])
+    v.on_event(call)
+    # Running: the header alone, no duration or status.
+    assert v.render()[1:] == [(STYLE_TOOL, "> ostack cp-health")]
+    clock.now = 102.15
+    v.on_event(ToolOutput("c1", 0, "a\nb\n"))
+    assert v.render()[1:] == [(STYLE_TOOL, "> ostack cp-health  2.1s  exit 0, 2 lines")]
+    # The phase of item 2 is unchanged.
+    assert v.phase == view.PHASE_THINKING
+
+
+def test_compact_tool_line_claude_code() -> None:
+    from ostack_agent.providers.claude_code import ToolResultView as TRV
+    from ostack_agent.providers.claude_code import ToolUseView as TUV
+
+    clock = FakeClock(5)
+    v = ChatView(clock=clock)
+    v.begin_turn("q")
+    v.on_event(TUV("t1", "Bash", "ostack detect"))
+    v.on_event(TUV("t2", "Bash", "ostack cp-health"))
+    clock.now = 5.8
+    v.on_event(TRV("t1", False, "rhosp\n"))
+    clock.now = 75
+    v.on_event(TRV("t2", True, "boom\n"))
+    assert v.render()[1:] == [
+        (STYLE_TOOL, "> ostack detect  0.8s  exit ok, 1 lines"),
+        (STYLE_TOOL_FAILED, "> ostack cp-health  1m10s  exit error, 1 lines"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "seconds, shown",
+    [
+        (0, "0.0s"),
+        (0.85, "0.8s"),
+        (2.1, "2.1s"),
+        (59.99, "59.9s"),
+        (59.99999999, "59.9s"),
+        (5.8 - 5, "0.8s"),
+        (60, "1m00s"),
+        (65.7, "1m05s"),
+        (3723, "1h02m03s"),
+        (-0.1, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (10**400, None),
+        (True, None),
+        ("2", None),
+        (None, None),
+    ],
+)
+def test_format_duration(seconds: Any, shown: Optional[str]) -> None:
+    assert view.format_duration(seconds) == shown
+
+
+@pytest.mark.parametrize(
+    "clock",
+    [
+        None,
+        FakeClock(RuntimeError("broken clock")),
+        FakeClock(float("nan")),
+        FakeClock(float("inf")),
+        FakeClock("100"),
+        FakeClock(True),
+        FakeClock(10**400),
+    ],
+)
+def test_duration_left_out_without_a_usable_clock(clock: Any) -> None:
+    v = ChatView(clock=clock)
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["detect"]))
+    v.on_event(ToolOutput("c1", 0, "x\n"))
+    v.end_turn(_result())
+    assert _texts(v)[1:] == ["> ostack detect  exit 0, 1 lines"]
+
+
+def test_duration_left_out_when_negative_or_clock_fails_at_the_result() -> None:
+    clock = FakeClock(100.0)
+    v = ChatView(clock=clock)
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["detect"]))
+    v.on_event(_call("c2", ["cp-health"]))
+    clock.now = 99.0  # the clock went backwards
+    v.on_event(ToolOutput("c1", 0, ""))
+    clock.now = ValueError("gone")
+    v.on_event(ToolOutput("c2", 0, ""))
+    assert _texts(v)[1:] == [
+        "> ostack detect  exit 0, 0 lines",
+        "> ostack cp-health  exit 0, 0 lines",
+    ]
+
+
+def test_clock_must_be_callable() -> None:
+    with pytest.raises(TypeError):
+        ChatView(clock=5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ChatView((), (), 5)  # type: ignore[misc]  # keyword-only
+
+
+@pytest.mark.parametrize(
+    "code, output, style",
+    [
+        (0, "fine\n", STYLE_TOOL),
+        # exit 0 is a success even when the text looks like a refusal
+        (0, tools.REFUSED_METACHAR, STYLE_TOOL),
+        (1, "ostack info: no such server\n", STYLE_TOOL_FAILED),
+        (1, tools.INTERNAL_ERROR.format(name="KeyError"), STYLE_TOOL_FAILED),
+        (2, "Usage: ostack [OPTIONS]\n", STYLE_TOOL_FAILED),
+        (2, tools.REFUSED_METACHAR, STYLE_TOOL_DENIED),
+        (2, tools.REFUSED_SUBCOMMAND, STYLE_TOOL_DENIED),
+        (2, tools.REFUSED_AGENT, STYLE_TOOL_DENIED),
+        (1, tools.GUARD_REFUSED + "\n", STYLE_TOOL_DENIED),
+        # the refusal must come first
+        (1, "partial\n" + tools.GUARD_REFUSED, STYLE_TOOL_FAILED),
+        (1, b"bytes", STYLE_TOOL_FAILED),
+    ],
+)
+def test_tool_states_have_their_own_style(code: int, output: Any, style: str) -> None:
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["detect"]))
+    v.on_event(ToolOutput("c1", code, output))
+    v.end_turn(_result())
+    (got_style, text) = v.render()[1]
+    assert got_style == style
+    assert text.startswith("> ostack detect  exit " + str(code) + ", ")
+
+
+def test_real_refusal_from_run_ostack_is_denied() -> None:
+    result = tools.run_ostack(["info", "a;b"])
+    v = ChatView()
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["info", "a"]))
+    v.on_event(ToolOutput("c1", result.exit_code, result.output))
+    v.end_turn(_result())
+    assert v.render()[1] == (STYLE_TOOL_DENIED, "> ostack info a  exit 2, 1 lines")
+
+
+def test_compact_line_never_leaks_and_stays_in_width() -> None:
+    clock = FakeClock(1.0)
+    v = ChatView(SECRETS, clock=clock)
+    v.begin_turn("q")
+    long_arg = "x" * (agent_app.MAX_LINE_CHARS * 2)
+    v.on_event(_call("c1", ["info", "server", FAKE_KEY, "password=hunter2", long_arg]))
+    v.on_event(_call("c2", ["info", FAKE_URL, "password=hunter2"]))
+    clock.now = 4.5
+    output = f"{FAKE_KEY}\npassword=hunter2\n\x1b[2J{FAKE_URL}\n"
+    v.on_event(ToolOutput("c1", 1, output))
+    v.on_event(ToolOutput("c2", 0, output))
+    v.end_turn(_result())
+    v.toggle_tool(0)
+    v.toggle_tool(1)
+    _assert_clean(v)
+    lines = v.render()
+    for _, text in lines:
+        assert len(text) <= agent_app.MAX_LINE_CHARS
+    first = lines[1]
+    assert first[0] == STYLE_TOOL_FAILED
+    # The header is cut, the duration and status stay visible.
+    assert first[1].endswith("x  3.5s  exit 1, 3 lines")
+    assert len(first[1]) == agent_app.MAX_LINE_CHARS
+    second = [t for s, t in lines if s == STYLE_TOOL]
+    assert second and second[0].endswith("  3.5s  exit 0, 3 lines")
+
+
+def test_line_mode_status_lines_unchanged() -> None:
+    # The compact TUI line never changes the stderr lines of the line-based chat.
+    from ostack_agent.providers.claude_code import ToolResultView as TRV
+
+    assert agent_app.tool_output_line(ToolOutput("c1", 0, "a\nb\n")) == "  exit_code 0, 2 lines"
+    assert agent_app.tool_result_line(TRV("t1", True, "a\n")) == "  exit error, 1 lines"
+
+
 def test_empty_tool_output_has_no_body() -> None:
     v = ChatView()
     v.begin_turn("q")
     v.on_event(_call("c1"))
     v.on_event(ToolOutput("c1", 0, "\n \n"))
     v.toggle_last_tool()
-    assert [s for s, _ in v.render()] == [STYLE_USER, STYLE_TOOL, STYLE_TOOL_STATUS]
+    assert [s for s, _ in v.render()] == [STYLE_USER, STYLE_TOOL]
 
 
 def test_toggle_tool_index_rules() -> None:
@@ -722,11 +907,13 @@ def test_parse_command_model_refused_names_match_line_based_chat(line: str) -> N
 # isolation
 # --------------------------------------------------------------------------
 
-_ALLOWED_STDLIB = {"dataclasses", "typing"}
+_ALLOWED_STDLIB = {"dataclasses", "math", "typing"}
 _ALLOWED_PACKAGE = (
     "ostack_agent.agent",
     "ostack_agent.agent_app",
     "ostack_agent.redact",
+    # Pure progress-line helpers (format_elapsed), standard library only.
+    "ostack_agent.tui.progress",
 )
 
 
@@ -872,7 +1059,7 @@ def test_tool_output_only_matches_current_turn() -> None:
     v.begin_turn("q2")
     v.on_event(ToolOutput("reused", 0, "must not attach\n"))
     v.end_turn(_result())
-    assert "  exit_code 0, 1 lines" not in _texts(v)
+    assert _texts(v)[:2] == ["q1", "> ostack info server"]  # still running
     v.begin_turn("q3")
     v.on_event(_call("reused", ["detect"]))
     v.on_event(ToolOutput("reused", 0, "mine\n"))
@@ -880,8 +1067,8 @@ def test_tool_output_only_matches_current_turn() -> None:
     v.toggle_tool(0)
     v.toggle_tool(1)
     texts = _texts(v)
-    assert texts.count("  exit_code 0, 1 lines") == 1
-    assert texts[texts.index("> ostack detect") + 1 :][:2] == ["  exit_code 0, 1 lines", "mine"]
+    assert sum("exit 0" in text for text in texts) == 1
+    assert texts[texts.index("> ostack detect  exit 0, 1 lines") + 1] == "mine"
     assert "must not attach" not in texts
 
 
@@ -928,8 +1115,10 @@ def test_claude_tool_use_and_result_blocks() -> None:
     v.toggle_tool(0)
     assert v.render() == [
         (STYLE_USER, "q"),
-        (STYLE_TOOL, agent_app.tool_use_line(use, SECRETS, ALIASES)),
-        (STYLE_TOOL_STATUS, agent_app.tool_result_line(result)),
+        (
+            STYLE_TOOL_FAILED,
+            agent_app.tool_use_line(use, SECRETS, ALIASES) + "  exit error, 3 lines",
+        ),
         (STYLE_TOOL_BODY, "./a"),
         (STYLE_TOOL_BODY, "password=***"),
         (STYLE_TOOL_BODY, "***"),
@@ -954,7 +1143,7 @@ def test_claude_tool_result_malformed_ignored() -> None:
     v.end_turn(_result())
     assert v.tool_count == 2
     v.toggle_tool(0)
-    assert _texts(v) == ["q", "> ostack detect", "  exit ok, 0 lines", "> ostack x"]
+    assert _texts(v) == ["q", "> ostack detect  exit ok, 0 lines", "> ostack x"]
 
 
 @pytest.mark.parametrize(

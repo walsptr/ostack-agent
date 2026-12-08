@@ -236,6 +236,23 @@ def test_refusal_messages_are_fixed() -> None:
     }
 
 
+def test_every_refusal_starts_with_the_refused_prefix() -> None:
+    # The TUI shows a tool result that starts with REFUSED_PREFIX as denied.
+    for message in (
+        tools.REFUSED_COUNT,
+        tools.REFUSED_TYPE,
+        tools.REFUSED_LENGTH,
+        tools.REFUSED_SUBCOMMAND,
+        tools.REFUSED_AGENT,
+        tools.REFUSED_CONTROL,
+        tools.REFUSED_METACHAR,
+        tools.GUARD_REFUSED,
+    ):
+        assert message.startswith(tools.REFUSED_PREFIX), message
+    assert tools.REFUSED_PREFIX == "ostack tool: refused"
+    assert not tools.INTERNAL_ERROR.startswith(tools.REFUSED_PREFIX)
+
+
 def test_limits_are_inclusive(spy: AppSpy) -> None:
     run_ostack(["info"] + ["x"] * (MAX_ARGS - 1))
     run_ostack(["info", "x" * MAX_ARG_LEN])

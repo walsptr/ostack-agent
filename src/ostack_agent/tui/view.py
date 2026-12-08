@@ -13,8 +13,8 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   segment and adds a tool block, collapsed by default, whose header is
   :func:`~ostack_agent.agent_app.tool_call_line` (never the raw model data);
 - :class:`~ostack_agent.agent.loop.ToolOutput` is attached to the tool
-  block with the same ``tool_call_id``: status line
-  :func:`~ostack_agent.agent_app.tool_output_line` and a body of the output
+  block with the same ``tool_call_id``: a status ``exit <code>, <N> lines``
+  and a body of the output
   scrubbed, cleaned, redacted and scrubbed again, each line cut to
   :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`, at most
   :data:`MAX_TOOL_BODY_LINES` lines plus a ``[N more lines]`` marker;
@@ -25,10 +25,22 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   block whose header is :func:`~ostack_agent.agent_app.tool_use_line` (with
   the ``aliases`` given at construction) and
   ``ToolResultView`` gives it the
-  status line :func:`~ostack_agent.agent_app.tool_result_line` and a body
+  status ``exit ok|error, <N> lines`` and a body
   made like the one of a ``ToolOutput`` (paths aliased first); a
   ``SessionInfo`` (session id,
   cwd), ``Usage`` and ``ResultInfo`` show nothing;
+- a finished tool block renders as ONE line
+  ``<header>  <duration>  <status>`` (:data:`STYLE_TOOL` on success,
+  :data:`STYLE_TOOL_FAILED` for a non-zero exit code or a claude-code
+  ``is_error``, :data:`STYLE_TOOL_DENIED` for an openai-compat output that
+  starts with the refusal prefix of :mod:`ostack_agent.agent.tools`); a
+  running one renders as its header alone. The duration is measured with the
+  injected monotonic ``clock`` from the tool call to its result
+  (:func:`format_duration`) and left out when there is no clock, the clock
+  fails or the value is not finite or negative. The line is scrubbed once
+  more and cut to :data:`~ostack_agent.agent_app.MAX_LINE_CHARS` (the header
+  is shortened first, so the status stays visible); an expanded block shows
+  its body below it;
 - unknown tool call ids, malformed tool outputs (an id that is not a
   ``str``, an exit code that is not an ``int``; an output that is not a
   ``str`` gives an empty body), other event types and events outside a
@@ -66,8 +78,9 @@ status bar and the slash commands with the rules of the line-based chat.
 Pure module: no I/O, no processes, no threads, no UI library.
 """
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 from ostack_agent.agent.live_text import LiveText
 from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, ToolOutput, TurnResult
@@ -77,6 +90,7 @@ from ostack_agent.agent.provider import (
     TextDelta,
     ToolCall,
 )
+from ostack_agent.agent.tools import REFUSED_PREFIX
 from ostack_agent.agent.transcript import clean_text
 from ostack_agent.agent_app import (
     CLEAR_COMMAND,
@@ -93,11 +107,10 @@ from ostack_agent.agent_app import (
     alias_paths,
     display_line,
     tool_call_line,
-    tool_output_line,
-    tool_result_line,
     tool_use_line,
 )
 from ostack_agent.redact import redact_text
+from ostack_agent.tui.progress import format_elapsed
 
 MAX_TOOL_BODY_LINES = 200
 MORE_LINES = "[{count} more lines]"
@@ -107,6 +120,15 @@ EMPTY_VALUE = "-"
 # its own stop line).
 TURN_CANCELLED = "cancelled - back to the input"
 TAB = "    "
+# Separator between header, duration and status of a finished tool block.
+TOOL_SEP = "  "
+TOOL_STATUS_CODE = "exit {code}, {count} lines"
+TOOL_STATUS_OK = "exit ok, {count} lines"
+TOOL_STATUS_ERROR = "exit error, {count} lines"
+# Durations below this are shown with one decimal (0.8s), longer ones with
+# progress.format_elapsed (1m05s).
+SHORT_DURATION_SECONDS = 60
+DURATION_EPSILON = 1e-6
 
 # Phases of a running turn (ChatView.phase).
 PHASE_THINKING = "thinking..."
@@ -121,7 +143,8 @@ HEADER_PREFIX = "> "
 STYLE_USER = "class:user"
 STYLE_ANSWER = "class:answer"
 STYLE_TOOL = "class:tool"
-STYLE_TOOL_STATUS = "class:tool-status"
+STYLE_TOOL_FAILED = "class:tool-failed"
+STYLE_TOOL_DENIED = "class:tool-denied"
 STYLE_TOOL_BODY = "class:tool-body"
 STYLE_NOTE = "class:note"
 
@@ -144,6 +167,7 @@ INPUT_NOT_TEXT = "input must be a string"
 SECRETS_NOT_TEXT = "secrets must be strings"
 ALIASES_INVALID = "aliases must be (prefix, alias) string pairs"
 ANSWER_NOT_TEXT = "answer must be a string"
+CLOCK_NOT_CALLABLE = "clock must be callable"
 INDEX_NOT_INT = "tool index must be an integer"
 NO_SUCH_TOOL = "no such tool block"
 
@@ -173,6 +197,48 @@ def checked_aliases(aliases: Sequence[Tuple[str, str]]) -> PathAliases:
         if len(pair) != 2 or not all(isinstance(part, str) for part in pair):
             raise TypeError(ALIASES_INVALID)
     return tuple((prefix, alias) for prefix, alias in items)
+
+
+def clock_value(clock: Optional[Callable[[], float]]) -> Optional[float]:
+    """``clock()`` as a finite float; None without a clock, on error or a bad value."""
+    if clock is None:
+        return None
+    try:
+        value = clock()
+    except Exception:  # a broken clock must never break a turn or a redraw
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:  # an int too big for a float
+        return None
+    return value if math.isfinite(value) else None
+
+
+def format_duration(seconds: Any) -> Optional[str]:
+    """``0.8s``/``2.1s`` below one minute, else :func:`format_elapsed`; never raises.
+
+    Tenths are rounded down (like the whole seconds of ``format_elapsed``).
+    None for a value that is not a finite, non-negative number (also a bool).
+    """
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    try:
+        value = float(seconds)
+    except OverflowError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    if value < SHORT_DURATION_SECONDS:
+        # The epsilon keeps a float like 5.8 - 5 (0.7999...) at 0.8; never 60.0s.
+        tenths = min(math.floor(value * 10 + DURATION_EPSILON), SHORT_DURATION_SECONDS * 10 - 1)
+        return f"{tenths / 10:.1f}s"
+    return format_elapsed(value)
+
+
+def _line_count(output: Any) -> int:
+    return len(output.splitlines()) if isinstance(output, str) else 0
 
 
 def _scrub(text: str, secrets: Sequence[str]) -> str:
@@ -206,7 +272,12 @@ class _AnswerBlock:
 class _ToolBlock:
     call_id: Optional[str]
     header: str
+    # clock() at the tool call (None: unknown).
+    started: Optional[float] = None
+    # None while running; then the one shown line and its style class.
     status: Optional[str] = None
+    line: str = ""
+    style: str = STYLE_TOOL
     body: List[str] = field(default_factory=list)
     expanded: bool = False
 
@@ -291,9 +362,18 @@ def status_line(
 class ChatView:
     """Blocks of one chat session as redacted display lines (see module doc)."""
 
-    def __init__(self, secrets: Sequence[str] = (), aliases: PathAliases = ()) -> None:
+    def __init__(
+        self,
+        secrets: Sequence[str] = (),
+        aliases: PathAliases = (),
+        *,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        if clock is not None and not callable(clock):
+            raise TypeError(CLOCK_NOT_CALLABLE)
         self._secrets = checked_secrets(secrets)
         self._aliases = checked_aliases(aliases)
+        self._clock = clock
         self._blocks: List[_Block] = []
         self._active = False
         self._segment: Optional[_AnswerBlock] = None
@@ -424,9 +504,10 @@ class ChatView:
                 if block.replaced:
                     out.append((STYLE_NOTE, LIVE_REPLACED))
             elif isinstance(block, _ToolBlock):
-                out.append((STYLE_TOOL, block.header))
-                if block.status is not None:
-                    out.append((STYLE_TOOL_STATUS, block.status))
+                if block.status is None:
+                    out.append((STYLE_TOOL, block.header))
+                else:
+                    out.append((block.style, block.line))
                     if block.expanded:
                         out.extend((STYLE_TOOL_BODY, line) for line in block.body)
             else:
@@ -474,7 +555,7 @@ class ChatView:
         self._close_segment()
         call_id = call.id if isinstance(call.id, str) else None
         header = _shown(tool_call_line(call, self._secrets), self._secrets)
-        block = _ToolBlock(call_id=call_id, header=header)
+        block = _ToolBlock(call_id=call_id, header=header, started=clock_value(self._clock))
         self._blocks.append(block)
         self._turn_tools.append(block)
         name = call.name if isinstance(call.name, str) else None
@@ -488,8 +569,16 @@ class ChatView:
             return
         for block in reversed(self._turn_tools):
             if block.status is None and block.call_id == output.tool_call_id:
-                block.status = _shown(tool_output_line(output), self._secrets)
-                block.body = self._tool_body(output.output)
+                text = output.output
+                if code == 0:
+                    style = STYLE_TOOL
+                elif isinstance(text, str) and text.startswith(REFUSED_PREFIX):
+                    style = STYLE_TOOL_DENIED
+                else:
+                    style = STYLE_TOOL_FAILED
+                status = TOOL_STATUS_CODE.format(code=int(code), count=_line_count(text))
+                self._finish_tool(block, status, style)
+                block.body = self._tool_body(text)
                 self._phase = PHASE_THINKING
                 return
 
@@ -499,7 +588,7 @@ class ChatView:
         self._close_segment()
         call_id = view.id if isinstance(view.id, str) else None
         header = _shown(tool_use_line(view, self._secrets, self._aliases), self._secrets)
-        block = _ToolBlock(call_id=call_id, header=header)
+        block = _ToolBlock(call_id=call_id, header=header, started=clock_value(self._clock))
         self._blocks.append(block)
         self._turn_tools.append(block)
         self._phase = self._tool_phase(header, None)
@@ -509,13 +598,28 @@ class ChatView:
             return
         for block in reversed(self._turn_tools):
             if block.status is None and block.call_id == view.tool_use_id:
-                block.status = _shown(tool_result_line(view), self._secrets)
+                template = TOOL_STATUS_ERROR if view.is_error else TOOL_STATUS_OK
+                status = template.format(count=_line_count(view.output))
+                self._finish_tool(block, status, STYLE_TOOL_FAILED if view.is_error else STYLE_TOOL)
                 output = view.output
                 if isinstance(output, str):
                     output = alias_paths(output, self._aliases)
                 block.body = self._tool_body(output)
                 self._phase = PHASE_THINKING
                 return
+
+    def _finish_tool(self, block: _ToolBlock, status: str, style: str) -> None:
+        """Set the one shown line of a finished tool block (see module doc)."""
+        now = clock_value(self._clock)
+        duration = None
+        if now is not None and block.started is not None:
+            duration = format_duration(now - block.started)
+        suffix = TOOL_SEP + (duration + TOOL_SEP if duration else "") + status
+        room = max(MAX_LINE_CHARS - len(suffix), 0)
+        line = _shown(block.header[:room] + suffix, self._secrets)
+        block.status = status
+        block.style = style
+        block.line = line[:MAX_LINE_CHARS]
 
     def _tool_phase(self, header: str, name: Optional[str]) -> str:
         """The phase of a tool block from its shown ``header`` (never raw arguments).

@@ -95,6 +95,7 @@ from ostack_agent.tui.view import (
     TURN_ACTIVE,
     ChatView,
     checked_secrets,
+    clock_value,
     parse_command,
 )
 
@@ -114,21 +115,6 @@ QUESTION_REFUSED = f"{PROG} chat: {{problem}}"
 RunTurn = Callable[..., TurnResult]
 Clock = Callable[[], datetime]
 Progress = Optional[Tuple[str, float]]
-
-
-def clock_value(clock: Callable[[], float]) -> Optional[float]:
-    """``clock()`` as a finite float; None when it raises or gives anything else."""
-    try:
-        value = clock()
-    except Exception:  # a broken clock must never break a turn or a redraw
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        value = float(value)
-    except OverflowError:  # an int too big for a float
-        return None
-    return value if math.isfinite(value) else None
 
 
 def turn_elapsed(clock: Callable[[], float], started: Optional[float]) -> float:
@@ -171,7 +157,7 @@ class ChatController:
     ) -> None:
         _check_on_change(on_change)
         self._secrets: Tuple[str, ...] = checked_secrets(secrets)
-        self._view = ChatView(self._secrets)
+        self._view = ChatView(self._secrets, clock=clock)
         self._provider = provider
         self._skills = skills
         self._agent_cfg = agent_cfg

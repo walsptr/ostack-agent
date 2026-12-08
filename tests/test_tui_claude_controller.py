@@ -49,7 +49,7 @@ from ostack_agent.tui.view import (
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
-    STYLE_TOOL_STATUS,
+    STYLE_TOOL_FAILED,
     STYLE_USER,
     TURN_CANCELLED,
 )
@@ -645,17 +645,25 @@ def _stop_lines(err: Sequence[str]) -> List[str]:
 )
 def test_display_matches_line_based_chat(items: List[Any]) -> None:
     out, err, messages = _line_based(items, "question?")
-    c = _make(FakeSession(items))
+    # A fixed clock: every finished tool block shows the duration 0.0s.
+    c = _make(FakeSession(items), clock=lambda: 5.0)
     _ask(c, "question?")
     lines = c.lines()
     assert lines[0] == (STYLE_USER, "question?")
     expected_answer = out[0].split("\n") if out else []
     assert _styled(c, STYLE_ANSWER) == expected_answer
-    assert _styled(c, STYLE_TOOL) == [line for line in err if line.startswith("> ")]
-    assert _styled(c, STYLE_TOOL_STATUS) == [line for line in err if line.startswith("  exit ")]
+    # One compact line per tool block: the stderr header, duration and status.
+    headers = [line for line in err if line.startswith("> ")]
+    statuses = [line.strip() for line in err if line.startswith("  exit ")]
+    compact = [h + "  0.0s  " + st for h, st in zip(headers, statuses)]
+    compact += headers[len(statuses) :]  # still running when the turn ended
+    tools = [t for s, t in lines if s in (STYLE_TOOL, STYLE_TOOL_FAILED)]
+    assert tools == compact
+    failed = [h + "  0.0s  " + st for h, st in zip(headers, statuses) if "exit error" in st]
+    assert _styled(c, STYLE_TOOL_FAILED) == failed
     assert [t for s, t in lines if s == STYLE_NOTE] == _stop_lines(err)
     # Only user, tools, answer and the stop line: no header, no session id.
-    shown_err = [line for line in err if not line.startswith("provider: ")]
+    shown_err = [line for line in err if not line.startswith(("provider: ", "  exit "))]
     assert len(lines) == 1 + len(shown_err) + len(expected_answer)
     text = " ".join(t for _, t in lines)
     assert "claude-model-fixture" not in text
@@ -664,7 +672,7 @@ def test_display_matches_line_based_chat(items: List[Any]) -> None:
     # Answer after the tool blocks of the turn.
     styles = [s for s, _ in lines]
     if expected_answer and STYLE_TOOL in styles:
-        last_tool = max(i for i, s in enumerate(styles) if s == STYLE_TOOL_STATUS)
+        last_tool = max(i for i, s in enumerate(styles) if s in (STYLE_TOOL, STYLE_TOOL_FAILED))
         assert styles.index(STYLE_ANSWER) > last_tool
 
 
@@ -672,8 +680,8 @@ def test_tool_blocks_body_and_aliases() -> None:
     c = _make(FakeSession(_items("session_paths.jsonl")))
     _ask(c, "q")
     tools = _styled(c, STYLE_TOOL)
-    assert tools[0] == '> Read {"file_path":"./.claude/skills/openstack-rca/SKILL.md"}'
-    assert tools[1] == '> Glob {"path":"~/notes","pattern":"*.md"}'
+    assert tools[0].startswith('> Read {"file_path":"./.claude/skills/openstack-rca/SKILL.md"}  ')
+    assert tools[1].startswith('> Glob {"path":"~/notes","pattern":"*.md"}  ')
     assert c.toggle_last_tool() is True  # last block (empty output): no body
     assert _styled(c, STYLE_TOOL_BODY) == []
     c2 = _make(FakeSession(_items("session_paths.jsonl")))

@@ -2191,6 +2191,9 @@ to stderr first.
   Esc does nothing and Ctrl-C leaves with exit code 130; Ctrl-D on an empty
   input asks `press Ctrl-D again to exit` and a second Ctrl-D right after
   it leaves with exit code 0; Ctrl-T opens or closes the last tool block.
+- Tool calls are shown as the same compact lines as on the `openai-compat`
+  screen (`> <command>  <duration>  exit ok|error, <N> lines`, failed ones
+  in their own style); there is no separate "refused" style here.
 - The input works as on the `openai-compat` screen: Alt+Enter for a line
   break, Up/Down for the in-memory input history (kept by `/clear`, never
   written to a file), Tab to complete a slash command, and a grey example
@@ -2263,8 +2266,17 @@ closes).
   request, so the next Ctrl-D asks again. On a non-empty input Ctrl-D
   deletes the character under the cursor. `/exit` and `/quit` leave at
   once. The line-based chat keeps Ctrl-D (end of input) as a direct exit.
+- Each finished tool call is one compact line: the redacted command, the
+  duration and the exit status with the output line count, e.g.
+  `> ostack cp-health  2.1s  exit 0, 12 lines` (`claude-code`:
+  `exit ok` / `exit error`). A running tool shows the command alone. A
+  failed tool (non-zero exit code, or a `claude-code` error) and a tool
+  call refused by the read-only checks (`ostack tool: refused ...`,
+  `openai-compat` only) each have their own style (red / yellow; bold and
+  bold underline with `NO_COLOR`). A long command is shortened so the
+  duration and status stay visible.
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
-  200 lines).
+  200 lines, below the compact line).
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,

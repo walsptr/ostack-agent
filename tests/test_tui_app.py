@@ -49,6 +49,8 @@ from ostack_agent.tui.view import (
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
+    STYLE_TOOL_DENIED,
+    STYLE_TOOL_FAILED,
     STYLE_USER,
     TURN_CANCELLED,
 )
@@ -476,8 +478,20 @@ def test_chat_fragments_plain_text_and_known_styles() -> None:
 
 
 def test_every_view_style_has_a_rule() -> None:
-    for style in (STYLE_USER, STYLE_ANSWER, STYLE_TOOL, STYLE_TOOL_BODY, STYLE_NOTE):
+    for style in (
+        STYLE_USER,
+        STYLE_ANSWER,
+        STYLE_TOOL,
+        STYLE_TOOL_FAILED,
+        STYLE_TOOL_DENIED,
+        STYLE_TOOL_BODY,
+        STYLE_NOTE,
+    ):
         assert style.split(":", 1)[1] in app_mod.STYLE_RULES
+        # Every view style is passed through by chat_fragments.
+        assert chat_fragments([(style, "x")]) == [(style, "x")]
+    # The separate status line of a tool block is gone (M5.2 item 4).
+    assert "tool-status" not in app_mod.STYLE_RULES
     assert "status" in app_mod.STYLE_RULES
     assert app_mod.STYLE_RULES["banner"] == "bold ansicyan"
 
@@ -535,6 +549,15 @@ def test_style_rules_no_color(value) -> None:
     assert rules["tool"] == ""
     assert rules["status"] == "reverse"
     assert rules["note"] == "italic"
+    # The three tool states stay apart without color.
+    assert rules["tool-failed"] == "bold"
+    assert rules["tool-denied"] == "bold underline"
+
+
+def test_tool_state_styles_are_distinct_with_color() -> None:
+    rules = app_mod.STYLE_RULES
+    assert len({rules["tool"], rules["tool-failed"], rules["tool-denied"]}) == 3
+    assert "ansired" in rules["tool-failed"]
 
 
 def test_output_columns_fallback() -> None:

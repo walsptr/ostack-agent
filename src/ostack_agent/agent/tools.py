@@ -83,17 +83,19 @@ SHELL_METACHARACTERS = frozenset(";&|$`<>\\(){}'\"!*?")
 # bidi overrides), line/paragraph separators and lone surrogates.
 FORBIDDEN_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
 
-# Fixed refusal messages: none of them includes any part of the argv.
-REFUSED_TYPE = "ostack tool: refused: argv must be a list of strings"
-REFUSED_COUNT = f"ostack tool: refused: argv must have 1 to {MAX_ARGS} items"
-REFUSED_LENGTH = f"ostack tool: refused: each argument must have 1 to {MAX_ARG_LEN} characters"
-REFUSED_SUBCOMMAND = "ostack tool: refused: the first argument must be one of: " + ", ".join(
+# Fixed refusal messages: none of them includes any part of the argv. Every one
+# starts with REFUSED_PREFIX (the TUI shows such a tool result as denied).
+REFUSED_PREFIX = "ostack tool: refused"
+REFUSED_TYPE = f"{REFUSED_PREFIX}: argv must be a list of strings"
+REFUSED_COUNT = f"{REFUSED_PREFIX}: argv must have 1 to {MAX_ARGS} items"
+REFUSED_LENGTH = f"{REFUSED_PREFIX}: each argument must have 1 to {MAX_ARG_LEN} characters"
+REFUSED_SUBCOMMAND = f"{REFUSED_PREFIX}: the first argument must be one of: " + ", ".join(
     ALLOWED_SUBCOMMANDS
 )
-REFUSED_AGENT = "ostack tool: refused: chat and ask cannot be run from the agent"
-REFUSED_CONTROL = "ostack tool: refused: control or invisible characters are not allowed"
-REFUSED_METACHAR = "ostack tool: refused: shell metacharacters are not allowed"
-GUARD_REFUSED = "ostack tool: refused by the read-only guard"
+REFUSED_AGENT = f"{REFUSED_PREFIX}: chat and ask cannot be run from the agent"
+REFUSED_CONTROL = f"{REFUSED_PREFIX}: control or invisible characters are not allowed"
+REFUSED_METACHAR = f"{REFUSED_PREFIX}: shell metacharacters are not allowed"
+GUARD_REFUSED = f"{REFUSED_PREFIX} by the read-only guard"
 INTERNAL_ERROR = "ostack tool: internal error ({name})"
 
 _RUN_LOCK = threading.Lock()

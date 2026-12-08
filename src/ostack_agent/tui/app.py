@@ -69,7 +69,8 @@ from ostack_agent.tui.view import (
     STYLE_NOTE,
     STYLE_TOOL,
     STYLE_TOOL_BODY,
-    STYLE_TOOL_STATUS,
+    STYLE_TOOL_DENIED,
+    STYLE_TOOL_FAILED,
     STYLE_USER,
 )
 
@@ -89,14 +90,25 @@ STYLE_PLAIN = ""
 
 # Fixed style per view class; anything else is shown unstyled.
 _KNOWN_STYLES = frozenset(
-    (STYLE_USER, STYLE_ANSWER, STYLE_TOOL, STYLE_TOOL_STATUS, STYLE_TOOL_BODY, STYLE_NOTE)
+    (
+        STYLE_USER,
+        STYLE_ANSWER,
+        STYLE_TOOL,
+        STYLE_TOOL_FAILED,
+        STYLE_TOOL_DENIED,
+        STYLE_TOOL_BODY,
+        STYLE_NOTE,
+    )
 )
 STYLE_RULES = {
     "banner": "bold ansicyan",
     "user": "bold",
     "answer": "",
     "tool": "ansicyan",
-    "tool-status": "ansiyellow",
+    # Monochrome (NO_COLOR) keeps the three tool states apart: plain, bold,
+    # bold underline.
+    "tool-failed": "bold ansired",
+    "tool-denied": "bold underline ansiyellow",
     "tool-body": "ansibrightblack",
     "note": "italic ansibrightblack",
     "progress": "bold ansigreen",

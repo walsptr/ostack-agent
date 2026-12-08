@@ -550,6 +550,23 @@ def test_toggle_last_tool() -> None:
     assert c.toggle_last_tool() is False
 
 
+def test_tool_duration_uses_the_controller_clock() -> None:
+    call = ToolCall(id="t1", name="ostack", arguments={"argv": ["detect"]})
+    provider = Scripted([[call], [TextDelta("done")]])
+    now = [10.0]
+
+    def clock() -> float:
+        return now[0]
+
+    def runner(argv: Any) -> ToolResult:
+        now[0] += 2.15
+        return ToolResult(0, "platform: rhosp\n")
+
+    c = _make(provider, clock=clock, run_turn=functools.partial(loop.run_turn, tool_runner=runner))
+    _ask(c, "q")
+    assert "> ostack detect  2.1s  exit 0, 1 lines" in _texts(c)
+
+
 # --------------------------------------------------------------------------
 # redaction (screen and export)
 # --------------------------------------------------------------------------
