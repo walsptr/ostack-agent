@@ -14,7 +14,10 @@ the pane ends with one progress line styled :data:`STYLE_PROGRESS`:
 :func:`ostack_agent.tui.progress.progress_line` of
 :meth:`ChatController.progress`, spinner frame, elapsed time and phase, cut
 to the width), one status bar
-line and one input line. With a non-empty ``NO_COLOR`` environment variable
+line and the input window (one row per line, at most
+:data:`~ostack_agent.tui.input.INPUT_MAX_ROWS`; on an empty input the
+example question :data:`~ostack_agent.tui.input.INPUT_PLACEHOLDER` styled
+:data:`STYLE_PLACEHOLDER`, never sent). With a non-empty ``NO_COLOR`` environment variable
 the style has no colors (:func:`style_rules`). The status is a string
 (shown as is) or a callable without arguments evaluated at every redraw
 (:func:`status_source`: line breaks flattened; when it raises, the last
@@ -23,14 +26,21 @@ text it gave, ``-`` before any, never a traceback).
 Keys (the pure ``*_action`` functions below, testable without
 ``prompt_toolkit``):
 
-- Enter: :meth:`ChatController.submit`; ``/exit``/``/quit`` cancel the
-  active turn, wait for it (bounded) and exit 0; the input is always
-  cleared;
+- Enter: :meth:`ChatController.submit` of the whole input (all its
+  lines); ``/exit``/``/quit`` cancel the active turn, wait for it
+  (bounded) and exit 0; the input is always cleared and kept in the
+  session's :class:`~ostack_agent.tui.input.InputHistory` (memory only,
+  ``/clear`` keeps it);
+- Alt+Enter (``escape`` then ``enter``): inserts a line break;
+- Up/Down: move between the lines of a multi-line input; on its first
+  (Up) or last (Down) line walk the input history, newest first, Down
+  ending on the draft that was being typed;
+- Tab: completes a slash command (:func:`complete_action`);
 - Ctrl-C: cancels the running turn (the application stays open); when idle
   exits 130, like Ctrl-C at the prompt of the line-based chat;
 - Esc: cancels the running turn; when idle does nothing (never exits, the
-  input is kept). Not eager, so a later ``escape`` key sequence (Alt+Enter)
-  can still be bound;
+  input is kept). Not eager, so the ``escape`` ``enter`` sequence
+  (Alt+Enter) is still recognised;
 - Ctrl-D on an empty input: the first press adds the note
   :data:`EXIT_CONFIRM_NOTE` and arms :class:`ExitConfirm`; a second Ctrl-D
   right after it (still an empty input) exits 0 (an active turn is
@@ -52,6 +62,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ostack_agent import __version__
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
+from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
 from ostack_agent.tui.progress import progress_line
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
@@ -73,6 +84,7 @@ STYLE_STATUS = "class:status"
 STYLE_BANNER = "class:banner"
 STYLE_INPUT = "class:input"
 STYLE_PROGRESS = "class:progress"
+STYLE_PLACEHOLDER = "class:placeholder"
 STYLE_PLAIN = ""
 
 # Fixed style per view class; anything else is shown unstyled.
@@ -90,6 +102,7 @@ STYLE_RULES = {
     "progress": "bold ansigreen",
     "status": "reverse",
     "input": "",
+    "placeholder": "italic ansibrightblack",
 }
 
 TUI_TIPS = "/help for commands, Esc or Ctrl-C cancels a turn, Ctrl-D twice exits"
@@ -132,8 +145,16 @@ def finish(controller: ChatController, timeout: float = EXIT_WAIT_S) -> bool:
     return controller.wait(timeout)
 
 
-def enter_action(controller: ChatController, text: str) -> Action:
-    """Enter: submit the input line; the input is always cleared."""
+# The note of a Tab with several slash commands and nothing to add.
+COMPLETIONS_NOTE = "commands: {names}"
+
+
+def enter_action(
+    controller: ChatController, text: str, history: Optional[InputHistory] = None
+) -> Action:
+    """Enter: submit the whole input (kept in ``history``); the input is always cleared."""
+    if history is not None:
+        history.add(text)
     if controller.submit(text) == RESULT_EXIT:
         finish(controller)
         return Action(exit_code=EXIT_OK, clear_input=True)
@@ -200,6 +221,18 @@ def eof_action(controller: ChatController, text: str, confirm: ExitConfirm) -> O
         return Action()
     finish(controller)
     return Action(exit_code=EXIT_OK)
+
+
+def complete_action(controller: ChatController, text: str) -> Optional[str]:
+    """Tab: the completed slash command, or None (input unchanged).
+
+    Several candidates with nothing more in common add one
+    :data:`COMPLETIONS_NOTE` listing them.
+    """
+    completed, candidates = tab_completion(text)
+    if completed is None and len(candidates) > 1:
+        controller.add_note(COMPLETIONS_NOTE.format(names=" ".join(candidates)))
+    return completed
 
 
 def toggle_action(controller: ChatController) -> Action:
@@ -326,10 +359,13 @@ def build_application(
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.filters import Condition
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.keys import Keys
-    from prompt_toolkit.layout import HSplit, Layout, Window
+    from prompt_toolkit.layout import Dimension, HSplit, Layout, Window
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
     from prompt_toolkit.styles import Style
 
     status_text = status_source(status)
@@ -358,9 +394,19 @@ def build_application(
         height=1,
         style=STYLE_STATUS,
     )
-    buffer = Buffer(multiline=False)
+    # Enter is bound below (submit); multiline lets Alt+Enter add a line.
+    buffer = Buffer(multiline=True)
+    history = InputHistory()
     confirm = ExitConfirm()
-    input_line = Window(BufferControl(buffer=buffer), height=1, style=STYLE_INPUT)
+    placeholder = ConditionalProcessor(
+        AfterInput([(STYLE_PLACEHOLDER, INPUT_PLACEHOLDER)]),
+        filter=Condition(lambda: buffer.text == ""),
+    )
+    input_line = Window(
+        BufferControl(buffer=buffer, input_processors=[placeholder]),
+        height=lambda: Dimension.exact(input_rows(buffer.text)),
+        style=STYLE_INPUT,
+    )
 
     bindings = KeyBindings()
 
@@ -374,7 +420,38 @@ def build_application(
     def _enter(event: Any) -> None:
         text = buffer.text
         buffer.reset()  # cleared even if submit raises
-        apply(event, enter_action(controller, text))
+        apply(event, enter_action(controller, text, history))
+
+    @bindings.add("escape", "enter")
+    def _newline(event: Any) -> None:
+        buffer.insert_text("\n")
+
+    def show(text: str) -> None:
+        buffer.document = Document(text, cursor_position=len(text))
+
+    @bindings.add("up")
+    def _up(event: Any) -> None:
+        if buffer.document.cursor_position_row > 0:
+            buffer.cursor_up()
+            return
+        text = history.previous(buffer.text)
+        if text is not None:
+            show(text)
+
+    @bindings.add("down")
+    def _down(event: Any) -> None:
+        if buffer.document.cursor_position_row < buffer.document.line_count - 1:
+            buffer.cursor_down()
+            return
+        text = history.following()
+        if text is not None:
+            show(text)
+
+    @bindings.add("tab")
+    def _complete(event: Any) -> None:
+        text = complete_action(controller, buffer.text)
+        if text is not None:
+            show(text)
 
     @bindings.add("c-c", eager=True)
     @bindings.add(Keys.SIGINT, eager=True)

@@ -2179,7 +2179,7 @@ conversation (tool uses and results as collapsed blocks), a status bar
 (`platform: ... | cloud: ... | provider: claude-code | model: ...`, the
 configured model or `-` until `claude` reports its model, then that model;
 the deploy root and `$HOME` shown as `.` and `~`)
-and one input line. The same preflight and environment as the line-based
+and the input (one line, more with Alt+Enter). The same preflight and environment as the line-based
 chat run before the screen opens; a setup error prints the same fixed
 message and exits 1 without opening the screen, and preflight warnings
 (and the notice of OpenStack secret variables not passed to `claude`) go
@@ -2191,6 +2191,10 @@ to stderr first.
   Esc does nothing and Ctrl-C leaves with exit code 130; Ctrl-D on an empty
   input asks `press Ctrl-D again to exit` and a second Ctrl-D right after
   it leaves with exit code 0; Ctrl-T opens or closes the last tool block.
+- The input works as on the `openai-compat` screen: Alt+Enter for a line
+  break, Up/Down for the in-memory input history (kept by `/clear`, never
+  written to a file), Tab to complete a slash command, and a grey example
+  question on an empty input.
 - While a turn runs, the last line shows the same progress line as the
   `openai-compat` screen (spinner, elapsed time, `thinking...`,
   `running: <redacted command>` or `writing the answer...`).
@@ -2229,13 +2233,24 @@ pip install 'ostack-agent[tui]'    # adds prompt_toolkit
 The screen has the conversation (your questions, the answers while they
 stream, one collapsed block per tool call), a status bar
 (`platform: ... | cloud: ... | provider: openai-compat | model: ...`, the
-active model, never the `base_url` or the key) and one input line. The same preflight runs
+active model, never the `base_url` or the key) and the input (one line, more
+with Alt+Enter). The same preflight runs
 before the screen opens; a setup error prints the same fixed message as the
 line-based chat and exits 1 without opening the screen. Preflight warnings
 are printed on stderr before the screen opens (visible again when it
 closes).
 
 - Enter sends the line (a question or a command).
+- Input: Enter sends the whole input; Alt+Enter adds a line break (the
+  input grows up to 6 lines, a multi-line question is sent as one
+  question). Up/Down move between the lines of the input and, on its
+  first/last line, walk the questions and commands sent in this session
+  (newest first; Down ends on what you were typing). The input history is
+  kept in memory only (never written to a file, at most 200 entries,
+  blank and repeated inputs skipped) and `/clear` keeps it. Tab completes a
+  slash command (`/he` -> `/help`; when several match, e.g. `/ex`, it
+  lists them as a note). An empty input shows a grey example question
+  that is never sent.
 - Esc or Ctrl-C cancels the running turn (the conversation stays as before
   the question); the turn ends with one note, `cancelled - back to the
   input` (the same for both providers), and the next question can be sent

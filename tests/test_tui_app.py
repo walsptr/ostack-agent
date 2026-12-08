@@ -43,6 +43,7 @@ from ostack_agent.tui.app import (
 )
 from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
+from ostack_agent.tui.input import INPUT_MAX_ROWS, INPUT_PLACEHOLDER, InputHistory
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -933,7 +934,9 @@ def test_e2e_screen_shows_literal_markup_without_escape_or_secret() -> None:
     assert STATUS in shown
 
 
-def _drive_app(c: ChatController, script: Callable[[Any], None]) -> Tuple[int, Any]:
+def _drive_app(
+    c: ChatController, script: Callable[[Any], None], holder: Optional[List[Any]] = None
+) -> Tuple[int, Any]:
     """Like :func:`_drive` with a short escape timeout; the code and the application."""
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.output import DummyOutput
@@ -943,6 +946,8 @@ def _drive_app(c: ChatController, script: Callable[[Any], None]) -> Tuple[int, A
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
         application.ttimeoutlen = 0.05
         application.timeoutlen = 0.05
+        if holder is not None:
+            holder.append(application)
 
         def feeder() -> None:
             try:
@@ -1049,6 +1054,227 @@ def test_e2e_ctrl_d_with_text_deletes_under_cursor() -> None:
     code, _ = _drive_app(c, script)
     assert code == EXIT_OK
     assert _texts(c) == ["ab", "the answer"]
+
+
+# --------------------------------------------------------------------------
+# input: history, multi-line, slash completion, placeholder (item 5)
+# --------------------------------------------------------------------------
+
+
+class RecordingController:
+    """Fake controller: records what Enter submits and the notes."""
+
+    def __init__(self) -> None:
+        self.submitted: List[str] = []
+        self.notes: List[str] = []
+
+    def submit(self, text: str) -> str:
+        self.submitted.append(text)
+        return "handled"
+
+    def add_note(self, text: str) -> None:
+        self.notes.append(text)
+
+
+def test_enter_action_sends_multiline_text_whole_and_keeps_history() -> None:
+    fake = RecordingController()
+    history = InputHistory()
+    text = "why is web-01 in ERROR?\nit was resized at 10:00"
+    action = enter_action(fake, text, history)  # type: ignore[arg-type]
+    assert action == Action(clear_input=True)
+    assert fake.submitted == [text]
+    assert history.entries == (text,)
+    enter_action(fake, "   ", history)  # type: ignore[arg-type]
+    assert history.entries == (text,)
+    assert enter_action(fake, "q") == Action(clear_input=True)  # type: ignore[arg-type]
+
+
+def test_clear_keeps_the_input_history() -> None:
+    c = _make(FakeTurns("answer"))
+    history = InputHistory()
+    enter_action(c, "q1", history)
+    assert c.wait(WAIT)
+    enter_action(c, "/clear", history)
+    assert history.entries == ("q1", "/clear")
+    assert history.previous("") == "/clear"
+    assert history.previous("/clear") == "q1"
+
+
+def test_complete_action() -> None:
+    fake = RecordingController()
+    assert app_mod.complete_action(fake, "/he") == "/help"  # type: ignore[arg-type]
+    assert app_mod.complete_action(fake, "/e") == "/ex"  # type: ignore[arg-type]
+    assert fake.notes == []
+    assert app_mod.complete_action(fake, "/ex") is None  # type: ignore[arg-type]
+    assert fake.notes == ["commands: /export /exit"]
+    assert app_mod.complete_action(fake, "why") is None  # type: ignore[arg-type]
+    assert app_mod.complete_action(fake, "/help") is None  # type: ignore[arg-type]
+    assert app_mod.complete_action(fake, "/he lo") is None  # type: ignore[arg-type]
+    assert fake.notes == ["commands: /export /exit"]
+
+
+def test_placeholder_style_rule_and_no_color() -> None:
+    assert app_mod.STYLE_PLACEHOLDER == "class:placeholder"
+    assert app_mod.STYLE_RULES["placeholder"]
+    assert app_mod.style_rules({"NO_COLOR": "1"})["placeholder"] == "italic"
+
+
+def _input_window(application: Any) -> Any:
+    return list(application.layout.find_all_windows())[2]
+
+
+def test_input_window_placeholder_and_height() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.layout.processors import ConditionalProcessor
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    window = _input_window(application)
+    control = window.content
+    buffer = control.buffer
+    assert buffer.multiline()
+    first = window.preferred_height(80, 100)
+    assert (first.preferred, first.max) == (1, 1)
+    buffer.text = "a\nb\nc"
+    assert window.preferred_height(80, 100).preferred == 3
+    buffer.text = "\n" * 40
+    assert window.preferred_height(80, 100).preferred == INPUT_MAX_ROWS
+    [processor] = control.input_processors
+    assert isinstance(processor, ConditionalProcessor)
+    assert processor.filter() is False  # text in the buffer: no placeholder
+    buffer.text = ""
+    assert processor.filter() is True
+    assert processor.processor.text == [(app_mod.STYLE_PLACEHOLDER, INPUT_PLACEHOLDER)]
+    plain = app_mod.build_application(
+        c, STATUS, input=inp, output=DummyOutput(), environ={"NO_COLOR": "1"}
+    )
+    attrs = plain.style.get_attrs_for_style_str(app_mod.STYLE_PLACEHOLDER)
+    assert attrs.color in (None, "") and attrs.italic
+
+
+def test_alt_enter_binding_and_escape_still_alone() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    keys = [tuple(b.keys) for b in application.key_bindings.bindings]
+    assert keys.count((Keys.Escape, Keys.ControlM)) == 1
+    escape = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.Escape,)]
+    assert len(escape) == 1 and escape[0].eager() is False
+    enter = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.ControlM,)]
+    assert len(enter) == 1 and enter[0].eager() is True
+
+
+def test_e2e_history_up_down() -> None:
+    turns = FakeTurns("answer", "answer")
+    c = _make(turns)
+    seen: List[str] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("first question\r")
+        assert _until(lambda: len(turns.calls) == 1 and not c.busy)
+        send("second question\r")
+        assert _until(lambda: len(turns.calls) == 2 and not c.busy)
+        send("draft")
+        send("\x1b[A")  # Up
+        send("\x1b[A")  # Up
+        time.sleep(0.2)
+        seen.append(application_holder[0].current_buffer.text)
+        send("\x1b[A")  # Up at the oldest entry: kept
+        send("\x1b[B")  # Down
+        time.sleep(0.2)
+        seen.append(application_holder[0].current_buffer.text)
+        send("\x1b[B")  # Down: back to the draft
+        time.sleep(0.2)
+        seen.append(application_holder[0].current_buffer.text)
+        send("\x03")  # clear nothing: idle Ctrl-C exits 130
+
+    application_holder: List[Any] = []
+    code, _ = _drive_app(c, script, application_holder)
+    assert code == EXIT_INTERRUPTED
+    assert seen == ["first question", "second question", "draft"]
+
+
+def test_e2e_up_down_move_between_lines_first() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+    seen: List[Any] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("old\r")
+        assert _until(lambda: len(turns.calls) == 1 and not c.busy)
+        send("line one")
+        send("\x1b\r")  # Alt+Enter
+        send("line two")
+        send("\x1b[A")  # Up: to the first line, not the history
+        time.sleep(0.2)
+        buffer = application_holder[0].current_buffer
+        seen.append((buffer.text, buffer.document.cursor_position_row))
+        send("\x1b[A")  # Up on the first line: the history
+        time.sleep(0.2)
+        seen.append(buffer.text)
+        send("\x1b[B")  # Down: back to the two-line draft
+        time.sleep(0.2)
+        seen.append(buffer.text)
+        send("\x03")
+
+    application_holder: List[Any] = []
+    code, _ = _drive_app(c, script, application_holder)
+    assert code == EXIT_INTERRUPTED
+    assert seen == [("line one\nline two", 0), "old", "line one\nline two"]
+
+
+def test_e2e_alt_enter_sends_two_lines_whole() -> None:
+    turns = FakeTurns("answer")
+    c = _make(turns)
+    texts: List[str] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("line one")
+        send("\x1b\r")  # Alt+Enter: a line break, nothing sent
+        send("line two")
+        time.sleep(0.2)
+        texts.append(application_holder[0].current_buffer.text)
+        assert turns.calls == []
+        send("\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        send("/exit\r")
+
+    application_holder: List[Any] = []
+    code, _ = _drive_app(c, script, application_holder)
+    assert code == EXIT_OK
+    assert texts == ["line one\nline two"]
+    assert turns.calls == [2]
+    assert c.lines()[0][1].startswith("line one")
+
+
+def test_e2e_tab_completes_slash_command() -> None:
+    c = _make(FakeTurns())
+    seen: List[str] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("/he")
+        send("\t")
+        time.sleep(0.2)
+        seen.append(application_holder[0].current_buffer.text)
+        send("\r")
+        assert _until(lambda: len(_texts(c)) > 1)
+        send("why\t")
+        time.sleep(0.2)
+        seen.append(application_holder[0].current_buffer.text)
+        send("\x15")  # Ctrl-U: clear the line
+        send("/quit\r")
+
+    application_holder: List[Any] = []
+    code, _ = _drive_app(c, script, application_holder)
+    assert code == EXIT_OK
+    assert seen == ["/help", "why"]
+    assert _texts(c)[0] == agent_app.CHAT_HELP[0]  # "/help" ran
 
 
 def test_build_application_layout_and_fragments() -> None:

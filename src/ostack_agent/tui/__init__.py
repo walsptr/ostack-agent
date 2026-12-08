@@ -12,6 +12,9 @@ Modules:
   display lines, command parsing); no I/O and no UI library.
 - :mod:`ostack_agent.tui.progress`: the pure progress line (ASCII spinner,
   elapsed time, phase) shown while a turn runs; no I/O and no UI library.
+- :mod:`ostack_agent.tui.input`: the pure input helpers (in-memory input
+  history, slash-command completion, input height, placeholder); no I/O
+  and no UI library.
 - :mod:`ostack_agent.tui.controller`: the UI-less chat controller (input,
   turn thread, history, slash commands).
 - :mod:`ostack_agent.tui.app`: the full-screen application (the only module

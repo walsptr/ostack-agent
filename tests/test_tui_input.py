@@ -1,0 +1,244 @@
+"""Tests of the pure TUI input helpers (``ostack_agent.tui.input``)."""
+
+import ast
+import re
+from pathlib import Path
+from typing import List
+
+import pytest
+
+from ostack_agent import agent_app
+from ostack_agent.tui import input as input_mod
+from ostack_agent.tui.input import (
+    HISTORY_MAX,
+    INPUT_MAX_ROWS,
+    INPUT_PLACEHOLDER,
+    SLASH_COMMANDS,
+    InputHistory,
+    input_rows,
+    slash_completions,
+    tab_completion,
+)
+from ostack_agent.tui.view import (
+    CLEAR_COMMAND,
+    EXIT_COMMANDS,
+    EXPORT_COMMAND,
+    HELP_COMMAND,
+    MODEL_COMMAND,
+)
+from tests.test_agent_cli import _imported_modules
+
+ROOT = Path(__file__).resolve().parent.parent
+TUI = ROOT / "src" / "ostack_agent" / "tui"
+INPUT = TUI / "input.py"
+
+# --------------------------------------------------------------------------
+# history
+# --------------------------------------------------------------------------
+
+
+def _walk_up(history: InputHistory, current: str = "") -> List[str]:
+    seen = []
+    text = history.previous(current)
+    while text is not None:
+        seen.append(text)
+        text = history.previous(text)
+    return seen
+
+
+def test_history_constants() -> None:
+    assert HISTORY_MAX == 200
+    assert 5 <= INPUT_MAX_ROWS <= 8
+
+
+def test_history_up_newest_first_then_down_back_to_draft() -> None:
+    h = InputHistory()
+    for text in ("q1", "q2", "/help"):
+        assert h.add(text) is True
+    assert h.entries == ("q1", "q2", "/help")
+    assert h.previous("draft") == "/help"
+    assert h.previous("/help") == "q2"
+    assert h.previous("q2") == "q1"
+    assert h.previous("q1") is None  # the oldest: the input is kept
+    assert h.following() == "q2"
+    assert h.following() == "/help"
+    assert h.following() == "draft"
+    assert h.following() is None  # no longer navigating
+    assert h.previous("") == "/help"
+
+
+def test_history_empty_has_nothing() -> None:
+    h = InputHistory()
+    assert h.previous("x") is None
+    assert h.following() is None
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\n", " \t\n "])
+def test_history_skips_blank(blank: str) -> None:
+    h = InputHistory()
+    assert h.add(blank) is False
+    assert h.entries == ()
+
+
+def test_history_no_consecutive_duplicates() -> None:
+    h = InputHistory()
+    assert h.add("q") is True
+    assert h.add("q") is False
+    assert h.add("other") is True
+    assert h.add("q") is True
+    assert h.entries == ("q", "other", "q")
+
+
+def test_history_keeps_multiline_entry_whole() -> None:
+    h = InputHistory()
+    h.add("line one\nline two")
+    assert h.previous("") == "line one\nline two"
+
+
+def test_history_is_bounded() -> None:
+    h = InputHistory()
+    for index in range(HISTORY_MAX + 25):
+        h.add(f"q{index}")
+    assert len(h.entries) == HISTORY_MAX
+    assert h.entries[0] == "q25"
+    assert h.entries[-1] == f"q{HISTORY_MAX + 24}"
+    small = InputHistory(limit=2)
+    for text in ("a", "b", "c"):
+        small.add(text)
+    assert _walk_up(small) == ["c", "b"]
+
+
+def test_history_add_restarts_navigation() -> None:
+    h = InputHistory()
+    h.add("q1")
+    h.add("q2")
+    assert h.previous("") == "q2"
+    assert h.previous("q2") == "q1"
+    h.add("q1 again")
+    assert h.previous("") == "q1 again"
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "5", None])
+def test_history_bad_limit(limit: object) -> None:
+    with pytest.raises(ValueError):
+        InputHistory(limit=limit)  # type: ignore[arg-type]
+
+
+def test_history_non_text_is_ignored() -> None:
+    h = InputHistory()
+    assert h.add(None) is False  # type: ignore[arg-type]
+    h.add("q")
+    assert h.previous(None) == "q"  # type: ignore[arg-type]
+    assert h.following() == ""
+
+
+# --------------------------------------------------------------------------
+# slash completion
+# --------------------------------------------------------------------------
+
+
+def test_slash_commands_match_the_view_commands() -> None:
+    known = {HELP_COMMAND, CLEAR_COMMAND, EXPORT_COMMAND, MODEL_COMMAND, *EXIT_COMMANDS}
+    assert set(SLASH_COMMANDS) == known
+    assert len(SLASH_COMMANDS) == len(known)
+
+
+@pytest.mark.parametrize("help_lines", [agent_app.CHAT_HELP, agent_app.CLAUDE_CHAT_HELP])
+def test_slash_commands_in_sync_with_help(help_lines: tuple) -> None:
+    in_help = []
+    for line in help_lines:
+        in_help.extend(re.findall(r"(?<![\w.])/[a-z]+", line))
+    assert set(in_help) == set(SLASH_COMMANDS)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("/he", ["/help"]),
+        ("/help", ["/help"]),
+        ("/e", ["/export", "/exit"]),
+        ("/ex", ["/export", "/exit"]),
+        ("/q", ["/quit"]),
+        ("/", list(SLASH_COMMANDS)),
+        ("/x", []),
+        ("/HELP", []),
+        ("", []),
+        ("help", []),
+        ("why /he", []),
+        ("/export ", []),
+        ("/export x.md", []),
+        ("/he\nmore", []),
+        ("/he\t", []),
+    ],
+)
+def test_slash_completions(text: str, expected: List[str]) -> None:
+    assert slash_completions(text) == expected
+
+
+def test_slash_completions_non_text() -> None:
+    assert slash_completions(None) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "text, completed, candidates",
+    [
+        ("/he", "/help", ["/help"]),
+        ("/c", "/clear", ["/clear"]),
+        ("/e", "/ex", ["/export", "/exit"]),
+        ("/ex", None, ["/export", "/exit"]),
+        ("/exp", "/export", ["/export"]),
+        ("/", None, list(SLASH_COMMANDS)),
+        ("/help", None, ["/help"]),
+        ("/nope", None, []),
+        ("question", None, []),
+        ("", None, []),
+    ],
+)
+def test_tab_completion(text: str, completed: object, candidates: List[str]) -> None:
+    assert tab_completion(text) == (completed, candidates)
+
+
+# --------------------------------------------------------------------------
+# input height and placeholder
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, rows",
+    [("", 1), ("one", 1), ("a\nb", 2), ("a\n", 2), ("\n" * 3, 4), ("\n" * 50, INPUT_MAX_ROWS)],
+)
+def test_input_rows(text: str, rows: int) -> None:
+    assert input_rows(text) == rows
+
+
+def test_input_rows_non_text() -> None:
+    assert input_rows(None) == 1  # type: ignore[arg-type]
+
+
+def test_placeholder_is_fixed_ascii_and_fictitious() -> None:
+    assert INPUT_PLACEHOLDER == 'Ask about your cloud, e.g. "why is server web-01 in ERROR?"'
+    assert INPUT_PLACEHOLDER.isascii() and INPUT_PLACEHOLDER.isprintable()
+    assert not re.search(r"\d+\.\d+\.\d+\.\d+", INPUT_PLACEHOLDER)
+
+
+# --------------------------------------------------------------------------
+# isolation: pure, memory only
+# --------------------------------------------------------------------------
+
+
+def test_input_module_is_pure() -> None:
+    names = _imported_modules(INPUT)
+    assert {n.split(".")[0] for n in names} <= {"typing"}
+    tree = ast.parse(INPUT.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in ("open", "eval", "exec", "__import__"), node.func.id
+    assert input_mod.__doc__
+
+
+def test_no_file_history_in_tui() -> None:
+    for path in TUI.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "FileHistory" not in text, path.name
+        for name in _imported_modules(path):
+            assert not name.endswith("history") or name.split(".")[0] != "prompt_toolkit", name
