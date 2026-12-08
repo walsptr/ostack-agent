@@ -8,8 +8,10 @@ user no longer gets the forced command, and removes the key file, the sudoers
 file and the wrapper (part 4a). Then, gated by a getent lookup of the user,
 it removes the log ACL entries of the user on the paths of ``install.yml``
 step 5, the user's home (only when the passwd home is exactly
-``ostack_ro_home`` and a real directory) and the user (part 4b). The only
-command tasks run the read-only ``/usr/sbin/sshd -T`` with a fixed argv.
+``ostack_ro_home`` and a real directory) and the user (part 4b). The
+command tasks use a fixed argv: the read-only ``/usr/sbin/sshd -T`` and
+``/usr/bin/getfacl``, and ``/usr/bin/setfacl --physical -x`` on batches of
+the paths that have an entry of the user (M5.1 R3-7a, never in check mode).
 """
 
 import grp
@@ -57,6 +59,14 @@ STRIP_EXPR = (
     " | ostack_sshd_strip_legacy_comment(ostack_sshd_marker)"
 )
 LEGACY_COMMENT = "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)"
+GETFACL_NAME = "Read the log ACLs of the current log files and subdirectories"
+SELECT_NAME = "Select the paths with log ACL entries of the read-only user"
+REPORT_NAME = "Report the log ACL entries of the read-only user to remove"
+SETFACL_NAME = "Remove read access on the current log files and subdirectories"
+SETFACL_DEFAULT_NAME = "Remove default read access on the current log subdirectories"
+GETFACL_BIN = "/usr/bin/getfacl"
+SETFACL_BIN = "/usr/bin/setfacl"
+ACL_BATCH = 200
 SEQUENCE = (
     ("ansible.builtin.slurp", "ostack_sshd_config_before", "Read sshd_config"),
     ("ansible.builtin.assert", None, UNMARKED_NAME),
@@ -80,13 +90,11 @@ SEQUENCE = (
     ("ansible.builtin.stat", "ostack_log_dir_stat", "Look up the service log directories"),
     (ACL, None, "Remove read access on the service log directories"),
     (ACL, None, "Remove default read access on the service log directories"),
-    (
-        "ansible.builtin.find",
-        "ostack_log_find",
-        "Find the current content of the service log directories",
-    ),
-    (ACL, None, "Remove read access on the current log files and subdirectories"),
-    (ACL, None, "Remove default read access on the current log subdirectories"),
+    ("ansible.builtin.command", "ostack_log_getfacl", GETFACL_NAME),
+    ("ansible.builtin.set_fact", None, SELECT_NAME),
+    ("ansible.builtin.debug", None, REPORT_NAME),
+    ("ansible.builtin.command", "ostack_log_setfacl", SETFACL_NAME),
+    ("ansible.builtin.command", "ostack_log_setfacl_default", SETFACL_DEFAULT_NAME),
     ("ansible.builtin.stat", "ostack_ro_home_stat", "Look up the home of the read-only user"),
     ("ansible.builtin.file", None, "Remove the home of the read-only user"),
     ("ansible.builtin.user", None, "Remove the read-only user"),
@@ -104,7 +112,6 @@ SAME_AS_INSTALL = (
     "Read the effective sshd settings of the read-only user",
     "Look up the read-only user",
     "Look up the service log directories",
-    "Find the current content of the service log directories",
 )
 # Values of install-vars.yml that must never be written again as literals.
 NO_LITERALS = (
@@ -249,8 +256,10 @@ def test_no_duplicated_literals() -> None:
         for text in found:
             assert value not in text, (name, text)
     for text in found:
-        # The only literal binary is /usr/sbin/sshd.
-        assert not re.search(r"/(?:usr|etc|var|bin|sbin)/", text.replace(inst.SSHD_BIN, "")), text
+        # The only literal binaries are sshd, getfacl and setfacl.
+        for binary in (inst.SSHD_BIN, GETFACL_BIN, SETFACL_BIN):
+            text = text.replace(binary, "")
+        assert not re.search(r"/(?:usr|etc|var|bin|sbin)/", text), text
 
 
 def test_header_comment() -> None:
@@ -269,6 +278,9 @@ def test_header_comment() -> None:
     assert "running processes" in header
     assert "numeric uid" in header
     assert "ansible.posix.acl" in header
+    assert "getfacl" in header
+    assert "setfacl -x in batches of 200 paths" in header
+    assert "without recursion" in header
 
 
 # --- 2. node tasks -----------------------------------------------------------
@@ -435,11 +447,13 @@ def test_modules_are_builtin_and_no_shell() -> None:
             module = inst._module(task)
             assert module.startswith("ansible.builtin.") or module == ACL, module
             if module == SSHD_T:
-                assert inst._is_sshd_t(task), task
+                assert inst._is_sshd_t(task) or task["name"] in ACL_COMMANDS, task
             else:
                 assert module.rsplit(".", 1)[-1] not in inst.FORBIDDEN_MODULES
-    sshd_t = [t for t in _tasks() if inst._module(t) == SSHD_T]
+    commands = [t for t in _tasks() if inst._module(t) == SSHD_T]
+    sshd_t = [t for t in commands if inst._is_sshd_t(t)]
     assert len(sshd_t) == 3
+    assert [t["name"] for t in commands if t not in sshd_t] == list(ACL_COMMANDS)
     for task in sshd_t:
         assert set(task) <= {"name", "register", "changed_when", "check_mode", "when", SSHD_T}
     for name in inst.FORBIDDEN_MODULES:
@@ -450,7 +464,7 @@ def test_modules_are_builtin_and_no_shell() -> None:
     commands = re.findall(
         r"^.*(?<![\w.-])(?:ansible\.(?:builtin|legacy)\.)?command:.*$", text, re.MULTILINE
     )
-    assert commands == ["      ansible.builtin.command:"] * len(sshd_t)
+    assert commands == ["      ansible.builtin.command:"] * (len(sshd_t) + len(ACL_COMMANDS))
     for word in ("ansible.legacy.", "cmd:", "_raw_params", "free_form", "creates:", "removes:"):
         assert word not in text, word
 
@@ -845,15 +859,10 @@ ACL_PAIRS = (
         "Remove default read access on the service log directories",
         "Grant default read access on the service log directories",
     ),
-    (
-        "Remove read access on the current log files and subdirectories",
-        "Grant read access on the current log files and subdirectories",
-    ),
-    (
-        "Remove default read access on the current log subdirectories",
-        "Grant default read access on the current log subdirectories",
-    ),
 )
+# The current content below the service directories: getfacl + setfacl in
+# batches (M5.1 R3-7a) instead of one acl task per found file.
+ACL_COMMANDS = (GETFACL_NAME, SETFACL_NAME, SETFACL_DEFAULT_NAME)
 HOME_STAT_NAME = "Look up the home of the read-only user"
 HOME_NAME = "Remove the home of the read-only user"
 USER_NAME = "Remove the read-only user"
@@ -861,7 +870,7 @@ USER_NAME = "Remove the read-only user"
 UNGATED = (
     "Look up the read-only user",
     "Look up the service log directories",
-    "Find the current content of the service log directories",
+    SELECT_NAME,
 )
 
 
@@ -884,12 +893,18 @@ def test_acl_tasks_mirror_install_step_5() -> None:
         # "the user exists" (in every mode).
         assert ins["when"][0] == inst.USER_GATE
         assert un["when"] == [USER_EXISTS] + ins["when"][1:], un_name
-    # Same set of (path, default) as install.yml.
+    # Same set of (path, default) as install.yml, except the found content
+    # of install.yml ({{ item.path }}), which getfacl + setfacl cover here.
     paths = {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in _acls()}
-    assert paths == {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in inst._acls()}
+    install = {(t[ACL]["path"], bool(t[ACL].get("default"))) for t in inst._acls()}
+    assert paths == {p for p in install if p[0] != "{{ item.path }}"}
+    assert install - paths == {("{{ item.path }}", False), ("{{ item.path }}", True)}
 
 
 def test_acl_tasks_never_recurse_or_follow() -> None:
+    # Updated deliberately for R3-7a: getfacl and setfacl now appear, but only
+    # in the three ACL command tasks; "--recursive" only on the read-only
+    # getfacl, never on setfacl; no find task and no acl task per file.
     for task in _acls():
         body = task[ACL]
         assert body["follow"] is False
@@ -898,11 +913,165 @@ def test_acl_tasks_never_recurse_or_follow() -> None:
         assert body["state"] == "absent"
         for key in ("recursive", "recurse", "permissions", "entry", "owner", "group", "mode"):
             assert key not in body, key
+        assert "loop" not in task or task["loop"] == "{{ ostack_log_dir_stat.results }}"
+        assert "item.path" not in str(task)
     text = PLAYBOOK.read_text(encoding="utf-8")
-    for word in ("recursive:", "follow: true", "follow: yes", "setfacl", "getfacl"):
+    for word in ("recursive:", "recurse:", "follow: true", "follow: yes", "ansible.builtin.find"):
         assert word not in text, word
     recurse = [t for t in _tasks() if {"recurse", "recursive"} & set(inst._params(t))]
-    assert [inst._module(t) for t in recurse] == ["ansible.builtin.find"]
+    assert recurse == []
+    for task in _tasks():
+        flat = str(task)
+        if task["name"] not in ACL_COMMANDS:
+            assert GETFACL_BIN not in flat and SETFACL_BIN not in flat, task["name"]
+        if task["name"] != GETFACL_NAME:
+            assert "--recursive" not in flat and "'-R'" not in flat, task["name"]
+    for name in (SETFACL_NAME, SETFACL_DEFAULT_NAME):
+        argv = _task(name)[SSHD_T]["argv"]
+        assert "--physical" in argv
+        for flag in ("-R", "--recursive", "-L", "--logical", "-b", "-k", "--restore", "-M", "-X"):
+            assert f"'{flag}'" not in argv, (name, flag)
+        assert "--set" not in argv and "'-m'" not in argv
+
+
+GETFACL_ARGV = [
+    GETFACL_BIN,
+    "--absolute-names",
+    "--physical",
+    "--recursive",
+    "--skip-base",
+    "--",
+    "{{ ostack_log_root }}/{{ item.item }}",
+]
+SETFACL_ARGV = "{{ ['/usr/bin/setfacl', '--physical', '-x', '%s' ~ ostack_ro_user, '--'] + item }}"
+SELECT_EXPR = (
+    "{{ ostack_log_getfacl.results | selectattr('stdout', 'defined')"
+    " | map(attribute='stdout') | join('\\n')"
+    " | ostack_acl_entry_paths(ostack_ro_user, ostack_log_root) }}"
+)
+LC_C = {"LC_ALL": "C"}
+
+
+def _failed_when(register: str) -> List[str]:
+    return [
+        f"{register}.rc != 0",
+        f"{register}.rc != 1 or {register}.stderr_lines | length == 0"
+        f" or {register}.stderr_lines | reject('match', ostack_acl_vanished_regex)"
+        " | list | length > 0",
+    ]
+
+
+def _vanished(tool: str) -> Dict[str, str]:
+    return {"ostack_acl_vanished_regex": rf"\A{tool}: .*: No such file or directory\Z"}
+
+
+def _norm(value: Any) -> Any:
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [_norm(v) for v in value]
+    return value
+
+
+def test_getfacl_task_is_read_only_and_gated() -> None:
+    task = _task(GETFACL_NAME)
+    assert set(task) == {
+        "name",
+        SSHD_T,
+        "environment",
+        "loop",
+        "loop_control",
+        "register",
+        "changed_when",
+        "check_mode",
+        "failed_when",
+        "when",
+        "vars",
+    }
+    # Fixed argv list with an absolute binary; never free-form or shell.
+    assert task[SSHD_T] == {"argv": GETFACL_ARGV}
+    assert task["environment"] == LC_C
+    assert task["check_mode"] is False
+    assert task["changed_when"] is False
+    assert task["loop"] == "{{ ostack_log_dir_stat.results }}"
+    assert task["loop_control"] == {"label": "{{ item.item }}"}
+    assert task["register"] == "ostack_log_getfacl"
+    assert task["when"] == [USER_EXISTS] + inst.EXISTING_DIR_WHEN
+    assert _norm(task["failed_when"]) == _failed_when("ostack_log_getfacl")
+    assert task["vars"] == _vanished("getfacl")
+
+
+def test_select_task_uses_the_pure_filter() -> None:
+    task = _task(SELECT_NAME)
+    assert set(task) == {"name", "ansible.builtin.set_fact"}
+    body = task["ansible.builtin.set_fact"]
+    assert list(body) == ["ostack_log_acl_paths"]
+    assert _norm(body["ostack_log_acl_paths"]) == SELECT_EXPR
+    filters = inst.FILTER_PLUGINS / "ostack_acl.py"
+    assert filters.is_file()
+    assert "def ostack_acl_entry_paths(" in filters.read_text(encoding="utf-8")
+
+
+def test_report_task_counts_only() -> None:
+    task = _task(REPORT_NAME)
+    assert set(task) == {"name", "ansible.builtin.debug", "vars", "changed_when", "when"}
+    assert task["ansible.builtin.debug"] == {"var": "ostack_log_acl_count"}
+    assert task["vars"] == {
+        "ostack_log_acl_count": {
+            "access": "{{ ostack_log_acl_paths.access | length }}",
+            "default": "{{ ostack_log_acl_paths.default | length }}",
+        }
+    }
+    assert task["changed_when"] == [
+        "ansible_check_mode",
+        "(ostack_log_acl_paths.access + ostack_log_acl_paths.default) | length > 0",
+    ]
+    assert task["when"] == [USER_EXISTS]
+
+
+@pytest.mark.parametrize(
+    ("name", "entry", "kind", "register"),
+    (
+        (SETFACL_NAME, "u:", "access", "ostack_log_setfacl"),
+        (SETFACL_DEFAULT_NAME, "d:u:", "default", "ostack_log_setfacl_default"),
+    ),
+)
+def test_setfacl_tasks_are_batched_and_never_in_check_mode(
+    name: str, entry: str, kind: str, register: str
+) -> None:
+    task = _task(name)
+    assert set(task) == {
+        "name",
+        SSHD_T,
+        "environment",
+        "loop",
+        "loop_control",
+        "register",
+        "changed_when",
+        "failed_when",
+        "when",
+        "vars",
+    }
+    # argv is one list expression: fixed binary and options, "--", then the
+    # batch of paths (never a string that could be split or a shell).
+    assert task[SSHD_T] == {"argv": SETFACL_ARGV % entry}
+    assert task["environment"] == LC_C
+    assert task["loop"] == f"{{{{ ostack_log_acl_paths.{kind} | batch({ACL_BATCH}) | list }}}}"
+    assert task["loop_control"] == {"label": "{{ item | length }} paths"}
+    assert task["register"] == register
+    assert task["changed_when"] is True
+    assert "check_mode" not in task
+    assert task["when"] == [USER_EXISTS, NOT_CHECK_MODE]
+    assert _norm(task["failed_when"]) == _failed_when(register)
+    assert task["vars"] == _vanished("setfacl")
+
+
+def test_no_acl_task_loops_over_found_files() -> None:
+    for task in _tasks():
+        if inst._module(task) == ACL:
+            assert "ostack_log_find" not in str(task)
+            assert task.get("loop") in (None, "{{ ostack_log_dir_stat.results }}")
+    assert "ostack_log_find" not in PLAYBOOK.read_text(encoding="utf-8")
 
 
 def test_part_4b_is_gated_by_the_user_lookup() -> None:
@@ -918,7 +1087,7 @@ def test_part_4b_is_gated_by_the_user_lookup() -> None:
             assert inst._module(task) in (
                 "ansible.builtin.getent",
                 "ansible.builtin.stat",
-                "ansible.builtin.find",
+                "ansible.builtin.set_fact",
             )
             continue
         if task["name"] == REMIND_NAME:
@@ -929,7 +1098,7 @@ def test_part_4b_is_gated_by_the_user_lookup() -> None:
 
 def test_acls_go_before_the_home_and_the_user() -> None:
     tasks = _tasks()
-    acl = [tasks.index(t) for t in _acls()]
+    acl = [tasks.index(t) for t in _acls()] + [tasks.index(_task(n)) for n in ACL_COMMANDS]
     home_stat = tasks.index(_task(HOME_STAT_NAME))
     home = tasks.index(_task(HOME_NAME))
     user = tasks.index(_task(USER_NAME))
@@ -1138,7 +1307,8 @@ def _setfacl(*args: str) -> None:
 def _acl_slice() -> List[Dict[str, Any]]:
     """Part 4b from the lookup to the last ACL task (no home, no user)."""
     part = _part_4b()
-    last = max(part.index(t) for t in _acls())
+    last = part.index(_task(SETFACL_DEFAULT_NAME))
+    assert last > max(part.index(t) for t in _acls())
     return part[: last + 1]
 
 
@@ -1224,6 +1394,129 @@ def test_missing_user_skips_part_4b(tmp_path: Path) -> None:
         assert "numeric uid" in result.stdout
         assert inst._getfacl(*trees) == acl_before
         assert home.is_dir()
+        # getfacl and setfacl never run without the user; the report too.
+        for name in (GETFACL_NAME, REPORT_NAME, SETFACL_NAME, SETFACL_DEFAULT_NAME):
+            section = _task_output(result.stdout, name)
+            assert re.search(r"^(?:ok|changed|failed|fatal):", section, re.MULTILINE) is None, (
+                name,
+                section,
+            )
+
+
+ODD_NAMES = ("a b.log", "back\\slash.log", "nl\nx.log", "lit\\040x.log", "ü.log", "-x.log")
+
+
+def test_acl_removal_of_more_than_one_batch(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = inst._acl_run_setup(tmp_path, me)
+    many = t["real"] / "many"
+    many.mkdir()
+    for index in range(260):
+        (many / f"{index:03d}.log.gz").write_text("x\n", encoding="utf-8")
+    for name in ODD_NAMES:
+        (t["real"] / name).write_text("x\n", encoding="utf-8")
+    # Grant like install.yml step 5 (setfacl directly: faster than one acl
+    # task per file), only on real directories of the tree.
+    for path in (t["root"] / d for d in inst._vars()["ostack_log_dirs"]):
+        if path.is_dir() and not path.is_symlink():
+            _setfacl("-R", "-P", "-m", f"u:{me}:rX", str(path))
+            _setfacl("-R", "-P", "-d", "-m", f"u:{me}:rX", str(path))
+    _setfacl("-m", f"u:{me}:x", str(t["root"]))
+    named = f"user:{me}:"
+    assert named + "r--" in inst._entries(many / "259.log.gz")
+    trees = (t["root"], t["outside"])
+    acl_before = inst._getfacl(*trees)
+    outside_before = inst._getfacl(t["outside"])
+
+    run = inst._sshd_run(
+        tmp_path, _acl_slice(), {"ostack_log_root": str(t["root"]), "ostack_ro_user": me}
+    )
+    check = run("--check")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert inst._changed(check.stdout) > 0, check.stdout
+    assert inst._getfacl(*trees) == acl_before
+    # Only counts are printed, never paths.
+    report = _task_output(check.stdout, REPORT_NAME)
+    assert "changed: [localhost]" in report, report
+    assert "many" not in report and ".log" not in report, report
+
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    access = _task_output(first.stdout, SETFACL_NAME)
+    assert f"(item={ACL_BATCH} paths)" in access, access
+    assert access.count("changed: [localhost]") == 2, access
+    for dirpath, dirnames, filenames in os.walk(str(t["root"])):
+        for name in [""] + dirnames + filenames:
+            path = Path(dirpath) / name if name else Path(dirpath)
+            if path.is_symlink():
+                continue
+            entries = inst._entries(path)
+            if path == t["root"]:
+                continue
+            assert not any(e.startswith((named, "default:" + named)) for e in entries), path
+    assert inst._getfacl(t["outside"]) == outside_before
+
+    converged = inst._getfacl(*trees)
+    for args in ((), ("--check",)):
+        again = run(*args)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert inst._changed(again.stdout) == 0, again.stdout
+    assert inst._getfacl(*trees) == converged
+
+
+def _one_task_run(tmp_path: Path, name: str, extra: Dict[str, Any]) -> Any:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    vars_ = {"ostack_ro_user": me, "ostack_log_user": _lookup(me, _passwd("/nonexistent"))}
+    vars_.update(extra)
+    return inst._sshd_run(tmp_path, [_task(name)], vars_)
+
+
+def test_getfacl_tolerates_only_vanished_paths(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = inst._acl_run_setup(tmp_path, me)
+    stat = {"exists": True, "isdir": True, "islnk": False}
+    gone = {"results": [{"item": "gone", "stat": stat}, {"item": t["real"].name, "stat": stat}]}
+    run = _one_task_run(
+        tmp_path, GETFACL_NAME, {"ostack_log_root": str(t["root"]), "ostack_log_dir_stat": gone}
+    )
+    for args in ((), ("--check",)):
+        result = run(*args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert inst._changed(result.stdout) == 0, result.stdout
+    if os.geteuid() == 0:
+        return
+    # Any other error (here an unreadable subdirectory) fails the play.
+    locked = t["real"] / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        result = run()
+        assert result.returncode != 0, result.stdout
+        assert "Permission denied" in result.stdout, result.stdout
+    finally:
+        locked.chmod(0o755)
+
+
+def test_setfacl_tolerates_vanished_paths_and_skips_symlinks(tmp_path: Path) -> None:
+    me = pwd.getpwuid(os.getuid()).pw_name
+    t, _, _ = inst._acl_run_setup(tmp_path, me)
+    kept = t["real"] / "kept.log"
+    kept.write_text("x\n", encoding="utf-8")
+    _setfacl("-m", f"u:{me}:r", str(kept), str(t["target"]))
+    paths = {"access": [str(t["real"] / "gone.log"), str(kept)], "default": []}
+    result = _one_task_run(tmp_path, SETFACL_NAME, {"ostack_log_acl_paths": paths})()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"user:{me}:r--" not in inst._entries(kept)
+    # A path that became a symlink since getfacl: setfacl --physical refuses
+    # it, the target outside the tree keeps its entry and the task fails.
+    target_before = inst._getfacl(t["target"])
+    link = t["real"] / "link.log"
+    assert link.is_symlink()
+    paths = {"access": [str(link)], "default": []}
+    result = _one_task_run(tmp_path, SETFACL_NAME, {"ostack_log_acl_paths": paths})()
+    assert result.returncode != 0, result.stdout
+    assert inst._getfacl(t["target"]) == target_before
+    assert f"user:{me}:r--" in inst._entries(t["target"])
 
 
 def test_real_user_is_removed(tmp_path: Path) -> None:

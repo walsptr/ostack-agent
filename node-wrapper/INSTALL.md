@@ -127,6 +127,17 @@ above the Match block", with its own backup and `sshd -t` validation); other
 lines stay. Re-running `install.yml` on a node that was already adopted does
 not remove that line; `uninstall.yml` does.
 
+The log ACL entries go in a few steps, so thousands of rotated `*.gz` files
+do not mean thousands of tasks: `ansible.posix.acl` on the log root and on
+each service directory, then one read-only
+`getfacl --absolute-names --physical --recursive --skip-base` per service
+directory (also in `--check`) and `setfacl --physical -x u:ostack-ro` (and
+`-x d:u:ostack-ro` on directories) in batches of 200 paths, only on the paths
+that have an entry of `ostack-ro`. `setfacl` has no recursive option there,
+never follows a symlink and never runs in `--check`; there the task "Report
+the log ACL entries of the read-only user to remove" prints only the number
+of paths and shows `changed` when there is anything to remove.
+
 ### Nodes where the Match block was added by hand
 
 The playbooks mark their block in `sshd_config` with two comment lines,

@@ -62,6 +62,7 @@ TASK_KEYWORDS = frozenset(
         "notify",
         "loop",
         "loop_control",
+        "environment",
     )
 )
 # kolla-ansible is a product name, not an ansible command.
