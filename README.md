@@ -2319,8 +2319,15 @@ closes).
   bold only with `NO_COLOR`; cut to the terminal width). End, or scrolling
   down to the last line, follows again and removes it. Sending a question
   or command (Enter on a non-empty input) also jumps back to the bottom,
-  and `/clear` resets the scroll. Mouse wheel scrolling is not supported
-  yet.
+  and `/clear` resets the scroll.
+- Mouse: the wheel over the conversation scrolls it by 3 lines per notch
+  (the same scroll as the keys: scrolling down to the last line follows
+  again), and a click on the `v new messages - End to jump` line jumps back
+  to the bottom. Other clicks on the conversation do nothing; a click in
+  the input moves its cursor, and the wheel over the input never changes
+  its text. While mouse support is on, the terminal sends mouse events to
+  the application, so selecting text with the mouse usually needs Shift
+  held down while dragging (Option/Alt in some terminals, e.g. iTerm2).
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,

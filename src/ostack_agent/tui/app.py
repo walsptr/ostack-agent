@@ -62,6 +62,14 @@ Keys (the pure ``*_action`` functions below, testable without
   follows again. Enter with a non-blank input goes back to the bottom;
   ``/clear`` resets the scroll (:func:`scroll_after_enter`).
 
+Mouse (mouse support on): the wheel over the chat pane scrolls it by
+:data:`~ostack_agent.tui.scroll.WHEEL_ROWS` lines through the same
+:class:`~ostack_agent.tui.scroll.ChatScroll` (never the built-in scroll of
+the ``Window``); a click on the marker line goes back to the bottom
+(:func:`~ostack_agent.tui.scroll.chat_mouse_action`); every other mouse
+event on the chat pane does nothing. A mouse event counts as a key press
+(it disarms the Ctrl-D exit confirmation).
+
 Every change of the view (also from the turn thread) asks for a redraw
 with ``Application.invalidate``; the application also redraws every
 :data:`REFRESH_INTERVAL_S` seconds so the spinner and the elapsed time move
@@ -79,7 +87,13 @@ from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
 from ostack_agent.tui.progress import progress_line
-from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, ChatScroll, marker_line
+from ostack_agent.tui.scroll import (
+    PAGE_ROWS_FALLBACK,
+    ChatScroll,
+    apply_mouse_action,
+    chat_mouse_action,
+    marker_line,
+)
 from ostack_agent.tui.view import (
     ANSWER_STYLES,
     CMD_CLEAR,
@@ -489,7 +503,13 @@ def build_application(
     from prompt_toolkit.styles import Style
 
     status_text = status_source(status)
-    state: Dict[str, Any] = {"rows": 0, "page": PAGE_ROWS_FALLBACK, "top": False}
+    state: Dict[str, Any] = {
+        "rows": 0,
+        "page": PAGE_ROWS_FALLBACK,
+        "top": False,
+        # The index of the marker line in the last render; None without it.
+        "marker": None,
+    }
     holder: List[Any] = []
     # Only changed from the event loop (render and key handlers), never
     # from the turn thread: no lock needed.
@@ -515,6 +535,7 @@ def build_application(
         state["page"] = max(free, 1)
         state["top"] = scroll.at_top
         state["rows"] = chat_rows(lines, banner, progress, marker, last_row)
+        state["marker"] = None if marker is None else chat_rows(lines, banner, None, None, last_row)
         return chat_fragments(lines, banner, progress, marker, last_row)
 
     def chat_cursor() -> Point:
@@ -525,8 +546,21 @@ def build_application(
             return Point(x=0, y=0)
         return Point(x=0, y=max(state["rows"] - 1, 0))
 
+    class ChatControl(FormattedTextControl):  # type: ignore[misc]
+        """The chat pane: the wheel and a click on the marker drive ``scroll``."""
+
+        def mouse_handler(self, mouse_event: Any) -> Any:
+            # position.y is the line of the content (the Window maps the
+            # screen row of a wrapped line back to it).
+            row = mouse_event.position.y
+            on_marker = state["marker"] is not None and row == state["marker"]
+            action = chat_mouse_action(mouse_event.event_type, on_marker)
+            if not apply_mouse_action(scroll, action):
+                return NotImplemented
+            return None  # handled: redraw
+
     chat = Window(
-        FormattedTextControl(chat_text, focusable=False, get_cursor_position=chat_cursor),
+        ChatControl(chat_text, focusable=False, get_cursor_position=chat_cursor),
         wrap_lines=True,
         always_hide_cursor=True,
     )
@@ -656,7 +690,7 @@ def build_application(
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=True,
-        mouse_support=False,
+        mouse_support=True,
         refresh_interval=REFRESH_INTERVAL_S,
         input=input,
         output=output,

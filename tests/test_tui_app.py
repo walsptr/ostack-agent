@@ -44,7 +44,7 @@ from ostack_agent.tui.app import (
 from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
 from ostack_agent.tui.input import INPUT_MAX_ROWS, INPUT_PLACEHOLDER, InputHistory
-from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, ChatScroll, marker_line
+from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, WHEEL_ROWS, ChatScroll, marker_line
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -1854,3 +1854,138 @@ def test_e2e_shift_arrows_home_end_and_clear() -> None:
     code, _ = _drive_app(c, script, holder, scroll=scroll)
     assert code == EXIT_INTERRUPTED
     assert seen == [True]
+
+
+# --------------------------------------------------------------------------
+# chat scroll (mouse wheel) and a click on the "new messages" marker
+# --------------------------------------------------------------------------
+
+
+def _sgr(button: int, x: int, y: int, release: bool = False) -> str:
+    """An xterm SGR mouse report; ``x``/``y`` 0-based screen cells."""
+    return f"\x1b[<{button};{x + 1};{y + 1}{'m' if release else 'M'}"
+
+
+WHEEL_UP_AT_TOP = _sgr(64, 0, 0)
+WHEEL_DOWN_AT_TOP = _sgr(65, 0, 0)
+
+
+def _marker_screen_row(application: Any) -> Optional[int]:
+    """The screen row of the marker in the last render (no wrapped lines); None without it."""
+    window = _chat_window(application)
+    info = window.render_info
+    if info is None:
+        return None
+    content = info.ui_content
+    for index in range(content.line_count):
+        if _shown_line(application, index)[:1] == [(app_mod.STYLE_SCROLL_MARKER, marker_line(80))]:
+            return index - window.vertical_scroll
+    return None
+
+
+def test_mouse_support_on_and_mouse_binding_loaded() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    assert application.mouse_support() is True
+
+
+def test_e2e_mouse_wheel_scroll_marker_and_click() -> None:
+    turns = _Stream()
+    c = _make(turns)
+    scroll = ChatScroll()
+    holder: List[Any] = []
+    seen: dict = {}
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert turns.started.wait(WAIT)
+        assert _until(lambda: scroll.total > 80 and scroll.follow)
+        last = scroll.position
+        send(WHEEL_UP_AT_TOP)
+        assert _until(lambda: not scroll.follow and scroll.position == last - WHEEL_ROWS)
+        send(WHEEL_UP_AT_TOP)
+        assert _until(lambda: scroll.position == last - 2 * WHEEL_ROWS)
+        position = scroll.position
+        # Streaming more rows keeps the position and shows the marker.
+        turns.go_on.set()
+        assert turns.emitted.wait(WAIT)
+        assert _until(lambda: scroll.total >= last + 1 + 20)
+        assert _until(lambda: _marker_screen_row(holder[0]) is not None)
+        assert scroll.position == position and scroll.has_new and not scroll.follow
+        row = _marker_screen_row(holder[0])
+        # A click elsewhere (first row) and a button press alone on the
+        # marker change nothing.
+        send(_sgr(0, 0, 0) + _sgr(0, 0, 0, release=True))
+        send(_sgr(0, 2, row))
+        time.sleep(0.2)
+        assert scroll.position == position and scroll.has_new
+        # Wheel down moves down but not yet to the bottom.
+        send(WHEEL_DOWN_AT_TOP)
+        assert _until(lambda: scroll.position == position + WHEEL_ROWS)
+        assert not scroll.follow
+        # The release of the click on the marker goes back to the bottom.
+        assert _until(lambda: _marker_screen_row(holder[0]) is not None)
+        row = _marker_screen_row(holder[0])
+        send(_sgr(0, 2, row) + _sgr(0, 2, row, release=True))
+        assert _until(lambda: scroll.follow and not scroll.has_new)
+        assert _until(lambda: _marker_screen_row(holder[0]) is None)
+        # Wheel up then wheel down until the last row follows again.
+        send(WHEEL_UP_AT_TOP)
+        assert _until(lambda: not scroll.follow)
+        send(WHEEL_DOWN_AT_TOP)
+        assert _until(lambda: scroll.follow and not scroll.has_new)
+        seen["done"] = True
+        send("\x03")  # cancel the turn
+        assert _until(lambda: not c.busy)
+        send("/exit\r")
+
+    code, _ = _drive_app(c, script, holder, scroll=scroll)
+    assert code == EXIT_OK
+    assert seen == {"done": True}
+
+
+def test_e2e_mouse_wheel_over_input_keeps_text_and_esc_still_cancels() -> None:
+    turns = _Stream()
+    c = _make(turns)
+    scroll = ChatScroll()
+    holder: List[Any] = []
+
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert turns.started.wait(WAIT)
+        assert _until(lambda: scroll.total > 80 and scroll.follow)
+        buffer = holder[0].current_buffer
+        send("abc")
+        assert _until(lambda: buffer.text == "abc")
+        # DummyOutput: 40 rows; the input is the last one.
+        send(_sgr(64, 1, 39))
+        send(_sgr(65, 1, 39))
+        time.sleep(0.2)
+        assert buffer.text == "abc" and scroll.follow
+        # A wheel report on the chat and then Esc alone: the mouse report
+        # (which also starts with ESC) is no Esc, the Esc cancels the turn.
+        send(WHEEL_UP_AT_TOP)
+        assert _until(lambda: not scroll.follow)
+        assert c.busy
+        send("\x1b")
+        assert _until(lambda: not c.busy and TURN_CANCELLED in _texts(c))
+        assert buffer.text == "abc"
+        send("\x15")
+        send("/exit\r")
+
+    code, _ = _drive_app(c, script, holder, scroll=scroll)
+    assert code == EXIT_OK
+    assert "q" in _texts(c)
+
+
+def test_readme_documents_mouse_wheel_marker_click_and_shift_drag() -> None:
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    text = " ".join(readme.split())
+    assert "Mouse wheel scrolling is not supported" not in text
+    assert f"scrolls it by {WHEEL_ROWS} lines per notch" in text
+    assert f"a click on the `{marker_line(80)}` line jumps back to the bottom" in text
+    assert "Shift held down while dragging" in text

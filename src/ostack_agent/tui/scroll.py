@@ -15,18 +15,37 @@ Moving down to the last row (or :meth:`ChatScroll.bottom`) sticks to it
 again. :meth:`ChatScroll.update` is called at every render with the number
 of rows (and the rows the pane shows, so the top view is a full page).
 
+The mouse wheel moves :data:`WHEEL_ROWS` rows per notch
+(:meth:`ChatScroll.wheel_up`/:meth:`ChatScroll.wheel_down`);
+:func:`chat_mouse_action` maps a mouse event of the chat pane to one of
+:data:`MOUSE_ACTIONS` (a click on the marker goes back to the bottom) and
+:func:`apply_mouse_action` applies it.
+
 Pure module: no I/O, no threads, no UI library, standard library only.
 Every argument that is not a plain int (also a bool) is handled without
 raising (see each method). The marker is ASCII only.
 """
 
-from typing import Any
+from typing import Any, Optional
 
 # The marker shown while scrolled up with rows added below (ASCII only).
 SCROLL_MARKER = "v new messages - End to jump"
 # Rows per page when the height of the pane is unknown (before a render).
 PAGE_ROWS_FALLBACK = 10
 DEFAULT_COLUMNS = 80
+# Rows per notch of the mouse wheel (like most terminals and editors).
+WHEEL_ROWS = 3
+
+# Actions of a mouse event on the chat pane (see chat_mouse_action).
+MOUSE_WHEEL_UP = "wheel-up"
+MOUSE_WHEEL_DOWN = "wheel-down"
+MOUSE_BOTTOM = "bottom"
+MOUSE_ACTIONS = (MOUSE_WHEEL_UP, MOUSE_WHEEL_DOWN, MOUSE_BOTTOM)
+
+# Names of the event types (the values of the MouseEventType enum of the UI library).
+_EVENT_SCROLL_UP = "SCROLL_UP"
+_EVENT_SCROLL_DOWN = "SCROLL_DOWN"
+_EVENT_MOUSE_UP = "MOUSE_UP"
 
 
 def _plain_int(value: Any) -> bool:
@@ -163,3 +182,56 @@ class ChatScroll:
     def bottom(self) -> None:
         """To the last row and follow it again (removes the marker)."""
         self._stick()
+
+    def wheel_up(self) -> None:
+        """Mouse wheel up: up by :data:`WHEEL_ROWS` rows (stops at the top page)."""
+        self.page_up(WHEEL_ROWS)
+
+    def wheel_down(self) -> None:
+        """Mouse wheel down: down by :data:`WHEEL_ROWS` rows; the last row follows again."""
+        self.page_down(WHEEL_ROWS)
+
+
+def _event_name(event_type: Any) -> Any:
+    """The name of an event type: the ``value`` of an enum member, else the value itself."""
+    try:
+        value = getattr(event_type, "value", event_type)
+    except Exception:  # a broken attribute is no known event
+        return None
+    return value if isinstance(value, str) else None
+
+
+def chat_mouse_action(event_type: Any, on_marker: Any = False) -> Optional[str]:
+    """The action of a mouse event on the chat pane; None when it is not handled.
+
+    ``event_type`` is a ``MouseEventType`` member of the UI library (its
+    ``value`` is used) or its name.
+    Wheel up/down give :data:`MOUSE_WHEEL_UP`/:data:`MOUSE_WHEEL_DOWN`; a
+    click (button released, ``MOUSE_UP``) on the marker line (``on_marker``
+    exactly True) gives :data:`MOUSE_BOTTOM`. Anything else (a click
+    elsewhere, button down, mouse move, an unknown type) gives None. Never
+    raises.
+    """
+    name = _event_name(event_type)
+    if name == _EVENT_SCROLL_UP:
+        return MOUSE_WHEEL_UP
+    if name == _EVENT_SCROLL_DOWN:
+        return MOUSE_WHEEL_DOWN
+    if name == _EVENT_MOUSE_UP and on_marker is True:
+        return MOUSE_BOTTOM
+    return None
+
+
+def apply_mouse_action(scroll: ChatScroll, action: Any) -> bool:
+    """Apply one of :data:`MOUSE_ACTIONS` to ``scroll``; False (nothing done) for anything else."""
+    if not isinstance(action, str):
+        return False
+    if action == MOUSE_WHEEL_UP:
+        scroll.wheel_up()
+    elif action == MOUSE_WHEEL_DOWN:
+        scroll.wheel_down()
+    elif action == MOUSE_BOTTOM:
+        scroll.bottom()
+    else:
+        return False
+    return True

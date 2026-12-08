@@ -8,9 +8,16 @@ import pytest
 
 from ostack_agent.tui import scroll as scroll_mod
 from ostack_agent.tui.scroll import (
+    MOUSE_ACTIONS,
+    MOUSE_BOTTOM,
+    MOUSE_WHEEL_DOWN,
+    MOUSE_WHEEL_UP,
     PAGE_ROWS_FALLBACK,
     SCROLL_MARKER,
+    WHEEL_ROWS,
     ChatScroll,
+    apply_mouse_action,
+    chat_mouse_action,
     marker_line,
 )
 
@@ -224,6 +231,126 @@ def test_marker_line_ascii_and_cut_to_width() -> None:
     assert marker_line(1) == SCROLL_MARKER[:1]
     for bad in (0, -3, True, None, "9"):
         assert marker_line(bad) == SCROLL_MARKER[: scroll_mod.DEFAULT_COLUMNS]
+
+
+# --------------------------------------------------------------------------
+# mouse wheel and the mouse event mapping
+# --------------------------------------------------------------------------
+
+
+def test_wheel_rows_constant() -> None:
+    assert isinstance(WHEEL_ROWS, int) and WHEEL_ROWS == 3
+
+
+def test_wheel_up_leaves_follow_and_moves_wheel_rows() -> None:
+    s = ChatScroll()
+    s.update(100, 10)
+    s.wheel_up()
+    assert not s.follow and s.position == 99 - WHEEL_ROWS
+    s.wheel_up()
+    assert s.position == 99 - 2 * WHEEL_ROWS
+    # Rows added while scrolled up never move the position; marker on.
+    s.update(120, 10)
+    assert s.position == 99 - 2 * WHEEL_ROWS and s.has_new
+
+
+def test_wheel_up_clamps_to_the_top_page_floor() -> None:
+    s = ChatScroll()
+    s.update(12, 10)
+    for _ in range(5):
+        s.wheel_up()
+    # The floor is the last row of the top page (row 9 of a 10-row page).
+    assert not s.follow and s.position == 9 and s.at_top
+
+
+def test_wheel_down_moves_then_follows_at_the_last_row() -> None:
+    s = ChatScroll()
+    s.update(100, 10)
+    for _ in range(3):
+        s.wheel_up()
+    s.update(110, 10)
+    assert s.has_new and s.position == 99 - 3 * WHEEL_ROWS
+    s.wheel_down()
+    assert not s.follow and s.position == 99 - 2 * WHEEL_ROWS
+    for _ in range(10):
+        s.wheel_down()
+    assert s.follow and not s.has_new and s.position == 109
+
+
+def test_wheel_without_rows_or_while_following_does_nothing() -> None:
+    s = ChatScroll()
+    s.wheel_up()
+    s.wheel_down()
+    assert s.follow and s.position == 0 and s.total == 0
+    s.update(50, 10)
+    s.wheel_down()
+    assert s.follow and s.position == 49 and not s.has_new
+
+
+def test_wheel_when_everything_fits_never_scrolls() -> None:
+    s = ChatScroll()
+    s.update(5, 10)
+    s.wheel_up()
+    assert s.follow and s.position == 4
+
+
+class _Kind:
+    """Stands for prompt_toolkit's MouseEventType: an object with a ``value``."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+class _BrokenKind:
+    @property
+    def value(self) -> str:
+        raise RuntimeError("boom")
+
+
+def test_chat_mouse_action_mapping() -> None:
+    for kind in ("SCROLL_UP", _Kind("SCROLL_UP")):
+        assert chat_mouse_action(kind) == MOUSE_WHEEL_UP
+        assert chat_mouse_action(kind, True) == MOUSE_WHEEL_UP
+    for kind in ("SCROLL_DOWN", _Kind("SCROLL_DOWN")):
+        assert chat_mouse_action(kind, False) == MOUSE_WHEEL_DOWN
+    assert chat_mouse_action("MOUSE_UP", True) == MOUSE_BOTTOM
+    assert chat_mouse_action(_Kind("MOUSE_UP"), True) == MOUSE_BOTTOM
+    # A click elsewhere, button down, move and unknown types: no action.
+    assert chat_mouse_action("MOUSE_UP", False) is None
+    assert chat_mouse_action("MOUSE_UP", 1) is None
+    assert chat_mouse_action("MOUSE_UP", "yes") is None
+    for kind in ("MOUSE_DOWN", "MOUSE_MOVE", "scroll_up", "", None, 3, _Kind(None), _BrokenKind()):
+        assert chat_mouse_action(kind, True) is None, kind
+        assert chat_mouse_action(kind, False) is None, kind
+    assert set(MOUSE_ACTIONS) == {MOUSE_WHEEL_UP, MOUSE_WHEEL_DOWN, MOUSE_BOTTOM}
+
+
+def test_chat_mouse_action_matches_prompt_toolkit_event_types() -> None:
+    events = pytest.importorskip("prompt_toolkit.mouse_events")
+    kinds = events.MouseEventType
+    assert chat_mouse_action(kinds.SCROLL_UP) == MOUSE_WHEEL_UP
+    assert chat_mouse_action(kinds.SCROLL_DOWN) == MOUSE_WHEEL_DOWN
+    assert chat_mouse_action(kinds.MOUSE_UP, True) == MOUSE_BOTTOM
+    assert chat_mouse_action(kinds.MOUSE_UP, False) is None
+    assert chat_mouse_action(kinds.MOUSE_DOWN, True) is None
+    assert chat_mouse_action(kinds.MOUSE_MOVE, True) is None
+
+
+def test_apply_mouse_action() -> None:
+    s = ChatScroll()
+    s.update(100, 10)
+    assert apply_mouse_action(s, MOUSE_WHEEL_UP) is True
+    assert s.position == 99 - WHEEL_ROWS and not s.follow
+    assert apply_mouse_action(s, MOUSE_WHEEL_DOWN) is True
+    assert s.follow
+    s.wheel_up()
+    s.update(105, 10)
+    assert s.has_new
+    assert apply_mouse_action(s, MOUSE_BOTTOM) is True
+    assert s.follow and not s.has_new and s.position == 104
+    for bad in (None, "", "top", 1, object()):
+        assert apply_mouse_action(s, bad) is False
+    assert s.follow and s.position == 104
 
 
 def test_page_rows_fallback_is_positive() -> None:
