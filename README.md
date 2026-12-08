@@ -512,10 +512,48 @@ controller missing from the inventory, "no matching log lines" means unknown,
 not ruled out.
 
 On RHOSP 17.1 the file can be generated from the TripleO Ansible inventory
-instead. The writer runs as the agent user and reads the JSON of
-`ansible-inventory --list` (run by the `stack` user) on stdin; a wrapper
-script that does this for you is planned. Pipe it, do not save the listing
-to a file: the inventory holds passwords.
+instead, with `runtime/write-agent-config.sh` (run as the `stack` user on
+the director, never as root or `ostack-agent`):
+
+```bash
+runtime/write-agent-config.sh
+# or, with an explicit inventory and options:
+runtime/write-agent-config.sh --inventory ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml \
+  --cloud overcloud-reader --log-timezone +07:00 --force
+```
+
+The script runs `ansible-inventory -i <inventory> --list` once, as the operator,
+and keeps its JSON (it holds passwords) in a shell variable only: it is
+never written to a file and never printed. It pipes that JSON to the
+config writer run as `ostack-agent` (`sudo -n /usr/sbin/runuser -u
+ostack-agent`, so the TripleO root sudo rule of `stack` is enough), shows
+the preview with its warnings, and asks for confirmation:
+`Write this to ~ostack-agent/.config/ostack-agent/config.yaml? [y/N]`. Only
+`y` or `yes` writes; any other answer, end of input or a stdin that is not
+a terminal writes nothing (exit 1). There is no option to skip the
+confirmation. The write gets exactly the same bytes as the preview.
+Options:
+
+- `--inventory PATH`: absolute path of a readable inventory file owned by
+  you (a symlink is followed). Without it the script uses the only
+  `~/overcloud-deploy/*/tripleo-ansible-inventory.yaml` of your passwd
+  home and prints its path; with none or more than one it stops and asks
+  for `--inventory`.
+- `--cloud NAME`: cloud name in `clouds.yaml` (default `overcloud-reader`,
+  the name `create-reader-credential.sh` writes).
+- `--log-timezone TZ`: time zone of the node logs (default `UTC`, e.g.
+  `+07:00`).
+- `--force`: replace an existing `config.yaml`; the old file is first kept
+  as a backup (see below). Without it an existing file is never replaced.
+- `--help`: usage.
+
+Exit 0 = written, 1 = failed or not confirmed (the exit code 1 or 2 of a
+failing config writer is passed on), 2 = usage error (one fixed line,
+argument values are never echoed) or wrong user.
+
+The script only wraps the config writer; for reference, the same by hand
+(pipe it, do not save the listing to a file: the inventory holds
+passwords):
 
 ```bash
 # as stack on the director: preview (prints config.yaml, writes nothing)

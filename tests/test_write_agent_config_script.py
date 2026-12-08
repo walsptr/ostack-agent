@@ -1,0 +1,826 @@
+"""Tests for runtime/write-agent-config.sh (config.yaml from the TripleO inventory).
+
+Fakes for ``ansible-inventory``, ``sudo``, ``getent`` and ``id`` are put first
+in the PATH given to the script. The script has no test-only switch: the fakes
+read their configuration from the directory named by ``FAKE_STATE`` (the fake
+agent python has that path built in, because ``env -i`` clears the
+environment). The fake ``sudo`` runs the rest of its argv (``/usr/bin/env -i
+...``) as the test user. The fake agent python records its argv and stdin and
+runs the real ``config_writer`` for ``preview`` (which opens no file); ``write``
+is faked so that nothing is written to the real home of the test user. The
+confirmation is answered through a pseudo terminal.
+"""
+
+import json
+import os
+import pty
+import re
+import shutil
+import stat
+import subprocess  # nosec B404 - test runs a local script with fixed argv
+import sys
+from pathlib import Path
+
+import pytest
+
+from ostack_agent import config_writer
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "runtime" / "write-agent-config.sh"
+RAW = SCRIPT.read_text(encoding="utf-8")
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+BASH = shutil.which("bash") or "/bin/bash"
+FIXTURES = ROOT / "tests" / "fixtures" / "rhosp" / "inventory"
+LEAK = (FIXTURES / "leak.json").read_bytes()
+SUDO_PREFIX = ["-n", "/usr/sbin/runuser", "-u", "ostack-agent", "--", "/usr/bin/env", "-i"]
+WRITER = ["-I", "-m", "ostack_agent.config_writer"]
+MAX = 8 * 1024 * 1024
+USAGE_LINE = "write-agent-config: invalid arguments (see --help)\n"
+PROMPT = "Write this to ~ostack-agent/.config/ostack-agent/config.yaml? [y/N] "
+SECRET_ARG = "FAKE-arg-0042"  # noqa: S105 - fake value
+
+pytestmark = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="must run as non-root"
+)
+
+# --- fakes -------------------------------------------------------------------
+
+_FAKE_COMMON = """\
+import json, os, sys
+STATE = os.environ["FAKE_STATE"]
+def log(entry):
+    with open(os.path.join(STATE, "log"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+def flag(name):
+    return os.path.exists(os.path.join(STATE, name))
+def value(name, default):
+    path = os.path.join(STATE, name)
+    if not os.path.exists(path):
+        return default
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().strip()
+"""
+
+FAKES = {
+    "ansible-inventory": """
+log({"cmd": "ansible-inventory", "argv": sys.argv[1:], "stdin_tty": os.isatty(0),
+     "cwd": os.getcwd()})
+sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
+if flag("inv_big"):
+    out = sys.stdout.buffer
+    try:
+        out.write(b"x" * int(value("inv_big", "0")))
+        out.flush()
+    except BrokenPipeError:
+        sys.exit(141)
+    sys.exit(0)
+with open(os.path.join(STATE, "inventory_output"), "rb") as fh:
+    sys.stdout.buffer.write(fh.read())
+sys.exit(int(value("inv_rc", "0")))
+""",
+    "sudo": f"""
+log({{"cmd": "sudo", "argv": sys.argv[1:], "env": dict(os.environ)}})
+if sys.argv[1:8] != {SUDO_PREFIX!r} or flag("sudo_deny"):
+    sys.stderr.write("sudo: a password is required\\n")
+    sys.exit(1)
+os.execv("/usr/bin/env", sys.argv[6:])
+""",
+    "getent": """
+log({"cmd": "getent", "argv": sys.argv[1:]})
+args = sys.argv[1:]
+if args == ["passwd", "ostack-agent"] and not flag("no_user"):
+    print("ostack-agent:x:1500:1500:OStack Agent:" + value("home", "") + ":/bin/bash")
+elif args == ["passwd", value("uid", "")] and not flag("no_operator"):
+    print("stack:x:" + args[1] + ":1000:Stack:" + value("op_home", "") + ":/bin/bash")
+else:
+    sys.exit(2)
+""",
+    "id": """
+log({"cmd": "id", "argv": sys.argv[1:]})
+if sys.argv[1:] == ["-u"]:
+    print(value("uid", "1000"))
+elif sys.argv[1:] == ["-un"]:
+    print(value("uname", "stack"))
+else:
+    sys.exit(1)
+""",
+}
+
+# The agent python: env -i clears FAKE_STATE, so the state path is built in.
+_FAKE_PYTHON = """\
+import io, json, os, sys
+STATE = {state!r}
+sys.path.insert(0, {src!r})
+args = sys.argv[1:]
+data = sys.stdin.buffer.read()
+with open(os.path.join(STATE, "log"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"cmd": "python", "argv": args, "env": dict(os.environ)}}) + "\\n")
+count = len([n for n in os.listdir(STATE) if n.startswith("stdin.")])
+with open(os.path.join(STATE, "stdin." + str(count)), "wb") as fh:
+    fh.write(data)
+mode = args[3] if len(args) > 3 else ""
+override = os.path.join(STATE, mode + "_rc")
+if os.path.exists(override):
+    with open(override, encoding="utf-8") as fh:
+        sys.exit(int(fh.read().strip()))
+if mode == "preview":
+    from ostack_agent import config_writer
+    sys.exit(config_writer.main(args[3:], stdin=io.BytesIO(data)))
+if mode == "write":
+    if os.path.exists(os.path.join(STATE, "write_exists")):
+        sys.stderr.write(config_writer_exists + "\\n")
+        sys.exit(1)
+    print("config writer: wrote ~/.config/ostack-agent/config.yaml (6 nodes)")
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def _write_exec(path, text, mode=0o755):
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+class Env:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.bin = tmp_path / "bin"
+        self.state = tmp_path / "fake"
+        self.home = tmp_path / "agent-home"
+        self.op_home = tmp_path / "stack-home"
+        self.tmpdir = tmp_path / "tmpdir"
+        self.cwd = tmp_path / "cwd"
+        for path in (self.bin, self.state, self.tmpdir, self.cwd):
+            path.mkdir()
+        self.bin.chmod(0o755)
+        self.python = self.home / "venv" / "bin" / "python"
+        self.python.parent.mkdir(parents=True)
+        body = _FAKE_PYTHON.format(state=str(self.state), src=str(ROOT / "src")).replace(
+            "config_writer_exists", repr(config_writer.ERR_EXISTS)
+        )
+        _write_exec(self.python, f"#!{sys.executable}\n{body}")
+        for name, text in FAKES.items():
+            _write_exec(self.bin / name, f"#!{sys.executable}\n{_FAKE_COMMON}{text}")
+        self.inventory = self.op_home / "overcloud-deploy" / "overcloud"
+        self.inventory.mkdir(parents=True)
+        self.inventory = self.inventory / "tripleo-ansible-inventory.yaml"
+        self.inventory.write_text("# fake inventory\n", encoding="utf-8")
+        self.set("home", str(self.home))
+        self.set("op_home", str(self.op_home))
+        self.set("uid", str(os.getuid()))
+        self.set_output(LEAK)
+        self.path = f"{self.bin}:/usr/bin:/bin"
+
+    def set(self, name, value="1"):
+        (self.state / name).write_text(value + "\n", encoding="utf-8")
+
+    def set_output(self, data):
+        (self.state / "inventory_output").write_bytes(data)
+
+    def _env(self, env, drop):
+        full = {
+            "PATH": self.path,
+            "FAKE_STATE": str(self.state),
+            "HOME": str(self.op_home),
+            "TMPDIR": str(self.tmpdir),
+        }
+        full.update(env or {})
+        for key in drop:
+            full.pop(key, None)
+        return full
+
+    def run(self, *args, bash_args=(), env=None, drop=()):
+        """Run with stdin from /dev/null (not a terminal)."""
+        return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+            [BASH, *bash_args, str(SCRIPT), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=self._env(env, drop),
+            cwd=str(self.cwd),
+        )
+
+    def run_tty(self, *args, answer=b"y\n", bash_args=(), env=None):
+        """Run with stdin on a pseudo terminal; ``answer`` is typed ahead."""
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(  # noqa: S603  # nosec B603 - fixed argv, no shell
+                [BASH, *bash_args, str(SCRIPT), *args],
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env(env, ()),
+                cwd=str(self.cwd),
+            )
+        finally:
+            os.close(slave)
+        try:
+            os.write(master, answer)
+            out, err = proc.communicate(timeout=60)
+        finally:
+            os.close(master)
+        return subprocess.CompletedProcess(
+            proc.args, proc.returncode, out.decode("utf-8"), err.decode("utf-8")
+        )
+
+    def log(self):
+        path = self.state / "log"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def calls(self, cmd):
+        return [entry["argv"] for entry in self.log() if entry["cmd"] == cmd]
+
+    def writer_calls(self):
+        """Argv after ``-I -m ostack_agent.config_writer`` of each writer run."""
+        return [a[3:] for a in self.calls("python") if a[:3] == WRITER]
+
+    def stdins(self):
+        names = sorted(
+            (n for n in os.listdir(self.state) if n.startswith("stdin.")),
+            key=lambda n: int(n.split(".")[1]),
+        )
+        return [(self.state / n).read_bytes() for n in names]
+
+    def files(self):
+        """All paths under tmp_path except the fake state directory."""
+        out = set()
+        for dirpath, dirnames, filenames in os.walk(self.tmp):
+            if Path(dirpath) == self.state:
+                dirnames[:] = []
+                continue
+            for name in dirnames + filenames:
+                out.add(os.path.join(dirpath, name))
+        return out
+
+
+@pytest.fixture
+def env(tmp_path):
+    return Env(tmp_path)
+
+
+def _assert_no_leak(env, result):
+    for text in (result.stdout, result.stderr):
+        assert "FAKE-" not in text
+        assert "rabbit://" not in text
+        assert '"_meta"' not in text
+    for entry in env.log():
+        assert "FAKE-" not in json.dumps(entry), entry["cmd"]
+    for dirpath, _dirs, filenames in os.walk(env.tmp):
+        if Path(dirpath) == env.state:
+            continue
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            with open(path, "rb") as fh:
+                assert b"FAKE-" not in fh.read(), path
+
+
+def _preview_text(*extra):
+    """What the real writer prints for the leak fixture."""
+    import io
+
+    out = io.BytesIO()
+    err = io.StringIO()
+    argv = ["preview", "--cloud", "overcloud-reader", *extra]
+    assert config_writer.main(argv, stdin=io.BytesIO(LEAK), stdout=out, stderr=err) == 0
+    return out.getvalue().decode("utf-8"), err.getvalue()
+
+
+# --- success -----------------------------------------------------------------
+
+
+def test_success_preview_confirm_write(env):
+    before = env.files()
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    preview, warnings = _preview_text()
+    assert result.stdout == (
+        f"inventory: {env.inventory}\n"
+        + preview
+        + "config writer: wrote ~/.config/ostack-agent/config.yaml (6 nodes)\n"
+    )
+    assert result.stderr == warnings + PROMPT
+    assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--list"]]
+    assert env.writer_calls() == [
+        ["preview", "--cloud", "overcloud-reader"],
+        ["write", "--cloud", "overcloud-reader"],
+    ]
+    assert env.stdins() == [LEAK, LEAK]
+    # No temporary file, nothing new in TMPDIR, cwd or either home.
+    assert env.files() == before
+    assert os.listdir(env.tmpdir) == []
+    _assert_no_leak(env, result)
+
+
+def test_ansible_inventory_runs_with_no_stdin_and_from_root_dir(env):
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    (entry,) = [e for e in env.log() if e["cmd"] == "ansible-inventory"]
+    assert entry["stdin_tty"] is False
+    assert entry["cwd"] == "/"
+
+
+def test_every_sudo_call_uses_runuser_and_clean_env(env):
+    result = env.run_tty(env={"OS_PASSWORD": "operator-password"})
+    assert result.returncode == 0, result.stderr
+    fixed = SUDO_PREFIX + [f"HOME={env.home}", "PATH=/usr/bin:/bin"]
+    calls = env.calls("sudo")
+    assert len(calls) == 3
+    for argv in calls:
+        assert argv[: len(fixed)] == fixed
+        assert "operator-password" not in json.dumps(argv)
+    assert calls[0][len(fixed) :] == ["/usr/bin/test", "-x", str(env.python)]
+    for argv in calls[1:]:
+        assert argv[len(fixed) : len(fixed) + 4] == [str(env.python), *WRITER]
+    for entry in env.log():
+        if entry["cmd"] == "python":
+            assert set(entry["env"]) <= {"HOME", "PATH", "PWD", "SHLVL", "_", "LC_CTYPE"}
+            assert entry["env"]["HOME"] == str(env.home)
+
+
+def test_options_reach_the_writer(env):
+    result = env.run_tty(
+        "--cloud", "other-cloud", "--log-timezone", "+07:00", "--force",
+        "--inventory", str(env.inventory),
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+    common = ["--cloud", "other-cloud", "--log-timezone", "+07:00"]
+    assert env.writer_calls() == [["preview", *common], ["write", *common, "--force"]]
+    # --inventory given: the path is not printed.
+    assert "inventory:" not in result.stdout
+    assert "log_timezone: '+07:00'" in result.stdout or "+07:00" in result.stdout
+
+
+def test_force_only_on_write(env):
+    result = env.run_tty("--force")
+    assert result.returncode == 0, result.stderr
+    preview, write = env.writer_calls()
+    assert "--force" not in preview
+    assert write[-1] == "--force"
+
+
+@pytest.mark.parametrize("answer", [b"y\n", b"Y\n", b"yes\n", b"YES\n", b"Yes\n", b"yEs\n"])
+def test_yes_answers_write(env, answer):
+    result = env.run_tty(answer=answer)
+    assert result.returncode == 0, result.stderr
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"\n", b"n\n", b"no\n", b"N\n", b"yess\n", b" y\n", b"y \n", b"ye\n", b"yes ok\n", b"\x04"],
+    ids=["empty", "n", "no", "N", "yess", "lead-space", "trail-space", "ye", "sentence", "eof"],
+)
+def test_other_answers_not_written(env, answer):
+    result = env.run_tty(answer=answer)
+    assert result.returncode == 1
+    assert result.stderr.endswith("write-agent-config: not written\n")
+    assert PROMPT in result.stderr
+    assert [c[0] for c in env.writer_calls()] == ["preview"]
+    assert "wrote" not in result.stdout
+
+
+def test_trailing_newlines_and_bytes_kept(env):
+    data = LEAK.rstrip(b"\n") + b"\n\n\n"
+    env.set_output(data)
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    assert env.stdins() == [data, data]
+
+
+# --- no terminal ----------------------------------------------------------------
+
+
+def test_no_tty_shows_preview_and_never_writes(env):
+    before = env.files()
+    result = env.run()
+    assert result.returncode == 1
+    preview, warnings = _preview_text()
+    assert result.stdout == f"inventory: {env.inventory}\n" + preview
+    assert result.stderr == (
+        warnings + "write-agent-config: stdin is not a terminal; the confirmation needs one;"
+        " not written\n"
+    )
+    assert [c[0] for c in env.writer_calls()] == ["preview"]
+    assert env.files() == before
+    _assert_no_leak(env, result)
+
+
+def test_no_yes_option(env):
+    result = env.run_tty("--yes")
+    assert result.returncode == 2
+    assert result.stderr == USAGE_LINE
+    assert "--yes" not in RAW.replace("y/yes", "")
+
+
+# --- writer failures ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_preview_failure_stops_with_same_code(env, code):
+    env.set("preview_rc", str(code))
+    result = env.run_tty()
+    assert result.returncode == code
+    assert result.stderr.endswith("write-agent-config: preview failed; nothing written\n")
+    assert PROMPT not in result.stderr
+    assert [c[0] for c in env.writer_calls()] == ["preview"]
+
+
+def test_preview_other_code_is_1(env):
+    env.set("preview_rc", "120")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert [c[0] for c in env.writer_calls()] == ["preview"]
+
+
+def test_real_preview_rejects_bad_json(env):
+    env.set_output(b"not json\n")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert config_writer.ERR_JSON in result.stderr
+    assert "not json" not in result.stderr + result.stdout
+    assert [c[0] for c in env.writer_calls()] == ["preview"]
+
+
+def test_existing_config_without_force_is_not_retried(env):
+    env.set("write_exists")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert config_writer.ERR_EXISTS in result.stderr
+    assert result.stderr.endswith("write-agent-config: write failed\n")
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_write_failure_code_passed_on(env, code):
+    env.set("write_rc", str(code))
+    result = env.run_tty()
+    assert result.returncode == code
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+
+
+# --- usage errors ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [SECRET_ARG],
+        ["--" + SECRET_ARG],
+        ["--cloud=" + SECRET_ARG],
+        ["--yes"],
+        ["-y"],
+        ["--cloud"],
+        ["--log-timezone"],
+        ["--inventory"],
+        ["--cloud", "a", "--cloud", SECRET_ARG],
+        ["--log-timezone", "UTC", "--log-timezone", SECRET_ARG],
+        ["--inventory", "/a", "--inventory", "/" + SECRET_ARG],
+        ["--force", "--force"],
+        ["--force", SECRET_ARG],
+        ["--cloud", "a", SECRET_ARG],
+    ],
+)
+def test_usage_errors_exit_2_without_echo(env, args):
+    before = env.files()
+    result = env.run_tty(*args)
+    assert result.returncode == 2
+    assert result.stderr == USAGE_LINE
+    assert result.stdout == ""
+    assert env.log() == []
+    assert env.files() == before
+
+
+def test_help(env):
+    result = env.run("--help")
+    assert result.returncode == 0
+    for word in ("--inventory", "--cloud", "--log-timezone", "--force", "overcloud-reader"):
+        assert word in result.stdout
+    assert "confirmation" in result.stdout
+    assert env.log() == []
+    assert env.run("-h").stdout == result.stdout
+
+
+def test_inventory_relative_path_exit_2(env):
+    result = env.run_tty("--inventory", "rel/" + SECRET_ARG)
+    assert result.returncode == 2
+    assert SECRET_ARG not in result.stderr
+    assert env.log() == []
+
+
+# --- wrong user and prerequisites ----------------------------------------------------
+
+
+@pytest.mark.parametrize("name,value", [("uid", "0"), ("uname", "ostack-agent")])
+def test_wrong_user_exit_2(env, name, value):
+    env.set(name, value)
+    result = env.run_tty()
+    assert result.returncode == 2
+    assert result.stderr.startswith("write-agent-config: must not be run as")
+    assert {e["cmd"] for e in env.log()} <= {"id"}
+
+
+def test_missing_agent_user_exit_1(env):
+    env.set("no_user")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "setup-runtime-user.sh" in result.stderr
+    assert env.calls("sudo") == []
+    assert env.calls("ansible-inventory") == []
+
+
+@pytest.mark.parametrize("home", ["relative/home", "/", "/a:b"])
+def test_bad_agent_passwd_entry_exit_1(env, home):
+    env.set("home", home)
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert env.calls("sudo") == []
+
+
+def test_agent_python_not_executable_exit_1(env):
+    env.python.chmod(0o644)
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "setup-runtime-user.sh" in result.stderr
+    assert len(env.calls("sudo")) == 1
+    assert env.calls("ansible-inventory") == []
+
+
+def test_sudo_denied_exit_1(env):
+    env.set("sudo_deny")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "setup-runtime-user.sh" in result.stderr
+    assert env.calls("ansible-inventory") == []
+
+
+# --- PATH and command trust ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path", ["{bin}:.:/usr/bin:/bin", "{bin}::/usr/bin", "bin:/usr/bin", "{bin}:/usr/bin:", ""]
+)
+def test_relative_or_empty_path_entry_exit_2(env, path):
+    result = env.run_tty(env={"PATH": path.format(bin=env.bin)})
+    assert result.returncode == 2
+    assert env.log() == []
+
+
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id"])
+def test_untrusted_command_dir_exit_1(env, cmd):
+    bad = env.tmp / "badbin"
+    bad.mkdir()
+    shutil.copy2(env.bin / cmd, bad / cmd)
+    bad.chmod(0o777)
+    result = env.run_tty(env={"PATH": f"{bad}:{env.path}"})
+    assert result.returncode == 1
+    assert "untrusted" in result.stderr
+    assert env.log() == []
+
+
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id"])
+def test_symlink_to_untrusted_dir_exit_1(env, cmd):
+    loose = env.tmp / "loose"
+    loose.mkdir()
+    shutil.copy2(env.bin / cmd, loose / cmd)
+    loose.chmod(0o777)
+    (env.bin / cmd).unlink()
+    (env.bin / cmd).symlink_to(loose / cmd)
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "untrusted" in result.stderr
+    assert env.log() == []
+
+
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo"])
+def test_symlink_to_trusted_dir_ok(env, cmd):
+    tight = env.tmp / "tight"
+    tight.mkdir()
+    shutil.copy2(env.bin / cmd, tight / cmd)
+    tight.chmod(0o755)
+    (env.bin / cmd).unlink()
+    (env.bin / cmd).symlink_to(tight / cmd)
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_command_exit_1(env):
+    (env.bin / "ansible-inventory").unlink()
+    result = env.run_tty(env={"PATH": str(env.bin)})
+    assert result.returncode == 1
+    assert "command not found in PATH: ansible-inventory" in result.stderr
+    assert env.log() == []
+
+
+# --- inventory selection -----------------------------------------------------------------
+
+
+def test_inventory_option_used(env):
+    other = env.tmp / "inv" / SECRET_ARG
+    other.parent.mkdir()
+    other.write_text("# other\n", encoding="utf-8")
+    result = env.run_tty("--inventory", str(other))
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible-inventory") == [["-i", str(other), "--list"]]
+    assert SECRET_ARG not in result.stdout + result.stderr
+
+
+def test_inventory_option_symlink_followed(env):
+    link = env.tmp / "link.yaml"
+    link.symlink_to(env.inventory)
+    result = env.run_tty("--inventory", str(link))
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible-inventory") == [["-i", str(link), "--list"]]
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "unreadable", "foreign", "dangling"])
+def test_inventory_option_unusable_exit_2(env, kind):
+    target = env.tmp / ("inv-" + SECRET_ARG)
+    if kind == "directory":
+        target.mkdir()
+    elif kind == "unreadable":
+        target.write_text("x", encoding="utf-8")
+        target.chmod(0)
+    elif kind == "foreign":
+        target.write_text("x", encoding="utf-8")
+        env.set("uid", str(os.getuid() + 1))
+    elif kind == "dangling":
+        target.symlink_to(env.tmp / "nowhere")
+    result = env.run_tty("--inventory", str(target))
+    assert result.returncode == 2
+    assert SECRET_ARG not in result.stdout + result.stderr
+    assert env.calls("ansible-inventory") == []
+    assert env.calls("sudo") == []
+
+
+def test_no_inventory_found_exit_1(env):
+    shutil.rmtree(env.op_home / "overcloud-deploy")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert result.stderr == (
+        "write-agent-config: no single ~/overcloud-deploy/*/tripleo-ansible-inventory.yaml"
+        " found; use --inventory PATH\n"
+    )
+    assert env.calls("ansible-inventory") == []
+
+
+def test_two_inventories_exit_1(env):
+    second = env.op_home / "overcloud-deploy" / "edge" / "tripleo-ansible-inventory.yaml"
+    second.parent.mkdir()
+    second.write_text("# edge\n", encoding="utf-8")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "use --inventory PATH" in result.stderr
+    assert env.calls("ansible-inventory") == []
+
+
+def test_discovery_uses_passwd_home_not_home_env(env):
+    elsewhere = env.tmp / "elsewhere"
+    (elsewhere / "overcloud-deploy" / "x").mkdir(parents=True)
+    (elsewhere / "overcloud-deploy" / "x" / "tripleo-ansible-inventory.yaml").write_text("")
+    result = env.run_tty(env={"HOME": str(elsewhere)})
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--list"]]
+
+
+def test_discovered_inventory_foreign_exit_1(env):
+    env.set("uid", str(os.getuid() + 1))
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "use --inventory PATH" in result.stderr
+    assert env.calls("ansible-inventory") == []
+
+
+def test_operator_passwd_missing_exit_1(env):
+    env.set("no_operator")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert env.calls("ansible-inventory") == []
+
+
+# --- ansible-inventory output ------------------------------------------------------------
+
+
+def test_ansible_inventory_failure_exit_1(env):
+    env.set("inv_rc", "4")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert result.stderr.endswith(
+        "write-agent-config: ansible-inventory --list failed; check the inventory file\n"
+    )
+    assert "ansible-stderr-marker" not in result.stderr
+    assert env.calls("python") == []
+    _assert_no_leak(env, result)
+
+
+def test_ansible_inventory_empty_output_exit_1(env):
+    env.set_output(b"")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert env.calls("python") == []
+
+
+def test_output_over_8_mib_exit_1(env):
+    env.set("inv_big", str(MAX + 1))
+    before = env.files()
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "larger than 8 MiB" in result.stderr
+    assert env.calls("python") == []
+    assert env.files() == before
+    assert len(result.stdout + result.stderr) < 1000
+
+
+def test_output_of_8_mib_passed_on(env):
+    env.set("inv_big", str(MAX))
+    env.set("preview_rc", "0")
+    env.set("write_rc", "0")
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    stdins = env.stdins()
+    assert [len(s) for s in stdins] == [MAX, MAX]
+    assert stdins[0] == stdins[1]
+    assert len(result.stdout + result.stderr) < 1000
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [{"bash_args": ("-x",)}, {"env": {"SHELLOPTS": "xtrace"}}],
+    ids=["bash-x", "shellopts"],
+)
+def test_xtrace_forced_off(env, mode):
+    result = env.run_tty(**mode)
+    assert result.returncode == 0, result.stderr
+    assert "config_writer" not in result.stderr
+    _assert_no_leak(env, result)
+
+
+# --- static checks ---------------------------------------------------------------------------
+
+
+def test_bash_syntax_ok():
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_shellcheck_clean():
+    shellcheck = shutil.which("shellcheck")
+    if shellcheck is None:
+        pytest.skip("shellcheck not installed")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [shellcheck, "-s", "bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_executable_and_shebang():
+    assert SCRIPT.stat().st_mode & stat.S_IXUSR
+    assert RAW.splitlines()[0] == "#!/bin/bash"
+    assert "set -euo pipefail" in RAW
+
+
+def _code_lines():
+    return [line for line in RAW.splitlines() if not line.lstrip().startswith("#")]
+
+
+def test_no_network_eval_or_shell_c():
+    code = "\n".join(_code_lines())
+    for word in ("curl", "wget", "ssh", "eval", "bash -c", "sh -c", "mktemp", "<<<", "<<"):
+        assert word not in code, word
+    # The only output redirections are to stderr and /dev/null (no file).
+    targets = re.findall(r"(?:^|\s)\d*>>?\s*([^\s)]+)", code)
+    assert targets
+    assert set(targets) <= {"&2", "/dev/null"}, targets
+
+
+def test_sudo_only_in_as_agent():
+    uses = [line for line in _code_lines() if '"$SUDO" ' in line and "check_trusted" not in line]
+    assert uses == [
+        '    "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i'
+        ' HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$@"'
+    ]
+
+
+# --- README --------------------------------------------------------------------------------------
+
+
+def test_readme_documents_the_script():
+    text = " ".join(README.split())
+    assert "runtime/write-agent-config.sh" in text
+    for option in ("--inventory", "--cloud", "--log-timezone", "--force", "--help"):
+        assert f"`{option}" in text, option
+    assert "asks for confirmation" in text
+    assert "backup" in text
+    assert "never written to a file" in text
+    assert "is planned" not in text

@@ -1,0 +1,371 @@
+#!/bin/bash
+# write-agent-config.sh: write the config.yaml of ostack-agent from the
+# TripleO Ansible inventory, after a preview and a y/N confirmation.
+#
+# Run by a human operator as the stack user on the director, e.g.:
+#     runtime/write-agent-config.sh [--inventory PATH] [--cloud NAME]
+#         [--log-timezone TZ] [--force]
+# The agent never runs this script: it refuses to run as root or as the
+# ostack-agent user, and the runtime profile denies sudo.
+#
+# What it does:
+#   - checks that the ostack-agent user exists (home from passwd) and that its
+#     ~/venv/bin/python is executable, checked as ostack-agent (created by
+#     runtime/setup-runtime-user.sh)
+#   - picks the inventory: --inventory PATH (absolute path to a readable
+#     regular file owned by the operator; a symlink is followed), or else the
+#     only <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml
+#     (home from passwd); none or more than one: exit 1, use --inventory
+#   - runs "ansible-inventory -i INVENTORY --list" once, as the operator
+#     (stderr discarded). Its JSON holds passwords in host variables: it is
+#     kept in a shell variable only (at most 8 MiB), never written to a file
+#     and never printed
+#   - pipes that JSON to "python -I -m ostack_agent.config_writer preview" run
+#     as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent; a root-only
+#     sudo rule such as the TripleO default for stack is enough) and shows the
+#     config.yaml it would write, with its warnings
+#   - asks for confirmation on the terminal (stdin must be a TTY); only y or
+#     yes continues. Then pipes the same bytes to "... config_writer write"
+#     (with --force when given: the old file is backed up first), which writes
+#     ~ostack-agent/.config/ostack-agent/config.yaml (mode 600, atomic)
+#
+# Root is only used through "sudo -n /usr/sbin/runuser -u ostack-agent"; the
+# script itself opens no path in the agent's home.
+#
+# Exit codes: 0 written, 1 failed or not confirmed (missing prerequisite,
+# inventory not found or ambiguous, ansible-inventory failed or too large,
+# preview or write failed, no terminal, answer other than y/yes), 2 usage
+# error (including an unusable --inventory file) or wrong user (root or
+# ostack-agent). A failing config writer passes its exit code (1 or 2) on.
+set +x
+set -euo pipefail
+umask 077
+export LC_ALL=C
+cd /
+
+readonly AGENT_USER=ostack-agent
+readonly DEFAULT_CLOUD=overcloud-reader
+readonly STAT=/usr/bin/stat
+readonly READLINK=/usr/bin/readlink
+readonly HEAD=/usr/bin/head
+readonly MAX_INPUT_BYTES=$((8 * 1024 * 1024))
+readonly CONFIG_DISPLAY="~$AGENT_USER/.config/ostack-agent/config.yaml"
+# shellcheck disable=SC2088 # literal text shown to the operator
+readonly INVENTORY_GLOB_HINT="~/overcloud-deploy/*/tripleo-ansible-inventory.yaml"
+
+say() {
+    printf '%s\n' "$*"
+}
+
+fail() {
+    local code=$1
+    shift
+    printf 'write-agent-config: %s\n' "$*" >&2
+    exit "$code"
+}
+
+usage() {
+    say "usage: write-agent-config.sh [--inventory PATH] [--cloud NAME] [--log-timezone TZ]"
+    say "                             [--force] | -h | --help"
+    say "Run as the stack user on the director. Reads the TripleO inventory with"
+    say "'ansible-inventory --list' (never saved to a file), shows the config.yaml of"
+    say "$AGENT_USER it builds and, after you answer y, writes $CONFIG_DISPLAY."
+    say "--inventory PATH: absolute path of the inventory (default: the only"
+    say "  $INVENTORY_GLOB_HINT)."
+    say "--cloud NAME: cloud name in clouds.yaml (default $DEFAULT_CLOUD)."
+    say "--log-timezone TZ: time zone of the node logs (default UTC, e.g. +07:00)."
+    say "--force: replace an existing config.yaml (the old file is backed up first)."
+    say "The confirmation needs a terminal; there is no option to skip it."
+    say "Exit codes: 0 written, 1 failed or not confirmed, 2 usage error or wrong user."
+}
+
+usage_error() {
+    fail 2 "invalid arguments (see --help)"
+}
+
+# --- arguments (values are never echoed back) -------------------------------
+INVENTORY=""
+CLOUD=""
+LOG_TZ=""
+FORCE=0
+seen_inventory=0
+seen_cloud=0
+seen_tz=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --inventory)
+            if [ "$seen_inventory" -ne 0 ] || [ "$#" -lt 2 ]; then
+                usage_error
+            fi
+            seen_inventory=1
+            INVENTORY=$2
+            shift 2
+            ;;
+        --cloud)
+            if [ "$seen_cloud" -ne 0 ] || [ "$#" -lt 2 ]; then
+                usage_error
+            fi
+            seen_cloud=1
+            CLOUD=$2
+            shift 2
+            ;;
+        --log-timezone)
+            if [ "$seen_tz" -ne 0 ] || [ "$#" -lt 2 ]; then
+                usage_error
+            fi
+            seen_tz=1
+            LOG_TZ=$2
+            shift 2
+            ;;
+        --force)
+            if [ "$FORCE" -ne 0 ]; then
+                usage_error
+            fi
+            FORCE=1
+            shift
+            ;;
+        *)
+            usage_error
+            ;;
+    esac
+done
+if [ "$seen_cloud" -eq 0 ]; then
+    CLOUD=$DEFAULT_CLOUD
+fi
+# The script runs from / (cd above), so only absolute paths work. The message
+# is static on purpose (the value is never echoed).
+if [ "$seen_inventory" -ne 0 ] && [[ "$INVENTORY" != /* ]]; then
+    # shellcheck disable=SC2016
+    fail 2 '--inventory needs an absolute path, e.g. "$PWD/<file>"'
+fi
+readonly CLOUD LOG_TZ FORCE
+
+if [ "$EUID" -eq 0 ]; then
+    fail 2 "must not be run as root; run it as the stack user"
+fi
+
+# --- command resolution from the operator's PATH -----------------------------
+SEARCH_PATH=${PATH:-}
+if [ -z "$SEARCH_PATH" ]; then
+    fail 2 "PATH is empty"
+fi
+PATH_DIRS=()
+rest=$SEARCH_PATH
+while :; do
+    entry=${rest%%:*}
+    if [[ "$entry" != /* ]]; then
+        fail 2 "PATH contains an empty or relative entry; fix PATH first"
+    fi
+    PATH_DIRS+=("$entry")
+    if [[ "$rest" != *:* ]]; then
+        break
+    fi
+    rest=${rest#*:}
+done
+readonly PATH_DIRS
+
+# Print the first executable regular file named $1 in PATH.
+resolve() {
+    local dir
+    for dir in "${PATH_DIRS[@]}"; do
+        if [ -f "$dir/$1" ] && [ -x "$dir/$1" ]; then
+            printf '%s\n' "$dir/$1"
+            return 0
+        fi
+    done
+    fail 1 "command not found in PATH: $1"
+}
+
+# True when the octal mode of $1 has no group/other write bit.
+not_group_other_writable() {
+    local mode
+    mode=$("$STAT" -L -c %a -- "$1") || return 1
+    [[ "$mode" =~ ^[0-7]+$ ]] || return 1
+    ((!(8#$mode & 8#022)))
+}
+
+# Trusted commands: absolute regular executable in a PATH directory not
+# writable by group/other; symlinks are resolved (fixed readlink path) and the
+# resolved file and its directory must not be writable by group/other either.
+check_trusted() {
+    local path=$1 real
+    real=$("$READLINK" -f -- "$path") || real=""
+    if [[ "$path" != /* ]] || [ ! -f "$path" ] || [ ! -x "$path" ] ||
+        ! not_group_other_writable "${path%/*}/" ||
+        [[ "$real" != /* ]] || [ ! -f "$real" ] || [ ! -x "$real" ] ||
+        ! not_group_other_writable "$real" ||
+        ! not_group_other_writable "${real%/*}/"; then
+        fail 1 "untrusted $2 command (directory or file writable by group/other); fix PATH"
+    fi
+}
+
+ANSIBLE_INVENTORY=$(resolve ansible-inventory)
+SUDO=$(resolve sudo)
+GETENT=$(resolve getent)
+ID_CMD=$(resolve id)
+readonly ANSIBLE_INVENTORY SUDO GETENT ID_CMD
+check_trusted "$ANSIBLE_INVENTORY" ansible-inventory
+check_trusted "$SUDO" sudo
+check_trusted "$GETENT" getent
+check_trusted "$ID_CMD" id
+
+# --- user checks -------------------------------------------------------------
+uid=$("$ID_CMD" -u </dev/null) || fail 1 "cannot determine the current user"
+uname=$("$ID_CMD" -un </dev/null) || fail 1 "cannot determine the current user"
+if [[ ! "$uid" =~ ^[0-9]+$ ]]; then
+    fail 1 "cannot determine the current user"
+fi
+if [ "$uid" = 0 ]; then
+    fail 2 "must not be run as root; run it as the stack user"
+fi
+if [ "$uname" = "$AGENT_USER" ]; then
+    fail 2 "must not be run as $AGENT_USER; run it as the stack user"
+fi
+readonly uid
+
+# Print the home field of passwd line $2 after checking that it has exactly
+# seven fields and that field $1 ("name" or "uid") equals $3.
+passwd_home() {
+    local line=$2
+    # name:password:uid:gid:gecos:home:shell (exactly seven fields, one line)
+    if [[ ! "$line" =~ ^([^:]*):[^:]*:([^:]*):[^:]*:[^:]*:([^:]*):[^:]*$ ]]; then
+        return 1
+    fi
+    local name=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]} home=${BASH_REMATCH[3]}
+    if { [ "$1" = name ] && [ "$name" != "$3" ]; } || { [ "$1" = uid ] && [ "$id" != "$3" ]; }; then
+        return 1
+    fi
+    if [[ "$home" != /* ]] || [ "$home" = / ] || [[ "$home" =~ [[:cntrl:]] ]]; then
+        return 1
+    fi
+    printf '%s\n' "$home"
+}
+
+# --- agent user and home from passwd -----------------------------------------
+pwline=$("$GETENT" passwd "$AGENT_USER" </dev/null) ||
+    fail 1 "user $AGENT_USER does not exist; run runtime/setup-runtime-user.sh first"
+AGENT_HOME=$(passwd_home name "$pwline" "$AGENT_USER") ||
+    fail 1 "unexpected passwd entry for $AGENT_USER"
+readonly AGENT_HOME
+readonly AGENT_PYTHON="$AGENT_HOME/venv/bin/python"
+
+# --- inventory file (its path is never echoed when given as an argument) -----
+if [ "$seen_inventory" -ne 0 ]; then
+    if [ ! -f "$INVENTORY" ] || [ ! -r "$INVENTORY" ]; then
+        fail 2 "--inventory file is missing, not a regular file or not readable"
+    fi
+    owner=$("$STAT" -L -c %u -- "$INVENTORY" 2>/dev/null) || owner=""
+    if [ "$owner" != "$uid" ]; then
+        fail 2 "--inventory file is not owned by the current user"
+    fi
+else
+    oppw=$("$GETENT" passwd "$uid" </dev/null) ||
+        fail 1 "cannot find the home directory of the current user"
+    op_home=$(passwd_home uid "$oppw" "$uid") ||
+        fail 1 "cannot find the home directory of the current user"
+    shopt -s nullglob
+    found=("$op_home"/overcloud-deploy/*/tripleo-ansible-inventory.yaml)
+    shopt -u nullglob
+    if [ "${#found[@]}" -ne 1 ]; then
+        fail 1 "no single $INVENTORY_GLOB_HINT found; use --inventory PATH"
+    fi
+    INVENTORY=${found[0]}
+    if [[ "$INVENTORY" =~ [[:cntrl:]] ]]; then
+        fail 1 "the inventory path found has control characters; use --inventory PATH"
+    fi
+    owner=$("$STAT" -L -c %u -- "$INVENTORY" 2>/dev/null) || owner=""
+    if [ ! -f "$INVENTORY" ] || [ ! -r "$INVENTORY" ] || [ "$owner" != "$uid" ]; then
+        fail 1 "the inventory found is not a readable regular file owned by the current user; use --inventory PATH"
+    fi
+    say "inventory: $INVENTORY"
+fi
+readonly INVENTORY
+
+# --- prerequisites, checked as the agent user ----------------------------------
+as_agent() {
+    "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$@"
+}
+
+if ! as_agent /usr/bin/test -x "$AGENT_PYTHON" </dev/null; then
+    fail 1 "$AGENT_PYTHON is missing or 'sudo -n /usr/sbin/runuser -u $AGENT_USER' is not allowed; run runtime/setup-runtime-user.sh first"
+fi
+
+WRITER_ARGS=(--cloud "$CLOUD")
+if [ "$seen_tz" -ne 0 ]; then
+    WRITER_ARGS+=(--log-timezone "$LOG_TZ")
+fi
+readonly WRITER_ARGS
+
+# --- inventory listing: once, into a shell variable only ----------------------
+# The exit codes of ansible-inventory and head are appended after a newline,
+# so the listing itself keeps its trailing newlines. Nothing is written to a
+# file (no here-string or here-document, which may use temporary files).
+set +e
+raw=$(
+    "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list </dev/null 2>/dev/null |
+        "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
+    printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+)
+set -e
+statuses=${raw##*$'\n'}
+INVENTORY_JSON=${raw%$'\n'*}
+raw=""
+if [ "${#INVENTORY_JSON}" -gt "$MAX_INPUT_BYTES" ]; then
+    fail 1 "the ansible-inventory output is larger than 8 MiB"
+fi
+if [ "$statuses" != "0 0" ] || [ -z "$INVENTORY_JSON" ]; then
+    fail 1 "ansible-inventory --list failed; check the inventory file"
+fi
+readonly INVENTORY_JSON
+
+# Run the config writer as the agent user with the listing on stdin; returns
+# the writer's exit code mapped to 0, 1 or 2.
+run_writer() {
+    local rc
+    set +e
+    printf '%s' "$INVENTORY_JSON" |
+        as_agent "$AGENT_PYTHON" -I -m ostack_agent.config_writer "$@"
+    rc=${PIPESTATUS[1]}
+    set -e
+    case "$rc" in
+        0 | 2) return "$rc" ;;
+        *) return 1 ;;
+    esac
+}
+
+# --- preview -------------------------------------------------------------------
+rc=0
+run_writer preview "${WRITER_ARGS[@]}" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "$rc" "preview failed; nothing written"
+fi
+
+# --- confirmation on the terminal ----------------------------------------------
+if [ ! -t 0 ]; then
+    fail 1 "stdin is not a terminal; the confirmation needs one; not written"
+fi
+printf 'Write this to %s? [y/N] ' "$CONFIG_DISPLAY" >&2
+answer=""
+if ! IFS= read -r answer; then
+    printf '\n' >&2
+    fail 1 "not written"
+fi
+case "${answer,,}" in
+    y | yes) ;;
+    *) fail 1 "not written" ;;
+esac
+
+# --- write: the same bytes as the preview ---------------------------------------
+WRITE_ARGS=(write "${WRITER_ARGS[@]}")
+if [ "$FORCE" -ne 0 ]; then
+    WRITE_ARGS+=(--force)
+fi
+rc=0
+run_writer "${WRITE_ARGS[@]}" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "$rc" "write failed"
+fi
