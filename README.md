@@ -2293,8 +2293,17 @@ closes).
   `- ***`). The styling also applies while the answer streams
   (complete lines only) and happens after redaction; `/export`, the
   transcript, `ask`, `eval` and the line-based chat keep the raw markdown.
-  Inline markup (`**bold**`, `` `code` ``, links) and aligned tables are
-  not rendered yet (planned next).
+  Markdown tables (a header row followed by a delimiter row such as
+  `|---|:---:|`) are shown with aligned columns, the header in bold:
+  `| Name   | Status |`. Command output that merely contains `|` (no
+  delimiter row) is never treated as a table, nor is anything inside a
+  code block. A table with more than 20 columns or wider than a display
+  line is shown with trimmed cells but no padding (a row that would still
+  be wider than a display line is shown as written); extra cells of a row
+  are kept after the aligned ones. Only spaces, `|` and `-` are added and
+  a table row is never cut shorter than the same line outside a table, so
+  a redacted `***` cell always stays visible. Inline markup (`**bold**`,
+  `` `code` ``, links) is not rendered yet (planned next).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines, below the compact line).
 - While a turn runs, the last line of the conversation shows its progress:

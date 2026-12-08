@@ -511,7 +511,11 @@ def test_every_markdown_style_has_a_rule() -> None:
     # Without color the heading stays bold and code stays apart (italic).
     assert mono["md-heading"] == "bold"
     assert mono["md-code"] == "italic"
-    for name in md_rules:
+    # The table header stays bold; the table body needs no color.
+    assert mono["md-table-head"] == "bold"
+    assert "class:md-table-head" in app_mod._KNOWN_STYLES
+    assert "class:md-table" in app_mod._KNOWN_STYLES
+    for name in md_rules - {"md-table"}:
         assert any(w.startswith("ansi") for w in app_mod.STYLE_RULES[name].split()), name
 
 

@@ -78,7 +78,7 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
 display line; no text holds a line break or a control character (a tab is
 shown as spaces). The lines of each answer block are styled by
 :func:`~ostack_agent.tui.markdown.style_lines` (headings, bullets, code
-blocks, quotes, rules; one of :data:`ANSWER_STYLES`), separately per block
+blocks, quotes, rules, aligned tables; one of :data:`ANSWER_STYLES`), separately per block
 and on the already redacted lines, and every styled text is scrubbed once
 more; the stored lines (and so ``/export`` and the transcript) stay raw.
 :func:`status_line` and :func:`parse_command` give the
@@ -131,6 +131,8 @@ from ostack_agent.tui.markdown import (
     STYLE_MD_HEADING,
     STYLE_MD_QUOTE,
     STYLE_MD_RULE,
+    STYLE_MD_TABLE,
+    STYLE_MD_TABLE_HEAD,
     style_lines,
 )
 from ostack_agent.tui.progress import format_elapsed
@@ -185,6 +187,8 @@ ANSWER_STYLES = (
     STYLE_MD_CODE_FENCE,
     STYLE_MD_QUOTE,
     STYLE_MD_RULE,
+    STYLE_MD_TABLE_HEAD,
+    STYLE_MD_TABLE,
 )
 STYLE_TOOL = "class:tool"
 STYLE_TOOL_FAILED = "class:tool-failed"

@@ -3,7 +3,7 @@
 :func:`style_lines` maps every display line of one answer block to exactly
 one ``(style class, text)`` pair; the number of pairs is the number of input
 lines, so a line never moves while an answer streams. Only block syntax is
-recognized, one line at a time (no inline markup, no tables):
+recognized, one line at a time (no inline markup), plus GFM tables:
 
 - an ATX heading (``#`` .. ``######`` and a space) -> :data:`STYLE_MD_HEADING`
   with the ``#`` markers (and an optional closing ``#`` run) removed;
@@ -25,6 +25,26 @@ recognized, one line at a time (no inline markup, no tables):
   redaction leaves of a secret, e.g. ``***``, ``* ***``, ``******``): it is
   never a rule, so a redaction is never hidden (asterisk rules must be
   spaced, ``* * *``);
+- a GFM table: a header line with a ``|`` directly followed by a delimiter
+  line (indented by at most three spaces, every cell ``:?-+:?``, at least
+  one ``|``) with the same number of cells; the body is every following
+  line that is not blank, holds a ``|`` and is not a fence, up to the end
+  of the call. The header is :data:`STYLE_MD_TABLE_HEAD`, the delimiter and
+  the body :data:`STYLE_MD_TABLE`. Cells are split on ``|`` that is not
+  escaped (``\\|`` stays in the cell as written), trimmed, padded with
+  spaces to the widest cell of their column (over the table lines of this
+  call) and shown as ``| a   | b |``; the delimiter as ``|-----|---|``
+  (the ``:`` alignment markers are dropped). A body row with fewer cells
+  is padded with empty cells; the cells beyond the header count are not
+  aligned but shown as given after the aligned cells (``... | extra |``).
+  A table with more than :data:`MAX_TABLE_COLUMNS` columns or an aligned
+  row (extra cells included) over ``max_chars`` is shown normalized (trimmed cells, ``| ``
+  separators, no padding); a normalized row that would itself be over
+  ``max_chars`` is shown as its raw line (cut like any other line), so
+  the table never loses text a plain line would keep. A line with ``|`` and no delimiter after it
+  (e.g. command output ``a | b``) is never a table, nothing is a table
+  inside a code block, and a fence, heading, quote or bullet line is never
+  a table header;
 - anything else -> :data:`STYLE_ANSWER` unchanged.
 
 The input lines must already be display lines (cleaned, redacted and
@@ -49,12 +69,16 @@ STYLE_MD_CODE = "class:md-code"
 STYLE_MD_CODE_FENCE = "class:md-code-fence"
 STYLE_MD_QUOTE = "class:md-quote"
 STYLE_MD_RULE = "class:md-rule"
+STYLE_MD_TABLE_HEAD = "class:md-table-head"
+STYLE_MD_TABLE = "class:md-table"
 MD_STYLES = (
     STYLE_MD_HEADING,
     STYLE_MD_CODE,
     STYLE_MD_CODE_FENCE,
     STYLE_MD_QUOTE,
     STYLE_MD_RULE,
+    STYLE_MD_TABLE_HEAD,
+    STYLE_MD_TABLE,
 )
 
 # Same value as agent_app.MAX_LINE_CHARS (a test keeps them equal).
@@ -63,6 +87,11 @@ MAX_LIST_INDENT = 6
 BULLET = "- "
 QUOTE_MARK = "| "
 RULE_TEXT = "-" * 40
+# Tables: more columns than this are shown normalized, without padding.
+MAX_TABLE_COLUMNS = 20
+TABLE_PIPE = "|"
+TABLE_ESCAPE = "\\"
+MAX_TABLE_INDENT = 3
 # Same value as redact.REDACTED and agent_app.SCRUBBED (a test keeps them equal).
 REDACTION_MARKER = "***"
 
@@ -130,6 +159,115 @@ def _block_line(line: str) -> Tuple[str, str]:
     return STYLE_ANSWER, line
 
 
+def _split_cells(line: str) -> List[str]:
+    """The trimmed cells of a table line (unescaped ``|`` only, linear)."""
+    text = line.strip(" ")
+    cells: List[str] = []
+    start = 0
+    index = 0
+    ends_with_pipe = False
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char == TABLE_ESCAPE:
+            index += 2  # the escaped character stays in the cell
+            continue
+        if char == TABLE_PIPE:
+            cells.append(text[start:index])
+            start = index + 1
+            ends_with_pipe = start == size
+        index += 1
+    if not ends_with_pipe:
+        cells.append(text[start:])
+    if text.startswith(TABLE_PIPE) and cells:
+        cells = cells[1:]  # the optional leading pipe
+    return [cell.strip(" ") for cell in cells]
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _delimiter_cells(line: str) -> Optional[int]:
+    """The cell count of a table delimiter line, else ``None``."""
+    if TABLE_PIPE not in line or _indent(line) > MAX_TABLE_INDENT:
+        return None
+    cells = _split_cells(line)
+    if not cells:
+        return None
+    for cell in cells:
+        core = cell[1:] if cell.startswith(":") else cell
+        core = core[:-1] if core.endswith(":") else core
+        if not core or core.strip("-"):
+            return None
+    return len(cells)
+
+
+def _table_header(line: str, following: Optional[str]) -> Optional[int]:
+    """The column count when ``line`` starts a table, else ``None``."""
+    if following is None or TABLE_PIPE not in line or _indent(line) > MAX_TABLE_INDENT:
+        return None
+    # A fence, heading, quote or bullet keeps its own meaning.
+    if (
+        _open_fence(line) is not None
+        or _heading(line) is not None
+        or _QUOTE_RE.match(line)
+        or _BULLET_RE.match(line)
+    ):
+        return None
+    count = _delimiter_cells(following)
+    if count is None or len(_split_cells(line)) != count:
+        return None
+    return count
+
+
+def _is_body(line: Optional[str]) -> bool:
+    return (
+        line is not None and TABLE_PIPE in line and bool(line.strip()) and _open_fence(line) is None
+    )
+
+
+def _row_text(cells: List[str], widths: List[int]) -> str:
+    """One aligned table row; cells beyond ``widths`` are shown as given."""
+    count = len(widths)
+    shown = [cells[i] if i < len(cells) else "" for i in range(count)]
+    parts = [shown[i].ljust(widths[i]) for i in range(count)] + cells[count:]
+    return "| " + " | ".join(parts) + " |"
+
+
+def _table(rows: List[str], columns: int, max_chars: int) -> List[Tuple[str, str]]:
+    """The styled lines of one table: header, delimiter, then the body."""
+    split = [_split_cells(row) for row in rows]
+    header, body = split[0], split[2:]
+    widths = [1] * columns
+    for cells in [header] + body:
+        for i in range(min(columns, len(cells))):
+            widths[i] = max(widths[i], len(cells[i]))
+    head_text = ""
+    body_texts: List[str] = []
+    fits = columns <= MAX_TABLE_COLUMNS and sum(widths) + 3 * columns + 1 <= max_chars
+    if fits:
+        delimiter = TABLE_PIPE + TABLE_PIPE.join("-" * (w + 2) for w in widths) + TABLE_PIPE
+        head_text = _row_text(header, widths)
+        body_texts = [_row_text(cells, widths) for cells in body]
+        # Extra cells add width too: padding must never push text past the cut.
+        fits = all(len(text) <= max_chars for text in [head_text] + body_texts)
+    if not fits:
+        # Too wide or too many columns: normalized, no padding. A normalized
+        # row over ``max_chars`` is shown as the raw line instead, so the cut
+        # never drops text (e.g. a trailing ``***``) the raw line would keep.
+        def plain(cells: List[str], raw: str) -> str:
+            text = "| " + " | ".join(cells) + " |"
+            return text if len(text) <= max_chars else raw
+
+        delimiter = TABLE_PIPE + TABLE_PIPE.join(["---"] * columns) + TABLE_PIPE
+        head_text = plain(header, rows[0])
+        body_texts = [plain(cells, raw) for cells, raw in zip(body, rows[2:])]
+    out = [(STYLE_MD_TABLE_HEAD, head_text), (STYLE_MD_TABLE, delimiter)]
+    out.extend((STYLE_MD_TABLE, text) for text in body_texts)
+    return out
+
+
 def style_lines(lines: Any, max_chars: int = DEFAULT_MAX_CHARS) -> List[Tuple[str, str]]:
     """One ``(style class, text)`` pair per line of one answer block."""
     if isinstance(lines, (str, bytes)):
@@ -143,11 +281,28 @@ def style_lines(lines: Any, max_chars: int = DEFAULT_MAX_CHARS) -> List[Tuple[st
     out: List[Tuple[str, str]] = []
     fence: Optional[str] = None
     cap = max_chars + _PREFIX_SLACK
-    for line in items:
-        if not isinstance(line, str):
+    # Bounded input for every match below; ``None`` is a non-text item.
+    cut: List[Optional[str]] = [item[:cap] if isinstance(item, str) else None for item in items]
+    index = 0
+    total = len(cut)
+    while index < total:
+        line = cut[index]
+        index += 1
+        if line is None:
             out.append((STYLE_ANSWER, ""))
             continue
-        line = line[:cap]  # bounded input for every match below
+        if fence is None:
+            columns = _table_header(line, cut[index] if index < total else None)
+            if columns is not None:
+                end = index + 1
+                while end < total and _is_body(cut[end]):
+                    end += 1
+                rows = [line] + [row for row in cut[index:end] if row is not None]
+                out.extend(
+                    (style, text[:max_chars]) for style, text in _table(rows, columns, max_chars)
+                )
+                index = end
+                continue
         if fence is not None:
             if _closes(line, fence):
                 fence = None

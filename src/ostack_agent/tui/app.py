@@ -112,12 +112,16 @@ STYLE_RULES = {
     "answer": "",
     # Markdown blocks of an answer (tui.markdown). Monochrome: the heading
     # stays bold, code is italic, the fence/quote/rule keep their ASCII
-    # markers (```, "| ", "----").
+    # markers (```, "| ", "----"), the table header stays bold.
     "md-heading": "bold ansimagenta",
     "md-code": "italic ansigreen",
     "md-code-fence": "ansibrightblack",
     "md-quote": "ansiyellow",
     "md-rule": "ansibrightblack",
+    # Tables: the header is bold (also without color), the delimiter and
+    # body rows stay plain (their "|" and "-" keep them apart).
+    "md-table-head": "bold ansicyan",
+    "md-table": "",
     "tool": "ansicyan",
     # Monochrome (NO_COLOR) keeps the three tool states apart: plain, bold,
     # bold underline.

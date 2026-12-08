@@ -25,6 +25,8 @@ from ostack_agent.tui.markdown import (
     STYLE_MD_HEADING,
     STYLE_MD_QUOTE,
     STYLE_MD_RULE,
+    STYLE_MD_TABLE,
+    STYLE_MD_TABLE_HEAD,
     style_lines,
 )
 from ostack_agent.tui.view import (
@@ -489,3 +491,342 @@ def test_scrubbed_secret_lines_are_never_rules(line: str, expected: Tuple[str, s
     v.end_turn(_result())
     assert _answer_render(v) == [expected]
     assert STYLE_MD_RULE not in [s for s, _ in _answer_render(v)]
+
+
+# --------------------------------------------------------------------------
+# GFM tables (M5.2 item 3b)
+# --------------------------------------------------------------------------
+
+H = STYLE_MD_TABLE_HEAD
+T = STYLE_MD_TABLE
+A = STYLE_ANSWER
+
+TABLE = """| Name | Status |
+|:---|:---:|
+| web-01 | ACTIVE |
+|db-10000|ERROR|"""
+
+
+def test_table_is_aligned() -> None:
+    assert _style(TABLE) == [
+        (H, "| Name     | Status |"),
+        (T, "|----------|--------|"),
+        (T, "| web-01   | ACTIVE |"),
+        (T, "| db-10000 | ERROR  |"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # No outer pipes, no colons.
+        ("a | b\n---|---\nx | yy", [(H, "| a | b  |"), (T, "|---|----|"), (T, "| x | yy |")]),
+        # Delimiter indented by three spaces is still a delimiter.
+        ("a|b\n   |-|:-:|", [(H, "| a | b |"), (T, "|---|---|")]),
+        # One column.
+        ("| a |\n|---|\n| b |", [(H, "| a |"), (T, "|---|"), (T, "| b |")]),
+    ],
+)
+def test_table_variants(text: str, expected: List[Tuple[str, str]]) -> None:
+    assert _style(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a | b",  # command output, no delimiter
+        "a | b\nc | d\ne | f",
+        "a | b\n\n---|---",  # blank line between header and delimiter
+        "a | b\n---|---|---",  # cell count differs
+        "a | b | c\n---|---",
+        "a | b\n    ---|---",  # delimiter indented by four
+        "    a | b\n---|---",  # header indented by four
+        "a | b\n--- ---",  # no pipe in the delimiter
+        "a | b\n-x-|---",
+        "a | b\n:|---",
+        "a | b\n***|---",
+        "a b\n---|---",  # header without a pipe
+    ],
+)
+def test_lines_without_a_valid_delimiter_are_never_tables(text: str) -> None:
+    styles = [style for style, _ in _style(text)]
+    assert H not in styles and T not in styles
+    assert len(styles) == len(text.splitlines())
+    # The would-be header line is shown as given.
+    assert _style(text)[0] == (A, text.splitlines()[0])
+
+
+def test_no_table_inside_a_code_fence() -> None:
+    text = "```\na | b\n---|---\nx | y\n```\na | b"
+    assert _style(text) == [
+        (STYLE_MD_CODE_FENCE, "```"),
+        (STYLE_MD_CODE, "a | b"),
+        (STYLE_MD_CODE, "---|---"),
+        (STYLE_MD_CODE, "x | y"),
+        (STYLE_MD_CODE_FENCE, "```"),
+        (A, "a | b"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "tail, rest",
+    [
+        ("\n\nx | y", [(A, ""), (A, "x | y")]),  # blank line ends the table
+        ("\nno pipe here", [(A, "no pipe here")]),
+        ("\n```\nx | y", [(STYLE_MD_CODE_FENCE, "```"), (STYLE_MD_CODE, "x | y")]),
+        ("\n   \nx | y", [(A, "   "), (A, "x | y")]),
+    ],
+)
+def test_table_body_ends(tail: str, rest: List[Tuple[str, str]]) -> None:
+    out = _style("a | b\n---|---\n1 | 2" + tail)
+    assert out[:3] == [(H, "| a | b |"), (T, "|---|---|"), (T, "| 1 | 2 |")]
+    assert out[3:] == rest
+
+
+def test_escaped_pipe_stays_in_the_cell() -> None:
+    out = _style("| a | b |\n|---|---|\n| x \\| y | z |")
+    assert out == [
+        (H, "| a      | b |"),
+        (T, "|--------|---|"),
+        (T, "| x \\| y | z |"),
+    ]
+
+
+def test_fewer_and_more_cells_in_body_rows() -> None:
+    out = _style("| a | b |\n|---|---|\n| x |\n| 1 | 2 | extra | more |")
+    assert out == [
+        (H, "| a | b |"),
+        (T, "|---|---|"),
+        (T, "| x |   |"),
+        # Extra cells are not aligned but never dropped.
+        (T, "| 1 | 2 | extra | more |"),
+    ]
+
+
+def test_too_many_columns_fall_back_to_normalized_rows() -> None:
+    cols = md.MAX_TABLE_COLUMNS + 1
+    header = "|".join(f"h{i}" for i in range(cols))
+    delim = "|".join(["-"] * cols)
+    body = "|".join([" x "] * cols)
+    out = _style("\n".join([header, delim, body]))
+    assert [s for s, _ in out] == [H, T, T]
+    assert out[0][1] == "| " + " | ".join(f"h{i}" for i in range(cols)) + " |"
+    assert out[1][1] == "|" + "|".join(["---"] * cols) + "|"
+    assert out[2][1] == "| " + " | ".join(["x"] * cols) + " |"
+    # Exactly at the limit: aligned.
+    ok = md.MAX_TABLE_COLUMNS
+    out = _style("\n".join(["|".join(["ab"] * ok), "|".join(["-"] * ok), "|".join(["x"] * ok)]))
+    assert out[2][1] == "| " + " | ".join(["x "] * ok) + " |"
+
+
+def test_too_wide_table_falls_back_and_never_raises() -> None:
+    wide = "w" * 95  # aligned width 103 > 100
+    out = style_lines(["a | b", "---|---", f"{wide} | x", "1 | 2"], max_chars=100)
+    assert out == [
+        (H, "| a | b |"),
+        (T, "|---|---|"),
+        (T, f"{wide} | x"),  # normalized would be 103 > 100: the raw line
+        (T, "| 1 | 2 |"),
+    ]
+    # A "|" beyond the cut (max_chars + slack) does not count: the table ends.
+    far = "w" * 150 + " | x"
+    out = style_lines(["a | b", "---|---", far], max_chars=100)
+    assert out[2] == (A, far[:100])
+    # Width exactly max_chars: aligned.
+    aligned = style_lines(["a | b", "---|---", "1 | 2"], max_chars=len("| a | b |"))
+    assert aligned[0] == (H, "| a | b |")
+    for bad in (["|", "|-|"], ["||", "||"], ["\\", "|-|"], ["a|", "|-|\\"]):
+        assert len(style_lines(bad)) == len(bad)
+
+
+def _near_limit_rows(limit: int) -> List[Tuple[List[str], int]]:
+    """Fallback tables whose last raw row ends in ``***`` just under ``limit``."""
+    # Too wide: a body row whose normalized form is longer than the raw one.
+    wide = ["a|b", "-|-", "x" * (limit - 10) + "|y|***"]
+    # Too many columns (21): raw header and body rows of 183 chars.
+    cells = ["xxxxxxxx"] * 20 + ["***"]
+    many = ["|".join(cells), "|".join(["-"] * 21), "|".join(cells)]
+    return [(wide, 2), (many, 0), (many, 2)]
+
+
+@pytest.mark.parametrize("case", [0, 1, 2])
+def test_fallback_row_never_cuts_a_trailing_marker(case: int) -> None:
+    rows, index = _near_limit_rows(200)[case]
+    raw = rows[index]
+    assert len(raw) <= 200 and raw.endswith("***")
+    out = style_lines(rows, max_chars=200)
+    assert [s for s, _ in out] == [H, T, T]
+    assert out[index][1].endswith("***")
+    assert all(len(text) <= 200 for _, text in out)
+    # A short fallback row stays normalized.
+    short = style_lines(["|".join(["a"] * 21), "|".join(["-"] * 21), "|".join(["b"] * 21)])
+    assert short[2] == (T, "| " + " | ".join(["b"] * 21) + " |")
+
+
+@pytest.mark.parametrize("case", [0, 1, 2])
+def test_fallback_row_keeps_a_trailing_marker_in_the_view(case: int) -> None:
+    limit = agent_app.MAX_LINE_CHARS
+    rows, index = _near_limit_rows(limit)[case]
+    rendered = _whole("\n".join(rows) + "\n")
+    assert [s for s, _ in rendered] == [H, T, T]
+    assert rendered[index][1].endswith("***")
+    # The same line outside a table keeps the marker too.
+    plain = _whole(rows[index] + "\n")
+    assert plain[0][1].endswith("***")
+    for _, text in rendered:
+        assert len(text) <= limit
+
+
+def _strip_added(text: str) -> str:
+    return "".join(c for c in text if c not in " |-")
+
+
+@pytest.mark.parametrize(
+    "cell",
+    ["***", "* ***", "******", "*** ***", "x***y"],
+)
+def test_table_keeps_every_redaction_marker(cell: str) -> None:
+    lines = [f"| {cell} | b |", "|---|:-:|", f"| a | {cell} |", f"|{cell}|"]
+    out = style_lines(lines)
+    assert [s for s, _ in out] == [H, T, T, T]
+    for (_, text), raw in zip(out, lines):
+        assert text.count("***") >= raw.count("***")
+        if raw.count("***"):
+            assert cell in text
+    # Only spaces, "|" and "-" are added (the ":" markers of the delimiter go).
+    for i in (0, 2, 3):
+        assert _strip_added(out[i][1]) == _strip_added(lines[i])
+    assert STYLE_MD_RULE not in [s for s, _ in out]
+
+
+def test_table_secrets_are_scrubbed_in_the_view() -> None:
+    text = f"| key | value |\n|---|---|\n| api | {FAKE_KEY} |\n| pw | password=hunter2 |\n"
+    rendered = _whole(text)
+    assert [s for s, _ in rendered] == [H, T, T, T]
+    joined = "\n".join(t for _, t in rendered)
+    assert FAKE_KEY not in joined and "FAKEKEY" not in joined and "hunter2" not in joined
+    assert rendered[2][1].startswith("| api | ***")
+    for _, t in rendered:
+        assert len(t) <= agent_app.MAX_LINE_CHARS
+
+
+def test_table_line_count_and_no_state_leak_between_calls() -> None:
+    lines = TABLE.splitlines()
+    assert len(style_lines(lines)) == len(lines)
+    # A header alone (the delimiter in the next call) is never a table.
+    assert style_lines(lines[:1]) == [(A, lines[0])]
+    assert style_lines(lines[1:2]) == [(A, lines[1])]
+    assert style_lines(lines[2:]) == [(A, lines[2]), (A, lines[3])]
+
+
+TABLE_STREAM = "Intro\n| Name | Status |\n|---|---|\n| web-01 | ACTIVE |\n| db | ERROR |\nEnd\n"
+
+
+@pytest.mark.parametrize("cut", [1, 3, 8])
+def test_streaming_table_keeps_the_line_count(cut: int) -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    seen_plain_header = False
+    for start in range(0, len(TABLE_STREAM), cut):
+        v.on_event(TextDelta(TABLE_STREAM[start : start + cut]))
+        rendered = _answer_render(v)
+        complete = TABLE_STREAM[: start + cut].count("\n")
+        assert len(rendered) == complete
+        if complete == 2:  # header shown, delimiter not yet complete
+            assert rendered[1] == (A, "| Name | Status |")
+            seen_plain_header = True
+        if complete >= 3:
+            assert rendered[1][0] == H
+    assert seen_plain_header
+    v.end_turn(_result(TABLE_STREAM))
+    assert _answer_render(v) == _whole(TABLE_STREAM)
+    assert _whole(TABLE_STREAM) == [
+        (A, "Intro"),
+        (H, "| Name   | Status |"),
+        (T, "|--------|--------|"),
+        (T, "| web-01 | ACTIVE |"),
+        (T, "| db     | ERROR  |"),
+        (A, "End"),
+    ]
+
+
+def test_table_state_does_not_leak_across_answer_blocks() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta("a | b\n"))
+    v.on_event(ToolCall(id="c1", name="ostack", arguments={"argv": ["detect"]}))
+    v.on_event(TextDelta("---|---\nx | y\n"))
+    v.end_turn(_result())
+    assert _answer_render(v) == [(A, "a | b"), (A, "---|---"), (A, "x | y")]
+
+
+def test_tables_are_styled_in_linear_time() -> None:
+    n = 100_000
+    lines = [
+        "|" * n,
+        "a | " + "|" * n,
+        "|" + "-|" * n,
+        ("\\|" * n),
+        "| " + " | ".join(["c"] * (n // 4)) + " |",
+    ]
+    rows = ["| h | i |", "|---|---|"] + [f"| {i} | {'|' * 50} |" for i in range(1000)]
+    start = time.monotonic()
+    out = style_lines(lines)
+    out_rows = style_lines(rows)
+    long_header = style_lines(["a|" * n, "-|" * n, "x|" * n])
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0
+    assert len(out) == len(lines) and len(out_rows) == len(rows) and len(long_header) == 3
+    assert [s for s, _ in out_rows] == [H] + [T] * (len(rows) - 1)
+    for _, text in out + out_rows + long_header:
+        assert len(text) <= agent_app.MAX_LINE_CHARS
+
+
+def test_export_and_transcript_keep_the_raw_table() -> None:
+    from ostack_agent.agent.provider import Message
+    from ostack_agent.agent.transcript import render_markdown
+
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TextDelta(TABLE_STREAM))
+    v.end_turn(_result(TABLE_STREAM))
+    blocks = [b for b in v._blocks if isinstance(b, view._AnswerBlock)]
+    assert blocks[0].lines == TABLE_STREAM.splitlines()
+    doc = render_markdown([Message(role="assistant", content=TABLE_STREAM)])
+    assert "| Name | Status |" in doc and "|---|---|" in doc
+    assert "| Name   | Status |" not in doc
+
+
+def test_table_styles_are_answer_styles() -> None:
+    assert STYLE_MD_TABLE_HEAD == "class:md-table-head"
+    assert STYLE_MD_TABLE == "class:md-table"
+    assert {STYLE_MD_TABLE_HEAD, STYLE_MD_TABLE} <= set(md.MD_STYLES)
+    assert {STYLE_MD_TABLE_HEAD, STYLE_MD_TABLE} <= set(view.ANSWER_STYLES)
+
+
+def test_extra_cells_never_push_a_marker_past_the_cut() -> None:
+    header = "| " + "h" * 190 + " | b |"
+    out = style_lines([header, "|---|---|", "| x | y | *** |"])
+    # Aligned the row would be 206 characters: normalized instead.
+    assert out[2] == (T, "| x | y | *** |")
+    assert out[0] == (H, header)
+    for _, text in out:
+        assert len(text) <= agent_app.MAX_LINE_CHARS
+    # Without the extra cell the same table is still aligned.
+    out = style_lines([header, "|---|---|", "| x | y |"])
+    assert out[2] == (T, "| x" + " " * 189 + " | y |")
+
+
+@pytest.mark.parametrize(
+    "first, expected",
+    [
+        ("```a|b", (STYLE_MD_CODE_FENCE, "```a|b")),
+        ("# Head | x", (STYLE_MD_HEADING, "Head | x")),
+        ("> quote | x", (STYLE_MD_QUOTE, "| quote | x")),
+        ("- item | x", (A, "- item | x")),
+    ],
+)
+def test_block_lines_are_never_table_headers(first: str, expected: Tuple[str, str]) -> None:
+    out = style_lines([first, "---|---", "x | y"])
+    assert out[0] == expected
+    assert H not in [s for s, _ in out]
