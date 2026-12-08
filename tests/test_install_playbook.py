@@ -456,8 +456,12 @@ def test_key_is_read_without_logging_and_never_echoed() -> None:
         body = task[_module(task)]
         for key in ("fail_msg", "msg"):
             if isinstance(body, dict) and key in body:
-                assert "{{" not in body[key]
-                assert "ostack_agent_pubkey }}" not in body[key]
+                text = body[key]
+                if task.get("name") == WILDCARD_NAME:
+                    # The only template in a message: the count of the scan.
+                    text = text.replace(WILDCARD_COUNT, "", 1)
+                assert "{{" not in text
+                assert "ostack_agent_pubkey }}" not in text
 
 
 # --- 5b. install.yml part 2a: wrapper, user, key file, sudoers ---------------
@@ -730,7 +734,8 @@ def test_idempotent_and_check_mode_structure() -> None:
             # Read-only sshd -T and the second read of sshd_config run in
             # check mode too and never report a change.
             assert task["changed_when"] is False and task["check_mode"] is False
-        elif _is_ssh_version(task):
+        elif _is_ssh_version(task) or task["name"] == WILDCARD_NAME:
+            # The ssh check and the debug-only wildcard warning (R3-4b).
             assert task["changed_when"] is False and "check_mode" not in task
         else:
             assert "changed_when" not in task and "check_mode" not in task, task
@@ -1686,6 +1691,25 @@ REREAD_MSG = (
 )
 BLOCK_NAME = "Add the Match block at the end of sshd_config"
 UNADOPTABLE_NAME = "Refuse a Match block of the read-only user that cannot be adopted"
+WILDCARD_NAME = "Warn about earlier Match blocks that may apply to the read-only user"
+WILDCARD_COUNT = "{{ ostack_sshd_plan.wildcard | int }}"
+WILDCARD_MSG = (
+    "sshd_config has " + WILDCARD_COUNT + " earlier Match block(s) "
+    '("Match all" or "Match User" with a wildcard pattern) that can also apply to '
+    "the read-only user. The installer goes on; the sshd -T check of the read-only "
+    "user after the reload decides whether its settings are right."
+)
+LAST_BLOCK_CHANGED_MSG = (
+    "The Match block is not the last block of sshd_config (another line follows "
+    "it, it is there twice, or another Match block names the read-only user). "
+    "sshd_config was restored from the backup; sshd was not reloaded."
+)
+LAST_BLOCK_UNCHANGED_MSG = (
+    "The Match block is not the last block of sshd_config (another line follows "
+    "it, it is there twice, or another Match block names the read-only user). "
+    "This run did not change sshd_config and did not reload sshd; move the block "
+    "to the end of sshd_config by hand."
+)
 FILTER_PLUGINS = NODE_WRAPPER / "filter_plugins"
 # (module, register or None, name fragment) of the read-only sshd_config
 # checks that run right after the input validation, before any change.
@@ -1694,6 +1718,7 @@ SSHD_PRECHECK_SEQUENCE = (
     ("ansible.builtin.assert", None, "Include"),
     ("ansible.builtin.set_fact", None, "Classify the Match blocks"),
     ("ansible.builtin.assert", None, "cannot be adopted"),
+    ("ansible.builtin.debug", None, "Warn about earlier Match blocks"),
 )
 # (module, register or None, name fragment) of every step 4 task, in order.
 SSHD_SEQUENCE = (
@@ -2074,6 +2099,34 @@ def test_sshd_scan_and_stop_before_any_change() -> None:
     assert (FILTER_PLUGINS / "ostack_sshd.py").is_file()
 
 
+def test_sshd_wildcard_warning_only_reports_the_count() -> None:
+    pre = _sshd_precheck_tasks()
+    warn = _sshd_task(WILDCARD_NAME)
+    # Right after the stop on an unadoptable block, before any change.
+    assert pre.index(warn) == pre.index(_sshd_task(UNADOPTABLE_NAME)) + 1
+    assert set(warn) == {"name", "ansible.builtin.debug", "changed_when", "when"}
+    assert warn["when"] == "ostack_sshd_plan.wildcard | int > 0"
+    assert warn["changed_when"] is False
+    assert _body(warn) == {"msg": WILDCARD_MSG}
+    # No sshd_config text in the message, only the count.
+    assert WILDCARD_MSG.count("{{") == 1
+    assert "ostack_sshd_config" not in WILDCARD_MSG
+
+
+def test_sshd_last_block_messages_are_unchanged_by_the_rewrap() -> None:
+    changed = _sshd_task("Verify that the Match block is the last block of sshd_config (changed)")
+    same = _sshd_task("Verify that the Match block is the last block of sshd_config (unchanged)")
+    assert _body(changed)["fail_msg"] == LAST_BLOCK_CHANGED_MSG
+    assert _body(same)["fail_msg"] == LAST_BLOCK_UNCHANGED_MSG
+
+
+@pytest.mark.parametrize("name", ("install.yml", "uninstall.yml"))
+def test_playbook_lines_are_at_most_100_characters(name: str) -> None:
+    text = (NODE_WRAPPER / name).read_text(encoding="utf-8")
+    long_lines = [i for i, line in enumerate(text.splitlines(), 1) if len(line) > 100]
+    assert long_lines == [], (name, long_lines)
+
+
 def test_sshd_adopt_copy() -> None:
     adopt = _sshd_task(ADOPT_NAME)
     content = " ".join(_body(adopt)["content"].split())
@@ -2240,7 +2293,7 @@ def _block_tasks() -> List[Dict[str, Any]]:
             task[_module(task)] = body
             del task["notify"]
         tasks.append(task)
-    assert len(tasks) == 14
+    assert len(tasks) == 15
     return tasks
 
 
@@ -2389,6 +2442,37 @@ def test_sshd_manual_block_with_old_comment_is_adopted(tmp_path: Path) -> None:
     assert config.read_text(encoding="utf-8") == adopted
 
 
+def test_sshd_wildcard_match_block_only_warns(tmp_path: Path) -> None:
+    # M5.1 R3-4b: an earlier "Match all" block may apply to the read-only
+    # user; the play warns with the count only and goes on.
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    body_line = "Banner /etc/issue.sample"
+    original = SSHD_CONFIG_SAMPLE + "Match all\n    " + body_line + "\n"
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    # The debug output shows the message as a JSON string.
+    expected = json.dumps(WILDCARD_MSG.replace(WILDCARD_COUNT, "1"))
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _ran(_task_section(first.stdout, WILDCARD_NAME)), first.stdout
+    assert expected in first.stdout, first.stdout
+    assert body_line not in _task_section(first.stdout, WILDCARD_NAME)
+    assert _changed(first.stdout) == 1, first.stdout
+    assert config.read_text(encoding="utf-8") == original + _rendered_block(v)
+    second = run()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert expected in second.stdout, second.stdout
+    assert _changed(second.stdout) == 0, second.stdout
+    # Without such a block the warning is skipped.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "sshd_config").write_text(SSHD_CONFIG_SAMPLE, encoding="utf-8")
+    result = _sshd_run(plain, _block_tasks(), {"ostack_sshd_config": str(plain / "sshd_config")})()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not _ran(_task_section(result.stdout, WILDCARD_NAME)), result.stdout
+
+
 CHANGED_LINE = "# changed during the play"
 
 
@@ -2510,7 +2594,7 @@ def test_sshd_last_block_check_counts_unmarked_blocks(tmp_path: Path) -> None:
     ]
     extra = {
         "ostack_sshd_config": str(config),
-        "ostack_sshd_plan": {"action": "blockinfile"},
+        "ostack_sshd_plan": {"action": "blockinfile", "wildcard": 0},
         "ostack_sshd_adopt": {"changed": False, "skipped": True},
         "ostack_sshd_block": {"changed": False},
     }
@@ -2942,6 +3026,21 @@ def test_ssh_check_doc_uses_root_runuser() -> None:
     assert "`(root) NOPASSWD: ALL`, is enough" in flat
     for word in ("become_user: ostack-agent", "non-root user", "pipelining", "`acl` package"):
         assert word not in flat, word
+
+
+def test_install_doc_explains_wildcard_warning_and_crlf() -> None:
+    """INSTALL.md: wildcard Match blocks only warn; CRLF files get an LF block (R3-4b)."""
+    flat = " ".join(INSTALL.read_text(encoding="utf-8").split())
+    assert (
+        "When an earlier `Match all` block or a `Match User` block with a wildcard "
+        "pattern (for example `Match User ostack-*`) can also apply to `ostack-ro`, "
+        '`install.yml` only warns with their number (task "' + WILDCARD_NAME + '") '
+        "and does not stop; the `sshd -T` check of `ostack-ro` after the reload decides."
+    ) in flat
+    assert (
+        "A `sshd_config` with CRLF line endings is adopted with the marked block "
+        "written with LF line endings, as blockinfile writes it"
+    ) in flat
 
 
 def _ansible_env(tmp_path: Path) -> Dict[str, str]:

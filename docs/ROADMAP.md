@@ -591,7 +591,11 @@ section 6). TripleO director context: the default sudoers of `stack` is only
   **Part a done** (second read of `sshd_config` right before the adopt copy
   in `install.yml` and the comment-strip copy in `uninstall.yml`, stop with a
   fixed message on any byte change; `{{ 7*7 }}`/`{% raw %}` kept verbatim,
-  tested end to end). Open: wildcard, CRLF, long lines (part b).
+  tested end to end). **Part b done** (`ostack_sshd_scan` counts earlier
+  `Match all`/wildcard `Match User` lines in `wildcard`, `install.yml` only
+  warns with the count; CRLF files adopted with an LF block, recorded in
+  DECISIONS and tested; long lines of both playbooks rewrapped, max 100).
+  **Done**.
 
 ## M5.2 — TUI polish & agent persona (from RHOSP 17.1 lab test 3, 2026-12-07)
 The lab TUI works but feels not interactive enough. Items (operator request):

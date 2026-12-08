@@ -211,6 +211,14 @@ in any case, for example `match user ostack-ro` or
   step 4 at the end of the file, `sshd -t && systemctl reload sshd`), then
   run the playbook again.
 
+When an earlier `Match all` block or a `Match User` block with a wildcard
+pattern (for example `Match User ostack-*`) can also apply to `ostack-ro`,
+`install.yml` only warns with their number (task "Warn about earlier Match
+blocks that may apply to the read-only user") and does not stop; the
+`sshd -T` check of `ostack-ro` after the reload decides. A `sshd_config` with
+CRLF line endings is adopted with the marked block written with LF line
+endings, as blockinfile writes it (the lines above it keep their CRLF).
+
 `uninstall.yml` never removes a block without the markers. When it finds
 one (or broken marker lines) it stops before any change, before the key
 file is removed. Either remove the key file

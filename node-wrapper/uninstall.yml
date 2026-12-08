@@ -194,7 +194,8 @@
       ansible.builtin.set_fact:
         ostack_sshd_changed: "{{ ostack_sshd_comment is changed or ostack_sshd_block is changed }}"
         ostack_sshd_backup: >-
-          {{ ostack_sshd_comment.backup_file | default(ostack_sshd_block.backup_file | default('')) }}
+          {{ ostack_sshd_comment.backup_file
+          | default(ostack_sshd_block.backup_file | default('')) }}
 
     - name: Reload sshd now
       ansible.builtin.meta: flush_handlers
@@ -451,7 +452,8 @@
       failed_when:
         - ostack_log_setfacl_default.rc != 0
         - >-
-          ostack_log_setfacl_default.rc != 1 or ostack_log_setfacl_default.stderr_lines | length == 0
+          ostack_log_setfacl_default.rc != 1
+          or ostack_log_setfacl_default.stderr_lines | length == 0
           or ostack_log_setfacl_default.stderr_lines | reject('match', ostack_acl_vanished_regex)
           | list | length > 0
       when:

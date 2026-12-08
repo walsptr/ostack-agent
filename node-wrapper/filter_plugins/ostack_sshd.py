@@ -12,6 +12,18 @@ sshd_config and returns a small dict:
 - ``marked``: 1 when the marked block is there, else 0.
 - ``unmarked``: number of ``Match`` lines outside the marked block whose
   criteria name ``user`` (keyword matched case-insensitively).
+- ``wildcard``: number of the other ``Match`` lines outside the marked block
+  (not counted in ``unmarked``) that can still apply to ``user``: the
+  criterion ``all`` (case-insensitive), or a ``User`` criterion whose
+  comma-separated pattern list has a positive item with ``*`` or ``?`` that
+  matches ``user`` (case-sensitive, like sshd: ``fnmatch.fnmatchcase``, only
+  ``*`` and ``?`` are special) and no negated item ``!pattern`` that matches
+  it. A line counts only when every ``User`` criterion on it matches. Lists
+  with only negated items, ``User`` lists without a matching wildcard and
+  the other criteria (``Group``, ``Host``, ``Address``, ``LocalPort``, ...)
+  are not counted: they cannot be evaluated from the file alone. This is
+  only a warning for install.yml; the ``sshd -T`` check of ``user`` after
+  the reload stays the guard. It never changes ``action``.
 - ``action``:
   ``blockinfile`` when there is no unmarked Match line for ``user`` (no
   block at all, or only the marked block): blockinfile adds or keeps it;
@@ -41,6 +53,7 @@ when the line above it is ``LEGACY_COMMENT`` again (then both stay, so the
 filters are idempotent and an unusual file is left alone).
 """
 
+import fnmatch
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -74,6 +87,48 @@ def _names_user(line: str, user: str) -> bool:
     return re.search(token, found.group(1), re.IGNORECASE) is not None
 
 
+def _pattern_matches(pattern: str, user: str) -> bool:
+    """sshd pattern match: only "*" and "?" are special, case-sensitive."""
+    return fnmatch.fnmatchcase(user, pattern.replace("[", "[[]"))
+
+
+def _user_list_matches(patterns: str, user: str) -> bool:
+    """True when the list has a matching wildcard item and no matching negated item."""
+    found = False
+    for item in patterns.split(","):
+        item = item.strip()
+        if item.startswith("!"):
+            if _pattern_matches(item[1:], user):
+                return False
+        elif ("*" in item or "?" in item) and _pattern_matches(item, user):
+            found = True
+    return found
+
+
+def _wildcard_applies(line: str, user: str) -> bool:
+    """True when a Match line may apply to ``user`` through ``all`` or a wildcard."""
+    found = _MATCH_RE.match(line.rstrip("\r"))
+    if found is None:
+        return False
+    words = found.group(1).split()
+    users: List[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word.lower() == "all":
+            return True
+        if "=" in word:
+            key, value = word.split("=", 1)
+        else:
+            key = word
+            value = words[index] if index < len(words) else ""
+            index += 1
+        if key.lower() == "user":
+            users.append(value.strip('"'))
+    return bool(users) and all(_user_list_matches(value, user) for value in users)
+
+
 def _is_legacy_comment(line: str) -> bool:
     return line.rstrip(" \t\r") == LEGACY_COMMENT
 
@@ -104,15 +159,19 @@ def _plan(content: str, match_lines: List[str], marker: str, user: str) -> Dict[
         raise ValueError("ostack_sshd_scan needs a user and a marker with {mark}")
     lines = _lines(content)
     markers_ok, region = _marker_region(lines, marker)
-    unmarked = [
-        i
+    outside = [
+        (i, line)
         for i, line in enumerate(lines)
-        if _names_user(line, user) and (region is None or not region[0] <= i <= region[1])
+        if region is None or not region[0] <= i <= region[1]
     ]
+    unmarked = [i for i, line in outside if _names_user(line, user)]
+    named = set(unmarked)
+    wildcard = [i for i, line in outside if i not in named and _wildcard_applies(line, user)]
     plan: Dict[str, Any] = {
         "markers_ok": markers_ok,
         "marked": 1 if region is not None else 0,
         "unmarked": len(unmarked),
+        "wildcard": len(wildcard),
         "action": ACTION_STOP,
         "start": -1,
     }

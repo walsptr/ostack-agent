@@ -106,6 +106,7 @@ def test_no_block_means_blockinfile(content: str) -> None:
         "markers_ok": True,
         "marked": 0,
         "unmarked": 0,
+        "wildcard": 0,
         "action": "blockinfile",
     }
 
@@ -126,6 +127,7 @@ def test_marked_block_means_blockinfile(content: str) -> None:
         "markers_ok": True,
         "marked": 1,
         "unmarked": 0,
+        "wildcard": 0,
         "action": "blockinfile",
     }
 
@@ -150,6 +152,7 @@ def test_exact_last_manual_block_is_adopted(tail: str) -> None:
         "markers_ok": True,
         "marked": 0,
         "unmarked": 1,
+        "wildcard": 0,
         "action": "adopt",
     }
     new = _adopt(content)
@@ -203,7 +206,14 @@ def test_manual_block_alone_is_adopted() -> None:
 )
 def test_other_unmarked_blocks_stop(content: str, unmarked: int) -> None:
     plan = _scan(content)
-    assert plan == {"markers_ok": True, "marked": 0, "unmarked": unmarked, "action": "stop"}
+    wildcard = 1 if content.endswith("Match all\n") else 0
+    assert plan == {
+        "markers_ok": True,
+        "marked": 0,
+        "unmarked": unmarked,
+        "wildcard": wildcard,
+        "action": "stop",
+    }
     with pytest.raises(ValueError):
         _adopt(content)
 
@@ -321,6 +331,7 @@ def test_scan_ignores_the_comment() -> None:
             "markers_ok": True,
             "marked": 1 if BEGIN in content else 0,
             "unmarked": 0,
+            "wildcard": 0,
             "action": "blockinfile",
         }
     plan = _scan(HEAD + COMMENT + "\n" + MANUAL + MANUAL)
@@ -390,3 +401,117 @@ def test_strip_is_idempotent() -> None:
 def test_strip_bad_arguments_raise(args: Any, error: type) -> None:
     with pytest.raises(error):
         F.ostack_sshd_strip_legacy_comment(*args)
+
+
+# --- R3-4b: Match blocks with a wildcard or "all" that may apply -------------
+
+
+@pytest.mark.parametrize(
+    ("line", "wildcard"),
+    (
+        ("Match User ostack-*", 1),
+        ("Match user ostack-?? ", 1),
+        ("Match User o*", 1),
+        ("Match User=ostack-*", 1),
+        ("Match User backup,ostack-*", 1),
+        ("Match User *,!backup", 1),
+        ("Match Group wheel User ostack-*", 1),
+        # Patterns are case-sensitive like sshd (fnmatch.fnmatchcase).
+        ("Match User OSTACK-*", 0),
+        ("Match all", 1),
+        ("match ALL", 1),
+        ("Match=all", 1),
+        ("Match all\r", 1),
+        # A negated item that matches wins; a list of only negations never matches.
+        ("Match User ostack-*,!ostack-ro", 0),
+        ("Match User !foo", 0),
+        ("Match User !ostack-*", 0),
+        ("Match User other-*", 0),
+        ("Match User ostack-?", 0),
+        ("Match User ostack-[r]o*", 0),
+        # Other criteria cannot be evaluated from the file: not counted.
+        ("Match Group wheel", 0),
+        ("Match Host *", 0),
+        ("Match Address 192.0.2.0/24", 0),
+        ("Match LocalPort 22", 0),
+        ("Match Group wheel User other-*", 0),
+        # Comments never count.
+        ("# Match all", 0),
+        ("  #Match User ostack-*", 0),
+    ),
+)
+def test_scan_counts_wildcard_match_lines(line: str, wildcard: int) -> None:
+    plan = _scan(HEAD + line + "\n    PermitTTY no\n" + MARKED)
+    assert plan["wildcard"] == wildcard
+    if USER in line:
+        # "!ostack-ro" names the user literally: unmarked (stop), not wildcard.
+        assert plan["unmarked"] == 1 and plan["action"] == "stop"
+        return
+    assert plan == {
+        "markers_ok": True,
+        "marked": 1,
+        "unmarked": 0,
+        "wildcard": wildcard,
+        "action": "blockinfile",
+    }
+
+
+def test_scan_counts_each_wildcard_line() -> None:
+    content = HEAD + "Match all\n    X11Forwarding no\nMatch User ostack-*\n" + MARKED
+    assert _scan(content)["wildcard"] == 2
+
+
+def test_scan_ignores_wildcards_inside_the_marked_block() -> None:
+    content = HEAD + BEGIN + "\nMatch all\nMatch User ostack-*\n" + END + "\n"
+    plan = _scan(content)
+    assert plan["wildcard"] == 0
+    assert plan["action"] == "blockinfile" and plan["marked"] == 1
+
+
+def test_scan_literal_user_stays_unmarked_not_wildcard() -> None:
+    plan = _scan(HEAD + "Match User ostack-ro\n    PermitTTY no\n")
+    assert plan["unmarked"] == 1 and plan["wildcard"] == 0
+    assert plan["action"] == "stop"
+
+
+def test_wildcard_never_changes_the_adoption() -> None:
+    content = HEAD + "Match all\n    X11Forwarding no\n\n" + MANUAL
+    plan = _scan(content)
+    assert plan == {
+        "markers_ok": True,
+        "marked": 0,
+        "unmarked": 1,
+        "wildcard": 1,
+        "action": "adopt",
+    }
+    assert _adopt(content) == HEAD + "Match all\n    X11Forwarding no\n\n" + MARKED
+
+
+# --- R3-4b: CRLF files are adopted with an LF marked block -------------------
+
+CRLF_HEAD = "# sample\r\nPort 22\r\n\r\nUsePAM yes\r\n"
+
+
+@pytest.mark.parametrize("comment", ("", COMMENT + "\r\n"))
+def test_crlf_manual_block_is_adopted_with_lf_block(comment: str) -> None:
+    content = CRLF_HEAD + comment + "\r\n".join(LINES) + "\r\n"
+    assert _scan(content)["action"] == "adopt"
+    new = _adopt(content)
+    # The head lines stay byte for byte (with their "\r"); the block is
+    # written with LF, exactly as blockinfile writes it.
+    assert new == CRLF_HEAD + MARKED
+    assert new.startswith(CRLF_HEAD)
+    # Idempotent at the filter level: blockinfile keeps the block.
+    assert _scan(new) == {
+        "markers_ok": True,
+        "marked": 1,
+        "unmarked": 0,
+        "wildcard": 0,
+        "action": "blockinfile",
+    }
+
+
+def test_crlf_strip_removes_only_the_old_comment() -> None:
+    marked = "\r\n".join([BEGIN, *LINES, END]) + "\r\n"
+    content = CRLF_HEAD + COMMENT + "\r\n" + marked + "Banner none\r\n"
+    assert _strip(content) == CRLF_HEAD + marked + "Banner none\r\n"

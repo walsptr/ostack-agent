@@ -21,7 +21,8 @@
 # sshd_config checks (no Include line; a "Match User ostack-ro" block without
 # the markers is adopted only when it is exactly the INSTALL.md block and the
 # last block, any other one stops the run before any change on the node; see
-# filter_plugins/ostack_sshd.py), then the wrapper, the read-only user, its root-owned key file and, on controllers only, the
+# filter_plugins/ostack_sshd.py), then the wrapper, the read-only user, its
+# root-owned key file and, on controllers only, the
 # sudoers file (part 2a), the log ACLs (part 2b), the sshd Match block with
 # its checks (part 3a) and, last, the end-to-end check from the agent host
 # (part 3b). Every task uses an ansible.builtin module, except the ACL tasks
@@ -168,6 +169,21 @@
           fix sshd_config by hand (see INSTALL.md, Install with Ansible).
         quiet: true
 
+    # Only a warning (the run goes on, nothing is written): an earlier
+    # "Match all" block or "Match User" block with a wildcard pattern can
+    # also apply to the read-only user. The filter cannot evaluate every
+    # criterion; the sshd -T check of the read-only user after the reload
+    # decides. The message holds only the count, never sshd_config text.
+    - name: Warn about earlier Match blocks that may apply to the read-only user
+      ansible.builtin.debug:
+        msg: >-
+          sshd_config has {{ ostack_sshd_plan.wildcard | int }} earlier Match block(s)
+          ("Match all" or "Match User" with a wildcard pattern) that can also apply to
+          the read-only user. The installer goes on; the sshd -T check of the read-only
+          user after the reload decides whether its settings are right.
+      changed_when: false
+      when: ostack_sshd_plan.wildcard | int > 0
+
     # Step 1: wrapper.
     - name: Install the wrapper
       ansible.builtin.copy:
@@ -236,7 +252,8 @@
 
     - name: Install the agent key with its forced command
       ansible.builtin.copy:
-        content: "{{ ostack_key_options_template | replace('{addr}', ostack_agent_addr) }} {{ ostack_agent_pubkey }}\n"
+        content: "{{ ostack_key_options_template | replace('{addr}', ostack_agent_addr) }}
+          {{ ostack_agent_pubkey }}\n"
         dest: "{{ ostack_key_file }}"
         owner: "{{ ostack_key_file_owner }}"
         group: "{{ ostack_key_file_group }}"
@@ -269,7 +286,9 @@
         state: present
         follow: false
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
 
     - name: Look up the service log directories
       ansible.builtin.stat:
@@ -291,7 +310,9 @@
       loop_control:
         label: "{{ item.item }}"
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - item.stat.exists
         - item.stat.isdir
         - not item.stat.islnk
@@ -309,7 +330,9 @@
       loop_control:
         label: "{{ item.item }}"
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - item.stat.exists
         - item.stat.isdir
         - not item.stat.islnk
@@ -333,7 +356,9 @@
       loop_control:
         label: "{{ item.item }}"
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - item.stat.exists
         - item.stat.isdir
         - not item.stat.islnk
@@ -363,7 +388,9 @@
           or ostack_log_getfacl.stderr_lines | reject('match', ostack_acl_vanished_regex)
           | list | length > 0
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - item.stat.exists
         - item.stat.isdir
         - not item.stat.islnk
@@ -398,7 +425,9 @@
         - ansible_check_mode
         - (ostack_log_acl_paths.access + ostack_log_acl_paths.default) | length > 0
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
 
     # Batches of 200 paths per setfacl (argv list, no shell). No recursive
     # mode: only the listed paths change. --physical makes setfacl refuse a
@@ -406,7 +435,9 @@
     # "-m" recalculates the mask, like the acl module did.
     - name: Grant read access on the current log files and subdirectories
       ansible.builtin.command:
-        argv: "{{ ['/usr/bin/setfacl', '--physical', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--'] + item }}"
+        argv: >-
+          {{ ['/usr/bin/setfacl', '--physical', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--']
+          + item }}
       environment:
         LC_ALL: C
       loop: "{{ ostack_log_acl_paths.access | batch(200) | list }}"
@@ -421,14 +452,18 @@
           or ostack_log_setfacl.stderr_lines | reject('match', ostack_acl_vanished_regex)
           | list | length > 0
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - not ansible_check_mode
       vars:
         ostack_acl_vanished_regex: '\Asetfacl: .*: No such file or directory\Z'
 
     - name: Grant default read access on the current log subdirectories
       ansible.builtin.command:
-        argv: "{{ ['/usr/bin/setfacl', '--physical', '-d', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--'] + item }}"
+        argv: >-
+          {{ ['/usr/bin/setfacl', '--physical', '-d', '-m', 'u:' ~ ostack_ro_user ~ ':rX', '--']
+          + item }}
       environment:
         LC_ALL: C
       loop: "{{ ostack_log_acl_paths.default | batch(200) | list }}"
@@ -439,11 +474,14 @@
       failed_when:
         - ostack_log_setfacl_default.rc != 0
         - >-
-          ostack_log_setfacl_default.rc != 1 or ostack_log_setfacl_default.stderr_lines | length == 0
+          ostack_log_setfacl_default.rc != 1
+          or ostack_log_setfacl_default.stderr_lines | length == 0
           or ostack_log_setfacl_default.stderr_lines | reject('match', ostack_acl_vanished_regex)
           | list | length > 0
       when:
-        - not ansible_check_mode or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
+        - >-
+          not ansible_check_mode
+          or ostack_log_user.ansible_facts.getent_passwd[ostack_ro_user] is not none
         - not ansible_check_mode
       vars:
         ostack_acl_vanished_regex: '\Asetfacl: .*: No such file or directory\Z'
@@ -568,8 +606,8 @@
           - ostack_sshd_block_last | bool
         fail_msg: >-
           The Match block is not the last block of sshd_config (another line follows
-          it, it is there twice, or another Match block names the read-only user). sshd_config was restored from the backup; sshd
-          was not reloaded.
+          it, it is there twice, or another Match block names the read-only user).
+          sshd_config was restored from the backup; sshd was not reloaded.
         quiet: true
       when:
         - not ansible_check_mode
@@ -581,8 +619,9 @@
           - ostack_sshd_block_last | bool
         fail_msg: >-
           The Match block is not the last block of sshd_config (another line follows
-          it, it is there twice, or another Match block names the read-only user). This run did not change sshd_config and did not
-          reload sshd; move the block to the end of sshd_config by hand.
+          it, it is there twice, or another Match block names the read-only user).
+          This run did not change sshd_config and did not reload sshd; move the block
+          to the end of sshd_config by hand.
         quiet: true
       when:
         - not ansible_check_mode
