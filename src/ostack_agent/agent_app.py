@@ -34,6 +34,13 @@ Output (line based, no TUI), the same for ``ask`` and every ``chat`` turn:
 - a failing write (``BrokenPipeError`` or any ``OSError``) ends the command
   with exit code 1 and no traceback.
 
+``chat`` (both providers) first writes the launch banner on stderr, once,
+before :data:`CHAT_READY` (:func:`chat_banner`: the lines of
+:func:`ostack_agent.tui.banner.banner_lines` with the redacted
+:func:`ostack_agent.tui.view.status_line`, :data:`LINE_TIPS` and the width
+of the stderr terminal, :data:`BANNER_FALLBACK_COLUMNS` when unknown); stdout
+never gets it, ``ask`` and ``eval`` never print it.
+
 ``chat`` reads one line at a time (prompt ``> `` on stderr only). The
 conversation (``TurnResult.messages`` of the last turn plus the new
 question) is kept in memory only; it is refused, never trimmed, above
@@ -152,7 +159,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import typer
 
-from ostack_agent import claude_runner, cli, launcher
+from ostack_agent import __version__, claude_runner, cli, launcher
 from ostack_agent.agent.evaluate import (
     MAX_SCENARIO_CHARS,
     NAME_PATTERN,
@@ -269,6 +276,10 @@ TURN_NOT_STARTED = f"{PROG}: cannot start the turn ({{name}})"
 TURN_STOPPED = f"{PROG}: turn stopped ({{reason}})"
 INTERRUPTED = f"{PROG}: interrupted"
 CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
+# The tips line of the line-based chat banner.
+LINE_TIPS = "/help for commands, /exit to leave"
+# The banner width when the width of the stderr terminal is unknown.
+BANNER_FALLBACK_COLUMNS = 80
 UNKNOWN_COMMAND = f"{PROG}: unknown command (type /help)"
 # /model: the active model, the allowlist (agent.model + agent.models) and
 # the fixed messages. A refused argument is never echoed.
@@ -483,6 +494,17 @@ def write_stderr(text: str) -> None:
     except OSError:
         _silence(sys.stderr)
         raise
+
+
+Columns = Callable[[], int]
+
+
+def stderr_columns() -> int:
+    """Width of the terminal on stderr; :data:`BANNER_FALLBACK_COLUMNS` when unknown."""
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except (AttributeError, ValueError, OSError):  # no stderr, closed, not a terminal
+        return BANNER_FALLBACK_COLUMNS
 
 
 def _read_line(prompt: str) -> str:
@@ -823,6 +845,36 @@ def tool_result_line(view: ToolResultView) -> str:
     return f"  exit {'error' if view.is_error else 'ok'}, {count} lines"
 
 
+def chat_banner(
+    console: Console,
+    columns: Optional[Columns],
+    cfg: Config,
+    provider: str,
+    model: Optional[str],
+    secrets: Sequence[str] = (),
+    aliases: PathAliases = (),
+) -> None:
+    """Write the launch banner of the line-based chat on stderr (see module doc).
+
+    The status is :func:`ostack_agent.tui.view.status_line` (cleaned,
+    redacted, ``secrets`` replaced) with the ``aliases`` applied; ``columns``
+    (default :func:`stderr_columns`) gives the width, any failure of it the
+    fallback width.
+    """
+    # Imported here only: tui.view imports this module, and tui.banner is the
+    # one pure banner shared with the full-screen chat.
+    from ostack_agent.tui.banner import banner_lines
+    from ostack_agent.tui.view import status_line
+
+    try:
+        width = (stderr_columns if columns is None else columns)()
+    except Exception:  # a broken width source must never stop the chat
+        width = BANNER_FALLBACK_COLUMNS
+    status = alias_paths(status_line(cfg.platform, cfg.cloud, provider, model, secrets), aliases)
+    for line in banner_lines(__version__, status, width, LINE_TIPS):
+        console.err(line)
+
+
 def interrupted_exit(exc: KeyboardInterrupt) -> int:
     """130 for Ctrl-C; ``128 + signum`` for a SIGHUP/SIGTERM turned into an interrupt."""
     return exc.exit_code if isinstance(exc, SignalInterrupt) else INTERRUPTED_EXIT
@@ -1138,12 +1190,14 @@ def run_chat_claude_code(
     preflight: Optional[ClaudePreflightFn] = None,
     popen: Optional[Callable[..., Any]] = None,
     now: Optional[Clock] = None,
+    columns: Optional[Columns] = None,
 ) -> int:
     """Line-based chat through one :class:`ClaudeCodeSession`; return the exit code.
 
     The full launcher preflight and the environment are made once, before
     the first prompt; each question is one session turn (resumed after the
-    first completed one). ``now`` is the wall clock of ``/export``. Defaults
+    first completed one). ``now`` is the wall clock of ``/export``;
+    ``columns`` the banner width (default :func:`stderr_columns`). Defaults
     as in :func:`run_ask_claude_code` and :func:`run_chat`.
     """
     if preflight is None:
@@ -1162,6 +1216,7 @@ def run_chat_claude_code(
         if ready is None:
             return ERROR_EXIT
         session, aliases = ready
+        chat_banner(console, columns, cfg, CLAUDE_CODE_PROVIDER, agent_cfg.model, (), aliases)
         console.err(CHAT_READY)
         exporter = Exporter(
             console,
@@ -1547,14 +1602,15 @@ def run_chat(
     preflight: Optional[AgentPreflightFn] = None,
     clock: Callable[[], float] = time.monotonic,
     now: Optional[Clock] = None,
+    columns: Optional[Columns] = None,
 ) -> int:
     """Line-based chat with the agent loop; return the exit code.
 
     ``read_line(prompt)`` returns one input line and raises ``EOFError`` at
     the end of input; the default (looked up at call time) writes
     ``prompt`` to stderr and reads stdin. ``now`` is the wall clock of
-    ``/export`` (default: the current UTC time). Other defaults as in
-    :func:`run_ask`.
+    ``/export`` (default: the current UTC time), ``columns`` the banner width
+    (default :func:`stderr_columns`). Other defaults as in :func:`run_ask`.
     """
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     if read_line is None:
@@ -1572,6 +1628,7 @@ def run_chat(
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
+        chat_banner(console, columns, cfg, PROVIDER_NAME, agent_cfg.model, console.secrets)
         console.err(CHAT_READY)
         exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
         return _chat_loop(

@@ -990,6 +990,18 @@ it, and every `claude` launch (`ostack-agent`, `ostack chat`/`ask`) passes it
 as one fixed `--append-system-prompt` argument. It cannot be changed through
 `config.yaml`, the environment or the question.
 
+**Banner.** `ostack-agent [chat]` starts with a short banner: an ASCII
+"ostack-agent" logo (only when the terminal has at least 80 columns), the
+version, the status line (platform, cloud, provider, model; redacted, the
+provider key and `base_url` replaced, deploy root and home shown as `.` and
+`~`) and a tips line. In the full-screen chat it stays at the top of the chat
+pane (also after `/clear`) and follows the terminal width; its tips name
+`/help`, Ctrl-C (cancel the turn) and Ctrl-D (exit). The line-based chat
+writes it once on stderr before the ready line, never on stdout, with the
+tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
+line is wider than the terminal, and with a non-empty `NO_COLOR` environment
+variable the full-screen chat uses no colors.
+
 ### Choosing and setting up a provider
 
 | | `openai-compat` | `claude-code` |

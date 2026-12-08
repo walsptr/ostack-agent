@@ -11,13 +11,14 @@ import os
 import re
 import subprocess  # noqa: S404 - real-interpreter exit status tests
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 from typer.testing import CliRunner
 
-from ostack_agent import agent_app, agent_cli, cli, launcher
+from ostack_agent import __version__, agent_app, agent_cli, cli, launcher
 from ostack_agent.agent.prompt import SYSTEM_PROMPT, build_messages
 from ostack_agent.agent.provider import (
     ROLE_ASSISTANT,
@@ -28,6 +29,7 @@ from ostack_agent.agent.provider import (
     TextDelta,
 )
 from ostack_agent.config import Config
+from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from tests.test_agent_app import (
     ENV_NAME,
     FAKE_KEY,
@@ -41,6 +43,7 @@ from tests.test_agent_app import (
     _write_config,
     make_env,
 )
+from tests.test_banner import CHAT_COLUMNS, strip_banner
 from tests.test_cli_launcher import CLAUDE, REPO_PROFILE, Recorder, after_note
 from tests.test_cli_launcher import _preflight as _claude_preflight
 
@@ -83,7 +86,12 @@ def _chat(
     kw.setdefault("environ", {ENV_NAME: FAKE_KEY})
     kw.setdefault("out", out.append)
     kw.setdefault("err", err.append)
+    strip = "columns" not in kw
+    kw.setdefault("columns", lambda: CHAT_COLUMNS)
     code = agent_app.run_chat(cfg, read_line=reader, provider_factory=factory, **kw)
+    if strip:
+        # The banner is checked and removed (its own tests pass ``columns``).
+        err[:] = strip_banner(err, agent_app.LINE_TIPS)
     return code, out, err, reader
 
 
@@ -791,3 +799,128 @@ def test_readme_documents_openai_compat_chat():
         "exactly `ostack chat`",
     ):
         assert phrase in flat, phrase
+
+
+# --------------------------------------------------------------------------
+# launch banner (M5.2 item 1)
+# --------------------------------------------------------------------------
+
+
+def _banner(err: Sequence[str]) -> List[str]:
+    """The stderr lines before CHAT_READY that are not the provider header."""
+    head = err[: err.index(agent_app.CHAT_READY)]
+    return [line for line in head if not line.startswith("provider: ")]
+
+
+def test_chat_banner_on_stderr_once_before_ready(env):
+    cfg = _config(env)
+    code, out, err, _r = _chat(cfg, ["/exit"], Factory(_answers()), columns=lambda: 120)
+    assert code == 0 and out == []
+    status = "platform: rhosp | cloud: - | provider: openai-compat | model: example-model"
+    expected = banner_lines(__version__, status, 120, agent_app.LINE_TIPS)
+    assert _banner(err) == expected
+    assert err.count(agent_app.CHAT_READY) == 1
+    assert err.count(f"ostack-agent {__version__}") == 1
+    assert ASCII_ART[1] in err
+    assert "/help" in agent_app.LINE_TIPS and "/exit" in agent_app.LINE_TIPS
+
+
+def test_chat_banner_compact_and_width_fallback(env):
+    cfg = _config(env)
+    _c, _o, err, _r = _chat(cfg, [], Factory(_answers()), columns=lambda: 40)
+    banner = _banner(err)
+    assert len(banner) == 3 and all(len(line) <= 40 for line in banner)
+    assert not any(art in err for art in ASCII_ART)
+
+    def broken() -> int:
+        raise OSError("no terminal")
+
+    _c, _o, err, _r = _chat(cfg, [], Factory(_answers()), columns=broken)
+    assert _banner(err)[: len(ASCII_ART)] == list(ASCII_ART)
+
+
+def test_chat_banner_scrubs_secrets(env):
+    env["monkeypatch"].setenv(ENV_NAME, FAKE_KEY)
+    cfg = _config(env)
+    cfg = replace(
+        cfg, cloud="lab password=hunter2", agent=replace(cfg.agent, model=f"model-{FAKE_KEY}")
+    )
+    code, out, err, _r = _chat(cfg, [], Factory(_answers()), columns=lambda: 200)
+    assert code == 0 and out == []
+    text = "\n".join(err)
+    assert "hunter2" not in text and FAKE_KEY not in text and FAKE_URL not in text
+    status = [line for line in _banner(err) if line.startswith("platform: ")]
+    assert len(status) == 1 and "password=***" in status[0]
+
+
+def test_stderr_columns_default(monkeypatch):
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd: os.terminal_size((132, 40)))
+    assert agent_app.stderr_columns() == 132
+
+    def fail(fd: int) -> Any:
+        raise OSError("not a terminal")
+
+    monkeypatch.setattr(os, "get_terminal_size", fail)
+    assert agent_app.stderr_columns() == agent_app.BANNER_FALLBACK_COLUMNS == 80
+    monkeypatch.setattr(sys, "stderr", None)
+    assert agent_app.stderr_columns() == 80
+
+
+def test_chat_banner_default_width_from_stderr(env, monkeypatch):
+    monkeypatch.setattr(agent_app, "stderr_columns", lambda: 50)
+    _c, _o, err, _r = _chat(_config(env), [], Factory(_answers()))
+    assert all(len(line) <= 50 for line in _banner(err))
+    assert not any(art in err for art in ASCII_ART)
+
+
+def test_ask_prints_no_banner(env, monkeypatch):
+    def never(*a: Any, **kw: Any) -> None:
+        raise AssertionError("ask must not print the banner")
+
+    monkeypatch.setattr(agent_app, "chat_banner", never)
+    out: List[str] = []
+    err: List[str] = []
+    code = agent_app.run_ask(
+        _config(env),
+        Q1,
+        out=out.append,
+        err=err.append,
+        provider_factory=Factory(_answers("fine")),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )
+    assert code == 0 and out == ["fine"]
+    assert f"ostack-agent {__version__}" not in err
+    assert not any(art in err for art in ASCII_ART)
+
+
+def test_eval_prints_no_banner(env, monkeypatch):
+    from tests.test_agent_eval_cli import NAME, _eval
+    from tests.test_agent_eval_cli import _provider as _eval_provider
+
+    def never(*a: Any, **kw: Any) -> None:
+        raise AssertionError("eval must not print the banner")
+
+    monkeypatch.setattr(agent_app, "chat_banner", never)
+    _write_config(env, _openai_agent())
+    code, out, err = _eval([NAME], provider=_eval_provider())
+    assert code == 0
+    assert not any(art in out + err for art in ASCII_ART)
+    assert f"ostack-agent {__version__}" not in out + err
+
+
+def test_chat_banner_called_only_by_the_line_chats():
+    import ast
+
+    tree = ast.parse(Path(agent_app.__file__).read_text(encoding="utf-8"))
+    callers = []
+    for func in ast.walk(tree):
+        if isinstance(func, ast.FunctionDef):
+            for node in ast.walk(func):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "chat_banner"
+                ):
+                    callers.append(func.name)
+    assert sorted(callers) == ["run_chat", "run_chat_claude_code"]

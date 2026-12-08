@@ -758,6 +758,17 @@ def test_no_other_module_imports_tui() -> None:
             # The one lazy import of the entry point (tests/test_agent_cli.py
             # proves it is inside _chat_openai_compat only).
             continue
+        if rel == "agent_app.py":
+            # The line-based chat banner: two lazy imports inside chat_banner
+            # only (tests/test_agent_app.py proves it).
+            names = {n for n in _imported_modules(path) if _imports_tui(n)}
+            assert names == {
+                "ostack_agent.tui.banner",
+                "ostack_agent.tui.banner.banner_lines",
+                "ostack_agent.tui.view",
+                "ostack_agent.tui.view.status_line",
+            }, names
+            continue
         for name in _imported_modules(path):
             if _imports_tui(name):
                 offenders.append((rel, name))

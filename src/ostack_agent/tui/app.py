@@ -4,12 +4,17 @@ The only module of the package that imports ``prompt_toolkit`` (optional
 extra ``[tui]``), and only inside functions: importing this module never
 needs it, and :func:`tui_available` tells whether it can be used.
 
-Screen: the chat pane (the lines of :meth:`ChatController.lines`, each one
-a plain text fragment with a fixed style per ``class:*``, never parsed as
-HTML or ANSI, following the bottom line), one status bar line and one input
-line. The status is a string (shown as is) or a callable without arguments
-evaluated at every redraw (:func:`status_source`: line breaks flattened; when
-it raises, the last text it gave, ``-`` before any, never a traceback).
+Screen: the chat pane (the launch banner of
+:func:`ostack_agent.tui.banner.banner_lines` for the width of the output at
+each redraw, with :data:`TUI_TIPS` and the status text, then an empty line,
+then the lines of :meth:`ChatController.lines`; each line a plain text
+fragment with a fixed style per ``class:*``, never parsed as HTML or ANSI,
+following the bottom line; ``/clear`` keeps the banner), one status bar
+line and one input line. With a non-empty ``NO_COLOR`` environment variable
+the style has no colors (:func:`style_rules`). The status is a string
+(shown as is) or a callable without arguments evaluated at every redraw
+(:func:`status_source`: line breaks flattened; when it raises, the last
+text it gave, ``-`` before any, never a traceback).
 
 Keys (the pure ``*_action`` functions below, testable without
 ``prompt_toolkit``):
@@ -29,8 +34,11 @@ file access.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Tuple, Union
+from os import environ as _process_environ
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from ostack_agent import __version__
+from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
@@ -47,6 +55,7 @@ EXIT_INTERRUPTED = 130
 EXIT_WAIT_S = 10.0
 
 STYLE_STATUS = "class:status"
+STYLE_BANNER = "class:banner"
 STYLE_INPUT = "class:input"
 STYLE_PLAIN = ""
 
@@ -55,6 +64,7 @@ _KNOWN_STYLES = frozenset(
     (STYLE_USER, STYLE_ANSWER, STYLE_TOOL, STYLE_TOOL_STATUS, STYLE_TOOL_BODY, STYLE_NOTE)
 )
 STYLE_RULES = {
+    "banner": "bold ansicyan",
     "user": "bold",
     "answer": "",
     "tool": "ansicyan",
@@ -64,6 +74,12 @@ STYLE_RULES = {
     "status": "reverse",
     "input": "",
 }
+
+# Only the keys that exist today (Esc comes with the interrupt key work).
+TUI_TIPS = "/help for commands, Ctrl-C cancels a turn, Ctrl-D exits"
+NO_COLOR_ENV = "NO_COLOR"
+# Style words of a color (prompt_toolkit names, fg:/bg: and #rrggbb).
+_COLOR_PREFIXES = ("ansi", "fg:", "bg:", "#")
 
 _LINE_BREAKS = str.maketrans({"\n": " ", "\r": " "})
 # Status bar text before a callable status has ever succeeded.
@@ -127,15 +143,55 @@ def toggle_action(controller: ChatController) -> Action:
     return Action()
 
 
-def chat_fragments(lines: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
-    """Plain ``(style, text)`` fragments of the chat pane, one line each."""
+def style_rules(environ: Mapping[str, str]) -> Dict[str, str]:
+    """The style rules; without any color when ``NO_COLOR`` is set and not empty.
+
+    Monochrome keeps the attributes (bold, italic, reverse) and drops every
+    color word, so a rule may become empty.
+    """
+    if not environ.get(NO_COLOR_ENV):
+        return dict(STYLE_RULES)
+    return {
+        name: " ".join(w for w in rule.split() if not w.lower().startswith(_COLOR_PREFIXES))
+        for name, rule in STYLE_RULES.items()
+    }
+
+
+def output_columns(output: Any) -> int:
+    """The width of ``output`` (a prompt_toolkit output); :data:`DEFAULT_COLUMNS` on error."""
+    try:
+        columns = output.get_size().columns
+    except Exception:  # a broken or closed output must never break the screen
+        return DEFAULT_COLUMNS
+    if isinstance(columns, int) and not isinstance(columns, bool) and columns > 0:
+        return columns
+    return DEFAULT_COLUMNS
+
+
+def chat_fragments(
+    lines: List[Tuple[str, str]], banner: Sequence[str] = ()
+) -> List[Tuple[str, str]]:
+    """Plain ``(style, text)`` fragments of the chat pane, one line each.
+
+    ``banner`` lines (styled :data:`STYLE_BANNER`) and one empty line come
+    first when given; :func:`chat_rows` counts the lines.
+    """
+    rows: List[Tuple[str, str]] = [(STYLE_BANNER, str(text)) for text in banner]
+    if rows:
+        rows.append((STYLE_PLAIN, ""))
+    for style, text in lines:
+        rows.append((style if style in _KNOWN_STYLES else STYLE_PLAIN, str(text)))
     out: List[Tuple[str, str]] = []
-    for index, (style, text) in enumerate(lines):
+    for index, (style, text) in enumerate(rows):
         if index:
             out.append((STYLE_PLAIN, "\n"))
-        shown = style if style in _KNOWN_STYLES else STYLE_PLAIN
-        out.append((shown, str(text).translate(_LINE_BREAKS)))
+        out.append((style, text.translate(_LINE_BREAKS)))
     return out
+
+
+def chat_rows(lines: List[Tuple[str, str]], banner: Sequence[str] = ()) -> int:
+    """Number of lines :func:`chat_fragments` shows (banner and its empty line included)."""
+    return len(lines) + (len(banner) + 1 if banner else 0)
 
 
 def status_source(status: Status) -> Callable[[], str]:
@@ -170,8 +226,13 @@ def build_application(
     *,
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Any:
-    """Build the full-screen ``Application`` (needs ``prompt_toolkit``)."""
+    """Build the full-screen ``Application`` (needs ``prompt_toolkit``).
+
+    ``environ`` (default: the process environment) only decides
+    :func:`style_rules` (``NO_COLOR``).
+    """
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Point
@@ -183,11 +244,14 @@ def build_application(
 
     status_text = status_source(status)
     state = {"rows": 0}
+    holder: List[Any] = []
 
     def chat_text() -> List[Tuple[str, str]]:
         lines = controller.lines()
-        state["rows"] = len(lines)
-        return chat_fragments(lines)
+        columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
+        banner = banner_lines(__version__, status_text(), columns, TUI_TIPS)
+        state["rows"] = chat_rows(lines, banner)
+        return chat_fragments(lines, banner)
 
     def chat_cursor() -> Point:
         # The cursor on the last line keeps the pane scrolled to the bottom.
@@ -240,12 +304,13 @@ def build_application(
     app = Application(
         layout=Layout(HSplit([chat, status_bar, input_line]), focused_element=input_line),
         key_bindings=bindings,
-        style=Style.from_dict(STYLE_RULES),
+        style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=True,
         mouse_support=False,
         input=input,
         output=output,
     )
+    holder.append(app)
     controller.set_on_change(app.invalidate)
     return app
 
@@ -256,13 +321,14 @@ def run_app(
     *,
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> int:
     """Run the application; the exit code (0 or 130).
 
     On every exit path the active turn is cancelled and waited for
     (bounded by :data:`EXIT_WAIT_S`) and the redraw callback is removed.
     """
-    app = build_application(controller, status, input=input, output=output)
+    app = build_application(controller, status, input=input, output=output, environ=environ)
     try:
         result = app.run()
     except KeyboardInterrupt:

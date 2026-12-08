@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 
-from ostack_agent import agent_app
+from ostack_agent import __version__, agent_app
 from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, ToolOutput, TurnResult
 from ostack_agent.agent.provider import ROLE_ASSISTANT, Message, TextDelta, ToolCall, Usage
 from ostack_agent.config import AgentConfig, Config
@@ -38,6 +38,7 @@ from ostack_agent.tui.app import (
     toggle_action,
     tui_available,
 )
+from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
@@ -46,6 +47,7 @@ from ostack_agent.tui.view import (
     STYLE_TOOL_BODY,
     STYLE_USER,
 )
+from ostack_agent.tui.view import status_line as view_status_line
 from tests.test_agent_app import Scripted
 from tests.test_agent_cli import _imported_modules
 
@@ -357,6 +359,146 @@ def test_every_view_style_has_a_rule() -> None:
     for style in (STYLE_USER, STYLE_ANSWER, STYLE_TOOL, STYLE_TOOL_BODY, STYLE_NOTE):
         assert style.split(":", 1)[1] in app_mod.STYLE_RULES
     assert "status" in app_mod.STYLE_RULES
+    assert app_mod.STYLE_RULES["banner"] == "bold ansicyan"
+
+
+# --------------------------------------------------------------------------
+# launch banner (M5.2 item 1)
+# --------------------------------------------------------------------------
+
+
+def test_chat_fragments_with_banner_then_empty_line() -> None:
+    lines = [(STYLE_USER, "q"), (STYLE_ANSWER, "a")]
+    assert app_mod.chat_fragments(lines, ["b1", "b\x1b2\n"]) == [
+        (app_mod.STYLE_BANNER, "b1"),
+        ("", "\n"),
+        (app_mod.STYLE_BANNER, "b\x1b2 "),
+        ("", "\n"),
+        ("", ""),
+        ("", "\n"),
+        (STYLE_USER, "q"),
+        ("", "\n"),
+        (STYLE_ANSWER, "a"),
+    ]
+    assert app_mod.chat_rows(lines, ["b1", "b2"]) == 5
+    assert app_mod.chat_rows(lines) == 2
+    assert app_mod.chat_fragments([], ["b"]) == [
+        (app_mod.STYLE_BANNER, "b"),
+        ("", "\n"),
+        ("", ""),
+    ]
+    assert app_mod.chat_rows([], ["b"]) == 2
+
+
+def test_tui_tips_name_only_existing_keys() -> None:
+    tips = app_mod.TUI_TIPS
+    assert "/help" in tips and "Ctrl-C" in tips and "Ctrl-D" in tips
+    assert "Esc" not in tips
+
+
+@pytest.mark.parametrize("environ", [{}, {"NO_COLOR": ""}, {"OTHER": "1"}])
+def test_style_rules_with_color(environ) -> None:
+    assert app_mod.style_rules(environ) == app_mod.STYLE_RULES
+    assert app_mod.style_rules(environ) is not app_mod.STYLE_RULES
+
+
+@pytest.mark.parametrize("value", ["1", "true", "0"])
+def test_style_rules_no_color(value) -> None:
+    rules = app_mod.style_rules({"NO_COLOR": value})
+    assert set(rules) == set(app_mod.STYLE_RULES)
+    for rule in rules.values():
+        for word in rule.split():
+            assert not word.startswith(("ansi", "fg:", "bg:", "#")), rule
+    assert rules["banner"] == "bold"
+    assert rules["tool"] == ""
+    assert rules["status"] == "reverse"
+    assert rules["note"] == "italic"
+
+
+def test_output_columns_fallback() -> None:
+    class Size:
+        def __init__(self, columns: Any) -> None:
+            self.columns = columns
+
+    class Out:
+        def __init__(self, columns: Any) -> None:
+            self.columns = columns
+
+        def get_size(self) -> Size:
+            if isinstance(self.columns, BaseException):
+                raise self.columns
+            return Size(self.columns)
+
+    assert app_mod.output_columns(Out(132)) == 132
+    for bad in (0, -3, True, None, "90", OSError("gone")):
+        assert app_mod.output_columns(Out(bad)) == 80
+    assert app_mod.output_columns(None) == 80
+
+
+def _banner_window(application: Any) -> Any:
+    return list(application.layout.find_all_windows())[0].content
+
+
+def test_banner_follows_width_and_survives_clear() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    size = {"columns": 120}
+    output = Vt100_Output(
+        io.StringIO(), lambda: Size(rows=30, columns=size["columns"]), enable_cpr=False
+    )
+    c = _make(FakeTurns("answer"))
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=output)
+    chat = _banner_window(application)
+
+    def banner() -> List[str]:
+        return [t for s, t, *_ in to_formatted_text(chat.text) if s == app_mod.STYLE_BANNER]
+
+    assert banner() == banner_lines(__version__, STATUS, 120, app_mod.TUI_TIPS)
+    size["columns"] = 40
+    compact = banner()
+    assert compact == banner_lines(__version__, STATUS, 40, app_mod.TUI_TIPS)
+    assert ASCII_ART[0][:40] not in compact and all(len(t) <= 40 for t in compact)
+    c.submit("q")
+    assert c.wait(WAIT)
+    c.submit("/clear")
+    assert banner() == compact
+    assert chat.get_cursor_position().y == len(compact) + 1 + len(c.lines()) - 1
+
+
+def test_banner_never_shows_secrets_of_the_status() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output import DummyOutput
+
+    fake_key = "sk-fake-BANNER-key-1234567"  # noqa: S105  # fake value
+    status = view_status_line(
+        "rhosp", "cloud password=hunter2", "openai-compat", f"m-{fake_key}", [fake_key]
+    )
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, status, input=inp, output=DummyOutput())
+    texts = "\n".join(t for _, t, *_ in to_formatted_text(_banner_window(application).text))
+    assert "hunter2" not in texts and fake_key not in texts
+    assert "\x1b" not in texts
+
+
+def test_build_application_no_color_style() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        plain = app_mod.build_application(
+            c, STATUS, input=inp, output=DummyOutput(), environ={"NO_COLOR": "1"}
+        )
+        colored = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput(), environ={})
+    attrs = plain.style.get_attrs_for_style_str("class:banner")
+    assert attrs.color in (None, "") and attrs.bold
+    assert colored.style.get_attrs_for_style_str("class:banner").color == "ansicyan"
 
 
 # --------------------------------------------------------------------------
@@ -473,6 +615,17 @@ def test_app_imports_prompt_toolkit_only_inside_functions() -> None:
 def test_app_has_no_process_network_or_file_writer() -> None:
     names = _imported_modules(APP)
     assert names
+    # NO_COLOR only: the environment mapping, never another os function.
+    assert {n for n in names if n.split(".")[0] == "os"} == {"os", "os.environ"}
+    tree = ast.parse(APP.read_text(encoding="utf-8"))
+    os_imports = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.Import, ast.ImportFrom))
+        and "os" in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module])
+    ]
+    assert len(os_imports) == 1 and isinstance(os_imports[0], ast.ImportFrom)
+    names = names - {"os", "os.environ"}
     for name in names:
         for word in ("subprocess", "socket", "claude_runner", "export", "agent_cli"):
             assert word not in name.split("."), name
@@ -671,10 +824,15 @@ def test_build_application_layout_and_fragments() -> None:
     texts = [text for _, text in fragments]
     assert "<b>x</b>" in texts and "password=***" in texts
     assert all("\x1b" not in t and "hunter2" not in t for t in texts)
-    assert {style for style, _ in fragments} <= set(app_mod._KNOWN_STYLES) | {""}
+    styles = {style for style, _ in fragments}
+    assert styles <= set(app_mod._KNOWN_STYLES) | {"", app_mod.STYLE_BANNER}
     assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [("class:status", STATUS)]
-    # The chat pane follows the last line.
-    assert chat.get_cursor_position().y == len(c.lines()) - 1
+    # The banner (DummyOutput: 80 columns, so with the art) comes first.
+    banner = banner_lines(__version__, STATUS, 80, app_mod.TUI_TIPS)
+    assert [t for s, t in fragments if s == app_mod.STYLE_BANNER] == banner
+    assert ASCII_ART[0] in banner
+    # The chat pane follows the last line, banner and its empty line included.
+    assert chat.get_cursor_position().y == len(banner) + 1 + len(c.lines()) - 1
 
 
 def test_build_application_callable_status_follows_each_render() -> None:

@@ -9,6 +9,7 @@ the environment of each process can be changed per call (the session copies
 its environment once). All secrets below are fake values.
 """
 
+import dataclasses
 import functools
 import json
 import os
@@ -23,10 +24,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pytest
 from typer.testing import CliRunner
 
-from ostack_agent import agent_app, agent_cli, claude_runner, cli, export, launcher
+from ostack_agent import __version__, agent_app, agent_cli, claude_runner, cli, export, launcher
 from ostack_agent.config import load_config
 from ostack_agent.launcher import PROFILE_REL, SECRET_ENV_VARS
 from ostack_agent.providers.claude_code import ToolUseView, stream_argv
+from ostack_agent.tui.banner import ASCII_ART, banner_lines
+from tests.test_banner import CHAT_COLUMNS, strip_banner
 from tests.test_claude_runner import FAKE_CLAUDE
 from tests.test_cli_launcher import REPO_PROFILE
 
@@ -206,7 +209,11 @@ def _chat(
         preflight=preflight if preflight is not None else _preflight(env),
         popen=popen if popen is not None else PlanPopen(),
         now=now,
+        columns=lambda: CHAT_COLUMNS,
     )
+    if err is None:
+        # The banner is checked and removed (tests below check it as written).
+        stderr[:] = strip_banner(stderr, agent_app.LINE_TIPS)
     return code, stdout, stderr
 
 
@@ -942,3 +949,75 @@ def test_readme_documents_claude_code_export():
         "answer as printed",
     ):
         assert phrase in flat, phrase
+
+
+# --------------------------------------------------------------------------
+# launch banner (M5.2 item 1)
+# --------------------------------------------------------------------------
+
+
+def _raw_chat(
+    env: Dict[str, Any], lines: Sequence[Any], columns: Any
+) -> Tuple[int, List[str], List[str]]:
+    stdout: List[str] = []
+    stderr: List[str] = []
+    code = agent_app.run_chat_claude_code(
+        load_config(),
+        read_line=Script(lines),
+        out=stdout.append,
+        err=stderr.append,
+        preflight=_preflight(env),
+        popen=PlanPopen(),
+        columns=columns,
+    )
+    return code, stdout, stderr
+
+
+def test_chat_banner_on_stderr_before_ready(env):
+    code, out, err = _raw_chat(env, ["/exit"], lambda: 80)
+    assert code == 0 and out == []
+    status = "platform: rhosp | cloud: - | provider: claude-code | model: m"
+    expected = banner_lines(__version__, status, 80, agent_app.LINE_TIPS)
+    assert err == expected + [READY]
+
+
+def test_chat_banner_compact(env):
+    code, out, err = _raw_chat(env, [], lambda: 79)
+    assert code == 0 and out == []
+    assert err[:3] == [f"ostack-agent {__version__}", err[1], agent_app.LINE_TIPS]
+    assert err[3] == READY
+    assert not any(art in err for art in ASCII_ART)
+    assert all(len(line) <= 79 for line in err[:3])
+
+
+def test_chat_banner_secrets_and_paths_hidden(env):
+    cfg = load_config()
+    cfg = dataclasses.replace(
+        cfg,
+        cloud="lab password=hunter2",
+        agent=dataclasses.replace(cfg.agent, model=f"{env['root']}/token=abc123def456"),
+    )
+    err: List[str] = []
+    console = agent_app.Console(lambda t: None, err.append, ())
+    aliases = agent_app.path_aliases(str(env["root"]), str(env["home"]))
+    agent_app.chat_banner(console, lambda: 200, cfg, "claude-code", cfg.agent.model, (), aliases)
+    text = "\n".join(err)
+    assert "hunter2" not in text and "abc123def456" not in text
+    assert str(env["root"]) not in text
+    assert "model: ./" in text
+
+
+def test_ask_prints_no_banner(env, monkeypatch):
+    def never(*a: Any, **kw: Any) -> None:
+        raise AssertionError("ask must not print the banner")
+
+    monkeypatch.setattr(agent_app, "chat_banner", never)
+    out: List[str] = []
+    err: List[str] = []
+    code = agent_app.run_ask_claude_code(
+        load_config(), QUESTION, out=out.append, err=err.append,
+        preflight=_preflight(env), popen=PlanPopen(),
+    )  # fmt: skip
+    assert code == 0 and out
+    assert f"ostack-agent {__version__}" not in err + out
+    assert not any(art in err + out for art in ASCII_ART)

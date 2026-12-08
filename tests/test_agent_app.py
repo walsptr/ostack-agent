@@ -1022,7 +1022,17 @@ def test_agent_app_imports():
         "ostack_agent.providers.openai_compat",
         "ostack_agent.redact",
     )
-    for name in package - {"ostack_agent"}:
+    # The version of the banner, and the two lazy banner imports of
+    # chat_banner (test_agent_app_imports_tui_only_in_chat_banner).
+    exact = {
+        "ostack_agent",
+        "ostack_agent.__version__",
+        "ostack_agent.tui.banner",
+        "ostack_agent.tui.banner.banner_lines",
+        "ostack_agent.tui.view",
+        "ostack_agent.tui.view.status_line",
+    }
+    for name in package - exact:
         assert name.startswith(allowed_prefixes), name
     # export: the only file writer, used by `/export` in chat. claude_runner:
     # the claude-code process of `ask` (wiring part 3a) and the session of
@@ -1039,6 +1049,24 @@ def test_agent_app_imports():
         "ostack_agent.providers.claude_code.ToolResultView",
         "ostack_agent.providers.claude_code.ToolUseView",
     }
+
+
+def test_agent_app_imports_tui_only_in_chat_banner():
+    tree = ast.parse((PKG / "agent_app.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+            assert not any("tui" in n.split(".") for n in names), names
+    lazy = []
+    for func in ast.walk(tree):
+        if isinstance(func, ast.FunctionDef):
+            for node in ast.walk(func):
+                if isinstance(node, ast.ImportFrom) and "tui" in (node.module or "").split("."):
+                    lazy.append((func.name, node.module, [a.name for a in node.names]))
+    assert lazy == [
+        ("chat_banner", "ostack_agent.tui.banner", ["banner_lines"]),
+        ("chat_banner", "ostack_agent.tui.view", ["status_line"]),
+    ]
 
 
 def test_agent_app_uses_only_agent_preflight_from_launcher():
