@@ -8,7 +8,7 @@ import yaml
 
 from ostack_agent import config as config_mod
 from ostack_agent.platform import rhoso, rhosp
-from tests.test_install_playbook import ANSIBLE_CMD_RE, _agent_files
+from tests.test_install_playbook import ANSIBLE_CMD_RE, REREAD_MSG, _agent_files
 from tests.test_install_playbook import _vars as install_vars
 from tests.test_skills import DOC_NETS, IPV4_RE, SECRET_RE, extract_code, validate_ostack_command
 
@@ -522,6 +522,21 @@ def test_old_manual_comment_line_is_documented() -> None:
     assert f"exactly the old comment line {comment}" in remove
     assert "Remove the old manual comment line above the Match block" in remove
     assert "does not remove that line; `uninstall.yml` does" in remove
+
+
+def test_sshd_config_change_during_the_play_is_documented() -> None:
+    # M5.1 R3-4 follow-up a: both writes from the first read stop on a change.
+    adopt = _flat(_ansible_part("### Nodes where the Match block was added by hand"))
+    assert (
+        "The adoption (`install.yml`) and the removal of the old comment line "
+        "(`uninstall.yml`) stop on that node without changing `sshd_config` (no "
+        "write, no backup, no reload) when `sshd_config` was changed by someone else "
+        "during the play" in adopt
+    )
+    assert "run the playbook again." in adopt
+    quoted = '("sshd_config changed since the start of the play")'
+    assert quoted in adopt
+    assert REREAD_MSG.startswith(quoted[2:-2])
 
 
 def test_ansible_edpm_subsection() -> None:

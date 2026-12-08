@@ -588,6 +588,10 @@ section 6). TripleO director context: the default sudoers of `stack` is only
 - R3-4 follow-ups (Low, from review): stale read before the adopt copy,
   `{{` in sshd_config not tested end to end, wildcard `Match User ostack-*`,
   CRLF, long lines.
+  **Part a done** (second read of `sshd_config` right before the adopt copy
+  in `install.yml` and the comment-strip copy in `uninstall.yml`, stop with a
+  fixed message on any byte change; `{{ 7*7 }}`/`{% raw %}` kept verbatim,
+  tested end to end). Open: wildcard, CRLF, long lines (part b).
 
 ## M5.2 — TUI polish & agent persona (from RHOSP 17.1 lab test 3, 2026-12-07)
 The lab TUI works but feels not interactive enough. Items (operator request):

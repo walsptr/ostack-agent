@@ -219,6 +219,12 @@ file is removed. Either remove the key file
 again, or run `install.yml` first so that it adopts an exact block, then
 `uninstall.yml`.
 
+The adoption (`install.yml`) and the removal of the old comment line
+(`uninstall.yml`) stop on that node without changing `sshd_config` (no
+write, no backup, no reload) when `sshd_config` was changed by someone else
+during the play ("sshd_config changed since the start of the play"); run
+the playbook again.
+
 ### Prerequisites and limits
 
 - **Re-run after every deploy.** Run `install.yml` again after every

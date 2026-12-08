@@ -726,8 +726,9 @@ def test_idempotent_and_check_mode_structure() -> None:
             continue
         assert task.get("changed_when") is not True
         assert "changed_when" not in task or task["changed_when"] is False
-        if _is_sshd_t(task):
-            # Read-only sshd -T runs in check mode too and never reports a change.
+        if _is_sshd_t(task) or _is_sshd_reread(task):
+            # Read-only sshd -T and the second read of sshd_config run in
+            # check mode too and never report a change.
             assert task["changed_when"] is False and task["check_mode"] is False
         elif _is_ssh_version(task):
             assert task["changed_when"] is False and "check_mode" not in task
@@ -1677,6 +1678,12 @@ RO_WHEN = "not ansible_check_mode or not ostack_sshd_changed | bool"
 SCAN_ARGS = "ostack_sshd_scan(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user)"
 ADOPT_ARGS = "ostack_sshd_adopt(ostack_sshd_match_lines, ostack_sshd_marker, ostack_ro_user)"
 ADOPT_NAME = "Replace the unmarked Match block by the marked block"
+REREAD_NAME = "Read sshd_config again before the adoption"
+REREAD_STOP_NAME = "Stop when sshd_config changed since the start of the play (adoption)"
+REREAD_MSG = (
+    "sshd_config changed since the start of the play; it was not written and "
+    "sshd was not reloaded. Run the playbook again."
+)
 BLOCK_NAME = "Add the Match block at the end of sshd_config"
 UNADOPTABLE_NAME = "Refuse a Match block of the read-only user that cannot be adopted"
 FILTER_PLUGINS = NODE_WRAPPER / "filter_plugins"
@@ -1691,6 +1698,8 @@ SSHD_PRECHECK_SEQUENCE = (
 # (module, register or None, name fragment) of every step 4 task, in order.
 SSHD_SEQUENCE = (
     (SSHD_T_MODULE, "ostack_sshd_root_before", "root before"),
+    ("ansible.builtin.slurp", "ostack_sshd_config_adopt_check", "again before the adoption"),
+    ("ansible.builtin.assert", None, "changed since the start of the play (adoption)"),
     ("ansible.builtin.copy", "ostack_sshd_adopt", "Replace the unmarked Match block"),
     ("ansible.builtin.blockinfile", "ostack_sshd_block", "Add the Match block"),
     ("ansible.builtin.set_fact", None, "Collect the result"),
@@ -1724,6 +1733,61 @@ def _is_sshd_t(task: Dict[str, Any]) -> bool:
         and task.get("changed_when") is False
         and task.get("check_mode") is False
     )
+
+
+def _is_sshd_reread(task: Dict[str, Any]) -> bool:
+    """The read-only second read of sshd_config right before a write from the first."""
+    return (
+        _module(task) == "ansible.builtin.slurp"
+        and task.get("ansible.builtin.slurp") == {"src": SSHD_CONFIG}
+        and str(task.get("register", "")).startswith("ostack_sshd_config_")
+        and str(task.get("register", "")).endswith("_check")
+        and task.get("changed_when") is False
+        and task.get("check_mode") is False
+    )
+
+
+def _writes_from_first_read(tasks: List[Dict[str, Any]]) -> List[int]:
+    """Indexes of the copy tasks that write sshd_config from the first slurp."""
+    return [
+        i
+        for i, t in enumerate(tasks)
+        if _module(t) == "ansible.builtin.copy"
+        and t["ansible.builtin.copy"].get("dest") == SSHD_CONFIG
+        and "ostack_sshd_config_before" in str(t["ansible.builtin.copy"])
+    ]
+
+
+def assert_reread_before_writes(tasks: List[Dict[str, Any]]) -> int:
+    """Every copy of sshd_config from the first read follows a re-read and its check.
+
+    Shared with test_uninstall_playbook.py. Returns the number of such writes.
+    """
+    assert "{{" not in REREAD_MSG and "INSTALL" not in REREAD_MSG
+    writes = _writes_from_first_read(tasks)
+    for index in writes:
+        copy = tasks[index]
+        assert index >= 2, copy
+        reread, stop = tasks[index - 2], tasks[index - 1]
+        assert _is_sshd_reread(reread), reread
+        assert set(reread) == {
+            "name",
+            "ansible.builtin.slurp",
+            "register",
+            "changed_when",
+            "check_mode",
+            "when",
+        }
+        assert set(stop) == {"name", "ansible.builtin.assert", "when"}
+        # Byte-for-byte: the base64 text of both reads, not decoded text.
+        assert stop["ansible.builtin.assert"] == {
+            "that": [f"{reread['register']}.content == ostack_sshd_config_before.content"],
+            "fail_msg": REREAD_MSG,
+            "quiet": True,
+        }
+        # Same condition as the write, so the check runs exactly when it does.
+        assert reread["when"] == stop["when"] == copy["when"], copy
+    return len(writes)
 
 
 def _sshd_t_tasks() -> List[Dict[str, Any]]:
@@ -1891,8 +1955,8 @@ def test_sshd_tasks_sequence() -> None:
         if task not in sshd and task not in pre:
             assert "sshd" not in str(task), task
     # The first root sshd -T comes before any change.
-    assert sshd.index(_sshd_task(ADOPT_NAME)) == 1
-    assert sshd.index(_sshd_task(BLOCK_NAME)) == 2
+    assert sshd.index(_sshd_task(ADOPT_NAME)) == 3
+    assert sshd.index(_sshd_task(BLOCK_NAME)) == 4
 
 
 def test_sshd_t_commands_use_a_fixed_argv() -> None:
@@ -2033,6 +2097,17 @@ def test_sshd_adopt_copy() -> None:
     assert "when" not in collect
 
 
+def test_sshd_adopt_is_preceded_by_a_second_read() -> None:
+    # M5.1 R3-4 follow-up a: the adoption writes the text of the first read,
+    # so a second read right before it stops the play on any change.
+    assert assert_reread_before_writes(_tasks()) == 1
+    reread = _sshd_task(REREAD_NAME)
+    assert reread["register"] == "ostack_sshd_config_adopt_check"
+    assert reread["when"] == _sshd_task(ADOPT_NAME)["when"]
+    assert _sshd_task(REREAD_STOP_NAME)["when"] == "ostack_sshd_plan.action == 'adopt'"
+    assert "Run the playbook again" in REREAD_MSG
+
+
 def test_sshd_blockinfile_and_handler() -> None:
     block = _sshd_task(BLOCK_NAME)
     assert _body(block) == {
@@ -2165,7 +2240,7 @@ def _block_tasks() -> List[Dict[str, Any]]:
             task[_module(task)] = body
             del task["notify"]
         tasks.append(task)
-    assert len(tasks) == 12
+    assert len(tasks) == 14
     return tasks
 
 
@@ -2308,6 +2383,75 @@ def test_sshd_manual_block_with_old_comment_is_adopted(tmp_path: Path) -> None:
     assert _changed(first.stdout) == 1, first.stdout
     adopted = SSHD_CONFIG_SAMPLE + "\n" + _rendered_block(v)
     assert config.read_text(encoding="utf-8") == adopted
+    again = run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert _changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == adopted
+
+
+CHANGED_LINE = "# changed during the play"
+
+
+def changing_task(config_var: str = "ostack_sshd_config") -> Dict[str, Any]:
+    """Test-only task: another writer appends one line to sshd_config.
+
+    Shared with test_uninstall_playbook.py; it never runs in a playbook.
+    """
+    return {
+        "name": "Test only - another writer changes sshd_config",
+        "ansible.builtin.lineinfile": {
+            "path": "{{ " + config_var + " }}",
+            "line": CHANGED_LINE,
+            "insertafter": "EOF",
+        },
+    }
+
+
+def with_task_before(
+    tasks: List[Dict[str, Any]], name: str, extra: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """The given tasks with extra inserted right before the task with that name."""
+    (index,) = [i for i, t in enumerate(tasks) if t["name"] == name]
+    return tasks[:index] + [extra] + tasks[index:]
+
+
+def test_sshd_adopt_stops_when_sshd_config_changed_during_the_play(tmp_path: Path) -> None:
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    original = SSHD_CONFIG_SAMPLE + "\n" + _manual_block(v)
+    config.write_text(original, encoding="utf-8")
+    tasks = with_task_before(_block_tasks(), REREAD_NAME, changing_task())
+    result = _sshd_run(tmp_path, tasks, {"ostack_sshd_config": str(config)})()
+    assert result.returncode != 0, result.stdout
+    assert REREAD_MSG in " ".join(result.stdout.split()), result.stdout
+    # The change of the other writer stays; no adoption, no backup.
+    assert config.read_text(encoding="utf-8") == original + CHANGED_LINE + "\n"
+    assert _sshd_files(tmp_path) == ["sshd_config"]
+    assert f"TASK [{ADOPT_NAME}]" not in result.stdout
+    assert f"TASK [{BLOCK_NAME}]" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "comment", ("", "# ostack-agent read-only wrapper (node-wrapper/INSTALL.md)\n")
+)
+def test_sshd_adopt_keeps_jinja_like_text(tmp_path: Path, comment: str) -> None:
+    # Jinja syntax in sshd_config is plain text: never rendered (no "49").
+    v = _vars()
+    config = tmp_path / "sshd_config"
+    jinja = "# note {{ 7*7 }} {% raw %} {#\n"
+    original = SSHD_CONFIG_SAMPLE + jinja + "\n" + comment + _manual_block(v)
+    config.write_text(original, encoding="utf-8")
+    run = _sshd_run(tmp_path, _block_tasks(), {"ostack_sshd_config": str(config)})
+    check = run("--check", "--diff")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert _changed(check.stdout) == 1, check.stdout
+    assert config.read_text(encoding="utf-8") == original
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _changed(first.stdout) == 1, first.stdout
+    adopted = config.read_text(encoding="utf-8")
+    assert adopted == SSHD_CONFIG_SAMPLE + jinja + "\n" + _rendered_block(v)
+    assert "49" not in adopted
     again = run()
     assert again.returncode == 0, again.stdout + again.stderr
     assert _changed(again.stdout) == 0, again.stdout

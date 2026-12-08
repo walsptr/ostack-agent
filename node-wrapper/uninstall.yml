@@ -136,6 +136,35 @@
     # of the old manual install, when it is the line right above the marked
     # block, goes in one write before the block itself (filter
     # ostack_sshd_strip_legacy_comment; only when it changes the text).
+    # The comment removal writes the text read at the start of the play: read
+    # sshd_config again right before the write and stop (no write, no
+    # backup, no reload) when its bytes changed meanwhile, so a change made
+    # by someone else during the play is never overwritten. A run again
+    # starts from the new content.
+    - name: Read sshd_config again before the comment removal
+      ansible.builtin.slurp:
+        src: "{{ ostack_sshd_config }}"
+      register: ostack_sshd_config_comment_check
+      changed_when: false
+      check_mode: false
+      when: >-
+        (ostack_sshd_config_before.content | b64decode
+         | ostack_sshd_strip_legacy_comment(ostack_sshd_marker))
+        != (ostack_sshd_config_before.content | b64decode)
+
+    - name: Stop when sshd_config changed since the start of the play (comment removal)
+      ansible.builtin.assert:
+        that:
+          - ostack_sshd_config_comment_check.content == ostack_sshd_config_before.content
+        fail_msg: >-
+          sshd_config changed since the start of the play; it was not written and
+          sshd was not reloaded. Run the playbook again.
+        quiet: true
+      when: >-
+        (ostack_sshd_config_before.content | b64decode
+         | ostack_sshd_strip_legacy_comment(ostack_sshd_marker))
+        != (ostack_sshd_config_before.content | b64decode)
+
     - name: Remove the old manual comment line above the Match block
       ansible.builtin.copy:
         content: >-

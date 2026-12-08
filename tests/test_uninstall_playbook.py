@@ -54,6 +54,8 @@ HOME_WHEN = [
 # (module, register or None, name) of every node task, in order.
 UNMARKED_NAME = "Refuse a Match block of the read-only user without the installer markers"
 COMMENT_NAME = "Remove the old manual comment line above the Match block"
+REREAD_NAME = "Read sshd_config again before the comment removal"
+REREAD_STOP_NAME = "Stop when sshd_config changed since the start of the play (comment removal)"
 STRIP_EXPR = (
     "ostack_sshd_config_before.content | b64decode"
     " | ostack_sshd_strip_legacy_comment(ostack_sshd_marker)"
@@ -72,6 +74,8 @@ SEQUENCE = (
     ("ansible.builtin.assert", None, UNMARKED_NAME),
     ("ansible.builtin.file", None, "Remove the agent key file"),
     (SSHD_T, "ostack_sshd_root_before", "Read the global sshd settings of root before the change"),
+    ("ansible.builtin.slurp", "ostack_sshd_config_comment_check", REREAD_NAME),
+    ("ansible.builtin.assert", None, REREAD_STOP_NAME),
     ("ansible.builtin.copy", "ostack_sshd_comment", COMMENT_NAME),
     ("ansible.builtin.blockinfile", "ostack_sshd_block", "Remove the Match block from sshd_config"),
     ("ansible.builtin.set_fact", None, "Collect the result of the sshd_config change"),
@@ -337,6 +341,19 @@ def test_legacy_comment_task() -> None:
     assert names.index("Read the global sshd settings of root before the change") < index
     assert names[index + 1] == "Remove the Match block from sshd_config"
     assert names[index + 2] == "Collect the result of the sshd_config change"
+
+
+def test_comment_removal_is_preceded_by_a_second_read() -> None:
+    # M5.1 R3-4 follow-up a: the comment removal writes the text of the first
+    # read, so a second read right before it stops the play on any change.
+    assert inst.assert_reread_before_writes(_tasks()) == 1
+    assert _task(REREAD_NAME)["when"] == _task(COMMENT_NAME)["when"]
+    # Same check and message as the adoption in install.yml.
+    stop = _task(REREAD_STOP_NAME)["ansible.builtin.assert"]
+    assert stop["fail_msg"] == inst.REREAD_MSG
+    assert _install_task(inst.REREAD_STOP_NAME)["ansible.builtin.assert"]["fail_msg"] == (
+        inst.REREAD_MSG
+    )
 
 
 def test_root_change_stops_with_a_static_message() -> None:
@@ -619,7 +636,13 @@ def _comment_and_removal_tasks() -> List[Dict[str, Any]]:
     del body["validate"]
     comment["ansible.builtin.copy"] = body
     del comment["notify"]
-    return [_task("Read sshd_config"), comment, _removal_task()]
+    return [
+        _task("Read sshd_config"),
+        _task(REREAD_NAME),
+        _task(REREAD_STOP_NAME),
+        comment,
+        _removal_task(),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -663,6 +686,49 @@ def test_legacy_comment_is_removed_with_the_block(
         assert again.returncode == 0, again.stdout + again.stderr
         assert inst._changed(again.stdout) == 0, again.stdout
     assert config.read_text(encoding="utf-8") == expected
+
+
+def test_comment_removal_stops_when_sshd_config_changed_during_the_play(
+    tmp_path: Path,
+) -> None:
+    _require_ansible()
+    original = SAMPLE_HEAD + LEGACY_COMMENT + "\n" + inst._rendered_block(inst._vars())
+    config = tmp_path / "sshd_config"
+    config.write_text(original, encoding="utf-8")
+    tasks = inst.with_task_before(_comment_and_removal_tasks(), REREAD_NAME, inst.changing_task())
+    result = inst._sshd_run(tmp_path, tasks, {"ostack_sshd_config": str(config)})()
+    assert result.returncode != 0, result.stdout
+    assert inst.REREAD_MSG in " ".join(result.stdout.split()), result.stdout
+    # The change of the other writer stays; no write, no backup.
+    assert config.read_text(encoding="utf-8") == original + inst.CHANGED_LINE + "\n"
+    assert _backups(tmp_path) == []
+    assert f"TASK [{COMMENT_NAME}]" not in result.stdout
+    assert "TASK [Remove the Match block from sshd_config]" not in result.stdout
+
+
+def test_comment_removal_keeps_jinja_like_text(tmp_path: Path) -> None:
+    # Jinja syntax in sshd_config is plain text: never rendered (no "49").
+    _require_ansible()
+    jinja = "# note {{ 7*7 }} {% raw %} {#\n"
+    head = SAMPLE_HEAD + jinja
+    original = head + LEGACY_COMMENT + "\n" + inst._rendered_block(inst._vars())
+    config = tmp_path / "sshd_config"
+    config.write_text(original, encoding="utf-8")
+    run = inst._sshd_run(
+        tmp_path, _comment_and_removal_tasks(), {"ostack_sshd_config": str(config)}
+    )
+    check = run("--check", "--diff")
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert inst._changed(check.stdout) == 2, check.stdout
+    assert config.read_text(encoding="utf-8") == original
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert config.read_text(encoding="utf-8") == head
+    assert "49" not in config.read_text(encoding="utf-8")
+    again = run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert inst._changed(again.stdout) == 0, again.stdout
+    assert config.read_text(encoding="utf-8") == head
 
 
 def _compare_tasks() -> List[Dict[str, Any]]:
