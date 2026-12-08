@@ -2273,8 +2273,12 @@ closes).
   failed tool (non-zero exit code, or a `claude-code` error) and a tool
   call refused by the read-only checks (`ostack tool: refused ...`,
   `openai-compat` only) each have their own style (red / yellow; bold and
-  bold underline with `NO_COLOR`). A long command is shortened so the
-  duration and status stay visible.
+  bold underline with `NO_COLOR`). A successful `ostack os <resource> show`
+  also shows the resource status from its `status:` line before the
+  duration, e.g. `> ostack os server show web-01  ACTIVE  0.8s  exit 0,
+  30 lines` (only a single plain token of at most 32 characters; nothing
+  for `list`, `--json` or a failed call). A long command is shortened so
+  the resource status, duration and exit status stay visible.
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines, below the compact line).
 - While a turn runs, the last line of the conversation shows its progress:

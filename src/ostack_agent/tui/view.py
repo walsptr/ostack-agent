@@ -37,7 +37,11 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   running one renders as its header alone. The duration is measured with the
   injected monotonic ``clock`` from the tool call to its result
   (:func:`format_duration`) and left out when there is no clock, the clock
-  fails or the value is not finite or negative. The line is scrubbed once
+  fails or the value is not finite or negative. A successful
+  ``ostack os <resource> show ...`` block (openai-compat exit 0, claude-code
+  not ``is_error``) also shows the resource status before the duration,
+  ``<header>  <STATUS>  <duration>  <status>`` (:func:`os_show_status`).
+  The line is scrubbed once
   more and cut to :data:`~ostack_agent.agent_app.MAX_LINE_CHARS` (the header
   is shortened first, so the status stays visible); an expanded block shows
   its body below it;
@@ -79,6 +83,7 @@ Pure module: no I/O, no processes, no threads, no UI library.
 """
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
@@ -138,6 +143,15 @@ PHASE_REFERENCE = "reading reference {path}"
 PHASE_RUNNING = "running: {command}"
 # Tool block headers start with this prefix (agent_app.tool_call_line/tool_use_line).
 HEADER_PREFIX = "> "
+# The resource status of an `ostack os <resource> show` block (os_show_status).
+OS_SHOW_COMMAND = ("ostack", "os")
+OS_SHOW_ACTION = "show"
+OS_LIST_ACTION = "list"
+OS_JSON_OPTION = "--json"
+OS_STATUS_KEY = "status"
+OS_STATUS_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+# A header with any of these is not a plain `ostack os` command (claude-code Bash).
+SHELL_CHARS = frozenset("|;&<>$`(){}*?[]\\'\"~!#=")
 
 # Style classes of the rendered lines.
 STYLE_USER = "class:user"
@@ -235,6 +249,49 @@ def format_duration(seconds: Any) -> Optional[str]:
         tenths = min(math.floor(value * 10 + DURATION_EPSILON), SHORT_DURATION_SECONDS * 10 - 1)
         return f"{tenths / 10:.1f}s"
     return format_elapsed(value)
+
+
+def _os_show_header(rest: str) -> bool:
+    """True when ``rest`` (a header without its prefix) is ``ostack os <resource...> show ...``."""
+    if any(char in SHELL_CHARS for char in rest):
+        return False
+    tokens = rest.split(" ")
+    if tuple(tokens[:2]) != OS_SHOW_COMMAND or OS_JSON_OPTION in tokens:
+        return False
+    for index, token in enumerate(tokens[2:], start=2):
+        if token == OS_SHOW_ACTION:
+            # At least one resource word before the action.
+            return index > 2
+        if not token or token.startswith("-") or token == OS_LIST_ACTION:
+            return False
+    return False
+
+
+def os_show_status(header_rest: Any, output: Any, secrets: Sequence[str] = ()) -> Optional[str]:
+    """The resource status of an ``ostack os <resource> show`` output, else None.
+
+    ``header_rest`` is the shown tool block header without
+    :data:`HEADER_PREFIX`; ``output`` the successful tool output. The value
+    of the first ``status: <value>`` line (key case-insensitive, ASCII) is
+    kept only when it is one token of :data:`OS_STATUS_RE` with a letter or
+    digit, holds none of ``secrets`` and is not changed by redaction.
+    Never raises.
+    """
+    if not isinstance(header_rest, str) or not isinstance(output, str):
+        return None
+    if not _os_show_header(header_rest):
+        return None
+    for line in output.split("\n"):
+        key, sep, value = line.partition(":")
+        if not sep or not key.isascii() or key.lower() != OS_STATUS_KEY:
+            continue
+        value = value.rstrip("\r").strip(" ")
+        if not OS_STATUS_RE.fullmatch(value) or not any(c.isalnum() for c in value):
+            return None
+        if any(secret in value for secret in secrets) or redact_text(value) != value:
+            return None
+        return value
+    return None
 
 
 def _line_count(output: Any) -> int:
@@ -577,7 +634,8 @@ class ChatView:
                 else:
                     style = STYLE_TOOL_FAILED
                 status = TOOL_STATUS_CODE.format(code=int(code), count=_line_count(text))
-                self._finish_tool(block, status, style)
+                resource = self._resource_status(block, text) if code == 0 else None
+                self._finish_tool(block, status, style, resource)
                 block.body = self._tool_body(text)
                 self._phase = PHASE_THINKING
                 return
@@ -600,7 +658,9 @@ class ChatView:
             if block.status is None and block.call_id == view.tool_use_id:
                 template = TOOL_STATUS_ERROR if view.is_error else TOOL_STATUS_OK
                 status = template.format(count=_line_count(view.output))
-                self._finish_tool(block, status, STYLE_TOOL_FAILED if view.is_error else STYLE_TOOL)
+                resource = None if view.is_error else self._resource_status(block, view.output)
+                style = STYLE_TOOL_FAILED if view.is_error else STYLE_TOOL
+                self._finish_tool(block, status, style, resource)
                 output = view.output
                 if isinstance(output, str):
                     output = alias_paths(output, self._aliases)
@@ -608,13 +668,24 @@ class ChatView:
                 self._phase = PHASE_THINKING
                 return
 
-    def _finish_tool(self, block: _ToolBlock, status: str, style: str) -> None:
+    def _resource_status(self, block: _ToolBlock, output: Any) -> Optional[str]:
+        header = block.header
+        rest = header[len(HEADER_PREFIX) :] if header.startswith(HEADER_PREFIX) else None
+        return os_show_status(rest, output, self._secrets)
+
+    def _finish_tool(
+        self, block: _ToolBlock, status: str, style: str, resource: Optional[str] = None
+    ) -> None:
         """Set the one shown line of a finished tool block (see module doc)."""
         now = clock_value(self._clock)
         duration = None
         if now is not None and block.started is not None:
             duration = format_duration(now - block.started)
-        suffix = TOOL_SEP + (duration + TOOL_SEP if duration else "") + status
+        suffix = TOOL_SEP
+        for part in (resource, duration):
+            if part:
+                suffix += part + TOOL_SEP
+        suffix += status
         room = max(MAX_LINE_CHARS - len(suffix), 0)
         line = _shown(block.header[:room] + suffix, self._secrets)
         block.status = status

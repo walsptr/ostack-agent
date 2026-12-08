@@ -907,7 +907,7 @@ def test_parse_command_model_refused_names_match_line_based_chat(line: str) -> N
 # isolation
 # --------------------------------------------------------------------------
 
-_ALLOWED_STDLIB = {"dataclasses", "math", "typing"}
+_ALLOWED_STDLIB = {"dataclasses", "math", "re", "typing"}
 _ALLOWED_PACKAGE = (
     "ostack_agent.agent",
     "ostack_agent.agent_app",
@@ -1191,3 +1191,211 @@ def test_end_turn_answer_must_be_text() -> None:
 def test_aliases_checked(aliases: Any) -> None:
     with pytest.raises(TypeError):
         ChatView((), aliases)
+
+
+# --------------------------------------------------------------------------
+# M5.2 item 11: resource status of `ostack os ... show` in the tool line
+# --------------------------------------------------------------------------
+
+OS_SHOW_ID = "00000000-0000-0000-0000-000000000001"
+OS_SHOW_OUTPUT = f"id: {OS_SHOW_ID}\nstatus: ACTIVE\nlocked: false\nname: web-01\n"
+
+
+def _os_line(argv: Any, code: int, output: Any, clock: Any = None) -> Tuple[str, str]:
+    v = ChatView(SECRETS, clock=clock)
+    v.begin_turn("q")
+    v.on_event(_call("c1", argv))
+    if clock is not None:
+        clock.now = 100.8
+    v.on_event(ToolOutput("c1", code, output))
+    v.end_turn(_result())
+    return v.render()[1]
+
+
+def _claude_line(command: str, is_error: bool, output: Any) -> Tuple[str, str]:
+    from ostack_agent.providers.claude_code import ToolResultView as TRV
+    from ostack_agent.providers.claude_code import ToolUseView as TUV
+
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(TUV("t1", "Bash", command))
+    v.on_event(TRV("t1", is_error, output))
+    v.end_turn(_result())
+    return v.render()[1]
+
+
+def test_os_show_status_with_duration_openai_compat() -> None:
+    line = _os_line(["os", "server", "show", "web-01"], 0, OS_SHOW_OUTPUT, FakeClock())
+    assert line == (STYLE_TOOL, "> ostack os server show web-01  ACTIVE  0.8s  exit 0, 4 lines")
+
+
+def test_os_show_status_without_clock() -> None:
+    line = _os_line(["os", "server", "show", "web-01"], 0, OS_SHOW_OUTPUT)
+    assert line == (STYLE_TOOL, "> ostack os server show web-01  ACTIVE  exit 0, 4 lines")
+
+
+def test_os_show_status_claude_code() -> None:
+    line = _claude_line("ostack os volume show vol-01", False, "Status: in-use\nsize: 1\n")
+    assert line == (STYLE_TOOL, "> ostack os volume show vol-01  in-use  exit ok, 2 lines")
+
+
+@pytest.mark.parametrize(
+    "argv, output, status",
+    [
+        (["os", "network", "agent", "show", "a1"], "id: a1\nstatus: UP\nalive: true\n", "UP"),
+        (["os", "server", "show", "--long", "s1"], "status: SHUTOFF\n", "SHUTOFF"),
+        (["os", "server", "show", "s1"], "id: x\nSTATUS: error_state\n", "error_state"),
+        (["os", "server", "show", "s1"], "status:   ACTIVE  \r\n", "ACTIVE"),
+        (["os", "server", "show", "s1"], "status: " + "A" * 32 + "\n", "A" * 32),
+        # only the first status line counts
+        (["os", "server", "show", "s1"], "status: BUILD\nstatus: ACTIVE\n", "BUILD"),
+    ],
+)
+def test_os_show_status_values(argv: Any, output: str, status: str) -> None:
+    assert view.os_show_status(" ".join(["ostack"] + argv), output) == status
+    (_, text) = _os_line(argv, 0, output)
+    assert f"  {status}  exit 0, " in text
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "status: \n",
+        "status: -\n",
+        "status: --\n",
+        "status: ACTIVE NOW\n",
+        "status: " + "A" * 33 + "\n",
+        "status: ACT\x1bIVE\n",
+        "status: ACT\x07\n",
+        "status: AKTÍF\n",
+        "status: ＡＣＴＩＶＥ\n",
+        "status: ACTIVE;rm\n",
+        "status: ACTIVE\x85\n",
+        # first status line is bad: no later fallback
+        "status: -\nstatus: ACTIVE\n",
+        # not a status key
+        "  status: ACTIVE\n",
+        "vm_status: ACTIVE\n",
+        "ſtatus: ACTIVE\n",
+        "status ACTIVE\n",
+        '{\n  "status": "ACTIVE"\n}\n',
+        "",
+        b"status: ACTIVE\n",
+        None,
+        123,
+    ],
+)
+def test_os_show_status_bad_values_are_left_out(output: Any) -> None:
+    assert view.os_show_status("ostack os server show s1", output) is None
+    (_, text) = _os_line(["os", "server", "show", "s1"], 0, output)
+    assert text.startswith("> ostack os server show s1  exit 0, ")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["os", "server", "list"],
+        ["os", "server", "list", "--long"],
+        ["os", "server", "show", "s1", "--json"],
+        ["os", "--json", "server", "show", "s1"],
+        ["os", "show", "s1"],
+        ["os", "server", "list", "show"],
+        ["info", "server", "s1"],
+        ["info", "server", "show"],
+        ["detect"],
+        ["os", "server", "show", "a;b"],
+        ["os", "server", "show", "a|b"],
+    ],
+)
+def test_other_commands_are_unchanged(argv: Any) -> None:
+    line = _os_line(argv, 0, OS_SHOW_OUTPUT)
+    assert line == (STYLE_TOOL, agent_app.tool_call_line(_call("c1", argv)) + "  exit 0, 4 lines")
+
+
+def test_other_tools_and_invalid_arguments_are_unchanged() -> None:
+    for call in (
+        ToolCall(id="c1", name="load_skill", arguments={"name": "openstack-info"}),
+        ToolCall(id="c1", name="ostack", arguments={"argv": "os server show s1"}),
+    ):
+        v = ChatView()
+        v.begin_turn("q")
+        v.on_event(call)
+        v.on_event(ToolOutput("c1", 0, OS_SHOW_OUTPUT))
+        v.end_turn(_result())
+        assert v.render()[1] == (STYLE_TOOL, agent_app.tool_call_line(call) + "  exit 0, 4 lines")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ostack os server show s1 | grep status",
+        "ostack os server show s1; echo status: X",
+        "ostack os server list",
+        "ostack info server s1",
+        "echo ostack os server show s1",
+    ],
+)
+def test_claude_code_other_commands_are_unchanged(command: str) -> None:
+    line = _claude_line(command, False, OS_SHOW_OUTPUT)
+    assert line == (STYLE_TOOL, "> " + command + "  exit ok, 4 lines")
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_failed_or_refused_os_show_has_no_status(code: int) -> None:
+    (_, text) = _os_line(["os", "server", "show", "s1"], code, OS_SHOW_OUTPUT)
+    assert text == f"> ostack os server show s1  exit {code}, 4 lines"
+    (_, text) = _os_line(["os", "server", "show", "s1"], code, tools.GUARD_REFUSED + "\nstatus: X")
+    assert "  X  " not in text
+
+
+def test_claude_code_error_has_no_status() -> None:
+    line = _claude_line("ostack os server show s1", True, OS_SHOW_OUTPUT)
+    assert line == (STYLE_TOOL_FAILED, "> ostack os server show s1  exit error, 4 lines")
+
+
+def test_status_holding_a_secret_is_never_shown() -> None:
+    assert len(FAKE_KEY) <= 32
+    output = f"status: {FAKE_KEY}\n"
+    assert view.os_show_status("ostack os server show s1", output, SECRETS) is None
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["os", "server", "show", "s1"]))
+    v.on_event(ToolOutput("c1", 0, output))
+    v.end_turn(_result())
+    v.toggle_tool(0)
+    _assert_clean(v)
+    assert _texts(v)[1] == "> ostack os server show s1  exit 0, 1 lines"
+
+
+def test_status_secret_scrubbed_even_without_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Defense in depth: the whole line is scrubbed again after the status is added.
+    monkeypatch.setattr(view, "os_show_status", lambda rest, output, secrets=(): FAKE_KEY)
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["os", "server", "show", "s1"]))
+    v.on_event(ToolOutput("c1", 0, "x\n"))
+    v.end_turn(_result())
+    _assert_clean(v)
+
+
+def test_long_os_show_header_is_cut_first() -> None:
+    clock = FakeClock()
+    long_name = "n" * (agent_app.MAX_LINE_CHARS * 2)
+    (style, text) = _os_line(["os", "server", "show", long_name], 0, OS_SHOW_OUTPUT, clock)
+    assert style == STYLE_TOOL
+    assert len(text) == agent_app.MAX_LINE_CHARS
+    assert text.endswith("n  ACTIVE  0.8s  exit 0, 4 lines")
+    assert text.startswith("> ostack os server show n")
+
+
+def test_os_show_body_and_toggle_unchanged() -> None:
+    v = ChatView(SECRETS)
+    v.begin_turn("q")
+    v.on_event(_call("c1", ["os", "server", "show", "s1"]))
+    v.on_event(ToolOutput("c1", 0, OS_SHOW_OUTPUT))
+    v.end_turn(_result())
+    collapsed = _texts(v)
+    assert v.toggle_last_tool() is True
+    assert _texts(v) == collapsed + OS_SHOW_OUTPUT.rstrip("\n").split("\n")
+    assert v.toggle_last_tool() is False
+    assert _texts(v) == collapsed
