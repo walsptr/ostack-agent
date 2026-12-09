@@ -42,6 +42,7 @@ src/ostack_agent/          Python package, two entry points (below)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
+  audit.py                 fifth file writer: append-only audit log ~/.local/state/ostack-agent/audit.jsonl (passwd home, dir 0700 O_NOFOLLOW, file 0600 O_APPEND|O_NOFOLLOW, one redacted JSON line per question/tool event, never tool output, operator from loginuid, size rotation x3; not wired yet)
   doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, cloud-auth via a child `ostack info quota`, profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `<venv bin>/ostack info quota`/`sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, network only in those children, no socket in-process, no OpenStack import, no write)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
@@ -84,7 +85,7 @@ exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
 `providers/`, `tui/`, `export`, `provider_token`, `config_writer`,
-`ssh_writer` nor `doctor`.
+`ssh_writer`, `doctor` nor `audit`.
 
 `ostack` CLI surface (skills only ever call these):
 - `ostack detect`

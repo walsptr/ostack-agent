@@ -699,9 +699,11 @@ def test_only_agent_cli_and_agent_app_import_the_store():
     # agent_app: the claude-code path reads the stored token (M5.2 item 13b).
     # config_writer: shares the directory rules and the atomic write (R3-21b).
     # ssh_writer: shares only the passwd home lookup (R3-22b).
+    # audit: shares only the passwd home lookup (M5.4 item 1a).
     assert sorted(importers) == [
         "agent_app.py",
         "agent_cli.py",
+        "audit.py",
         "config_writer.py",
         "ssh_writer.py",
     ]
