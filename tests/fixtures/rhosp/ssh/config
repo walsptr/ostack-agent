@@ -1,0 +1,18 @@
+# fictitious ssh config (scrubbed test fixture)
+ServerAliveInterval 30
+
+Host bastion
+    HostName bastion.example.com
+    User operator
+
+# BEGIN ostack-agent nodes (managed)
+Host 192.0.2.10
+    User ostack-ro
+    IdentityFile ~/.ssh/id_ed25519_ostack_ro
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    BatchMode yes
+# END ostack-agent nodes
+
+Host other-*
+    User someone
