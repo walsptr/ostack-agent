@@ -1,0 +1,11 @@
+{"ts":"2026-12-09T10:00:00.000Z","event":"question","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","provider":"claude-code","model":"sonnet","question":"why is vm-a in ERROR?"}
+{"ts":"2026-12-09T10:00:01.250Z","event":"tool","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","argv":["ostack","info","server","vm-a"],"exit":0,"duration_ms":1250}
+not json at all
+{"ts":"2026-12-09T10:00:02.000Z","event":"tool","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","argv":["ostack","logs","nova-compute"],"exit":0,"duration_ms":10,"output":"must never be returned"}
+{"ts":"2026-12-09T10:00:03.000Z","event":"login","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent"}
+{"ts":"2026-12-09 10:00:04","event":"question","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","provider":"claude-code","model":"sonnet","question":"bad ts"}
+{"ts":"2026-12-09T10:00:05.000Z","event":"tool","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","argv":"ostack cp-health","exit":0,"duration_ms":10}
+{"ts":"2026-12-09T10:00:06.000Z","event":"tool","session":"0123456789abcdef","operator":null,"sudo_user":null,"runtime_user":"ostack-agent","argv":["ostack","cp-health"],"exit":1,"duration_ms":null}
+[]
+
+{"ts":"2026-12-09T10:00:07.000Z","event":"question","session":"0123456789abcdef","operator":"stack","sudo_user":"stack","runtime_user":"ostack-agent","provider":"claude-code","model":"sonnet","question":"is the control plane healthy?"}

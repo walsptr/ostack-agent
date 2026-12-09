@@ -37,8 +37,17 @@ Writers in parallel sessions serialize on an ``flock`` of the directory.
 
 Every failure is an :class:`AuditError` with one of the fixed ``ERR_*``
 messages (never a path, value or traceback). Standard library plus
-``redact`` and ``provider_token`` only; no process; must never be imported
-by a read tool module.
+``redact``, ``output`` (``one_line``) and ``provider_token`` only; no
+process; must never be imported by a read tool module.
+
+:func:`read_records` (M5.4 item 1f-a) reads the log back without writing,
+creating or locking anything: ``audit.jsonl.3``, ``.2``, ``.1`` then
+``audit.jsonl`` through the same directory path, each file opened read-only
+with ``O_NOFOLLOW`` and checked on the open descriptor, at most
+:data:`MAX_BYTES` + :data:`MAX_RECORD_BYTES` bytes per file. Every line is
+validated fail-closed against the exact record shape (anything else is
+counted as malformed, never returned) and every string is redacted and made
+one line again before it is returned.
 
 :class:`AuditSession` binds one log to one random session id
 (:func:`new_session_id`) and one provider name; the agent application makes one per
@@ -54,9 +63,11 @@ import re
 import secrets
 import stat
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ostack_agent import provider_token
+from ostack_agent.output import one_line
 from ostack_agent.redact import REDACTED, redact_text
 
 LOCAL_DIR = ".local"
@@ -96,6 +107,7 @@ ERR_FILE = (
 )
 ERR_WRITE = f"audit: cannot write {DISPLAY_PATH}"
 ERR_ROTATE = f"audit: cannot rotate {DISPLAY_PATH}"
+ERR_READ = f"audit: cannot read {DISPLAY_PATH}"
 
 QUESTION_KEYS = (
     "ts",
@@ -140,7 +152,7 @@ _LOG_FLAGS = (
 
 
 class AuditError(Exception):
-    """An audit write failed; the message is one of the fixed ``ERR_*`` strings."""
+    """An audit write or read failed; the message is one of the fixed ``ERR_*`` strings."""
 
 
 # --------------------------------------------------------------------------
@@ -398,6 +410,22 @@ def _rotate(dir_fd: int) -> None:
         raise AuditError(ERR_ROTATE) from None
 
 
+def _resolve_home(home: object) -> str:
+    """``home`` or the passwd home of the euid: an absolute path string."""
+    if home is None:
+        try:
+            home = provider_token.passwd_home()
+        except (KeyError, OSError):
+            raise AuditError(ERR_HOME) from None
+    try:
+        home = os.fspath(home)  # type: ignore[arg-type]
+    except TypeError:
+        raise AuditError(ERR_HOME) from None
+    if not isinstance(home, str) or not os.path.isabs(home) or "\x00" in home:
+        raise AuditError(ERR_HOME)
+    return home
+
+
 # --------------------------------------------------------------------------
 # the log
 # --------------------------------------------------------------------------
@@ -513,25 +541,10 @@ class AuditLog:
 
     # -- writing -----------------------------------------------------------
 
-    def _resolve_home(self) -> str:
-        home = self._home
-        if home is None:
-            try:
-                home = provider_token.passwd_home()
-            except (KeyError, OSError):
-                raise AuditError(ERR_HOME) from None
-        try:
-            home = os.fspath(home)
-        except TypeError:
-            raise AuditError(ERR_HOME) from None
-        if not isinstance(home, str) or not os.path.isabs(home) or "\x00" in home:
-            raise AuditError(ERR_HOME)
-        return home
-
     def _append(self, build: Callable[[], bytes]) -> None:
         try:
             data = build()
-            dir_fd = _app_dir(self._resolve_home())
+            dir_fd = _app_dir(_resolve_home(self._home))
             try:
                 self._write_locked(dir_fd, data)
             finally:
@@ -593,3 +606,311 @@ class AuditSession:
     def tool(self, argv: object, exit_code: object, duration_s: object) -> None:
         """Append the ``tool`` record of one finished tool call (never its output)."""
         self.log.record_tool(self.session_id, argv, exit_code, duration_s)
+
+
+# --------------------------------------------------------------------------
+# reading (M5.4 item 1f-a): never writes, creates or locks anything
+# --------------------------------------------------------------------------
+
+MAX_READ_RECORDS = 1000
+MAX_READ_BYTES = MAX_BYTES + MAX_RECORD_BYTES
+MAX_SINCE = datetime.timedelta(days=30)
+MAX_DURATION_MS = 10**12
+# Oldest first; the newest records are in ``audit.jsonl``.
+READ_ORDER = tuple(f"{LOG_FILE}.{index}" for index in range(BACKUPS, 0, -1)) + (LOG_FILE,)
+
+_READ_FLAGS = (
+    os.O_RDONLY | _NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+)
+# Exactly what ``_timestamp`` writes: UTC, ``Z``, milliseconds.
+_TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
+_LABEL_FIELDS = ("session", "operator", "sudo_user", "runtime_user")
+_QUESTION_LABELS = ("provider", "model")
+
+
+class AuditReadResult(NamedTuple):
+    """What :func:`read_records` found.
+
+    ``records``: the newest valid records, oldest first (plain dicts with
+    exactly :data:`QUESTION_KEYS` or :data:`TOOL_KEYS`, every string redacted
+    and on one line). ``omitted``: valid records in range that did not fit
+    ``limit``. ``malformed``: lines that were not a valid record.
+    """
+
+    records: Tuple[Dict[str, Any], ...]
+    omitted: int
+    malformed: int
+
+
+class _Malformed(Exception):
+    """One line is not a valid record."""
+
+
+def _reject_constant(_name: str) -> None:
+    raise _Malformed()
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _Malformed()
+        out[key] = value
+    return out
+
+
+def parse_ts(value: object) -> datetime.datetime:
+    """The aware UTC time of a record ``ts`` (``_Malformed`` when invalid)."""
+    if not isinstance(value, str) or _TS_RE.fullmatch(value) is None:
+        raise _Malformed()
+    try:
+        moment = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        raise _Malformed() from None
+    return moment.replace(tzinfo=datetime.timezone.utc)
+
+
+def _check_text(value: object, limit: int) -> None:
+    if value is not None and (not isinstance(value, str) or len(value) > limit):
+        raise _Malformed()
+
+
+def _check_int(value: object, low: int, high: int) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise _Malformed()
+
+
+def _validate(record: object) -> datetime.datetime:
+    """Check one decoded record; return its time. Raises ``_Malformed``."""
+    if not isinstance(record, dict):
+        raise _Malformed()
+    event = record.get("event")
+    if event == "question":
+        keys: Tuple[str, ...] = QUESTION_KEYS
+    elif event == "tool":
+        keys = TOOL_KEYS
+    else:
+        raise _Malformed()
+    if len(record) != len(keys) or set(record) != set(keys):
+        raise _Malformed()
+    moment = parse_ts(record["ts"])
+    for key in _LABEL_FIELDS:
+        _check_text(record[key], MAX_LABEL_CHARS)
+    if event == "question":
+        for key in _QUESTION_LABELS:
+            _check_text(record[key], MAX_LABEL_CHARS)
+        _check_text(record["question"], MAX_QUESTION_CHARS)
+    else:
+        argv = record["argv"]
+        if not isinstance(argv, list) or len(argv) > MAX_ARGV_ITEMS:
+            raise _Malformed()
+        for item in argv:
+            if not isinstance(item, str):
+                raise _Malformed()
+            _check_text(item, MAX_ARG_CHARS)
+        _check_int(record["exit"], EXIT_MIN, EXIT_MAX)
+        _check_int(record["duration_ms"], 0, MAX_DURATION_MS)
+    return moment
+
+
+def _parse_line(line: bytes) -> Tuple[Dict[str, Any], datetime.datetime]:
+    if len(line) + 1 > MAX_RECORD_BYTES:  # the writer's limit includes the newline
+        raise _Malformed()
+    try:
+        text = line.decode("ascii")  # the writer encodes with ensure_ascii
+        record = json.loads(
+            text, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _Malformed() from None
+    moment = _validate(record)
+    return record, moment
+
+
+def _safe_text(value: Optional[str]) -> Optional[str]:
+    """Redacted again, one line, redacted once more (joining lines may form a pair)."""
+    if value is None:
+        return None
+    return redact_text(one_line(redact_text(value)))
+
+
+def _sanitize(record: Dict[str, Any]) -> Dict[str, Any]:
+    """A fresh copy of a valid record with every string re-redacted, one line."""
+    out: Dict[str, Any] = {}
+    keys = QUESTION_KEYS if record["event"] == "question" else TOOL_KEYS
+    for key in keys:
+        value = record[key]
+        if key == "argv":
+            out[key] = [_safe_text(item) for item in clean_argv(value)]
+        elif isinstance(value, str):
+            out[key] = _safe_text(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _open_read_dir(parent_fd: int, name: str, nofollow: bool) -> Optional[int]:
+    """Open one directory read-only; None when it does not exist."""
+    flags = _DIR_FLAGS | (_NOFOLLOW if nofollow else 0)
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:  # ELOOP (symlink), ENOTDIR, EACCES
+        raise AuditError(ERR_DIR) from None
+
+
+def _read_app_dir(home: str) -> Optional[int]:
+    """The app directory opened read-only (same checks as the writer), or None."""
+    try:
+        home_fd = os.open(home, _DIR_FLAGS)
+    except OSError:
+        raise AuditError(ERR_HOME) from None
+    fd: Optional[int] = home_fd
+    for name, nofollow in ((LOCAL_DIR, False), (STATE_DIR, False), (APP_DIR, True)):
+        try:
+            next_fd = _open_read_dir(fd, name, nofollow)  # type: ignore[arg-type]
+        finally:
+            _close(fd)
+        if next_fd is None:
+            return None
+        fd = next_fd
+    try:
+        st = os.fstat(fd)  # type: ignore[arg-type]
+    except OSError:
+        _close(fd)
+        raise AuditError(ERR_DIR) from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        _close(fd)
+        raise AuditError(ERR_DIR)
+    return fd
+
+
+def _read_exact(fd: int, count: int) -> bytes:
+    chunks: List[bytes] = []
+    left = count
+    while left > 0:
+        chunk = os.read(fd, min(left, 1024 * 1024))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_file(dir_fd: int, name: str) -> Tuple[Optional[bytes], bool]:
+    """Bytes of one log file (None when missing) and whether its head was cut.
+
+    At most :data:`MAX_READ_BYTES` bytes, the tail of a larger file.
+    """
+    try:
+        fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, False
+    except OSError:  # ELOOP (symlink), EACCES, ...
+        raise AuditError(ERR_FILE) from None
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            raise AuditError(ERR_READ) from None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise AuditError(ERR_FILE)
+        try:
+            if st.st_size <= MAX_READ_BYTES:
+                return _read_exact(fd, MAX_READ_BYTES), False
+            # One extra byte tells whether the cut falls on a line boundary.
+            os.lseek(fd, st.st_size - MAX_READ_BYTES - 1, os.SEEK_SET)
+            data = _read_exact(fd, MAX_READ_BYTES + 1)
+        except OSError:
+            raise AuditError(ERR_READ) from None
+        if data[:1] == b"\n":
+            return data[1:], False
+        return data, True
+    finally:
+        _close(fd)
+
+
+def _lines(data: bytes, cut_head: bool) -> Tuple[List[bytes], int]:
+    """Complete lines of one file and the count of broken fragments."""
+    broken = 0
+    parts = data.split(b"\n")
+    tail = parts.pop()  # empty when the data ends with a newline
+    if tail:
+        broken += 1  # a record still being written or cut
+    if cut_head and parts:  # without parts the tail is the only, counted fragment
+        parts.pop(0)
+        broken += 1
+    return parts, broken
+
+
+def _check_read_args(
+    since: object, now: object, limit: object
+) -> Tuple[Optional[datetime.timedelta], datetime.datetime, int]:
+    if since is not None and (
+        not isinstance(since, datetime.timedelta)
+        or since <= datetime.timedelta(0)
+        or since > MAX_SINCE
+    ):
+        raise ValueError("since must be a positive timedelta of at most 30 days")
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    if not isinstance(now, datetime.datetime) or now.utcoffset() is None:
+        raise ValueError("now must be an aware datetime")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_READ_RECORDS:
+        raise ValueError(f"limit must be an integer in 1..{MAX_READ_RECORDS}")
+    return since, now, limit
+
+
+def read_records(
+    since: Optional[datetime.timedelta] = None,
+    now: Optional[datetime.datetime] = None,
+    home: Optional[str] = None,
+    limit: int = MAX_READ_RECORDS,
+) -> AuditReadResult:
+    """Read the audit log back, newest ``limit`` records, oldest first.
+
+    ``since`` keeps only records with ``ts >= now - since`` (``now``
+    defaults to the current UTC time). A missing directory or file is an
+    empty result. Records are kept in file order (append order), not
+    re-sorted by ``ts``. Never writes, creates or locks anything; no lock is
+    taken, so a rotation during the read can show a record twice or miss
+    it. Raises :class:`AuditError` (fixed message) for an unsafe directory
+    or file, ``ValueError`` for invalid arguments.
+    """
+    since, now, limit = _check_read_args(since, now, limit)
+    cutoff = None if since is None else now - since
+    try:
+        dir_fd = _read_app_dir(_resolve_home(home))
+        if dir_fd is None:
+            return AuditReadResult((), 0, 0)
+        try:
+            blobs = [_read_file(dir_fd, name) for name in READ_ORDER]
+        finally:
+            _close(dir_fd)
+        kept: Deque[Dict[str, Any]] = deque(maxlen=limit)
+        in_range = 0
+        malformed = 0
+        for data, cut_head in blobs:
+            if data is None:
+                continue
+            lines, broken = _lines(data, cut_head)
+            malformed += broken
+            for line in lines:
+                try:
+                    record, moment = _parse_line(line)
+                except _Malformed:
+                    malformed += 1
+                    continue
+                if cutoff is not None and moment < cutoff:
+                    continue
+                in_range += 1
+                kept.append(record)
+        records = tuple(_sanitize(record) for record in kept)
+        return AuditReadResult(records, in_range - len(records), malformed)
+    except AuditError:
+        raise
+    except Exception:  # noqa: BLE001 - the contract is AuditError only
+        raise AuditError(ERR_READ) from None

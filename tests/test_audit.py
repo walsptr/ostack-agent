@@ -25,7 +25,14 @@ MODULE = PKG / "audit.py"
 FIXED_TS = 1765281600.5  # 2025-12-09T12:00:00.500Z
 NAMES = {1000: "stack", 1001: "ostack-agent", 4242: "Bad Name!"}
 
-ALL_ERRORS = (audit.ERR_HOME, audit.ERR_DIR, audit.ERR_FILE, audit.ERR_WRITE, audit.ERR_ROTATE)
+ALL_ERRORS = (
+    audit.ERR_HOME,
+    audit.ERR_DIR,
+    audit.ERR_FILE,
+    audit.ERR_WRITE,
+    audit.ERR_ROTATE,
+    audit.ERR_READ,
+)
 
 SECRETS = (
     "Hunter2-fake-pw",
@@ -667,6 +674,7 @@ def test_module_imports_only_stdlib_redact_and_token_home():
     for name in _imports(MODULE):
         top = name.split(".")[0]
         assert top in (
+            "collections",
             "datetime",
             "fcntl",
             "json",
@@ -683,6 +691,8 @@ def test_module_imports_only_stdlib_redact_and_token_home():
             assert name in (
                 "ostack_agent",
                 "ostack_agent.provider_token",
+                "ostack_agent.output",
+                "ostack_agent.output.one_line",
                 "ostack_agent.redact",
                 "ostack_agent.redact.REDACTED",
                 "ostack_agent.redact.redact_text",
