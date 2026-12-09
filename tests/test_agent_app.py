@@ -994,6 +994,7 @@ def test_agent_app_imports():
         "json",
         "os",
         "re",
+        "shlex",  # claude_audit_argv: split only, never run (M5.4 item 1d)
         "stat",  # read_scenario: regular file check of `eval`
         "threading",  # ClosableClaudeSession (cancel event, lock)
         "sys",

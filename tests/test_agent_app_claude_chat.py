@@ -1091,7 +1091,7 @@ def test_spinner_stopped_on_every_claude_turn_end(
 
     probe = SpinnerProbe()
 
-    def turn(session: Any, renderer: Any, question: str) -> List[Any]:
+    def turn(session: Any, renderer: Any, question: str, recorder: Any = None) -> List[Any]:
         assert probe.active()
         renderer.console.err("> ostack info server")
         if error is not None:

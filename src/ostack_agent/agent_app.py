@@ -129,6 +129,16 @@ with the full-screen openai-compat chat (``tui/run.py``,
 ``tui/controller.py``, M5.4 item 1c), which gets :class:`AuditLog`,
 :class:`AuditSession` and :class:`AuditError` from this module.
 
+claude-code ``ask`` and line ``chat`` (M5.4 item 1d) use the same rules:
+one session per process/chat (provider ``claude-code``); the question is
+recorded after the preflight and before ``claude`` is started (model: the
+one ``claude`` reported, else ``agent.model`` or null). ``claude`` runs its
+tools itself, so each tool result is recorded afterwards by
+:class:`ClaudeAuditRecorder` (:func:`claude_audit_argv`, exit 0/1 from
+``is_error``, duration); a failed record closes the stream (``claude`` is
+ended and reaped) and stops the turn (``error``). The full-screen
+claude-code chat does not write it yet.
+
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
 preflight, config and provider setup errors; 2 for an invalid question
@@ -169,6 +179,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import threading
@@ -327,6 +338,8 @@ INTERRUPTED = f"{PROG}: interrupted"
 # Fail-closed audit (M5.4 item 1b): fixed lines, never a path or error text.
 AUDIT_QUESTION_FAILED = f"{PROG}: audit log unavailable; question not sent"
 AUDIT_TOOL_FAILED = f"{PROG}: audit log unavailable; turn stopped"
+# The stop message of a claude-code turn ended by a failed ``tool`` record.
+AUDIT_STOP_MESSAGE = "audit log unavailable"
 CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
 # The tips line of the line-based chat banner.
 LINE_TIPS = "/help for commands, /exit to leave"
@@ -1132,13 +1145,19 @@ def run_ask_claude_code(
     err: Optional[Writer] = None,
     preflight: Optional[ClaudePreflightFn] = None,
     popen: Optional[Callable[..., Any]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Answer one question through one ``claude`` stream-json run; return the exit code.
 
     ``preflight`` defaults to :data:`claude_preflight` (the full
     :func:`ostack_agent.launcher.preflight`), ``popen`` to
-    :data:`claude_popen` (the runner's default process starter when None)
-    and ``out``/``err`` to stdout/stderr, all looked up at call time.
+    :data:`claude_popen` (the runner's default process starter when None),
+    ``out``/``err`` to stdout/stderr and ``audit`` to :func:`new_audit_log`,
+    all looked up at call time. The question is written to the audit log
+    (one new session id) before ``claude`` is started; when that fails
+    nothing is started and the exit code is 1. ``clock`` measures the tool
+    durations of the audit log.
     """
     if preflight is None:
         preflight = claude_preflight
@@ -1154,8 +1173,20 @@ def run_ask_claude_code(
         if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
             console.err(NOT_CLAUDE_CODE)
             return ERROR_EXIT
+        session = AuditSession(
+            audit if audit is not None else new_audit_log(), CLAUDE_CODE_PROVIDER
+        )
         code = _ask_claude_code(
-            cfg, agent_cfg, question, json_out, allow_user, console, preflight, popen
+            cfg,
+            agent_cfg,
+            question,
+            json_out,
+            allow_user,
+            console,
+            preflight,
+            popen,
+            clock,
+            session,
         )
     except KeyboardInterrupt as exc:
         # The stream is closed by contextlib.closing: claude is reaped.
@@ -1299,6 +1330,84 @@ def stops_turn(item: Any) -> bool:
     return isinstance(item, ProviderNotice) or (isinstance(item, ResultInfo) and item.is_error)
 
 
+def claude_audit_argv(view: ToolUseView) -> List[Any]:
+    """The ``argv`` of the audit ``tool`` record of one tool use run by ``claude``.
+
+    For ``Bash`` the tokens of its command (``shlex.split`` of the parser's
+    cleaned, redacted summary) when that split works and gives at least one
+    token; otherwise ``[name, summary]``. The audit module redacts and caps
+    every element again.
+    """
+    if view.name == BASH_TOOL_NAME:
+        try:
+            tokens = shlex.split(view.summary)
+        except ValueError:
+            tokens = []
+        if tokens:
+            return list(tokens)
+    return [view.name, view.summary]
+
+
+class ClaudeAuditRecorder:
+    """Pairs the tool uses of one ``claude`` turn with their results for the audit log.
+
+    Give every stream item of one turn to :meth:`on_item` (after it was
+    shown). Each :class:`ToolResultView` of a seen :class:`ToolUseView`
+    (matched by id, first in first out) is written as one ``tool`` record:
+    :func:`claude_audit_argv`, exit 0 (``is_error`` False) or 1 (True; the
+    stream does not carry an exit code) and the duration, never the output.
+    The duration is measured with ``clock`` up to the result, from the
+    later of the tool use and the previous result of the turn (the CLI
+    runs the tools of one message one after the other). A tool use without
+    a result (turn stopped) is never written, and nothing after a
+    :class:`ProviderNotice` (as :meth:`ClaudeTurn.add`). A failed write
+    calls ``on_failure()`` and raises the :class:`AuditError` again, so the
+    caller closes the stream (``claude`` is ended and reaped) and runs no
+    further tool. One recorder per turn, used by one thread.
+    """
+
+    def __init__(
+        self,
+        session: AuditSession,
+        clock: Callable[[], float],
+        on_failure: Callable[[], None],
+    ) -> None:
+        self._session = session
+        self._clock = clock
+        self._on_failure = on_failure
+        # Tool uses seen but not answered yet, in order: (id, argv, clock reading).
+        self._started: List[Tuple[str, List[Any], float]] = []
+        # Clock reading at the last result written.
+        self._last_result: Optional[float] = None
+        self._stopped = False
+
+    def on_item(self, item: Any) -> None:
+        """Note a tool use, or write the record of a tool result (see class doc)."""
+        if self._stopped:
+            return
+        if isinstance(item, ProviderNotice):
+            self._stopped = True
+        elif isinstance(item, ToolUseView):
+            self._started.append((item.id, claude_audit_argv(item), self._clock()))
+        elif isinstance(item, ToolResultView):
+            self._record(item)
+
+    def _record(self, result: ToolResultView) -> None:
+        ids = [use_id for use_id, _argv, _start in self._started]
+        if result.tool_use_id not in ids:
+            return
+        _use_id, argv, start = self._started.pop(ids.index(result.tool_use_id))
+        now = self._clock()
+        if self._last_result is not None:
+            start = max(start, self._last_result)
+        self._last_result = now
+        try:
+            self._session.tool(argv, 1 if result.is_error else 0, now - start)
+        except AuditError:
+            self._on_failure()
+            raise
+
+
 class _ClaudeRenderer:
     """Prints the stream items of ``claude`` runs on stderr (one per ask/chat).
 
@@ -1316,13 +1425,21 @@ class _ClaudeRenderer:
         self.header_shown = False
         self.model: Optional[str] = None
 
-    def render(self, stream: Any, turn: ClaudeTurn, stop_on_error_result: bool = False) -> None:
+    def render(
+        self,
+        stream: Any,
+        turn: ClaudeTurn,
+        stop_on_error_result: bool = False,
+        audit: Optional[ClaudeAuditRecorder] = None,
+    ) -> None:
         """Print ``stream`` on stderr and collect the rest into ``turn``.
 
         With ``stop_on_error_result`` the iteration stops at a ``result``
         that is an error or a :class:`ProviderNotice`, so the caller's
         ``close()`` ends the turn early and the session keeps the id of the
-        last turn that completed.
+        last turn that completed. ``audit`` gets every item after it was
+        shown; its :class:`AuditError` stops the iteration (raised to the
+        caller, which closes the stream).
         """
         console = self.console
         for item in stream:
@@ -1342,8 +1459,44 @@ class _ClaudeRenderer:
             elif isinstance(item, ToolResultView):
                 console.err(tool_result_line(item))
             turn.add(item, self.aliases)
+            if audit is not None:
+                audit.on_item(item)
             if stop_on_error_result and stops_turn(item):
                 return
+
+
+def claude_audit_recorder(
+    console: Console, audit: Optional[AuditSession], clock: Callable[[], float]
+) -> Optional[ClaudeAuditRecorder]:
+    """The audit recorder of one claude-code turn (None without ``audit``).
+
+    A failed ``tool`` record prints :data:`AUDIT_TOOL_FAILED`.
+    """
+    if audit is None:
+        return None
+    return ClaudeAuditRecorder(audit, clock, lambda: console.err(AUDIT_TOOL_FAILED))
+
+
+def _render_audited(
+    renderer: _ClaudeRenderer,
+    stream: Any,
+    turn: ClaudeTurn,
+    recorder: Optional[ClaudeAuditRecorder],
+    stop_on_error_result: bool = False,
+) -> None:
+    """Render one turn; runner/parser errors and a failed audit record stop it.
+
+    Call inside ``contextlib.closing(stream)``: the stream is then closed
+    (``claude`` ended and reaped) and the turn stops with ``error``.
+    """
+    try:
+        renderer.render(stream, turn, stop_on_error_result=stop_on_error_result, audit=recorder)
+    except ProviderError as exc:
+        # Fixed messages of the runner and the parser (no output, no path).
+        turn.error = str(exc)
+    except AuditError:
+        # AUDIT_TOOL_FAILED was printed by the recorder; no further item is read.
+        turn.error = AUDIT_STOP_MESSAGE
 
 
 def _claude_prepare(
@@ -1416,11 +1569,16 @@ def _ask_claude_code(
     console: Console,
     preflight: ClaudePreflightFn,
     popen: Optional[Callable[..., Any]],
+    clock: Callable[[], float],
+    audit: AuditSession,
 ) -> int:
     ready = _claude_prepare(cfg, allow_user, console, preflight)
     if ready is None:
         return ERROR_EXIT
     pre, env = ready
+    renderer = _renderer(console, pre, progress=True)
+    if not audit_question(console, audit, renderer.model or agent_cfg.model, question):
+        return ERROR_EXIT
     extra = {} if popen is None else {"popen": popen}
     try:
         stream = claude_runner.run_stream(
@@ -1437,11 +1595,7 @@ def _ask_claude_code(
 
     turn = ClaudeTurn()
     with contextlib.closing(stream):
-        try:
-            _renderer(console, pre, progress=True).render(stream, turn)
-        except ProviderError as exc:
-            # Fixed messages of the runner and the parser (no output, no path).
-            turn.error = str(exc)
+        _render_audited(renderer, stream, turn, claude_audit_recorder(console, audit, clock))
 
     if not json_out:
         stop_reason, _text = _print_claude_answer(console, turn, final_only=True)
@@ -1477,6 +1631,8 @@ def run_chat_claude_code(
     now: Optional[Clock] = None,
     columns: Optional[Columns] = None,
     spinner_factory: Optional[SpinnerFactory] = None,
+    clock: Callable[[], float] = time.monotonic,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Line-based chat through one :class:`ClaudeCodeSession`; return the exit code.
 
@@ -1484,7 +1640,10 @@ def run_chat_claude_code(
     the first prompt; each question is one session turn (resumed after the
     first completed one). ``now`` is the wall clock of ``/export``;
     ``columns`` the banner width (default :func:`stderr_columns`);
-    ``spinner_factory`` as in :func:`run_chat`. Defaults as in
+    ``spinner_factory`` as in :func:`run_chat`. ``audit`` (default
+    :func:`new_audit_log`) gets one session id for the whole chat; each
+    question is recorded before its turn starts (a failed record: the
+    question is not sent and the chat goes on). Defaults as in
     :func:`run_ask_claude_code` and :func:`run_chat`.
     """
     spinner = _spinner_factory(spinner_factory, err)
@@ -1500,6 +1659,9 @@ def run_chat_claude_code(
         if agent_cfg is None or agent_cfg.provider != CLAUDE_CODE_PROVIDER:
             console.err(NOT_CLAUDE_CODE)
             return ERROR_EXIT
+        audit_session = AuditSession(
+            audit if audit is not None else new_audit_log(), CLAUDE_CODE_PROVIDER
+        )
         ready = setup_claude_session(cfg, agent_cfg, allow_user, console, preflight, popen)
         if ready is None:
             return ERROR_EXIT
@@ -1516,7 +1678,17 @@ def run_chat_claude_code(
             provider=CLAUDE_CODE_PROVIDER,
         )
         renderer = _ClaudeRenderer(console, aliases)
-        return _claude_chat_loop(console, session, renderer, read_line, exporter, spinner)
+        return _claude_chat_loop(
+            console,
+            session,
+            renderer,
+            read_line,
+            exporter,
+            spinner,
+            audit=audit_session,
+            model=agent_cfg.model,
+            clock=clock,
+        )
     except KeyboardInterrupt as exc:
         console.err_quietly(INTERRUPTED)
         return interrupted_exit(exc)
@@ -1604,7 +1776,10 @@ def setup_claude_session(
 
 
 def _claude_chat_turn(
-    session: ClosableClaudeSession, renderer: _ClaudeRenderer, question: str
+    session: ClosableClaudeSession,
+    renderer: _ClaudeRenderer,
+    question: str,
+    recorder: Optional[ClaudeAuditRecorder] = None,
 ) -> List[Message]:
     """One session turn, rendered; return its messages for ``/export``.
 
@@ -1612,17 +1787,15 @@ def _claude_chat_turn(
     messages are the question, the tool calls and results as recorded by
     the renderer, the answer as printed and, for a turn that stopped, the
     fixed note ``turn stopped (<reason>)`` (never the raw error output).
+    ``recorder`` writes the audit ``tool`` records; a failed one stops the
+    turn (``error``).
     """
     stream = session.turn(question)
     turn = ClaudeTurn()
-    # closing(): on Ctrl-C or an output error claude is killed and reaped and
-    # the session keeps its id.
+    # closing(): on Ctrl-C, an output error or a failed audit record claude
+    # is killed and reaped and the session keeps its id.
     with contextlib.closing(stream):
-        try:
-            renderer.render(stream, turn, stop_on_error_result=True)
-        except ProviderError as exc:
-            # Fixed messages of the runner and the parser (no output, no path).
-            turn.error = str(exc)
+        _render_audited(renderer, stream, turn, recorder, stop_on_error_result=True)
     stop_reason, text = _print_claude_answer(renderer.console, turn)
     return turn.messages(question, text, stop_reason, renderer.aliases)
 
@@ -1660,7 +1833,17 @@ def _claude_chat_loop(
     read_line: LineReader,
     exporter: "Exporter",
     spinner: Optional[SpinnerFactory] = None,
+    audit: Optional[AuditSession] = None,
+    model: Optional[str] = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
+    """The prompt loop of the line-based claude-code chat.
+
+    With ``audit`` each question is recorded (with the model ``claude``
+    reported, else ``model``) before its turn starts; a failed record
+    skips the turn (not in the ``/export`` history). Every tool result of
+    a turn is recorded as one ``tool`` record (:class:`ClaudeAuditRecorder`).
+    """
     history = ShownHistory()
     while True:
         line, code = _read_input(console, read_line)
@@ -1697,9 +1880,12 @@ def _claude_chat_loop(
         if problem is not None:
             console.err(f"{PROG} chat: {problem}")
             continue
+        if audit is not None and not audit_question(console, audit, renderer.model or model, text):
+            continue
         try:
             with turn_spinner(console, spinner):
-                messages = _claude_chat_turn(session, renderer, text)
+                recorder = claude_audit_recorder(console, audit, clock)
+                messages = _claude_chat_turn(session, renderer, text, recorder)
         except SignalInterrupt:
             raise  # hangup/terminate: claude is reaped, the chat ends
         except KeyboardInterrupt:
