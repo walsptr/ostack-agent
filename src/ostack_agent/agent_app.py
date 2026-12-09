@@ -137,7 +137,8 @@ tools itself, so each tool result is recorded afterwards by
 :class:`ClaudeAuditRecorder` (:func:`claude_audit_argv`, exit 0/1 from
 ``is_error``, duration); a failed record closes the stream (``claude`` is
 ended and reaped) and stops the turn (``error``). The full-screen
-claude-code chat does not write it yet.
+claude-code chat (``tui/run.py``, ``tui/claude_controller.py``, M5.4 item
+1e) reuses :class:`ClaudeAuditRecorder` with the same rules.
 
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for

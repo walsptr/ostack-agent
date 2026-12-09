@@ -37,7 +37,12 @@ claude-code`` with the setup of the line-based claude-code chat
 session is always closed and the last turn waited for when it returns.
 A provider token stored by ``ostack-agent login`` (added to the console
 secrets by that setup) is scrubbed from the chat view, the status bar and
-``/export``.
+``/export``. Audit log (M5.4 item 1e): after a successful
+:func:`~ostack_agent.agent_app.setup_claude_session` one
+:class:`~ostack_agent.agent_app.AuditSession` (provider ``claude-code``, one
+session id for the whole chat, kept across ``/clear``) is made the same way
+and given to the controller (fail-closed, see
+:mod:`ostack_agent.tui.claude_controller`); a failed setup makes no log.
 This module starts no process itself (the session is made by
 :mod:`ostack_agent.agent_app`).
 
@@ -179,6 +184,8 @@ def run_tui_claude_code(
     popen: Optional[Callable[..., Any]] = None,
     app_runner: Optional[AppRunner] = None,
     now: Optional[Callable[[], datetime]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Full-screen chat through one ``claude`` session; return the exit code.
 
@@ -196,6 +203,10 @@ def run_tui_claude_code(
     ``claude`` process group is left behind. ``preflight`` and ``popen``
     default to :data:`ostack_agent.agent_app.claude_preflight` and
     :data:`~ostack_agent.agent_app.claude_popen` (looked up at call time).
+    ``audit`` (default :func:`ostack_agent.agent_app.new_audit_log`, looked
+    up at call time) gets one session id for the whole chat, made after a
+    successful setup; ``clock`` is the controller's monotonic clock (tool
+    durations of the audit log, turn timing).
     """
     if preflight is None:
         preflight = agent_app.claude_preflight
@@ -219,18 +230,35 @@ def run_tui_claude_code(
         # The stored provider token (if any) was added by setup_claude_session.
         secrets = console.secrets
         made: List[AppController] = []
-
-        def make() -> Tuple[AppController, Status]:
-            controller = ClaudeChatController(session, cfg, agent_cfg, secrets, aliases, now=now)
-
-            def status() -> str:
-                model = controller.model or agent_cfg.model
-                line = status_line(cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, model, secrets)
-                return alias_paths(line, aliases)
-
-            return controller, status
-
         try:
+            # One audit session (one id) for the whole chat, kept across
+            # /clear; made only once the setup succeeded.
+            audit_session = AuditSession(
+                audit if audit is not None else agent_app.new_audit_log(),
+                CLAUDE_CODE_PROVIDER,
+            )
+
+            def make() -> Tuple[AppController, Status]:
+                controller = ClaudeChatController(
+                    session,
+                    cfg,
+                    agent_cfg,
+                    secrets,
+                    aliases,
+                    now=now,
+                    clock=clock,
+                    audit=audit_session,
+                )
+
+                def status() -> str:
+                    model = controller.model or agent_cfg.model
+                    line = status_line(
+                        cfg.platform, cfg.cloud, CLAUDE_CODE_PROVIDER, model, secrets
+                    )
+                    return alias_paths(line, aliases)
+
+                return controller, status
+
             return _run_app(console, make, app_runner, made)
         finally:
             # Every exit path: no new turn, the running one cancelled and

@@ -51,6 +51,21 @@ type name only) and a failed turn (any other exception: :data:`TURN_FAILED`)
 are not recorded. :meth:`~ClaudeChatController.wait` returns True only
 after the last turn thread, including its final ``on_change``, finished.
 
+Audit log (M5.4 item 1e): with ``audit`` (an
+:class:`~ostack_agent.agent_app.AuditSession`, one id for the whole chat,
+kept across ``/clear``) the turn thread writes the ``question`` record of
+each started turn (the model of the first ``SessionInfo`` when known, else
+``agent_cfg.model``) before ``session.turn`` is called, outside the lock;
+when it fails ``session.turn`` is never called and the turn is closed with
+the fixed note :data:`~ostack_agent.agent_app.AUDIT_QUESTION_FAILED`
+(history and :attr:`~ClaudeChatController.last_turn` unchanged). Each tool
+result of a seen tool use is written as one ``tool`` record by a
+:class:`~ostack_agent.agent_app.ClaudeAuditRecorder` (never the output); a
+failed write closes the stream (``claude`` ended and reaped), no further
+item is handled and the turn stops (``error``) with the fixed note
+:data:`~ostack_agent.agent_app.AUDIT_TOOL_FAILED`. Refused questions,
+commands and blank lines are never written.
+
 No terminal, no UI library, no child process, no network access.
 """
 
@@ -64,6 +79,9 @@ from ostack_agent import cli
 from ostack_agent.agent.loop import STOP_CANCELLED, STOP_DONE, TurnResult
 from ostack_agent.agent.provider import Message, ProviderError, TextDelta
 from ostack_agent.agent_app import (
+    AUDIT_QUESTION_FAILED,
+    AUDIT_STOP_MESSAGE,
+    AUDIT_TOOL_FAILED,
     CLAUDE_CANCELLED,
     CLAUDE_CHAT_HELP,
     CLAUDE_CODE_PROVIDER,
@@ -72,6 +90,9 @@ from ostack_agent.agent_app import (
     MODEL_LINE,
     TURN_NOT_STARTED,
     UNKNOWN_COMMAND,
+    AuditError,
+    AuditSession,
+    ClaudeAuditRecorder,
     ClaudeTurn,
     Console,
     Exporter,
@@ -172,12 +193,18 @@ class ClaudeChatController:
         now: Optional[Clock] = None,
         on_change: Optional[Callable[[], None]] = None,
         clock: Callable[[], float] = time.monotonic,
+        audit: Optional[AuditSession] = None,
     ) -> None:
         if not callable(getattr(session, "turn", None)) or not callable(
             getattr(session, "reset", None)
         ):
             raise TypeError(SESSION_INVALID)
         _check_on_change(on_change)
+        if audit is not None and not isinstance(audit, AuditSession):
+            raise TypeError("audit must be an AuditSession")
+        # The audit session of the whole chat (one id across /clear).
+        self._audit = audit
+        self._agent_model = agent_cfg.model
         self._secrets: Tuple[str, ...] = checked_secrets(secrets)
         self._aliases = checked_aliases(aliases)
         self._view = ChatView(self._secrets, self._aliases, clock=clock)
@@ -390,7 +417,24 @@ class ClaudeChatController:
         answer: Optional[str] = None
         messages: Optional[List[Message]] = None
         note: Optional[str] = None
+        recorder: Optional[ClaudeAuditRecorder] = None
+        # Set by the recorder when a tool record cannot be written.
+        tool_failed: List[bool] = []
         try:
+            audit_session = self._audit
+            if audit_session is not None:
+                with self._lock:
+                    model = self._model or self._agent_model
+                # In this thread, outside the lock: claude is started only
+                # once the question record was written.
+                try:
+                    audit_session.question(model, question)
+                except AuditError:
+                    note = AUDIT_QUESTION_FAILED
+                    return
+                recorder = ClaudeAuditRecorder(
+                    audit_session, self._clock, lambda: tool_failed.append(True)
+                )
             try:
                 stream = self._session.turn(question, cancel=cancel)
             except (ValueError, RuntimeError) as exc:
@@ -398,7 +442,7 @@ class ClaudeChatController:
                 note = TURN_NOT_STARTED.format(name=type(exc).__name__)
                 stream = None
             if stream is not None:
-                cancelled = self._play(stream, turn, cancel)
+                cancelled = self._play(stream, turn, cancel, recorder)
                 answer = turn.raw_answer()
                 if cancelled:
                     result = _result(STOP_CANCELLED, CLAUDE_CANCELLED, turn)
@@ -411,6 +455,8 @@ class ClaudeChatController:
             result, answer, messages = None, None, None
             note = TURN_FAILED.format(name=type(exc).__name__)
         finally:
+            if tool_failed and note is None:
+                note = AUDIT_TOOL_FAILED
             seconds = turn_duration(self._clock, self._turn_started)
             with self._lock:
                 finished = finished_turn(seconds, result)
@@ -429,14 +475,26 @@ class ClaudeChatController:
                 self._cancel = None
             self._changed()
 
-    def _play(self, stream: Any, turn: ClaudeTurn, cancel: threading.Event) -> bool:
-        """Show and collect the items of ``stream``; True when cancelled."""
+    def _play(
+        self,
+        stream: Any,
+        turn: ClaudeTurn,
+        cancel: threading.Event,
+        recorder: Optional[ClaudeAuditRecorder] = None,
+    ) -> bool:
+        """Show and collect the items of ``stream``; True when cancelled.
+
+        ``recorder`` gets every item after it was shown (outside the lock);
+        its :class:`AuditError` stops the iteration and the turn (``error``).
+        """
         with contextlib.closing(stream):
             try:
                 for item in stream:
                     if cancel.is_set():  # nothing more is shown once cancelled
                         return True
                     self._item(item, turn)
+                    if recorder is not None:
+                        recorder.on_item(item)
                     if stops_turn(item):
                         break
             except ProviderError as exc:
@@ -444,6 +502,10 @@ class ClaudeChatController:
                     return True
                 # Fixed messages of the runner and the parser (no output, no path).
                 turn.error = str(exc)
+            except AuditError:
+                # The recorder flagged the failure; no further item is read
+                # and closing() ends and reaps claude.
+                turn.error = AUDIT_STOP_MESSAGE
         return False
 
     def _item(self, item: Any, turn: ClaudeTurn) -> None:
