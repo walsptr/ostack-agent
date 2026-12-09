@@ -133,6 +133,9 @@
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
+#
+# runtime/remove-runtime-user.sh removes the user, its home and
+# /var/lib/ostack-agent again (see its header).
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin
 export LC_ALL=C
