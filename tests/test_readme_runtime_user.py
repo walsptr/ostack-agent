@@ -379,7 +379,17 @@ UPGRADE_PHRASES = (
     "sudo runtime/setup-runtime-user.sh --upgrade",
     "sudo runtime/setup-runtime-user.sh --upgrade --no-extras",
     "with `run without --upgrade first` and changes nothing (no `useradd`)",
-    "cannot be combined with `--claude-binary` or `--claude-version` (exit 2 before any change)",
+    "cannot be combined with `--claude-binary` (exit 2 before any change)",
+    "sudo runtime/setup-runtime-user.sh --upgrade --claude-version 2.1.7",
+    "`--claude-version` accepts only an exact version `X.Y.Z`; `stable`, `latest` or anything"
+    " else exits 2 before any change, without echoing the value",
+    "only with `--claude-version X.Y.Z`, after the deploy copy and the venv were upgraded",
+    "a symlink or non-directory stops with exit 1 before any download",
+    "never piped into a shell; root never opens it",
+    "the temporary file is always removed; its output is never shown",
+    "must report exactly the requested version: `provider CLI: upgraded (version X.Y.Z)`",
+    "`provider CLI not upgraded (the upgraded deploy copy and venv are kept;",
+    "unless `--claude-version X.Y.Z` is given; without it the CLI is neither run nor downloaded",
     "root only reads the checkout",
     "renamed to `~/ostack-agent.previous` and the new one renamed into place (`mv -T`",
     "the temporary directory is removed and the old copy stays as it was",
@@ -413,6 +423,15 @@ def test_readme_upgrade_matches_script() -> None:
     assert "--force-reinstall --no-deps" in script
     assert '--upgrade "$PIP_TARGET"' in script
     assert 'as_agent mv -T -- "$DEPLOY_DIR" "$PREV_DEPLOY_DIR"' in script
+    # --upgrade --claude-version X.Y.Z (README text matches the script).
+    assert constants["CLAUDE_INSTALLER_URL"] == "https://claude.ai/install.sh"
+    assert constants["CLAUDE_BIN"] == home + "/.local/bin/claude"
+    assert "readonly CLAUDE_PIN_RE='^[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}$'" in script
+    assert '"--upgrade --claude-version must be X.Y.Z (see --help)"' in script
+    assert '"--upgrade cannot be used with --claude-binary (see --help)"' in script
+    assert 'say "provider CLI: upgraded (version $CLAUDE_VERSION)"' in script
+    assert "provider CLI not upgraded (the upgraded deploy copy and venv are" in script
+    assert "upgrade_provider_cli" in script
     assert "(see [Upgrade](#upgrade-setup-runtime-usersh---upgrade) below)" in (
         _normalized(_subsection("### 1. Install"))
     )

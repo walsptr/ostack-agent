@@ -74,9 +74,19 @@
 # kept at ~/ostack-agent.previous (exit 1). The upgrade never touches
 # ~/.config/ostack-agent (config.yaml, provider token), clouds.yaml (neither
 # read nor chmod), ~/.ssh (keys, known_hosts, config; no ssh-keygen),
-# /var/lib/ostack-agent/ostack-ro.pub, ~/.local/bin/claude or the audit log
-# in ~/.local/state/ostack-agent. The final /home/stack check still runs.
-# --upgrade is not accepted with --claude-binary or --claude-version.
+# /var/lib/ostack-agent/ostack-ro.pub, ~/.local/bin/claude (unless
+# --claude-version is given) or the audit log in ~/.local/state/ostack-agent.
+# The final /home/stack check still runs.
+# --upgrade --claude-version X.Y.Z also moves the Claude CLI to that pinned
+# version (only a strict X.Y.Z, no stable/latest; exit 2 before any change)
+# after the deploy copy and venv were upgraded: the same ~/.local checks and
+# the same official installer run as the online install of a first run (as
+# the agent, downloaded to a file, never piped into a shell, root never opens
+# it, temporary file always removed), then the new CLI is run once
+# ("claude --version") and its version must be exactly the pin. A failed
+# download or installer, a missing CLI or another or unreadable version stops
+# (exit 1) with a fixed message; the upgraded deploy copy and venv are kept.
+# --upgrade is not accepted with --claude-binary.
 #
 # Everything inside the user's home is created by the user itself (runuser
 # with a clean environment), so root never writes through paths that user
@@ -89,8 +99,9 @@
 # user (at most once, see above); --claude-binary <path> installs the Claude CLI from that
 # file when it is missing (at most once); --claude-version
 # <stable|latest|X.Y.Z> picks the channel or version of the online install
-# (at most once, default stable, not with --claude-binary). Any other
-# argument is a usage error; no argument value is ever echoed.
+# (at most once, default stable, not with --claude-binary; with --upgrade
+# only X.Y.Z, see above). Any other
+# argument is a usage error; no unvalidated argument value is ever echoed.
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
@@ -142,6 +153,8 @@ readonly CLAUDE_FETCH_SECONDS=60
 readonly CLAUDE_INSTALL_SECONDS=900
 # Accepted --claude-version values: a channel or a strict X.Y.Z version.
 readonly CLAUDE_CHANNEL_RE='^(stable|latest|[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$'
+# With --upgrade only a pinned version is accepted (no channel).
+readonly CLAUDE_PIN_RE='^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -174,7 +187,7 @@ fail() {
 usage() {
     say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH |"
     say "                             --claude-version stable|latest|X.Y.Z] [-h|--help]"
-    say "       setup-runtime-user.sh --upgrade [--no-extras]"
+    say "       setup-runtime-user.sh --upgrade [--no-extras] [--claude-version X.Y.Z]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
@@ -183,7 +196,9 @@ usage() {
     say "  --upgrade    update the deploy copy and the venv of an existing $AGENT_USER"
     say "               to this checkout (package reinstalled, extras unless"
     say "               --no-extras); config, clouds.yaml, ssh keys, the public key"
-    say "               copy, the Claude CLI and the audit log are never touched"
+    say "               copy and the audit log are never touched; the Claude CLI"
+    say "               only with --claude-version X.Y.Z (official installer, the"
+    say "               new CLI must report exactly that version)"
     say "  --claude-binary PATH"
     say "               install the Claude CLI offline from this file (absolute"
     say "               path, regular executable file owned by root or the invoking"
@@ -192,7 +207,8 @@ usage() {
     say "  --claude-version stable|latest|X.Y.Z"
     say "               channel or version for the online install of a missing"
     say "               Claude CLI with the official installer (default stable;"
-    say "               downloaded to a file and run as $AGENT_USER)"
+    say "               downloaded to a file and run as $AGENT_USER); with --upgrade"
+    say "               only X.Y.Z, the version the Claude CLI is upgraded to"
     say "  -h, --help   show this help and exit"
 }
 
@@ -205,6 +221,27 @@ as_agent() {
 # True when the path exists (or is a dangling symlink), checked as the agent.
 agent_exists() {
     as_agent test -e "$1" || as_agent test -L "$1"
+}
+
+# True when $1 (the output of the agent's mktemp) is directly in directory $2
+# and its name is $3 followed by exactly six letters or digits (no "/").
+tmp_name_ok() {
+    local name=${1##*/}
+    [ "${1%/*}" = "$2" ] && [ "${name:0:${#3}}" = "$3" ] &&
+        [[ "${name:${#3}}" =~ ^[A-Za-z0-9]{6}$ ]]
+}
+
+# Stop after a failed provider CLI step: the arguments say what failed, the
+# last one is the end of the message of a first run. With --upgrade the end
+# is fixed instead: the CLI is not upgraded and the upgraded deploy copy and
+# venv are kept.
+cli_fail() {
+    local tail=${!#} what="${*:1:$#-1}"
+    if [ "$UPGRADE" -eq 1 ]; then
+        fail 1 "$what; provider CLI not upgraded (the upgraded deploy copy and venv are" \
+            "kept; rerun --upgrade --claude-version X.Y.Z to retry)"
+    fi
+    fail 1 "$what; $tail"
 }
 
 # Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), UPGRADE (0 or 1),
@@ -261,11 +298,16 @@ parse_args() {
     fi
 }
 
-# --upgrade leaves the Claude CLI alone: refuse the CLI options with it
-# before any host change (no value is echoed).
+# --upgrade changes the Claude CLI only to a pinned version: refuse
+# --claude-binary and a channel (stable/latest) with it before any host
+# change (no value is echoed).
 check_upgrade() {
-    if [ "$UPGRADE" -eq 1 ] && { [ -n "$CLAUDE_SRC" ] || [ "$CLAUDE_VERSION_GIVEN" -eq 1 ]; }; then
-        fail 2 "--upgrade cannot be used with --claude-binary or --claude-version (see --help)"
+    [ "$UPGRADE" -eq 1 ] || return 0
+    if [ -n "$CLAUDE_SRC" ]; then
+        fail 2 "--upgrade cannot be used with --claude-binary (see --help)"
+    fi
+    if [ "$CLAUDE_VERSION_GIVEN" -eq 1 ] && [[ ! "$CLAUDE_VERSION" =~ $CLAUDE_PIN_RE ]]; then
+        fail 2 "--upgrade --claude-version must be X.Y.Z (see --help)"
     fi
 }
 
@@ -383,10 +425,8 @@ upgrade_deploy_copy() {
     fi
     tmp=$(as_agent mktemp -d -- "$NEW_DEPLOY_TEMPLATE") ||
         fail 1 "cannot create a temporary directory in $AGENT_HOME; nothing was changed"
-    case "$tmp" in
-        "$AGENT_HOME"/.ostack-agent.new.??????) ;;
-        *) fail 1 "unexpected temporary directory name; deploy copy not changed" ;;
-    esac
+    tmp_name_ok "$tmp" "$AGENT_HOME" .ostack-agent.new. ||
+        fail 1 "unexpected temporary directory name; deploy copy not changed"
     # Root only reads the repo; the user extracts into its own directory.
     if ! tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
         -cf - -- "${DEPLOY_ITEMS[@]}" |
@@ -447,8 +487,13 @@ upgrade_venv() {
             say "warning: previous deploy copy $PREV_DEPLOY_DIR left in place"
         fi
     fi
-    say "upgrade: config, clouds.yaml, ssh keys, the public key copy, the Claude CLI"
-    say "  and the audit log were not touched"
+    if [ "$CLAUDE_VERSION_GIVEN" -eq 1 ]; then
+        say "upgrade: config, clouds.yaml, ssh keys, the public key copy"
+        say "  and the audit log were not touched"
+    else
+        say "upgrade: config, clouds.yaml, ssh keys, the public key copy, the Claude CLI"
+        say "  and the audit log were not touched"
+    fi
 }
 
 # Print the agent's public key and publish a root-owned copy in PUB_FILE.
@@ -503,18 +548,28 @@ publish_pubkey() {
     say "public key copy $verb: $PUB_FILE (root:root 0644, for install.yml)"
 }
 
-# Print the version of the provider CLI just installed (from --claude-binary
-# or by the official installer run by this script),
-# run as the agent in a new session without a controlling terminal (setsid,
-# stdin /dev/null, stderr dropped, stdout a pipe), so it cannot reach the
-# terminal of root. Only a strict X.Y.Z match is printed, never the raw
-# output. An existing CLI (agent-controlled) is never executed.
-report_claude_version() {
+# Read the version of the provider CLI just installed (from --claude-binary
+# or by the official installer run by this script, also with --upgrade
+# --claude-version), run as the agent in a new session without a controlling
+# terminal (setsid, stdin /dev/null, stderr dropped, stdout a pipe), so it
+# cannot reach the terminal of root. Sets INSTALLED_VERSION to a strict X.Y.Z
+# match or empty, never to the raw output. Without the installer or
+# --claude-binary an existing CLI (agent-controlled) is never executed.
+read_claude_version() {
     local out
+    INSTALLED_VERSION=
     if out=$(as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 30 "$CLAUDE_BIN" --version \
         2>/dev/null </dev/null | head -c 256) &&
         [[ "${out%%$'\n'*}" =~ $CLAUDE_VERSION_RE ]]; then
-        say "provider CLI: installed (version ${BASH_REMATCH[1]})"
+        INSTALLED_VERSION=${BASH_REMATCH[1]}
+    fi
+}
+
+# Print the version read by read_claude_version (first run only).
+report_claude_version() {
+    read_claude_version
+    if [ -n "$INSTALLED_VERSION" ]; then
+        say "provider CLI: installed (version $INSTALLED_VERSION)"
     else
         say "provider CLI: installed (version unknown)"
     fi
@@ -545,47 +600,89 @@ agent_fetch_installer() {
 # bash (an argument, never stdin or a pipe) in a new session without
 # terminal, stdin /dev/null, output dropped, under a fixed time limit.
 # Root never runs or opens the download. Any failure removes the temporary
-# file and stops (exit 1) with a fixed message.
+# file and stops (exit 1) with a fixed message. With --upgrade the same
+# installer moves an existing CLI to the pinned CLAUDE_VERSION; the version
+# is then only read into INSTALLED_VERSION (checked by the caller).
 install_claude_online() {
-    local tmp size
-    say "provider CLI: $CLAUDE_BIN missing; installing it online with the official"
-    say "  installer as $AGENT_USER ($CLAUDE_VERSION)"
+    local tmp size offline
+    offline="provider CLI not installed. Install it offline with --claude-binary"
+    offline+=" /absolute/path/to/claude, or run the online install on a bastion or host"
+    offline+=" with internet access. The earlier steps are done and kept; rerun with one"
+    offline+=" of these to finish the setup"
+    if [ "$UPGRADE" -eq 0 ]; then
+        say "provider CLI: $CLAUDE_BIN missing; installing it online with the official"
+        say "  installer as $AGENT_USER ($CLAUDE_VERSION)"
+    fi
     if ! agent_fetch_installer /dev/null "$CLAUDE_PROBE_SECONDS"; then
-        fail 1 "cannot reach the official Claude CLI installer over HTTPS as $AGENT_USER;" \
-            "provider CLI not installed. Install it offline with --claude-binary" \
-            "/absolute/path/to/claude, or run the online install on a bastion or host" \
-            "with internet access. The earlier steps are done and kept; rerun with one of" \
-            "these to finish the setup"
+        cli_fail "cannot reach the official Claude CLI installer over HTTPS as $AGENT_USER" \
+            "$offline"
     fi
     tmp=$(as_agent mktemp -- "$LOCAL_DIR/.claude-install.XXXXXX") ||
-        fail 1 "cannot create a temporary file in $LOCAL_DIR; provider CLI not installed"
-    case "$tmp" in
-        "$LOCAL_DIR"/.claude-install.??????) ;;
-        *) fail 1 "unexpected temporary file name; provider CLI not installed" ;;
-    esac
+        cli_fail "cannot create a temporary file in $LOCAL_DIR" "provider CLI not installed"
+    tmp_name_ok "$tmp" "$LOCAL_DIR" .claude-install. ||
+        cli_fail "unexpected temporary file name" "provider CLI not installed"
     if ! { agent_fetch_installer "$tmp" "$CLAUDE_FETCH_SECONDS" &&
         size=$(as_agent stat -c %s -- "$tmp") &&
         [[ "$size" =~ ^[0-9]{1,10}$ ]] && [ "$size" -gt 0 ] &&
         [ "$size" -le "$CLAUDE_INSTALLER_MAX_BYTES" ] &&
         [ "$(as_agent head -c 2 -- "$tmp")" = '#!' ]; }; then
         as_agent rm -f -- "$tmp"
-        fail 1 "downloading the official Claude CLI installer failed (or it is empty," \
-            "too large or not a script); temporary file removed; provider CLI not installed"
+        cli_fail "downloading the official Claude CLI installer failed (or it is empty," \
+            "too large or not a script); temporary file removed" "provider CLI not installed"
     fi
     if ! as_agent /usr/bin/setsid -w /usr/bin/timeout -k 10 "$CLAUDE_INSTALL_SECONDS" \
         /usr/bin/bash -- "$tmp" "$CLAUDE_VERSION" </dev/null >/dev/null 2>&1; then
         as_agent rm -f -- "$tmp"
-        fail 1 "the official Claude CLI installer failed or timed out; temporary file" \
-            "removed; provider CLI not installed (rerun to retry, or use --claude-binary)"
+        cli_fail "the official Claude CLI installer failed or timed out; temporary file" \
+            "removed" "provider CLI not installed (rerun to retry, or use --claude-binary)"
     fi
     if ! as_agent test -e "$CLAUDE_BIN"; then
         as_agent rm -f -- "$tmp"
-        fail 1 "the official Claude CLI installer finished but $CLAUDE_BIN is missing;" \
-            "temporary file removed; provider CLI not installed"
+        cli_fail "the official Claude CLI installer finished but $CLAUDE_BIN is missing;" \
+            "temporary file removed" "provider CLI not installed"
     fi
-    say "provider CLI installed: $CLAUDE_BIN (official installer)"
-    report_claude_version
+    if [ "$UPGRADE" -eq 1 ]; then
+        read_claude_version
+    else
+        say "provider CLI installed: $CLAUDE_BIN (official installer)"
+        report_claude_version
+    fi
     as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"
+}
+
+# ~/.local and ~/.local/bin of the agent: a symlink or non-directory stops
+# (exit 1) before any download; missing ones are created as the agent.
+prepare_local_dirs() {
+    local d
+    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
+        if as_agent test -L "$d"; then
+            cli_fail "$d is a symlink; remove it first" "provider CLI not installed"
+        fi
+        if as_agent test -e "$d" && ! as_agent test -d "$d"; then
+            cli_fail "$d is not a directory; remove it first" "provider CLI not installed"
+        fi
+    done
+    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
+        if ! as_agent test -d "$d"; then
+            as_agent mkdir -m 0700 -- "$d" ||
+                cli_fail "cannot create $d" "provider CLI not installed"
+        fi
+    done
+}
+
+# --upgrade --claude-version X.Y.Z: run the official installer with the pin
+# (install_claude_online, after the deploy copy and venv were upgraded), then
+# the new CLI must report exactly that version. Its output is never shown.
+upgrade_provider_cli() {
+    say "provider CLI: upgrading $CLAUDE_BIN to version $CLAUDE_VERSION with the"
+    say "  official installer as $AGENT_USER"
+    prepare_local_dirs
+    install_claude_online
+    if [ -z "$INSTALLED_VERSION" ] || [ "$INSTALLED_VERSION" != "$CLAUDE_VERSION" ]; then
+        cli_fail "$CLAUDE_BIN does not report the requested version after the installer" \
+            "provider CLI not installed"
+    fi
+    say "provider CLI: upgraded (version $CLAUDE_VERSION)"
 }
 
 # Claude CLI of the agent at CLAUDE_BIN: an existing one is kept (no network
@@ -595,36 +692,21 @@ install_claude_online() {
 # is a hard link (ln fails when CLAUDE_BIN appeared meanwhile, so it is
 # never overwritten), then the temporary name is removed.
 setup_provider_cli() {
-    local d tmp
+    local tmp
     if agent_exists "$CLAUDE_BIN"; then
         say "provider CLI $CLAUDE_BIN exists; skipped (not overwritten)"
         say "provider CLI: installed (version not checked; an existing CLI is never run)"
         return 0
     fi
-    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
-        if as_agent test -L "$d"; then
-            fail 1 "$d is a symlink; remove it first; provider CLI not installed"
-        fi
-        if as_agent test -e "$d" && ! as_agent test -d "$d"; then
-            fail 1 "$d is not a directory; remove it first; provider CLI not installed"
-        fi
-    done
-    for d in "$LOCAL_DIR" "$LOCAL_BIN_DIR"; do
-        if ! as_agent test -d "$d"; then
-            as_agent mkdir -m 0700 -- "$d" ||
-                fail 1 "cannot create $d; provider CLI not installed"
-        fi
-    done
+    prepare_local_dirs
     if [ -z "$CLAUDE_SRC" ]; then
         install_claude_online
         return 0
     fi
     tmp=$(as_agent mktemp -- "$LOCAL_BIN_DIR/.claude.XXXXXX") ||
         fail 1 "cannot create a temporary file in $LOCAL_BIN_DIR; provider CLI not installed"
-    case "$tmp" in
-        "$LOCAL_BIN_DIR"/.claude.??????) ;;
-        *) fail 1 "unexpected temporary file name; provider CLI not installed" ;;
-    esac
+    tmp_name_ok "$tmp" "$LOCAL_BIN_DIR" .claude. ||
+        fail 1 "unexpected temporary file name; provider CLI not installed"
     if ! { [ ! -L "$CLAUDE_SRC" ] && [ -f "$CLAUDE_SRC" ] &&
         copy_claude_binary "$tmp" 2>/dev/null <"$CLAUDE_SRC" &&
         [ "$(as_agent stat -c %s -- "$tmp")" = "$CLAUDE_SRC_SIZE" ] &&
@@ -699,6 +781,9 @@ chmod 0700 "$AGENT_HOME"
 if [ "$UPGRADE" -eq 1 ]; then
     upgrade_deploy_copy
     upgrade_venv
+    if [ "$CLAUDE_VERSION_GIVEN" -eq 1 ]; then
+        upgrade_provider_cli
+    fi
 else
     for d in "$SSH_DIR" "$OS_CONFIG_DIR"; do
         if as_agent test -L "$d"; then

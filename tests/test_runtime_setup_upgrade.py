@@ -8,6 +8,8 @@ records every argv and then runs it for real through ``env -i`` (pip, venv
 creation and the /home/stack read check are answered by the fake), so every
 file in the "home" is written by a command that went through runuser.
 Usage errors run the real script, which stops before any change.
+The network is never used: the curl call of the agent is answered by
+fake_curl, which writes a fake official installer (FAKE_BODY).
 """
 
 import os
@@ -58,11 +60,40 @@ install() { fake_log install "$@"; return 1; }
 mktemp() { fake_log mktemp "$@"; return 1; }
 mv() { fake_log mv "$@"; return 1; }
 rm() { fake_log rm "$@"; return 1; }
+fake_curl() {
+    local out= url= prev= x
+    for x in "$@"; do
+        case "$prev" in
+            --output) out=$x ;;
+            --url) url=$x ;;
+        esac
+        prev=$x
+    done
+    printf '%s %s\n' "$url" "$out" >>"$FAKE_CURL_LOG"
+    if [ "$out" = /dev/null ]; then
+        [ "$FAKE_CURL" != offline ]
+        return
+    fi
+    [ "$FAKE_CURL" != fetch-fail ] || return 22
+    printf '%s' "$FAKE_BODY" >"$out"
+}
 runuser() {
     fake_log runuser "$@"
     local a=("$@")
     shift 8
     case "$1" in
+        /usr/bin/timeout)
+            if [ "${5:-}" = /usr/bin/curl ]; then
+                fake_curl "$@"
+                return
+            fi
+            ;;
+        mktemp)
+            if [ -n "$FAKE_MKTEMP" ] && [ "$2" = -d ]; then
+                printf '%s\n' "$FAKE_MKTEMP"
+                return 0
+            fi
+            ;;
         */bin/pip)
             if [ "$FAKE_PIP_RC" = force ]; then
                 [ "$5" != --force-reinstall ]
@@ -164,12 +195,18 @@ def _home(tmp_path, deploy=True, venv=True):
     return home
 
 
-def _snapshot(home):
+def _snapshot(home, cli=True):
+    """Protected files and dirs; without the Claude CLI when ``cli`` is false."""
     snap = {}
+    skip = () if cli else (".local/bin/claude", ".local/bin")
     for rel in PROTECTED:
+        if rel in skip:
+            continue
         st = (home / rel).stat()
         snap[rel] = ((home / rel).read_bytes(), st.st_mode, st.st_mtime_ns)
     for rel in (".ssh", ".config/openstack", ".config/ostack-agent", ".local/bin"):
+        if rel in skip:
+            continue
         st = (home / rel).stat()
         snap[rel] = (sorted(p.name for p in (home / rel).iterdir()), st.st_mode, st.st_mtime_ns)
     return snap
@@ -190,6 +227,10 @@ def _run(tmp_path, args=("--upgrade",), **fake):
         "FAKE_STACK": fake.get("stack", "unreadable"),
         "FAKE_TAR": fake.get("tar", "ok"),
         "FAKE_MV": fake.get("mv", "ok"),
+        "FAKE_MKTEMP": fake.get("mktemp", ""),
+        "FAKE_CURL": fake.get("curl", "ok"),
+        "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+        "FAKE_BODY": _installer(tmp_path, fake.get("installer", "ok")),
     }
     result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
         [BASH, str(probe), *args],
@@ -522,10 +563,8 @@ def _run_real(args, tmp_path):
     )
 
 
-CONFLICT = (
-    "setup-runtime-user: --upgrade cannot be used with --claude-binary or --claude-version"
-    " (see --help)\n"
-)
+CONFLICT = "setup-runtime-user: --upgrade cannot be used with --claude-binary (see --help)\n"
+PIN_ONLY = "setup-runtime-user: --upgrade --claude-version must be X.Y.Z (see --help)\n"
 
 
 @pytest.mark.parametrize(
@@ -534,9 +573,23 @@ CONFLICT = (
         (["--upgrade", "--upgrade"], "setup-runtime-user: --upgrade given more than once\n"),
         (["--upgrade", "--claude-binary", f"/{MARK}"], CONFLICT),
         (["--claude-binary", f"/{MARK}", "--upgrade"], CONFLICT),
-        (["--upgrade", "--claude-version", "latest"], CONFLICT),
-        (["--upgrade", "--claude-version", MARK], CONFLICT),
-        (["--upgrade", "--no-extras", "--claude-version", "stable"], CONFLICT),
+        (["--upgrade", "--claude-binary", f"/{MARK}", "--claude-version", "2.1.5"], CONFLICT),
+        (["--upgrade", "--claude-version", "latest"], PIN_ONLY),
+        (["--claude-version", "stable", "--upgrade"], PIN_ONLY),
+        (["--upgrade", "--claude-version", MARK], PIN_ONLY),
+        (["--upgrade", "--claude-version", "2.1"], PIN_ONLY),
+        (["--upgrade", "--claude-version", "2.1.5 "], PIN_ONLY),
+        (["--upgrade", "--claude-version", "2.1.5\n"], PIN_ONLY),
+        (["--upgrade", "--claude-version", "v2.1.5"], PIN_ONLY),
+        (["--upgrade", "--no-extras", "--claude-version", "stable"], PIN_ONLY),
+        (
+            ["--upgrade", "--claude-version", "2.1.5", "--claude-version", "2.1.5"],
+            "setup-runtime-user: --claude-version given more than once\n",
+        ),
+        (
+            ["--upgrade", "--claude-version"],
+            "setup-runtime-user: --claude-version needs a value (see --help)\n",
+        ),
     ],
 )
 def test_upgrade_usage_errors_exit_2_not_echoed(tmp_path, args, stderr):
@@ -549,7 +602,14 @@ def test_upgrade_usage_errors_exit_2_not_echoed(tmp_path, args, stderr):
 
 
 @NOT_ROOT
-@pytest.mark.parametrize("args", [["--upgrade"], ["--upgrade", "--no-extras"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--upgrade"],
+        ["--upgrade", "--no-extras"],
+        ["--upgrade", "--claude-version", "2.1.5"],
+    ],
+)
 def test_upgrade_non_root_exits_2_without_changes(tmp_path, args):
     result = _run_real(args, tmp_path)
     assert result.returncode == 2
@@ -560,8 +620,14 @@ def test_upgrade_non_root_exits_2_without_changes(tmp_path, args):
 def test_help_and_header_document_upgrade(tmp_path):
     result = _run_real(["--upgrade", "--help"], tmp_path)
     assert result.returncode == 0
-    assert "       setup-runtime-user.sh --upgrade [--no-extras]" in result.stdout
+    assert (
+        "       setup-runtime-user.sh --upgrade [--no-extras] [--claude-version X.Y.Z]"
+        in result.stdout
+    )
     assert "  --upgrade    update the deploy copy and the venv of an existing" in result.stdout
+    help_text = " ".join(result.stdout.split())
+    assert "the Claude CLI only with --claude-version X.Y.Z (official installer" in help_text
+    assert "with --upgrade only X.Y.Z, the version the Claude CLI is upgraded to" in help_text
     header = []
     for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
         if not line.startswith("#"):
@@ -577,7 +643,13 @@ def test_help_and_header_document_upgrade(tmp_path):
         "The previous copy is removed only after pip succeeds",
         "never touches ~/.config/ostack-agent",
         "The final /home/stack check still runs.",
-        "not accepted with --claude-binary or --claude-version",
+        "~/.local/bin/claude (unless --claude-version is given)",
+        "--upgrade --claude-version X.Y.Z also moves the Claude CLI to that pinned version",
+        "(only a strict X.Y.Z, no stable/latest; exit 2 before any change)",
+        "its version must be exactly the pin",
+        "the upgraded deploy copy and venv are kept",
+        "--upgrade is not accepted with --claude-binary.",
+        "with --upgrade only X.Y.Z",
     ):
         assert phrase in text, phrase
 
@@ -590,3 +662,283 @@ def test_upgrade_paths_are_fixed_constants():
         assert text.count(f"{name}=") == 1, name
         assert f"${{{name}:" not in text
         assert f"export {name}" not in text
+
+
+# --upgrade --claude-version X.Y.Z: the Claude CLI moved to a pinned version
+# with the official installer (fake curl and fake installer, no network).
+
+INSTALLER_URL = "https://claude.ai/install.sh"
+PIN = "2.1.7"
+NOISE = "installer-noise SECRET-TOKEN"
+
+# Fake official installer (written by fake_curl, run by the script as the
+# agent under env -i, so HOME is the test home): logs how it was run, then
+# lays out the CLI like the real one (a symlink in ~/.local/bin to a version
+# file) for the requested version, or misbehaves as MODE says.
+FAKE_INSTALLER = r"""#!/bin/bash
+printf 'args=%s|stdin=%s\n' "$*" "$(readlink /proc/self/fd/0)" >>'{log}'
+echo "{noise}"
+echo "{noise}" >&2
+version=$1
+case '{mode}' in
+    fail) exit 3 ;;
+    noop) exit 0 ;;
+    remove) rm -f -- "$HOME/.local/bin/claude"; exit 0 ;;
+    other) version=9.9.9 ;;
+esac
+d="$HOME/.local/share/claude/versions"
+mkdir -p -- "$d"
+if [ '{mode}' = garbage ]; then
+    printf '#!/bin/sh\necho "{noise}"\n' >"$d/$version"
+else
+    printf '#!/bin/sh\nprintf "%s (Claude Code)\\n"\n' "$version" >"$d/$version"
+fi
+chmod 0755 "$d/$version"
+ln -sfn -- "$d/$version" "$HOME/.local/bin/claude"
+"""
+
+
+def _installer(tmp_path, mode):
+    log = tmp_path / "installer.log"
+    return FAKE_INSTALLER.format(log=log, mode=mode, noise=NOISE)
+
+
+def _curl_log(tmp_path):
+    log = tmp_path / "curl.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _installer_log(tmp_path):
+    log = tmp_path / "installer.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _install_leftovers(home):
+    local = home / ".local"
+    return sorted(p.name for p in local.iterdir() if p.name.startswith(".claude-install."))
+
+
+def _assert_cli_path_rest_untouched(calls, before, home, tmp_path):
+    """Everything but the Claude CLI is untouched; curl only to the fixed URL."""
+    assert _snapshot(home, cli=False) == before
+    for call in calls:
+        joined = " ".join(call)
+        for bad in ("{home}/.ssh", "{home}/.config", "/var/lib/ostack-agent", "clouds.yaml"):
+            assert bad.format(home=home) not in joined, call
+        assert f"{home}/.local/state" not in joined, call
+        assert "ssh-keygen" not in joined, call
+        if "/usr/bin/curl" in call:
+            assert call[0] == "runuser", call
+            assert call[call.index("--url") + 1] == INSTALLER_URL, call
+    for line in _curl_log(tmp_path):
+        assert line.split(" ")[0] == INSTALLER_URL
+    assert _root(calls) == [["chown", "ostack-agent:", str(home)], ["chmod", "0700", str(home)]]
+
+
+UPGRADE_CLI_TAIL = (
+    "; provider CLI not upgraded (the upgraded deploy copy and venv are kept; rerun --upgrade"
+    " --claude-version X.Y.Z to retry)\n"
+)
+
+
+def _assert_deploy_and_venv_upgraded(calls, home):
+    deploy = home / "ostack-agent"
+    assert (deploy / "src" / "ostack_agent" / "__init__.py").read_text() == "VERSION = 'new'\n"
+    assert not (home / "ostack-agent.previous").exists()
+    assert len(_pip(_agent(calls, home), home)) == 2
+
+
+def test_upgrade_claude_version_runs_official_installer_and_checks_pin(tmp_path):
+    home = _home(tmp_path)
+    before = _snapshot(home, cli=False)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-version", PIN))
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    _assert_deploy_and_venv_upgraded(calls, home)
+    claude = home / ".local" / "bin" / "claude"
+    assert claude.is_symlink()
+    assert os.readlink(claude) == f"{home}/.local/share/claude/versions/{PIN}"
+    assert f"provider CLI: upgraded (version {PIN})" in result.stdout
+    assert "OK: ostack-agent cannot read the checked /home/stack secrets" in result.stdout
+    assert "the audit log were not touched" in result.stdout
+    assert "the Claude CLI\n" not in result.stdout
+    assert NOISE not in result.stdout + result.stderr
+    agent = _agent(calls, home)
+    # Download: connectivity check, then a new file of the agent in ~/.local.
+    curl_log = _curl_log(tmp_path)
+    assert curl_log[0] == f"{INSTALLER_URL} /dev/null"
+    assert len(curl_log) == 2
+    tmp = curl_log[1].split(" ")[1]
+    assert tmp.startswith(f"{home}/.local/.claude-install.")
+    assert ["mktemp", "--", f"{home}/.local/.claude-install.XXXXXX"] in agent
+    # The installer file runs with bash as an argument, the pin, stdin /dev/null.
+    run = [
+        "/usr/bin/setsid",
+        "-w",
+        "/usr/bin/timeout",
+        "-k",
+        "10",
+        "900",
+        "/usr/bin/bash",
+        "--",
+        tmp,
+        PIN,
+    ]
+    assert run in agent
+    assert _installer_log(tmp_path) == [f"args={PIN}|stdin=/dev/null"]
+    version = ["/usr/bin/setsid", "-w", "/usr/bin/timeout", "-k", "5", "30", str(claude)]
+    assert [c for c in agent if c[:7] == version] == [version + ["--version"]]
+    assert ["rm", "-f", "--", tmp] in agent
+    assert _install_leftovers(home) == []
+    # The CLI step comes after the deploy copy and the venv were upgraded.
+    first_cli = next(i for i, c in enumerate(agent) if f"{home}/.local" in " ".join(c))
+    prev_rm = agent.index(["rm", "-rf", "--", f"{home}/ostack-agent.previous"])
+    assert prev_rm < first_cli
+    assert agent.index(_pip(agent, home)[-1]) < first_cli
+    _assert_cli_path_rest_untouched(calls, before, home, tmp_path)
+
+
+def test_upgrade_claude_version_with_no_extras(tmp_path):
+    home = _home(tmp_path)
+    before = _snapshot(home, cli=False)
+    result, calls, _ = _run(tmp_path, ("--no-extras", "--claude-version", PIN, "--upgrade"))
+    assert result.returncode == 0, result.stderr
+    assert f"provider CLI: upgraded (version {PIN})" in result.stdout
+    assert _pip(_agent(calls, home), home)[0][-1] == f"{home}/ostack-agent"
+    _assert_cli_path_rest_untouched(calls, before, home, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("fake", "reason", "installer_ran"),
+    [
+        (
+            {"curl": "offline"},
+            "cannot reach the official Claude CLI installer over HTTPS as ostack-agent",
+            False,
+        ),
+        (
+            {"curl": "fetch-fail"},
+            "downloading the official Claude CLI installer failed (or it is empty, too large"
+            " or not a script); temporary file removed",
+            False,
+        ),
+        (
+            {"installer": "fail"},
+            "the official Claude CLI installer failed or timed out; temporary file removed",
+            True,
+        ),
+        (
+            {"installer": "remove"},
+            "the official Claude CLI installer finished but {home}/.local/bin/claude is"
+            " missing; temporary file removed",
+            True,
+        ),
+        (
+            {"installer": "other"},
+            "{home}/.local/bin/claude does not report the requested version after the installer",
+            True,
+        ),
+        (
+            {"installer": "noop"},
+            "{home}/.local/bin/claude does not report the requested version after the installer",
+            True,
+        ),
+        (
+            {"installer": "garbage"},
+            "{home}/.local/bin/claude does not report the requested version after the installer",
+            True,
+        ),
+    ],
+)
+def test_upgrade_claude_version_failures_exit_1_keep_upgrade(tmp_path, fake, reason, installer_ran):
+    home = _home(tmp_path)
+    before = _snapshot(home, cli=False)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-version", PIN), **fake)
+    assert result.returncode == 1
+    assert result.stderr == "setup-runtime-user: " + reason.format(home=home) + UPGRADE_CLI_TAIL
+    assert NOISE not in result.stdout + result.stderr
+    assert "9.9.9" not in result.stdout + result.stderr
+    assert "provider CLI: upgraded" not in result.stdout
+    assert "OK:" not in result.stdout
+    _assert_deploy_and_venv_upgraded(calls, home)
+    assert bool(_installer_log(tmp_path)) == installer_ran
+    assert _install_leftovers(home) == []
+    _assert_cli_path_rest_untouched(calls, before, home, tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_upgrade_claude_version_refuses_local_bin_symlink_or_file(tmp_path, kind):
+    home = _home(tmp_path)
+    bin_dir = home / ".local" / "bin"
+    shutil.rmtree(bin_dir)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if kind == "symlink":
+        bin_dir.symlink_to(target)
+    else:
+        bin_dir.write_text("x\n")
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-version", PIN))
+    assert result.returncode == 1
+    what = "is a symlink" if kind == "symlink" else "is not a directory"
+    assert result.stderr == (
+        f"setup-runtime-user: {bin_dir} {what}; remove it first" + UPGRADE_CLI_TAIL
+    )
+    assert _curl_log(tmp_path) == []
+    assert not any("/usr/bin/curl" in c or ".claude-install." in " ".join(c) for c in calls)
+    assert list(target.iterdir()) == []
+    assert bin_dir.is_symlink() == (kind == "symlink")
+    _assert_deploy_and_venv_upgraded(calls, home)
+
+
+def test_upgrade_claude_version_creates_missing_local_bin(tmp_path):
+    home = _home(tmp_path)
+    shutil.rmtree(home / ".local" / "bin")
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-version", PIN))
+    assert result.returncode == 0, result.stderr
+    agent = _agent(calls, home)
+    assert ["mkdir", "-m", "0700", "--", f"{home}/.local/bin"] in agent
+    assert (home / ".local" / "bin" / "claude").is_symlink()
+    assert f"provider CLI: upgraded (version {PIN})" in result.stdout
+
+
+def test_upgrade_without_claude_version_never_runs_installer(tmp_path):
+    _home(tmp_path)
+    result, calls, _ = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert _curl_log(tmp_path) == []
+    assert _installer_log(tmp_path) == []
+    assert "provider CLI" not in result.stdout
+    assert "the Claude CLI\n  and the audit log were not touched" in result.stdout
+
+
+# Follow-up 2a: the name of the temporary deploy directory is checked on the
+# name alone (no "/") and on its parent directory.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "{home}/.ostack-agent.new.ab/cde",
+        "{home}/.ostack-agent.new.abc",
+        "{home}/.ostack-agent.new.abcdefg",
+        "{home}/.ostack-agent.new.abc-de",
+        "{home}/sub/.ostack-agent.new.abcdef",
+        "/elsewhere/.ostack-agent.new.abcdef",
+        "{home}/.ostack-agent.old.abcdef",
+        "abcdef",
+    ],
+)
+def test_upgrade_unexpected_temp_dir_name_stops_without_change(tmp_path, name):
+    home = _home(tmp_path)
+    before = _snapshot(home)
+    result, calls, _ = _run(tmp_path, mktemp=name.format(home=tmp_path / "home"))
+    assert result.returncode == 1
+    assert result.stderr == (
+        "setup-runtime-user: unexpected temporary directory name; deploy copy not changed\n"
+    )
+    assert (home / "ostack-agent" / "OLD_ONLY").exists()
+    assert not (home / "ostack-agent.previous").exists()
+    agent = _agent(calls, home)
+    assert not any(c[0] in ("tar", "mv", "rm") for c in agent)
+    assert _pip(agent, home) == []
+    _assert_protected_untouched(calls, before, home)

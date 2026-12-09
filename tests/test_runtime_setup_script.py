@@ -409,13 +409,12 @@ _ROOT_HOME_ALLOWED = {
     'if [ -L "$AGENT_HOME" ] || [ ! -d "$AGENT_HOME" ]; then',
     'chown "$AGENT_USER": "$AGENT_HOME"',
     'chmod 0700 "$AGENT_HOME"',
-    # case pattern on the agent's mktemp output (no file access by root)
-    '"$LOCAL_BIN_DIR"/.claude.??????) ;;',
-    '"$LOCAL_DIR"/.claude-install.??????) ;;',
-    '"$AGENT_HOME"/.ostack-agent.new.??????) ;;',
 }
+# tmp_name_ok only compares strings (the agent's mktemp output), cli_fail
+# only prints: no file access by root.
 _AGENT_PREFIX = re.compile(
-    r"^(as_agent |agent_exists |say |fail |readonly |for d in |(pub|tmp|out|size)=\$\(as_agent )"
+    r"^(as_agent |agent_exists |tmp_name_ok |say |fail |cli_fail |readonly |for d in "
+    r"|(pub|tmp|out|size)=\$\(as_agent )"
 )
 
 
@@ -1161,13 +1160,17 @@ def _cli_probe(hook=""):
         "usage",
         "as_agent",
         "agent_exists",
+        "tmp_name_ok",
+        "cli_fail",
         "parse_args",
         "check_claude_version",
         "check_claude_binary",
+        "read_claude_version",
         "report_claude_version",
         "copy_claude_binary",
         "agent_fetch_installer",
         "install_claude_online",
+        "prepare_local_dirs",
         "setup_provider_cli",
     )
     return "\n".join(
@@ -2019,12 +2022,12 @@ def test_installer_run_as_agent_in_new_session_with_limits():
         'if ! as_agent /usr/bin/setsid -w /usr/bin/timeout -k 10 "$CLAUDE_INSTALL_SECONDS" \\'
     )
     # Every line that names the downloaded file is a command of the agent
-    # (or the case check of its name, a message or the version report).
+    # (or the string check of its name, a message or the version report).
     for line in body:
         if "$tmp" in line and line not in runs:
             assert re.match(
                 r'^(if ! \{ )?(as_agent |agent_fetch_installer |size=\$\(as_agent |\[ "\$\(as_agent'
-                r'|case "\$tmp" in|tmp=\$\(as_agent )',
+                r'|tmp_name_ok "\$tmp" |tmp=\$\(as_agent )',
                 line,
             ), line
     for name, value in (

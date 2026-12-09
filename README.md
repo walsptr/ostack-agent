@@ -285,14 +285,17 @@ update the checkout and run:
 ```sh
 sudo runtime/setup-runtime-user.sh --upgrade
 sudo runtime/setup-runtime-user.sh --upgrade --no-extras   # without [osc,tui]
+sudo runtime/setup-runtime-user.sh --upgrade --claude-version 2.1.7   # also the Claude CLI
 ```
 
 The user `ostack-agent` must already exist; otherwise the script exits 1
 with `run without --upgrade first` and changes nothing (no `useradd`). The
 same sudoers and user checks as a first run apply (uid 0, `wheel`,
 supplementary groups, home). `--upgrade` may be given once and cannot be
-combined with `--claude-binary` or `--claude-version` (exit 2 before any
-change).
+combined with `--claude-binary` (exit 2 before any change). With
+`--upgrade`, `--claude-version` accepts only an exact version `X.Y.Z`;
+`stable`, `latest` or anything else exits 2 before any change, without
+echoing the value.
 
 What is updated, every step as `ostack-agent` (root only reads the
 checkout):
@@ -313,13 +316,29 @@ checkout):
   only after pip succeeds; when pip fails the script exits 1 and keeps it
   in `~/ostack-agent.previous` (check it, remove it as `ostack-agent`, then
   rerun `--upgrade`).
+- Claude CLI `~/.local/bin/claude`, only with `--claude-version X.Y.Z`,
+  after the deploy copy and the venv were upgraded: the same checks of
+  `~/.local` and `~/.local/bin` (a symlink or non-directory stops with exit
+  1 before any download) and the same official installer run as the online
+  install of a first run (the fixed `CLAUDE_INSTALLER_URL` downloaded as
+  `ostack-agent` to a temporary file, run with `bash` and the version as
+  its argument, never piped into a shell; root never opens it; the
+  temporary file is always removed; its output is never shown). Then the
+  new CLI is run once (`claude --version` as `ostack-agent`) and must
+  report exactly the requested version: `provider CLI: upgraded (version
+  X.Y.Z)`. No internet, a failed download or installer, a missing CLI or
+  another or unreadable version exits 1 with a fixed message that ends with
+  `provider CLI not upgraded (the upgraded deploy copy and venv are kept;
+  ...)`; rerun `--upgrade --claude-version X.Y.Z` to retry.
 - The final check of the `/home/stack` secrets still runs (`FAIL` → exit 1).
 
 What `--upgrade` never touches: `~/.config/ostack-agent/` (`config.yaml`,
 provider token), `~/.config/openstack/clouds.yaml` (neither read nor
 `chmod`), `~/.ssh/` (keys, `known_hosts`, `config`; no `ssh-keygen`), the
 public key copy `/var/lib/ostack-agent/ostack-ro.pub`, the Claude CLI
-`~/.local/bin/claude` and the audit log in `~/.local/state/ostack-agent/`.
+`~/.local/bin/claude` (unless `--claude-version X.Y.Z` is given; without it
+the CLI is neither run nor downloaded) and the audit log in
+`~/.local/state/ostack-agent/`.
 
 ### 2. Reader application credential (operator, human step)
 
