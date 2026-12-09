@@ -1,4 +1,4 @@
-"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c/d).
+"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c/d/e).
 
 Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 ``FAIL`` with a fixed hint). The checks of this module, in this order:
@@ -17,6 +17,18 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   the same descriptor; it is parsed only by ``yaml.safe_load``. Nothing of
   the file (values, secrets, ``auth_url``) is ever shown: only the cloud
   name from the validated config. No network, no process;
+- ``cloud-auth``: one light authentication with the agent's credential:
+  the read tool of this installation runs as a child process with the
+  fixed argv ``<venv bin>/ostack info quota`` (:data:`CLOUD_AUTH_ARGS`,
+  ``<venv bin>`` from :func:`ostack_agent.launcher.default_venv_bin`),
+  :data:`CLOUD_AUTH_TIMEOUT` seconds and an environment built from
+  nothing (:func:`_cloud_auth_env`: ``PATH``, ``LANG``, the passwd
+  ``HOME`` and ``OSTACK_CONFIG`` only when the caller set it to an absolute
+  path), so no ``OS_*`` variable of the caller can change the cloud. Exit
+  0 is a ``PASS``; anything else is a ``FAIL`` with a fixed hint. Its
+  output is never shown nor parsed. Skipped (``WARN``, no process) unless
+  the config is valid, sets ``cloud`` and the ``clouds`` check is
+  ``PASS`` or ``WARN``;
 - ``profile``: the deploy root (from the config, else
   :data:`ostack_agent.launcher.DEFAULT_DEPLOY_ROOT`) with its skills
   directory, the runtime profile (not a symlink, a regular file, sha256 =
@@ -56,11 +68,14 @@ A check that raises anything unexpected is a ``FAIL`` with the fixed
 constants: no path below a home directory, no file content, no secret.
 
 Read-only: no file is written and this process opens no socket. The
-local processes are the two fixed argument lists above, started by
+local processes are the three fixed argument lists above, started by
 :func:`run_process` (no shell, no stdin, stderr discarded,
-:data:`RUN_TIMEOUT`, an explicit minimal environment, never
-``os.environ``); their output is never shown, only a validated version
-number. The ``nodes`` check runs ssh through the runner of the read tool
+:data:`RUN_TIMEOUT` or :data:`CLOUD_AUTH_TIMEOUT`, an explicit minimal
+environment, never ``os.environ``); their output is never shown, only a
+validated version number. The network access to the cloud of
+``cloud-auth`` happens only in its child process (the read tool), never
+in this process: no OpenStack library is imported here. The ``nodes``
+check runs ssh through the runner of the read tool
 (:func:`ostack_agent.platform.rhosp.run_ssh`, the same environment and
 argv as ``ostack logs``/``ostack node``) and only ever sends ``version``.
 Every I/O function is injectable (:class:`DoctorIO`) so the checks are
@@ -122,6 +137,14 @@ CHILD_LANG = "C.UTF-8"
 CHILD_CWD = "/"
 #: Seconds before a child process is killed.
 RUN_TIMEOUT = 10
+#: The read tool started by ``cloud-auth`` (in the venv ``bin``) and its
+#: only arguments: the quotas of the credential's own project.
+OSTACK_TOOL = "ostack"
+CLOUD_AUTH_ARGS: Tuple[str, ...] = ("info", "quota")
+#: Seconds before the ``cloud-auth`` child process is killed.
+CLOUD_AUTH_TIMEOUT = 30
+#: The caller's variable passed on to the ``cloud-auth`` child (absolute only).
+CONFIG_ENV_VAR = "OSTACK_CONFIG"
 #: Bytes of child stdout kept before anything is parsed.
 MAX_STDOUT_BYTES = 4096
 #: The login file of the Claude CLI below the passwd home (only ``lstat``).
@@ -166,6 +189,20 @@ CLOUDS_NOT_APPCRED = (
     "clouds.yaml entry '{cloud}' is not an application credential; "
     "an operator creates the reader credential (README step 2: reader role, expiring)"
 )
+CLOUD_AUTH_SKIPPED = "cloud authentication not tried: fix the config and clouds checks first"
+CLOUD_AUTH_NO_TOOL = (
+    "the ostack tool of this installation is missing or not executable; reinstall ostack-agent"
+)
+CLOUD_AUTH_OK = "authenticated and read quotas with cloud '{cloud}'"
+CLOUD_AUTH_FAILED = (
+    "authentication or quota read with cloud '{cloud}' failed (wrong or expired credential, "
+    "Keystone unreachable or policy); run 'ostack info quota' as the agent user to see why"
+)
+CLOUD_AUTH_TIMED_OUT = (
+    "authentication with cloud '{cloud}' timed out after {seconds} seconds "
+    "(Keystone unreachable?); run 'ostack info quota' as the agent user to see why"
+)
+CLOUD_AUTH_NOT_STARTED = "the ostack tool could not be started; reinstall ostack-agent"
 PROFILE_OK = "deploy root, skills and runtime profile match this version"
 PROFILE_NO_ROOT = "deploy root or its .claude/skills directory is missing; check deploy_root"
 PROFILE_BAD = (
@@ -251,21 +288,29 @@ class DoctorIO:
     overcloudrc: Optional[str] = None  # None: OVERCLOUDRC_PATH at call time
     access_fn: Callable[[str, int], bool] = field(default=lambda path, mode: os.access(path, mode))
     passwd_home: Callable[[], str] = field(default=lambda: launcher.passwd_home(os.geteuid()))
-    # (argv, env) -> (returncode, stdout); raises TimeoutError or OSError.
-    run_fn: Callable[[List[str], Dict[str, str]], Tuple[int, bytes]] = field(
-        default=lambda argv, env: run_process(argv, env)
+    # (argv, env, timeout=None) -> (returncode, stdout); raises TimeoutError
+    # or OSError. ``timeout`` None means RUN_TIMEOUT.
+    run_fn: Callable[..., Tuple[int, bytes]] = field(
+        default=lambda argv, env, timeout=None: run_process(argv, env, timeout)
     )
     # The ssh runner of the ``nodes`` check (the RHOSP adapter's runner).
     ssh_runner: Callable[[List[str]], rhosp.RunResult] = field(
         default=lambda argv: rhosp.run_ssh(argv)
     )
+    # The venv ``bin`` holding the ``ostack`` read tool of ``cloud-auth``.
+    venv_bin: Callable[[], str] = field(default=lambda: launcher.default_venv_bin())
+    # One variable of this process's environment (only CONFIG_ENV_VAR is asked).
+    getenv: Callable[[str], Optional[str]] = field(default=lambda name: os.environ.get(name))
 
 
-def run_process(argv: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
+def run_process(
+    argv: List[str], env: Dict[str, str], timeout: Optional[float] = None
+) -> Tuple[int, bytes]:
     """Default runner: argv list, no shell, no stdin, stderr discarded.
 
     The child gets exactly ``env`` (never ``os.environ``), the working
-    directory :data:`CHILD_CWD` and :data:`RUN_TIMEOUT` seconds. Only the
+    directory :data:`CHILD_CWD` and ``timeout`` seconds (None:
+    :data:`RUN_TIMEOUT`). Only the
     first :data:`MAX_STDOUT_BYTES` of stdout are returned. A timeout is
     raised as :class:`TimeoutError`; ``FileNotFoundError`` and other
     ``OSError`` propagate (the checks map them to fixed hints).
@@ -280,7 +325,7 @@ def run_process(argv: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=RUN_TIMEOUT,
+            timeout=RUN_TIMEOUT if timeout is None else timeout,
             check=False,
             env=dict(env),
             cwd=CHILD_CWD,
@@ -301,9 +346,10 @@ def _child_env(home: Optional[str] = None) -> Dict[str, str]:
 
 @dataclass
 class _State:
-    """What one check passes to the next (the loaded config)."""
+    """What one check passes to the next (the loaded config, the clouds state)."""
 
     config: Optional[Config] = None
+    clouds: Optional[str] = None  # the state of the ``clouds`` check
 
 
 def check_config(io: DoctorIO, state: _State) -> CheckResult:
@@ -384,6 +430,12 @@ def _cloud_entry(data: bytes, cloud: str) -> Dict[Any, Any]:
 
 
 def check_clouds(io: DoctorIO, state: _State) -> CheckResult:
+    result = _clouds_result(io, state)
+    state.clouds = result.state  # read by check_cloud_auth
+    return result
+
+
+def _clouds_result(io: DoctorIO, state: _State) -> CheckResult:
     name = "clouds"
     config = state.config
     if config is None:
@@ -403,6 +455,62 @@ def check_clouds(io: DoctorIO, state: _State) -> CheckResult:
     if entry.get("auth_type") != CLOUDS_AUTH_TYPE:
         return CheckResult(name, WARN, CLOUDS_NOT_APPCRED.format(cloud=cloud))
     return CheckResult(name, PASS, CLOUDS_OK.format(cloud=cloud))
+
+
+def _cloud_auth_env(home: str, config_path: Optional[str]) -> Dict[str, str]:
+    """The whole environment of the ``cloud-auth`` child (nothing inherited).
+
+    ``HOME`` makes the child use the agent's ``config.yaml`` and
+    ``clouds.yaml``; ``OSTACK_CONFIG`` is kept only when it is an absolute
+    path, so the child loads the config the ``config`` check loaded.
+    """
+    env = {"PATH": CHILD_PATH, "LANG": CHILD_LANG, "HOME": home}
+    if isinstance(config_path, str) and os.path.isabs(config_path):
+        env[CONFIG_ENV_VAR] = config_path
+    return env
+
+
+def _ostack_tool(io: DoctorIO) -> Optional[str]:
+    """The path of the ``ostack`` read tool when it is an executable file, else None."""
+    venv_bin = io.venv_bin()
+    if not isinstance(venv_bin, str) or not os.path.isabs(venv_bin):
+        return None
+    path = os.path.join(os.path.normpath(venv_bin), OSTACK_TOOL)
+    try:
+        mode = io.stat_fn(path).st_mode
+    except OSError:
+        return None
+    if not stat.S_ISREG(mode) or not io.access_fn(path, os.X_OK):
+        return None
+    return path
+
+
+def check_cloud_auth(io: DoctorIO, state: _State) -> CheckResult:
+    name = "cloud-auth"
+    config = state.config
+    if config is None or not config.cloud or state.clouds not in (PASS, WARN):
+        return CheckResult(name, WARN, CLOUD_AUTH_SKIPPED)  # no process
+    cloud = config.cloud  # validated by the config loader (a plain name)
+    home = io.passwd_home()
+    if not isinstance(home, str) or not os.path.isabs(home):
+        return CheckResult(name, WARN, CLOUD_AUTH_SKIPPED)
+    tool = _ostack_tool(io)
+    if tool is None:
+        return CheckResult(name, FAIL, CLOUD_AUTH_NO_TOOL)
+    argv = [tool, *CLOUD_AUTH_ARGS]
+    env = _cloud_auth_env(os.path.normpath(home), io.getenv(CONFIG_ENV_VAR))
+    try:
+        code, _out = io.run_fn(argv, env, timeout=CLOUD_AUTH_TIMEOUT)
+    except TimeoutError:
+        return CheckResult(
+            name, FAIL, CLOUD_AUTH_TIMED_OUT.format(cloud=cloud, seconds=CLOUD_AUTH_TIMEOUT)
+        )
+    except OSError:
+        return CheckResult(name, FAIL, CLOUD_AUTH_NOT_STARTED)
+    # Only the exit code: the output of the read tool is never shown nor parsed.
+    if code == 0:
+        return CheckResult(name, PASS, CLOUD_AUTH_OK.format(cloud=cloud))
+    return CheckResult(name, FAIL, CLOUD_AUTH_FAILED.format(cloud=cloud))
 
 
 def _profile_kwargs(io: DoctorIO) -> dict:
@@ -552,6 +660,7 @@ def check_extras(io: DoctorIO, state: _State) -> CheckResult:
 CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
     ("clouds", check_clouds),
+    ("cloud-auth", check_cloud_auth),
     ("profile", check_profile),
     ("nodes", check_nodes),
     ("provider-cli", check_provider_cli),

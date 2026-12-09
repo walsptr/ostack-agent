@@ -42,7 +42,7 @@ src/ostack_agent/          Python package, two entry points (below)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
-  doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, no socket in-process, no write)
+  doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, cloud-auth via a child `ostack info quota`, profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `<venv bin>/ostack info quota`/`sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, network only in those children, no socket in-process, no OpenStack import, no write)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -61,12 +61,14 @@ on recorded fixture scenarios without running any tool, `login`/`logout` =
 store/remove the provider token pasted by the operator, without reading
 `config.yaml` or running a process, `status` = provider, model and login
 state from `config.yaml` and the token file, no process, no write, never a
-secret or path, `doctor` = installation checks (config, `clouds.yaml`, runtime
-profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI
-version and login, `overcloudrc` and sudo isolation, extras;
-PASS/WARN/FAIL lines or `--json`, exit 1 on FAIL), only the fixed
-`/usr/bin/sudo -n true` and `claude --version` with a minimal env and
-the allowlisted `ssh <node> version`, no in-process socket, no write; it reuses the
+secret or path, `doctor` = installation checks (config, `clouds.yaml`,
+cloud authentication, runtime profile, RHOSP nodes answer the wrapper
+`version` over ssh, Claude CLI version and login, `overcloudrc` and sudo
+isolation, extras; PASS/WARN/FAIL lines or `--json`, exit 1 on FAIL), only
+the fixed `<venv bin>/ostack info quota` (child process with a minimal env,
+the only connection to the cloud, output never shown), `/usr/bin/sudo -n
+true` and `claude --version` with a minimal env and the allowlisted
+`ssh <node> version`, no in-process socket, no write; it reuses the
 launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
 command or option with exit 2 and a fixed line that never echoes it; every

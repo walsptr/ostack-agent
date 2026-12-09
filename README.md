@@ -783,7 +783,7 @@ ssh tripleo-admin@<node>
 
 `ostack-agent doctor` (see [below](#ostack-agent-doctor)) repeats the
 `overcloudrc` check without reading the file and also checks
-`config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), the runtime profile, that every node answers the wrapper
+`config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), that the reader credential authenticates (`ostack info quota`), the runtime profile, that every node answers the wrapper
 `version` over ssh and the optional extras; it must show no `FAIL` line.
 
 Finally an admin (not `ostack-agent`) runs:
@@ -1491,7 +1491,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2955,13 +2955,14 @@ fixed hint), then a summary line:
 $ ostack-agent doctor
 PASS  config  config.yaml is valid
 PASS  clouds  clouds.yaml is private to this user and has the entry 'overcloud-reader'
+PASS  cloud-auth  authenticated and read quotas with cloud 'overcloud-reader'
 PASS  profile  deploy root, skills and runtime profile match this version
 PASS  nodes  all 3 node(s) answer the node wrapper (protocol 2)
 PASS  provider-cli  provider CLI: installed (version 2.1.7)
 PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack user
 PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
-doctor: 7 pass, 1 warn, 0 fail
+doctor: 8 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
@@ -2981,8 +2982,33 @@ The checks, always in this order:
   invalid `config.yaml` or no `cloud` in it is a `FAIL` without opening
   the file. An entry whose `auth_type` is not `v3applicationcredential` is
   a `WARN`. Only the cloud name from `config.yaml` is ever shown: never a
-  value of the file (`auth_url`, project, user name or secret). No
-  authentication is attempted.
+  value of the file (`auth_url`, project, user name or secret). This
+  check itself attempts no authentication (see `cloud-auth`).
+- `cloud-auth`: one light authentication with the reader credential: the
+  `ostack` read tool of this installation (next to the running
+  `ostack-agent`, in the same venv `bin`) is started as a child process
+  with exactly `ostack info quota` (authentication plus the compute,
+  network and volume quotas of the credential's own project). It runs
+  with a 30 second limit and an environment of its own:
+  `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, `HOME` (the passwd home, so the
+  agent's `~/.config/ostack-agent/config.yaml` and
+  `~/.config/openstack/clouds.yaml` are used) and `OSTACK_CONFIG` only
+  when it is set to an absolute path for `doctor` (so the child loads the
+  same config as the `config` check); no `OS_*` variable of the caller
+  (such as `OS_CLOUD`, `OS_PASSWORD` or `OS_CLIENT_CONFIG_FILE`) reaches
+  it. Exit 0 is `PASS` ("authenticated and read quotas with cloud
+  '<cloud>'"); any other exit code is `FAIL` (wrong or expired credential,
+  Keystone unreachable or a policy refusal: run `ostack info quota` as the
+  agent user to see why), as are a timeout and a tool that cannot be
+  started. A missing or non-executable `ostack` is a `FAIL` without a
+  process. The output of the tool is never shown nor parsed: only its exit
+  code counts. A quota read refused by the policy of one service (but not
+  all three) still exits 0, so this check proves that the credential
+  authenticates, not that every read is allowed. When `config.yaml` is
+  invalid, sets no `cloud`, or the `clouds` check is `FAIL`, this check
+  is a `WARN` ("not tried") and starts nothing. A `config.yaml` that
+  `doctor` found only in its current directory is not seen by the child
+  (it runs in `/`): use `OSTACK_CONFIG` or `~/.config/ostack-agent/`.
 - `profile`: the deploy root (`deploy_root` from `config.yaml`, else
   `~/ostack-agent`) and its `.claude/skills` exist; the runtime profile
   `runtime/claude-settings.json` is a regular file (not a symlink) equal to
@@ -3040,14 +3066,20 @@ The checks, always in this order:
 {"pass": N, "warn": N, "fail": N}}`.
 
 `doctor` is read-only: it writes no file and opens no network connection
-itself. Besides the `ssh ... version` of the `nodes` check (the only
-network access, through the `ssh` client like `ostack node`), it starts
-only two fixed commands, `/usr/bin/sudo -n true` and
-`<passwd home>/.local/bin/claude --version` (no shell, no input, error
-output discarded, 10 second timeout, output capped at 4 KiB), each with a
-minimal environment of its own (`PATH=/usr/bin:/bin`, `LANG=C.UTF-8`,
-`DISABLE_AUTOUPDATER=1`, plus `HOME` for `claude`): no variable of the
-caller (such as `OS_PASSWORD` or a provider key) reaches them. Its output is fixed
+itself. Network access happens only in child processes: the
+`ssh ... version` of the `nodes` check (through the `ssh` client like
+`ostack node`) and the `ostack info quota` of the `cloud-auth` check (the
+read tool connects to Keystone and the quota APIs of the cloud; `doctor`
+imports no OpenStack library). Besides those it starts only two fixed
+commands, `/usr/bin/sudo -n true` and
+`<passwd home>/.local/bin/claude --version`. These three commands run
+without a shell or input, with error output discarded, a timeout (10
+seconds, 30 for `ostack info quota`) and stdout capped at 4 KiB, each
+with a minimal environment of its own
+(`PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, plus `DISABLE_AUTOUPDATER=1` for
+`sudo` and `claude`, `HOME` for `claude` and `ostack`, and an absolute
+`OSTACK_CONFIG` for `ostack`): no other variable of the caller (such as
+`OS_PASSWORD` or a provider key) reaches them. Its output is fixed
 ASCII text, redacted the same way as `status`; it never prints a path
 below a home directory, the content of a file or a secret. A check that
 fails in an unexpected way is a `FAIL` line, never a traceback. Exit code

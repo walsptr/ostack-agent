@@ -1,4 +1,4 @@
-"""Tests for ``ostack-agent doctor`` (R3-24a/b/c/d): installation checks.
+"""Tests for ``ostack-agent doctor`` (R3-24a/b/c/d/e): installation checks.
 
 Every check is tested with fake I/O (``DoctorIO``, including a fake process
 runner and a fake ssh runner) and with temporary directories; the CLI
@@ -43,6 +43,7 @@ OVERCLOUDRC_TEXT = (
 NAMES = [
     "config",
     "clouds",
+    "cloud-auth",
     "profile",
     "nodes",
     "provider-cli",
@@ -51,6 +52,8 @@ NAMES = [
     "extras",
 ]
 AGENT_HOME = "agent-home"
+VENV_BIN = "venv-bin"
+QUOTA_ARGS = ["info", "quota"]
 CLAUDE_VERSION_OUT = b"2.1.7 (Claude Code)\n"
 CLOUD = "overcloud-reader"
 PLANTED_APP_SECRET = "planted-fake-app-cred-secret-9876543210"  # noqa: S105 - fake value
@@ -109,22 +112,39 @@ def _write_clouds(home: Path, text: str = CLOUDS_YAML, mode: int = 0o600) -> Pat
     return path
 
 
+def _make_venv_bin(path: Path) -> Path:
+    """A venv ``bin`` with an executable fake ``ostack`` (never run)."""
+    path.mkdir(parents=True, exist_ok=True)
+    tool = path / doctor.OSTACK_TOOL
+    tool.write_text("#!/bin/false\n", encoding="utf-8")
+    tool.chmod(0o700)
+    return path
+
+
 def _make_deploy(root: Path) -> Path:
     (root / ".claude" / "skills").mkdir(parents=True)
     (root / "runtime").mkdir()
     shutil.copyfile(REPO_PROFILE, root / launcher.PROFILE_REL)
     _make_agent_home(root.parent / AGENT_HOME)
+    _make_venv_bin(root.parent / VENV_BIN)
     return root
 
 
-def _fake_run(calls=None, sudo=1, claude=(0, CLAUDE_VERSION_OUT)):
-    """A fake runner: ``sudo -n true`` exits ``sudo``; ``claude --version`` gives ``claude``."""
+def _fake_run(calls=None, sudo=1, claude=(0, CLAUDE_VERSION_OUT), auth=(0, b""), timeouts=None):
+    """A fake runner: ``sudo -n true`` exits ``sudo``; ``claude --version`` gives
+    ``claude``; ``ostack info quota`` gives ``auth`` (or raises it)."""
 
-    def run(argv, env):
+    def run(argv, env, timeout=None):
         if calls is not None:
             calls.append((argv, env))
+        if timeouts is not None:
+            timeouts.append(timeout)
         if argv[0] == "/usr/bin/sudo":
             return sudo, b""
+        if argv[1:] == QUOTA_ARGS:
+            if isinstance(auth, BaseException):
+                raise auth
+            return auth
         return claude
 
     return run
@@ -172,6 +192,9 @@ def _io(root=None, **kw) -> DoctorIO:
     kw.setdefault("open_fn", _enoent_overcloudrc)
     kw.setdefault("find_spec", lambda name: object())
     kw.setdefault("ssh_runner", _fake_ssh())
+    venv = Path(root).parent / VENV_BIN if root is not None else Path("/nonexistent-venv")
+    kw.setdefault("venv_bin", lambda: str(venv))
+    kw.setdefault("getenv", lambda name: None)
     return DoctorIO(**kw)
 
 
@@ -282,6 +305,9 @@ def test_unexpected_exception_is_a_fixed_fail(tmp_path, monkeypatch, index):
             assert result == CheckResult("nodes", FAIL, doctor.NODES_NO_CONFIG)
         elif index == 0 and result.name == "clouds":
             assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_CONFIG)
+        elif index in (0, 1) and result.name == "cloud-auth":
+            # No config or no clouds state: no process is started.
+            assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
         else:
             assert result.state == PASS
 
@@ -305,11 +331,16 @@ def test_fake_io_raising_unexpected_errors_never_raises():
         passwd_home=boom,
         run_fn=boom,
         ssh_runner=boom,
+        venv_bin=boom,
+        getenv=boom,
     )
     results = doctor.run_checks(io)
     assert [r.name for r in results] == NAMES
     for result in results:
-        # Without a config the nodes and clouds checks run nothing and say why.
+        # Without a config the nodes, clouds and cloud-auth checks run nothing.
+        if result.name == "cloud-auth":
+            assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
+            continue
         hint = {
             "nodes": doctor.NODES_NO_CONFIG,
             "clouds": doctor.CLOUDS_NO_CONFIG,
@@ -434,7 +465,7 @@ class _Recorder:
 def test_clouds_is_after_config_and_before_profile():
     names = [name for name, _check in doctor.CHECKS]
     assert names.index("clouds") == names.index("config") + 1
-    assert names.index("clouds") + 1 == names.index("profile")
+    assert names.index("clouds") + 2 == names.index("profile")
 
 
 def test_clouds_pass_shows_only_the_cloud_name(agent_home_clouds):
@@ -1208,19 +1239,39 @@ def test_run_process_none_stdout_is_empty(monkeypatch):
 def test_default_io_runner_is_looked_up_at_call_time(monkeypatch):
     calls = []
     monkeypatch.setattr(doctor, "run_process", _fake_run(calls))
+    timeouts = []
+    monkeypatch.setattr(doctor, "run_process", _fake_run(calls, timeouts=timeouts))
     assert DoctorIO().run_fn(["/usr/bin/sudo", "-n", "true"], {}) == (1, b"")
-    assert len(calls) == 1
+    assert DoctorIO().run_fn(["/x/ostack", *QUOTA_ARGS], {}, timeout=30) == (0, b"")
+    assert len(calls) == 2
+    assert timeouts == [None, 30]
 
 
 def test_children_never_get_the_callers_environment(deploy, monkeypatch):
     for name in ("OS_PASSWORD", "ANTHROPIC_API_KEY", "OS_CLOUD", "LD_PRELOAD"):
         monkeypatch.setenv(name, PLANTED_SECRET)
     monkeypatch.setenv("PATH", "/planted/bin:/usr/bin")
+    for name in (
+        "OS_AUTH_URL",
+        "OS_TOKEN",
+        "OS_CLIENT_CONFIG_FILE",
+        "OSTACK_AGENT_SESSION",
+        "CLAUDECODE",
+    ):
+        monkeypatch.setenv(name, PLANTED_SECRET)
     calls = []
-    results = doctor.run_checks(_io(deploy, run_fn=_fake_run(calls)))
+    # The default getenv: the real environment (OSTACK_CONFIG is not set).
+    monkeypatch.delenv("OSTACK_CONFIG", raising=False)
+    io = dataclasses.replace(_io(deploy, run_fn=_fake_run(calls)), getenv=DoctorIO().getenv)
+    results = doctor.run_checks(io)
     assert all(r.state == PASS for r in results), results
-    assert [argv[1:] for argv, _env in calls] == [["--version"], ["-n", "true"]]
+    assert [argv[1:] for argv, _env in calls] == [QUOTA_ARGS, ["--version"], ["-n", "true"]]
     home = str(deploy.parent / AGENT_HOME)
+    tool = str(deploy.parent / VENV_BIN / "ostack")
+    assert calls.pop(0) == (
+        [tool, *QUOTA_ARGS],
+        {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home},
+    )
     claude_env = {
         "HOME": home,
         "PATH": "/usr/bin:/bin",
@@ -1233,6 +1284,267 @@ def test_children_never_get_the_callers_environment(deploy, monkeypatch):
     for argv, env in calls:
         assert isinstance(argv, list) and all(isinstance(a, str) for a in argv)
         assert PLANTED_SECRET not in repr(env)
+
+
+# --------------------------------------------------------------------------
+# cloud-auth (fake runner, never a real ostack process)
+# --------------------------------------------------------------------------
+
+PLANTED_QUOTA_OUT = (
+    f"service resource limit\ncompute instances 10 password={PLANTED_SECRET}\n"
+    f"https://{PLANTED_AUTH_HOST}:13000 192.0.2.10 {PLANTED_APP_SECRET}\n"
+).encode()
+
+
+@pytest.fixture
+def venv_bin(tmp_path):
+    return _make_venv_bin(tmp_path / VENV_BIN)
+
+
+def _auth_state(cloud=CLOUD, clouds=PASS, config=True):
+    cfg = Config(platform="rhosp", cloud=cloud) if config else None
+    return doctor._State(config=cfg, clouds=clouds)
+
+
+def _auth(bin_path, state=None, **kw):
+    """``check_cloud_auth`` alone; no ssh, no config loading."""
+    kw.setdefault("passwd_home", lambda: "/agent-home")
+    kw.setdefault("venv_bin", lambda: str(bin_path))
+    kw.setdefault("getenv", lambda name: None)
+    kw.setdefault("run_fn", _fake_run())
+    kw.setdefault("ssh_runner", _fail_hard)
+    kw.setdefault("load_config", _fail_hard)
+    return doctor.check_cloud_auth(DoctorIO(**kw), state or _auth_state())
+
+
+def test_cloud_auth_is_right_after_clouds():
+    names = [name for name, _check in doctor.CHECKS]
+    assert names.index("cloud-auth") == names.index("clouds") + 1
+    assert names[names.index("cloud-auth") + 1] == "profile"
+
+
+def test_cloud_auth_pass_runs_the_fixed_argv_env_and_timeout(venv_bin):
+    calls, timeouts = [], []
+    result = _auth(venv_bin, run_fn=_fake_run(calls, timeouts=timeouts))
+    assert result == CheckResult(
+        "cloud-auth", PASS, f"authenticated and read quotas with cloud '{CLOUD}'"
+    )
+    assert calls == [
+        (
+            [str(venv_bin / "ostack"), "info", "quota"],
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/agent-home"},
+        )
+    ]
+    assert timeouts == [doctor.CLOUD_AUTH_TIMEOUT] and doctor.CLOUD_AUTH_TIMEOUT == 30
+    assert doctor.CLOUD_AUTH_ARGS == ("info", "quota")
+
+
+def test_cloud_auth_warn_from_clouds_still_runs(venv_bin):
+    calls = []
+    result = _auth(venv_bin, _auth_state(clouds=WARN), run_fn=_fake_run(calls))
+    assert result.state == PASS and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        _auth_state(config=False),
+        _auth_state(cloud=None),
+        _auth_state(cloud=""),
+        _auth_state(clouds=FAIL),
+        _auth_state(clouds=None),
+        _auth_state(clouds="BOGUS"),
+    ],
+)
+def test_cloud_auth_prerequisites_missing_is_a_warn_without_process(state):
+    io = DoctorIO(
+        passwd_home=_fail_hard,
+        venv_bin=_fail_hard,
+        getenv=_fail_hard,
+        run_fn=_fail_hard,
+        stat_fn=_fail_hard,
+        access_fn=_fail_hard,
+        ssh_runner=_fail_hard,
+        load_config=_fail_hard,
+    )
+    result = doctor.check_cloud_auth(io, state)
+    assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
+
+
+@pytest.mark.parametrize("home", ["", "relative/home", None])
+def test_cloud_auth_unusable_home_is_a_warn_without_process(venv_bin, home):
+    result = _auth(venv_bin, passwd_home=lambda: home, run_fn=_fail_hard)
+    assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
+
+
+def _not_executable(venv_bin):
+    (venv_bin / "ostack").chmod(0o600)
+
+
+def _directory(venv_bin):
+    (venv_bin / "ostack").unlink()
+    (venv_bin / "ostack").mkdir()
+
+
+def _missing(venv_bin):
+    (venv_bin / "ostack").unlink()
+
+
+def _dangling(venv_bin):
+    (venv_bin / "ostack").unlink()
+    (venv_bin / "ostack").symlink_to(venv_bin / "absent")
+
+
+@pytest.mark.parametrize("mutate", [_not_executable, _directory, _missing, _dangling])
+def test_cloud_auth_tool_unusable_is_a_fixed_fail_without_process(venv_bin, mutate):
+    mutate(venv_bin)
+    result = _auth(venv_bin, run_fn=_fail_hard)
+    assert result == CheckResult("cloud-auth", FAIL, doctor.CLOUD_AUTH_NO_TOOL)
+    assert str(venv_bin) not in result.hint
+
+
+@pytest.mark.parametrize("bin_dir", ["", "relative/bin", None])
+def test_cloud_auth_venv_bin_not_absolute_is_a_fail_without_process(bin_dir):
+    result = _auth(None, run_fn=_fail_hard, stat_fn=_fail_hard, venv_bin=lambda: bin_dir)
+    assert result == CheckResult("cloud-auth", FAIL, doctor.CLOUD_AUTH_NO_TOOL)
+
+
+def test_cloud_auth_stat_error_is_a_fail_without_process(venv_bin):
+    def stat_fn(path):
+        raise PermissionError(errno.EACCES, "denied")
+
+    result = _auth(venv_bin, stat_fn=stat_fn, run_fn=_fail_hard)
+    assert result == CheckResult("cloud-auth", FAIL, doctor.CLOUD_AUTH_NO_TOOL)
+
+
+def test_cloud_auth_symlink_to_an_executable_is_accepted(venv_bin, tmp_path):
+    # A venv may hold a symlinked script; the target must be an executable file.
+    target = _make_venv_bin(tmp_path / "real") / "ostack"
+    (venv_bin / "ostack").unlink()
+    (venv_bin / "ostack").symlink_to(target)
+    calls = []
+    assert _auth(venv_bin, run_fn=_fake_run(calls)).state == PASS
+    assert calls[0][0][0] == str(venv_bin / "ostack")
+
+
+def test_cloud_auth_default_venv_bin_is_the_launchers_at_call_time(monkeypatch, venv_bin):
+    monkeypatch.setattr(launcher, "default_venv_bin", lambda: str(venv_bin))
+    assert DoctorIO().venv_bin() == str(venv_bin)
+    calls = []
+    io = DoctorIO(passwd_home=lambda: "/agent-home", run_fn=_fake_run(calls), getenv=lambda n: None)
+    assert doctor.check_cloud_auth(io, _auth_state()).state == PASS
+    assert calls[0][0] == [str(venv_bin / "ostack"), "info", "quota"]
+
+
+def test_cloud_auth_passes_only_an_absolute_ostack_config(venv_bin):
+    asked = []
+
+    def getenv(name):
+        asked.append(name)
+        return "/etc/ostack-agent/config.yaml"
+
+    calls = []
+    assert _auth(venv_bin, getenv=getenv, run_fn=_fake_run(calls)).state == PASS
+    assert asked == ["OSTACK_CONFIG"]
+    assert calls[0][1] == {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "HOME": "/agent-home",
+        "OSTACK_CONFIG": "/etc/ostack-agent/config.yaml",
+    }
+
+
+@pytest.mark.parametrize("value", [None, "", "config.yaml", "./x/config.yaml", "~/config.yaml"])
+def test_cloud_auth_drops_a_relative_or_unset_ostack_config(venv_bin, value):
+    calls = []
+    _auth(venv_bin, getenv=lambda name: value, run_fn=_fake_run(calls))
+    assert "OSTACK_CONFIG" not in calls[0][1]
+
+
+def test_cloud_auth_never_passes_the_callers_environment(venv_bin, monkeypatch):
+    for name in (
+        "OS_CLOUD",
+        "OS_PASSWORD",
+        "OS_AUTH_URL",
+        "OS_TOKEN",
+        "OS_CLIENT_CONFIG_FILE",
+        "OSTACK_AGENT_SESSION",
+        "CLAUDECODE",
+        "LD_PRELOAD",
+        "PYTHONPATH",
+    ):
+        monkeypatch.setenv(name, PLANTED_SECRET)
+    monkeypatch.setenv("OSTACK_CONFIG", "/etc/ostack-agent/config.yaml")
+    calls = []
+    io = DoctorIO(
+        passwd_home=lambda: "/agent-home",
+        venv_bin=lambda: str(venv_bin),
+        run_fn=_fake_run(calls),
+    )  # the default getenv: the real environment
+    assert doctor.check_cloud_auth(io, _auth_state()).state == PASS
+    ((_argv, env),) = calls
+    assert set(env) == {"PATH", "LANG", "HOME", "OSTACK_CONFIG"}
+    assert PLANTED_SECRET not in repr(env)
+
+
+@pytest.mark.parametrize("code", [1, 2, 127, -9, 255])
+def test_cloud_auth_nonzero_exit_is_a_fixed_fail(venv_bin, code):
+    result = _auth(venv_bin, run_fn=_fake_run(auth=(code, PLANTED_QUOTA_OUT)))
+    assert result == CheckResult("cloud-auth", FAIL, doctor.CLOUD_AUTH_FAILED.format(cloud=CLOUD))
+    assert "ostack info quota" in result.hint
+
+
+@pytest.mark.parametrize(
+    "exc, hint",
+    [
+        (TimeoutError("timed out"), doctor.CLOUD_AUTH_TIMED_OUT.format(cloud=CLOUD, seconds=30)),
+        (FileNotFoundError(errno.ENOENT, "gone"), doctor.CLOUD_AUTH_NOT_STARTED),
+        (PermissionError(errno.EACCES, "denied"), doctor.CLOUD_AUTH_NOT_STARTED),
+        (OSError(errno.EIO, "io"), doctor.CLOUD_AUTH_NOT_STARTED),
+    ],
+)
+def test_cloud_auth_runner_errors_are_a_fixed_fail(venv_bin, exc, hint):
+    result = _auth(venv_bin, run_fn=_fake_run(auth=exc))
+    assert result == CheckResult("cloud-auth", FAIL, hint)
+    assert "30 seconds" in doctor.CLOUD_AUTH_TIMED_OUT.format(cloud=CLOUD, seconds=30)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_cloud_auth_output_is_never_shown(venv_bin, code):
+    result = _auth(venv_bin, run_fn=_fake_run(auth=(code, PLANTED_QUOTA_OUT)))
+    _assert_nothing_shown([result])
+    assert "192.0.2.10" not in doctor.render_json([result])
+    assert "compute instances" not in result.hint
+
+
+def test_cloud_auth_argv_is_built_in_one_place_only():
+    tree = ast.parse((PKG / "doctor.py").read_text(encoding="utf-8"))
+    strings = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    assert strings.count("quota") == 1  # only CLOUD_AUTH_ARGS
+    assert strings.count("info") == 1
+    users = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == "CLOUD_AUTH_ARGS"
+    ]
+    assert len(users) == 2  # the definition and check_cloud_auth
+
+
+def test_run_process_accepts_a_timeout(monkeypatch):
+    seen = []
+
+    def fake_run(*args, **kwargs):
+        seen.append(kwargs["timeout"])
+        return _Proc(0, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    doctor.run_process(["/x/ostack", "info", "quota"], {}, timeout=doctor.CLOUD_AUTH_TIMEOUT)
+    doctor.run_process(["/usr/bin/sudo", "-n", "true"], {})
+    assert seen == [30, doctor.RUN_TIMEOUT]
 
 
 # --------------------------------------------------------------------------
@@ -1618,7 +1930,7 @@ def test_cli_not_logged_in_is_a_warn(env):
     (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[4] == (
+    assert result.stdout.splitlines()[5] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
 
@@ -1627,10 +1939,10 @@ def test_cli_passwordless_sudo_fails(env, monkeypatch):
     monkeypatch.setattr(doctor, "run_process", _fake_run(sudo=0))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[6] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
+    assert result.stdout.splitlines()[7] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
 
 
-def test_cli_openai_compat_runs_only_sudo(env, monkeypatch):
+def test_cli_openai_compat_runs_no_claude(env, monkeypatch):
     cfg = (env / "config.yaml").read_text(encoding="utf-8")
     (env / "config.yaml").write_text(
         cfg + "agent:\n  provider: openai-compat\n  base_url: https://llm.example.com/v1\n"
@@ -1642,7 +1954,11 @@ def test_cli_openai_compat_runs_only_sudo(env, monkeypatch):
     result = _doctor(env)
     assert result.exit_code == 0, result.output
     assert f"PASS  provider-cli  {doctor.PROVIDER_OPENAI}" in result.stdout
-    assert [argv for argv, _env in calls] == [["/usr/bin/sudo", "-n", "true"]]
+    tool = str(env / VENV_BIN / "ostack")
+    assert [argv for argv, _env in calls] == [
+        [tool, *QUOTA_ARGS],
+        ["/usr/bin/sudo", "-n", "true"],
+    ]
 
 
 CONFIG_NODES = (
@@ -1670,6 +1986,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(doctor, "OVERCLOUDRC_PATH", str(tmp_path / "absent" / "overcloudrc"))
     _fake_extras(monkeypatch, found=True)
     monkeypatch.setattr(launcher, "passwd_home", lambda uid: str(home))
+    venv_bin = _make_venv_bin(tmp_path / VENV_BIN)
+    monkeypatch.setattr(launcher, "default_venv_bin", lambda: str(venv_bin))
     monkeypatch.setattr(doctor, "run_process", _fake_run())
     monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh())
     for name in ("launcher_exec", "launcher_run", "launcher_preflight"):
@@ -1724,13 +2042,14 @@ def test_cli_all_pass(env):
     assert result.stdout.splitlines() == [
         f"PASS  config  {doctor.CONFIG_OK}",
         f"PASS  clouds  clouds.yaml is private to this user and has the entry '{CLOUD}'",
+        f"PASS  cloud-auth  authenticated and read quotas with cloud '{CLOUD}'",
         f"PASS  profile  {doctor.PROFILE_OK}",
         "PASS  nodes  all 2 node(s) answer the node wrapper (protocol 2)",
         "PASS  provider-cli  provider CLI: installed (version 2.1.7)",
         f"PASS  isolation-overcloudrc  {doctor.OVERCLOUDRC_OK}",
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
-        "doctor: 8 pass, 0 warn, 0 fail",
+        "doctor: 9 pass, 0 warn, 0 fail",
     ]
 
 
@@ -1738,8 +2057,8 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     _fake_extras(monkeypatch, found=False)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[7].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 7 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[8].startswith("WARN  extras  ")
+    assert result.stdout.splitlines()[-1] == "doctor: 8 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -1748,7 +2067,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 8, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 9, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -1776,7 +2095,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 7 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 8 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -1804,7 +2123,7 @@ def test_cli_node_failure_exits_one_without_address_or_stderr(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls, answers))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[3] == (
+    assert result.stdout.splitlines()[4] == (
         "FAIL  nodes  1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
         "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
     )
@@ -1828,7 +2147,7 @@ def test_cli_without_nodes_is_a_warn_and_runs_no_ssh(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fail_hard)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[3] == f"WARN  nodes  {doctor.NODES_NONE}"
+    assert result.stdout.splitlines()[4] == f"WARN  nodes  {doctor.NODES_NONE}"
 
 
 def test_cli_clouds_missing_fails(env):
@@ -1866,6 +2185,69 @@ def test_cli_config_without_cloud_fails(env):
     result = _doctor(env)
     assert result.exit_code == 1
     assert result.stdout.splitlines()[1] == f"FAIL  clouds  {doctor.CLOUDS_NO_CLOUD}"
+
+
+def test_cli_cloud_auth_child_gets_the_same_config_and_no_caller_env(env, monkeypatch):
+    for name in ("OS_CLOUD", "OS_PASSWORD", "OS_AUTH_URL", "OS_TOKEN", "OS_CLIENT_CONFIG_FILE"):
+        monkeypatch.setenv(name, PLANTED_SECRET)
+    calls, timeouts = [], []
+    monkeypatch.setattr(doctor, "run_process", _fake_run(calls, timeouts=timeouts))
+    result = _doctor(env)
+    assert result.exit_code == 0, result.output
+    assert calls[0] == (
+        [str(env / VENV_BIN / "ostack"), "info", "quota"],
+        {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "HOME": str(env / "home"),
+            "OSTACK_CONFIG": str(env / "config.yaml"),
+        },
+    )
+    assert timeouts[0] == 30
+
+
+def test_cli_cloud_auth_failure_exits_one_without_output(env, monkeypatch):
+    monkeypatch.setattr(doctor, "run_process", _fake_run(auth=(1, PLANTED_QUOTA_OUT)))
+    for args in ((), ("--json",)):
+        result = _doctor(env, args)
+        assert result.exit_code == 1
+        assert "192.0.2.10" not in result.stdout and "compute instances" not in result.stdout
+    assert _doctor(env).stdout.splitlines()[2] == (
+        "FAIL  cloud-auth  " + doctor.CLOUD_AUTH_FAILED.format(cloud=CLOUD)
+    )
+    data = json.loads(_doctor(env, ["--json"]).stdout)
+    (entry,) = [c for c in data["checks"] if c["name"] == "cloud-auth"]
+    assert entry == {
+        "name": "cloud-auth",
+        "state": "FAIL",
+        "hint": doctor.CLOUD_AUTH_FAILED.format(cloud=CLOUD),
+    }
+
+
+def test_cli_cloud_auth_success_output_is_never_shown(env, monkeypatch):
+    monkeypatch.setattr(doctor, "run_process", _fake_run(auth=(0, PLANTED_QUOTA_OUT)))
+    result = _doctor(env, ["--json"])
+    assert result.exit_code == 0
+    assert "192.0.2.10" not in result.stdout and "compute instances" not in result.stdout
+
+
+def test_cli_cloud_auth_skipped_when_clouds_fails(env, monkeypatch):
+    (env / "home" / doctor.CLOUDS_REL).chmod(0o644)
+    calls = []
+    monkeypatch.setattr(doctor, "run_process", _fake_run(calls))
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[2] == f"WARN  cloud-auth  {doctor.CLOUD_AUTH_SKIPPED}"
+    assert all(argv[1:] != QUOTA_ARGS for argv, _env in calls)
+
+
+def test_cli_cloud_auth_timeout_is_a_fail(env, monkeypatch):
+    monkeypatch.setattr(doctor, "run_process", _fake_run(auth=TimeoutError("slow")))
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[2] == (
+        "FAIL  cloud-auth  " + doctor.CLOUD_AUTH_TIMED_OUT.format(cloud=CLOUD, seconds=30)
+    )
 
 
 USAGE_LINE = "ostack-agent doctor: invalid arguments (see 'ostack-agent doctor --help')\n"
@@ -1959,6 +2341,14 @@ def test_doctor_imports_no_process_socket_or_agent_module():
                 "ostack_agent.platform",
                 "ostack_agent.platform.rhosp",
             ), name
+
+
+def test_doctor_imports_no_openstack_library_nor_read_tool():
+    for name in _imports(PKG / "doctor.py"):
+        top = name.split(".")[0]
+        assert top not in ("openstack", "openstacksdk", "keystoneauth1", "openstackclient"), name
+        assert not name.startswith(("ostack_agent.api", "ostack_agent.cli")), name
+        assert name not in ("ostack_agent.api", "ostack_agent.cli"), name
 
 
 def _run_process_nodes(tree):
@@ -2060,3 +2450,5 @@ def test_agents_md_and_readme_mention_doctor():
     assert "### `ostack-agent doctor`" in readme
     assert "| `ostack-agent doctor [--json]` |" in readme
     assert "- `nodes`: with `platform: rhosp`" in readme
+    assert "- `cloud-auth`:" in readme
+    assert "ostack info quota" in agents
