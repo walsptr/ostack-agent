@@ -6,7 +6,7 @@ else
 BIN :=
 endif
 
-.PHONY: check test lint format-check bandit fmt install
+.PHONY: check test lint format-check bandit fmt install wheelhouse
 
 check: test lint format-check bandit
 
@@ -27,3 +27,8 @@ fmt:
 
 install:
 	$(BIN)pip install -e '.[dev,tui]'
+
+# Offline bundle of the dependencies for a RHEL 9 runtime host (needs network;
+# the script uses .venv/bin/python when present, like BIN above).
+wheelhouse:
+	runtime/build-wheelhouse.sh

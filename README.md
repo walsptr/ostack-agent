@@ -467,6 +467,53 @@ directory; check it and remove it by hand.
 Exit codes: `0` removed or nothing to remove, `1` stopped for safety, not
 confirmed or a removal step failed, `2` usage error or not run as root.
 
+#### Offline bundle: `make wheelhouse`
+
+When the runtime host has no access to PyPI, build a bundle of the Python
+dependencies ("wheelhouse") on a workstation with network access, as a
+normal user (the script exits 1 when run as root):
+
+```sh
+make wheelhouse                      # = runtime/build-wheelhouse.sh
+runtime/build-wheelhouse.sh --output DIR   # another, new directory
+```
+
+The bundle targets the RHEL 9 runtime host: CPython 3.9 on x86_64 (glibc
+2.34), wheels only (`pip download --only-binary=:all:` with
+`--implementation cp --python-version 3.9 --abi cp39` and the manylinux
+x86_64 platform tags up to `manylinux_2_34`; no sdist is ever built). It
+holds the dependencies of `ostack-agent` with the `osc` and `tui` extras
+(not `dev`) plus `setuptools` and `wheel`, which a later offline install
+of the deploy copy needs to build it. The project itself is not in the
+bundle: the deploy copy is still built from the checkout. The script uses
+`.venv/bin/python` of the checkout when present, otherwise
+`/usr/bin/python3`; pip settings such as `PIP_INDEX_URL` (a mirror) still
+apply.
+
+The output directory (default `wheelhouse/` in the repository, ignored by
+git) must not exist yet: a bundle is never overwritten or merged, so remove
+an old one first. It is created with mode 0755. When pip fails, or the
+bundle lacks a wheel of `openstacksdk`, `PyYAML`, `typer`, `setuptools` or
+`wheel`, the new directory is removed and the script exits 1. On success
+it writes `SHA256SUMS` (`sha256sum` format, one line per `*.whl` in name
+order) and prints the number of wheels and the path.
+
+Copy the directory to the runtime host and verify it there (the target
+`ostack-agent-wheelhouse` must not exist yet, otherwise `scp -r` nests the
+bundle one level deeper):
+
+```sh
+scp -r wheelhouse admin@director:ostack-agent-wheelhouse
+cd ostack-agent-wheelhouse && sha256sum -c SHA256SUMS
+```
+
+Installing from the bundle (`setup-runtime-user.sh --wheelhouse DIR`, pip
+`--no-index --find-links`) comes with roadmap item 3d; until then the
+bundle is only built and copied.
+
+Exit codes: `0` bundle written, `1` refused (root, existing output) or
+failed, `2` usage error.
+
 ### 2. Reader application credential (operator, human step)
 
 The operator creates one application credential for the agent, with the

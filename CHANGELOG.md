@@ -17,6 +17,10 @@ the commit it was built from.
   from the checkout's `.git` files without running `git`; it prints
   `build commit: <hash>` or `build commit: unknown (...)` (not an error).
   A `BUILD_COMMIT` file in the checkout is never deployed.
+- `make wheelhouse` (`runtime/build-wheelhouse.sh [--output DIR]`) builds an
+  offline bundle of the dependency wheels (extras `osc` and `tui`, plus
+  `setuptools` and `wheel`) for CPython 3.9 on x86_64 RHEL 9, with
+  `SHA256SUMS`; never as root, never into an existing directory.
 - This changelog.
 
 ## [0.1.0]
