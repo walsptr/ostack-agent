@@ -783,7 +783,7 @@ ssh tripleo-admin@<node>
 
 `ostack-agent doctor` (see [below](#ostack-agent-doctor)) repeats the
 `overcloudrc` check without reading the file and also checks
-`config.yaml`, the runtime profile, that every node answers the wrapper
+`config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), the runtime profile, that every node answers the wrapper
 `version` over ssh and the optional extras; it must show no `FAIL` line.
 
 Finally an admin (not `ostack-agent`) runs:
@@ -1491,7 +1491,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | read-only installation checks (config, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2954,19 +2954,35 @@ fixed hint), then a summary line:
 ```
 $ ostack-agent doctor
 PASS  config  config.yaml is valid
+PASS  clouds  clouds.yaml is private to this user and has the entry 'overcloud-reader'
 PASS  profile  deploy root, skills and runtime profile match this version
 PASS  nodes  all 3 node(s) answer the node wrapper (protocol 2)
 PASS  provider-cli  provider CLI: installed (version 2.1.7)
 PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack user
 PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
-doctor: 6 pass, 1 warn, 0 fail
+doctor: 7 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
 
 - `config`: `config.yaml` is valid. When it is not, the line is `FAIL` and
   the hint points to `ostack detect`, which shows the error itself.
+- `clouds`: the agent's `~/.config/openstack/clouds.yaml` (below the passwd
+  home, the file `runtime/create-reader-credential.sh` writes; only this
+  path: `OS_CLIENT_CONFIG_FILE`, `./clouds.yaml` and `/etc/openstack` are
+  not looked at) is a regular file (not a symlink) owned by the agent user
+  with no group or other permission bit (`600` or `400`), at most 1 MiB,
+  and its `clouds` mapping has the entry named by `cloud` in
+  `config.yaml`. The file is opened read-only without following a final
+  symlink and parsed with a safe YAML loader only. Each problem is a
+  `FAIL` with a fixed hint (missing: an operator creates the reader
+  credential, step 2 above; too open: `chmod 600`); an
+  invalid `config.yaml` or no `cloud` in it is a `FAIL` without opening
+  the file. An entry whose `auth_type` is not `v3applicationcredential` is
+  a `WARN`. Only the cloud name from `config.yaml` is ever shown: never a
+  value of the file (`auth_url`, project, user name or secret). No
+  authentication is attempted.
 - `profile`: the deploy root (`deploy_root` from `config.yaml`, else
   `~/ostack-agent`) and its `.claude/skills` exist; the runtime profile
   `runtime/claude-settings.json` is a regular file (not a symlink) equal to

@@ -1,14 +1,14 @@
-"""Tests for ``ostack-agent doctor`` (R3-24a/b/c): installation checks.
+"""Tests for ``ostack-agent doctor`` (R3-24a/b/c/d): installation checks.
 
 Every check is tested with fake I/O (``DoctorIO``, including a fake process
 runner and a fake ssh runner) and with temporary directories; the CLI
 tests use a temporary ``config.yaml`` (RHOSP with two fake nodes), deploy
-root, agent home with a fake installed ``claude``
-and a planted fake ``overcloudrc`` (never the real ``/home/stack``). The
-default runner is replaced by a fake in the CLI tests and only inspected
-with a fake ``subprocess.run``; every other way to start a process or open
-a socket fails hard. The planted values are
-fake and must never appear in any output.
+root, agent home with a fake installed ``claude``, a fake ``clouds.yaml``
+(fictitious secrets and host) and a planted fake ``overcloudrc`` (never the
+real ``/home/stack``). The default runner is replaced by a fake in the CLI
+tests and only inspected with a fake ``subprocess.run``; every other way to
+start a process or open a socket fails hard. The planted values are fake
+and must never appear in any output.
 """
 
 import ast
@@ -42,6 +42,7 @@ OVERCLOUDRC_TEXT = (
 )
 NAMES = [
     "config",
+    "clouds",
     "profile",
     "nodes",
     "provider-cli",
@@ -51,6 +52,33 @@ NAMES = [
 ]
 AGENT_HOME = "agent-home"
 CLAUDE_VERSION_OUT = b"2.1.7 (Claude Code)\n"
+CLOUD = "overcloud-reader"
+PLANTED_APP_SECRET = "planted-fake-app-cred-secret-9876543210"  # noqa: S105 - fake value
+PLANTED_AUTH_HOST = "keystone.planted.example.test"
+PLANTED_FIELDS = (
+    PLANTED_SECRET,
+    PLANTED_APP_SECRET,
+    PLANTED_AUTH_HOST,
+    "planted-project",
+    "planted-user",
+    "0f1e2d3c4b5a",
+)
+CLOUDS_YAML = (
+    "clouds:\n"
+    f"  {CLOUD}:\n"
+    "    auth:\n"
+    f"      auth_url: https://{PLANTED_AUTH_HOST}:13000\n"
+    "      application_credential_id: 0f1e2d3c4b5a\n"
+    f"      application_credential_secret: {PLANTED_APP_SECRET}\n"
+    "    auth_type: v3applicationcredential\n"
+    "    region_name: regionOne\n"
+    "  other:\n"
+    "    auth:\n"
+    f"      auth_url: https://{PLANTED_AUTH_HOST}:5000\n"
+    "      username: planted-user\n"
+    f"      password: {PLANTED_SECRET}\n"
+    "      project_name: planted-project\n"
+)
 
 
 def _fail_hard(*args, **kwargs):
@@ -68,7 +96,17 @@ def _make_agent_home(home: Path, login: bool = True) -> Path:
         creds.parent.mkdir(parents=True, exist_ok=True)
         creds.write_text(f'{{"token": "{PLANTED_SECRET}"}}', encoding="utf-8")
         creds.chmod(0o600)
+    _write_clouds(home)
     return home
+
+
+def _write_clouds(home: Path, text: str = CLOUDS_YAML, mode: int = 0o600) -> Path:
+    """The agent's ``clouds.yaml`` (fake values) below ``home``."""
+    path = home / doctor.CLOUDS_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
 
 
 def _make_deploy(root: Path) -> Path:
@@ -119,7 +157,9 @@ def _fake_ssh(calls=None, answers=None):
 
 
 def _cfg(root) -> Config:
-    return Config(platform="rhosp", ssh_user="ostack-ro", nodes=NODES, deploy_root=str(root))
+    return Config(
+        platform="rhosp", ssh_user="ostack-ro", nodes=NODES, deploy_root=str(root), cloud=CLOUD
+    )
 
 
 def _io(root=None, **kw) -> DoctorIO:
@@ -129,8 +169,7 @@ def _io(root=None, **kw) -> DoctorIO:
     home = Path(root).parent / AGENT_HOME if root is not None else Path("/nonexistent-home")
     kw.setdefault("passwd_home", lambda: str(home))
     kw.setdefault("run_fn", _fake_run())
-    kw.setdefault("open_fn", _enoent)
-    kw.setdefault("close_fn", _fail_hard)
+    kw.setdefault("open_fn", _enoent_overcloudrc)
     kw.setdefault("find_spec", lambda name: object())
     kw.setdefault("ssh_runner", _fake_ssh())
     return DoctorIO(**kw)
@@ -138,6 +177,13 @@ def _io(root=None, **kw) -> DoctorIO:
 
 def _enoent(path, flags):
     raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+
+
+def _enoent_overcloudrc(path, flags):
+    """A missing overcloudrc; every other path (clouds.yaml) is really opened."""
+    if path == doctor.OVERCLOUDRC_PATH:
+        _enoent(path, flags)
+    return os.open(path, flags)
 
 
 def _by_name(results):
@@ -234,6 +280,8 @@ def test_unexpected_exception_is_a_fixed_fail(tmp_path, monkeypatch, index):
         if index == 0 and result.name == "nodes":
             # No loaded config: the nodes check runs nothing and says why.
             assert result == CheckResult("nodes", FAIL, doctor.NODES_NO_CONFIG)
+        elif index == 0 and result.name == "clouds":
+            assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_CONFIG)
         else:
             assert result.state == PASS
 
@@ -249,6 +297,9 @@ def test_fake_io_raising_unexpected_errors_never_raises():
         read_profile=boom,
         open_fn=boom,
         close_fn=boom,
+        fstat_fn=boom,
+        read_fn=boom,
+        geteuid=boom,
         find_spec=boom,
         access_fn=boom,
         passwd_home=boom,
@@ -258,8 +309,11 @@ def test_fake_io_raising_unexpected_errors_never_raises():
     results = doctor.run_checks(io)
     assert [r.name for r in results] == NAMES
     for result in results:
-        # Without a config the nodes check runs nothing and says why.
-        hint = doctor.NODES_NO_CONFIG if result.name == "nodes" else doctor.UNEXPECTED_HINT
+        # Without a config the nodes and clouds checks run nothing and say why.
+        hint = {
+            "nodes": doctor.NODES_NO_CONFIG,
+            "clouds": doctor.CLOUDS_NO_CONFIG,
+        }.get(result.name, doctor.UNEXPECTED_HINT)
         assert result.state == FAIL and result.hint == hint, result
 
 
@@ -313,6 +367,397 @@ def test_no_deploy_root_in_config_uses_the_default(tmp_path, monkeypatch):
     _make_deploy(home / "ostack-agent")
     monkeypatch.setenv("HOME", str(home))
     assert _by_name(doctor.run_checks(_io()))["profile"].state == PASS
+
+
+# --------------------------------------------------------------------------
+# clouds
+# --------------------------------------------------------------------------
+
+
+def _clouds_state(cloud=CLOUD):
+    return doctor._State(config=Config(platform="rhosp", cloud=cloud))
+
+
+def _clouds(home, cloud=CLOUD, **kw):
+    """``check_clouds`` alone with ``home`` as passwd home; no process, no ssh."""
+    kw.setdefault("passwd_home", lambda: str(home))
+    kw.setdefault("run_fn", _fail_hard)
+    kw.setdefault("ssh_runner", _fail_hard)
+    kw.setdefault("load_config", _fail_hard)
+    return doctor.check_clouds(DoctorIO(**kw), _clouds_state(cloud))
+
+
+def _assert_nothing_shown(results):
+    texts = [doctor.render_json(results), *doctor.render_text(results)]
+    texts += [r.hint for r in results]
+    for text in texts:
+        for planted in PLANTED_FIELDS:
+            assert planted not in text
+        assert "/home" not in text and "~" not in text and "auth_url" not in text
+
+
+@pytest.fixture
+def agent_home_clouds(tmp_path):
+    home = tmp_path / "agent"
+    _write_clouds(home)
+    return home
+
+
+class _Recorder:
+    """Real os.open/fstat/read/close that record what they were given."""
+
+    def __init__(self):
+        self.opened = []
+        self.closed = []
+        self.reads = []
+
+    def open_fn(self, path, flags):
+        fd = os.open(path, flags)
+        self.opened.append((path, flags, fd))
+        return fd
+
+    def close_fn(self, fd):
+        self.closed.append(fd)
+        os.close(fd)
+
+    def read_fn(self, fd, size):
+        self.reads.append(size)
+        return os.read(fd, size)
+
+    def io_kw(self):
+        return {"open_fn": self.open_fn, "close_fn": self.close_fn, "read_fn": self.read_fn}
+
+    def assert_closed(self):
+        assert [fd for _p, _f, fd in self.opened] == self.closed
+
+
+def test_clouds_is_after_config_and_before_profile():
+    names = [name for name, _check in doctor.CHECKS]
+    assert names.index("clouds") == names.index("config") + 1
+    assert names.index("clouds") + 1 == names.index("profile")
+
+
+def test_clouds_pass_shows_only_the_cloud_name(agent_home_clouds):
+    rec = _Recorder()
+    result = _clouds(agent_home_clouds, **rec.io_kw())
+    assert result == CheckResult(
+        "clouds", PASS, f"clouds.yaml is private to this user and has the entry '{CLOUD}'"
+    )
+    ((path, flags, _fd),) = rec.opened
+    assert path == str(agent_home_clouds / ".config" / "openstack" / "clouds.yaml")
+    assert flags == doctor.CLOUDS_FLAGS
+    rec.assert_closed()
+    _assert_nothing_shown([result])
+
+
+def test_clouds_flags_are_read_only_nofollow_nonblock():
+    flags = doctor.CLOUDS_FLAGS
+    for bit in (os.O_NOFOLLOW, os.O_NONBLOCK, os.O_NOCTTY, os.O_CLOEXEC):
+        assert flags & bit
+    for bit in (os.O_WRONLY, os.O_RDWR, os.O_CREAT, os.O_TRUNC, os.O_APPEND):
+        assert not flags & bit
+    assert doctor.CLOUDS_REL == ".config/openstack/clouds.yaml"
+
+
+def test_clouds_path_matches_the_credential_script():
+    text = (ROOT / "runtime" / "create-reader-credential.sh").read_text(encoding="utf-8")
+    assert "~ostack-agent/.config/openstack/clouds.yaml" in text
+    assert "readonly CLOUD_NAME=overcloud-reader" in text
+    assert f'"auth_type": "{doctor.CLOUDS_AUTH_TYPE}"' in text
+
+
+def test_clouds_ignores_other_clouds_yaml_locations(tmp_path, monkeypatch):
+    other = _write_clouds(tmp_path / "elsewhere")
+    monkeypatch.setenv("OS_CLIENT_CONFIG_FILE", str(other))
+    monkeypatch.chdir(other.parent)
+    (other.parent / "clouds.yaml").write_text(CLOUDS_YAML, encoding="utf-8")
+    result = _clouds(tmp_path / "agent-without-clouds")
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_MISSING)
+
+
+@pytest.mark.parametrize("entry", ["password-entry", "no-type"])
+def test_clouds_not_an_application_credential_is_a_warn(tmp_path, entry):
+    home = tmp_path / "agent"
+    _write_clouds(
+        home,
+        CLOUDS_YAML
+        + "  password-entry:\n    auth_type: password\n"
+        + f"    auth:\n      password: {PLANTED_SECRET}\n"
+        + f"  no-type:\n    auth:\n      auth_url: https://{PLANTED_AUTH_HOST}\n",
+    )
+    result = _clouds(home, cloud=entry)
+    assert result == CheckResult("clouds", WARN, doctor.CLOUDS_NOT_APPCRED.format(cloud=entry))
+    _assert_nothing_shown([result])
+
+
+def test_clouds_invalid_config_fails_without_opening(tmp_path):
+    io = DoctorIO(
+        passwd_home=_fail_hard, open_fn=_fail_hard, run_fn=_fail_hard, ssh_runner=_fail_hard
+    )
+    result = doctor.check_clouds(io, doctor._State())
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_CONFIG)
+
+
+def test_clouds_without_cloud_in_config_fails_without_opening(agent_home_clouds):
+    result = _clouds(agent_home_clouds, cloud=None, open_fn=_fail_hard)
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_CLOUD)
+
+
+@pytest.mark.parametrize("home", ["", "relative/home", "."])
+def test_clouds_home_not_absolute_is_a_fixed_fail(home):
+    result = _clouds(home, open_fn=_fail_hard)
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_HOME)
+
+
+def test_clouds_missing_file_or_directory(tmp_path):
+    home = tmp_path / "agent"
+    assert _clouds(home).hint == doctor.CLOUDS_MISSING
+    (home / ".config" / "openstack").mkdir(parents=True)
+    assert _clouds(home) == CheckResult("clouds", FAIL, doctor.CLOUDS_MISSING)
+
+
+def test_clouds_parent_is_a_file_is_missing(tmp_path):
+    home = tmp_path / "agent"
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "openstack").write_text("x", encoding="utf-8")
+    assert _clouds(home) == CheckResult("clouds", FAIL, doctor.CLOUDS_MISSING)
+
+
+def test_clouds_symlink_is_refused_and_not_followed(tmp_path):
+    home = tmp_path / "agent"
+    target = _write_clouds(tmp_path / "target")
+    link = home / doctor.CLOUDS_REL
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    rec = _Recorder()
+    result = _clouds(home, **rec.io_kw())
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_SYMLINK)
+    assert rec.reads == [] and rec.closed == []
+
+
+def test_clouds_directory_is_not_regular(tmp_path):
+    home = tmp_path / "agent"
+    (home / doctor.CLOUDS_REL).mkdir(parents=True)
+    rec = _Recorder()
+    assert _clouds(home, **rec.io_kw()) == CheckResult("clouds", FAIL, doctor.CLOUDS_NOT_REGULAR)
+    assert rec.reads == []
+    rec.assert_closed()
+
+
+def test_clouds_fifo_is_not_regular_and_does_not_block(tmp_path):
+    home = tmp_path / "agent"
+    path = home / doctor.CLOUDS_REL
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path, 0o600)
+    rec = _Recorder()
+    assert _clouds(home, **rec.io_kw()) == CheckResult("clouds", FAIL, doctor.CLOUDS_NOT_REGULAR)
+    assert rec.reads == []
+    rec.assert_closed()
+
+
+def test_clouds_other_owner_is_a_fail(agent_home_clouds):
+    rec = _Recorder()
+    result = _clouds(agent_home_clouds, geteuid=lambda: os.geteuid() + 1, **rec.io_kw())
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NOT_OWNED)
+    assert rec.reads == []
+    rec.assert_closed()
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o660, 0o644, 0o610, 0o601, 0o666, 0o620])
+def test_clouds_group_or_other_bits_are_a_fail(tmp_path, mode):
+    home = tmp_path / "agent"
+    _write_clouds(home, mode=mode)
+    rec = _Recorder()
+    result = _clouds(home, **rec.io_kw())
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_MODE)
+    assert "chmod 600" in result.hint
+    assert rec.reads == []
+    rec.assert_closed()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400, 0o700])
+def test_clouds_private_modes_pass(tmp_path, mode):
+    home = tmp_path / "agent"
+    _write_clouds(home, mode=mode)
+    assert _clouds(home).state == PASS
+
+
+def test_clouds_too_large_by_fstat_is_not_read(tmp_path):
+    home = tmp_path / "agent"
+    _write_clouds(home, CLOUDS_YAML + "#" * doctor.CLOUDS_MAX_BYTES)
+    rec = _Recorder()
+    assert _clouds(home, **rec.io_kw()) == CheckResult("clouds", FAIL, doctor.CLOUDS_TOO_LARGE)
+    assert rec.reads == []
+    rec.assert_closed()
+
+
+def test_clouds_too_large_by_read_is_bounded(tmp_path):
+    """A file that grows after fstat: the bounded read still catches it."""
+    home = tmp_path / "agent"
+    _write_clouds(home, CLOUDS_YAML + "#" * (3 * doctor.CLOUDS_MAX_BYTES))
+    small = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, os.geteuid(), 0, 10, 0, 0, 0))
+    rec = _Recorder()
+    result = _clouds(home, fstat_fn=lambda fd: small, **rec.io_kw())
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_TOO_LARGE)
+    assert sum(rec.reads) == doctor.CLOUDS_MAX_BYTES + 1
+    rec.assert_closed()
+
+
+def test_clouds_read_is_bounded_even_when_read_returns_more():
+    big = b"#" * (2 * doctor.CLOUDS_MAX_BYTES)
+    regular = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 1000, 0, 10, 0, 0, 0))
+    closed = []
+    result = _clouds(
+        "/fake-home",
+        open_fn=lambda path, flags: 42,
+        fstat_fn=lambda fd: regular,
+        geteuid=lambda: 1000,
+        read_fn=lambda fd, size: big,
+        close_fn=closed.append,
+    )
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_TOO_LARGE)
+    assert closed == [42]
+
+
+def test_clouds_exactly_the_limit_is_parsed(tmp_path):
+    home = tmp_path / "agent"
+    pad = doctor.CLOUDS_MAX_BYTES - len(CLOUDS_YAML.encode()) - 2
+    _write_clouds(home, CLOUDS_YAML + "#" + "x" * pad + "\n")
+    assert (home / doctor.CLOUDS_REL).stat().st_size == doctor.CLOUDS_MAX_BYTES
+    assert _clouds(home).state == PASS
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EIO, errno.EMFILE])
+def test_clouds_other_open_errors_are_a_fixed_fail(code):
+    def denied(path, flags):
+        raise OSError(code, f"denied {PLANTED_SECRET}")
+
+    result = _clouds("/fake-home", open_fn=denied, close_fn=_fail_hard)
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_UNKNOWN)
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR])
+def test_clouds_missing_errnos(code):
+    def missing(path, flags):
+        raise OSError(code, "x")
+
+    assert _clouds("/fake-home", open_fn=missing).hint == doctor.CLOUDS_MISSING
+
+
+def test_clouds_eloop_is_a_symlink():
+    def loop(path, flags):
+        raise OSError(errno.ELOOP, "x")
+
+    assert _clouds("/fake-home", open_fn=loop).hint == doctor.CLOUDS_SYMLINK
+
+
+@pytest.mark.parametrize("where", ["fstat", "read"])
+def test_clouds_fstat_or_read_error_is_a_fixed_fail_and_closes(where):
+    regular = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 1000, 0, 10, 0, 0, 0))
+
+    def boom(*args):
+        raise OSError(errno.EIO, f"I/O error {PLANTED_SECRET}")
+
+    closed = []
+    result = _clouds(
+        "/fake-home",
+        open_fn=lambda path, flags: 7,
+        fstat_fn=boom if where == "fstat" else (lambda fd: regular),
+        read_fn=boom if where == "read" else _fail_hard,
+        geteuid=lambda: 1000,
+        close_fn=closed.append,
+    )
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_UNKNOWN)
+    assert closed == [7]
+
+
+def test_clouds_unexpected_error_is_the_fixed_fail_and_closes(tmp_path):
+    closed = []
+
+    def boom(fd):
+        raise RuntimeError(f"traceback {PLANTED_SECRET}")
+
+    io = _io(tmp_path / "deploy", fstat_fn=boom, open_fn=lambda p, f: 9, close_fn=closed.append)
+    results = doctor.run_checks(io)
+    assert _by_name(results)["clouds"] == CheckResult("clouds", FAIL, doctor.UNEXPECTED_HINT)
+    assert closed[:1] == [9]
+    _assert_nothing_shown(results)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"clouds: [unclosed {PLANTED_SECRET}\n",
+        f"clouds:\n  a: 1\n b: {PLANTED_SECRET}\n",
+        f"- {PLANTED_SECRET}\n",
+        f"{PLANTED_SECRET}\n",
+        "",
+        f"other:\n  {CLOUD}:\n    password: {PLANTED_SECRET}\n",
+        f"clouds:\n  - {CLOUD}\n",
+        f"clouds: {PLANTED_SECRET}\n",
+        "clouds: !!python/object/apply:os.system ['true']\n",
+        "[" * 5000 + "]" * 5000 + "\n",
+    ],
+)
+def test_clouds_bad_yaml_is_a_fixed_fail(tmp_path, text):
+    home = tmp_path / "agent"
+    _write_clouds(home, text)
+    result = _clouds(home)
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_BAD_YAML)
+    _assert_nothing_shown([result])
+
+
+def test_clouds_binary_content_is_a_fixed_fail(tmp_path):
+    home = tmp_path / "agent"
+    path = _write_clouds(home)
+    path.write_bytes(b"clouds:\n  \xff\xfe" + PLANTED_SECRET.encode() + b"\n")
+    assert _clouds(home) == CheckResult("clouds", FAIL, doctor.CLOUDS_BAD_YAML)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"clouds:\n  other:\n    auth_type: v3applicationcredential\n    x: {PLANTED_SECRET}\n",
+        f"clouds:\n  {CLOUD}: {PLANTED_SECRET}\n",
+        f"clouds:\n  {CLOUD}:\n    - {PLANTED_SECRET}\n",
+        f"clouds:\n  {CLOUD}:\n",
+        "clouds: {}\n",
+    ],
+)
+def test_clouds_entry_missing_or_not_a_mapping_names_only_the_cloud(tmp_path, text):
+    home = tmp_path / "agent"
+    _write_clouds(home, text)
+    result = _clouds(home)
+    assert result == CheckResult("clouds", FAIL, doctor.CLOUDS_NO_ENTRY.format(cloud=CLOUD))
+    assert f"'{CLOUD}'" in result.hint
+    _assert_nothing_shown([result])
+
+
+def test_clouds_is_read_only_and_runs_nothing(agent_home_clouds, monkeypatch):
+    before = _snapshot(agent_home_clouds)
+    for name in ("socket", "create_connection", "getaddrinfo"):
+        monkeypatch.setattr(socket, name, _fail_hard)
+    for name in ("Popen", "run"):
+        monkeypatch.setattr(subprocess, name, _fail_hard)
+    for name in ("chmod", "fchmod", "write", "unlink", "rename", "replace"):
+        monkeypatch.setattr(os, name, _fail_hard)
+    assert _clouds(agent_home_clouds).state == PASS
+    assert _snapshot(agent_home_clouds) == before
+
+
+def test_clouds_secrets_never_reach_any_output(deploy):
+    results = doctor.run_checks(_io(deploy))
+    assert _by_name(results)["clouds"].state == PASS
+    _assert_nothing_shown(results)
+    shown = doctor.cleaned(results, agent_cli.shown_line)
+    _assert_nothing_shown(shown)
+
+
+def test_clouds_hints_have_no_paths():
+    for name in [k for k in vars(doctor) if k.startswith("CLOUDS_") and k != "CLOUDS_REL"]:
+        value = getattr(doctor, name)
+        if isinstance(value, str):
+            assert "/home" not in value and "~" not in value and ".config" not in value
 
 
 # --------------------------------------------------------------------------
@@ -1173,7 +1618,7 @@ def test_cli_not_logged_in_is_a_warn(env):
     (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[3] == (
+    assert result.stdout.splitlines()[4] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
 
@@ -1182,7 +1627,7 @@ def test_cli_passwordless_sudo_fails(env, monkeypatch):
     monkeypatch.setattr(doctor, "run_process", _fake_run(sudo=0))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[5] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
+    assert result.stdout.splitlines()[6] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
 
 
 def test_cli_openai_compat_runs_only_sudo(env, monkeypatch):
@@ -1214,7 +1659,8 @@ def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     deploy = _make_deploy(home / "ostack-agent")
     (tmp_path / "config.yaml").write_text(
-        f"platform: rhosp\ndeploy_root: {deploy}\n{CONFIG_NODES}", encoding="utf-8"
+        f"platform: rhosp\ncloud: {CLOUD}\ndeploy_root: {deploy}\n{CONFIG_NODES}",
+        encoding="utf-8",
     )
     _make_agent_home(home)
     monkeypatch.setenv("HOME", str(home))
@@ -1262,7 +1708,8 @@ def _doctor(root, args=(), env_vars=None):
     result = runner.invoke(agent_cli.app, ["doctor", *args], env=env_vars)
     assert _snapshot(root) == before  # nothing written or touched
     for text in (result.stdout, result.stderr):
-        assert PLANTED_SECRET not in text
+        for planted in PLANTED_FIELDS:
+            assert planted not in text
         assert str(root) not in text
         assert "/home/" not in text
     for line in result.stdout.splitlines():
@@ -1276,13 +1723,14 @@ def test_cli_all_pass(env):
     assert result.stderr == ""
     assert result.stdout.splitlines() == [
         f"PASS  config  {doctor.CONFIG_OK}",
+        f"PASS  clouds  clouds.yaml is private to this user and has the entry '{CLOUD}'",
         f"PASS  profile  {doctor.PROFILE_OK}",
         "PASS  nodes  all 2 node(s) answer the node wrapper (protocol 2)",
         "PASS  provider-cli  provider CLI: installed (version 2.1.7)",
         f"PASS  isolation-overcloudrc  {doctor.OVERCLOUDRC_OK}",
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
-        "doctor: 7 pass, 0 warn, 0 fail",
+        "doctor: 8 pass, 0 warn, 0 fail",
     ]
 
 
@@ -1290,8 +1738,8 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     _fake_extras(monkeypatch, found=False)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[6].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 6 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[7].startswith("WARN  extras  ")
+    assert result.stdout.splitlines()[-1] == "doctor: 7 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -1300,7 +1748,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 7, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 8, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -1328,7 +1776,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 6 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 7 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -1339,6 +1787,7 @@ def test_cli_invalid_config_fails_without_its_text(env):
     result = _doctor(env)
     assert result.exit_code == 1
     assert result.stdout.splitlines()[0] == f"FAIL  config  {doctor.CONFIG_BAD}"
+    assert result.stdout.splitlines()[1] == f"FAIL  clouds  {doctor.CLOUDS_NO_CONFIG}"
     assert "config.yaml" in result.stdout  # the hint names the file, not its path
 
 
@@ -1355,7 +1804,7 @@ def test_cli_node_failure_exits_one_without_address_or_stderr(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls, answers))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[2] == (
+    assert result.stdout.splitlines()[3] == (
         "FAIL  nodes  1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
         "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
     )
@@ -1379,7 +1828,44 @@ def test_cli_without_nodes_is_a_warn_and_runs_no_ssh(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fail_hard)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[2] == f"WARN  nodes  {doctor.NODES_NONE}"
+    assert result.stdout.splitlines()[3] == f"WARN  nodes  {doctor.NODES_NONE}"
+
+
+def test_cli_clouds_missing_fails(env):
+    (env / "home" / doctor.CLOUDS_REL).unlink()
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[1] == f"FAIL  clouds  {doctor.CLOUDS_MISSING}"
+
+
+def test_cli_clouds_readable_by_others_fails_without_content(env):
+    (env / "home" / doctor.CLOUDS_REL).chmod(0o644)
+    result = _doctor(env, ["--json"])
+    assert result.exit_code == 1
+    (entry,) = [c for c in json.loads(result.stdout)["checks"] if c["name"] == "clouds"]
+    assert entry == {"name": "clouds", "state": "FAIL", "hint": doctor.CLOUDS_MODE}
+
+
+def test_cli_clouds_password_entry_is_a_warn(env):
+    _write_clouds(
+        env / "home",
+        f"clouds:\n  {CLOUD}:\n    auth_type: password\n"
+        f"    auth:\n      password: {PLANTED_SECRET}\n"
+        f"      auth_url: https://{PLANTED_AUTH_HOST}:5000\n",
+    )
+    result = _doctor(env)
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[1] == (
+        "WARN  clouds  " + doctor.CLOUDS_NOT_APPCRED.format(cloud=CLOUD)
+    )
+
+
+def test_cli_config_without_cloud_fails(env):
+    cfg = (env / "config.yaml").read_text(encoding="utf-8")
+    (env / "config.yaml").write_text(cfg.replace(f"cloud: {CLOUD}\n", ""), encoding="utf-8")
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[1] == f"FAIL  clouds  {doctor.CLOUDS_NO_CLOUD}"
 
 
 USAGE_LINE = "ostack-agent doctor: invalid arguments (see 'ostack-agent doctor --help')\n"
@@ -1457,8 +1943,11 @@ def test_doctor_imports_no_process_socket_or_agent_module():
             "subprocess",
             "dataclasses",
             "typing",
+            "yaml",
             "ostack_agent",
         ), name
+        if top == "yaml":
+            assert name == "yaml", name
         if top == "ostack_agent":
             assert name in (
                 "ostack_agent",
@@ -1502,12 +1991,31 @@ def test_subprocess_only_in_the_default_runner():
     assert "shell=True" not in (PKG / "doctor.py").read_text(encoding="utf-8")
 
 
+def _read_fn_default_nodes(tree):
+    """The nodes of the ``read_fn`` default of ``DoctorIO`` (the one ``os.read``)."""
+    (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DoctorIO"]
+    (stmt,) = [
+        n
+        for n in cls.body
+        if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "read_fn"
+    ]
+    return {id(node) for node in ast.walk(stmt)}
+
+
 def test_doctor_has_no_process_or_write_calls():
     tree = ast.parse((PKG / "doctor.py").read_text(encoding="utf-8"))
     inside = _run_process_nodes(tree)
+    read_default = _read_fn_default_nodes(tree)
     for node in ast.walk(tree):
         if id(node) in inside:
             continue  # the default runner: see test_subprocess_only_in_the_default_runner
+        if isinstance(node, ast.Attribute) and node.attr == "read" and id(node) in read_default:
+            # The bounded clouds.yaml reader: see test_clouds_read_is_bounded.
+            assert isinstance(node.value, ast.Name) and node.value.id == "os"
+            continue
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "yaml":
+                assert node.attr in ("safe_load", "YAMLError"), node.attr
         if isinstance(node, ast.Attribute):
             assert node.attr not in (
                 "read",

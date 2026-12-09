@@ -1,10 +1,22 @@
-"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c).
+"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c/d).
 
 Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 ``FAIL`` with a fixed hint). The checks of this module, in this order:
 
 - ``config``: ``config.yaml`` is valid (:func:`ostack_agent.config.load_config`);
   the text of a :class:`ConfigError` is never shown (``ostack detect`` does);
+- ``clouds``: the agent's ``clouds.yaml`` at the fixed path
+  :data:`CLOUDS_REL` below the passwd home (the file that
+  operator's reader credential script of README step 2 writes; ``OS_CLIENT_CONFIG_FILE``,
+  ``./clouds.yaml`` and ``/etc/openstack`` are not looked at) is a regular
+  file of this user, not a symlink, without any group or other permission
+  bit, at most :data:`CLOUDS_MAX_BYTES`, a YAML mapping whose ``clouds``
+  mapping has the entry named by ``cloud`` in ``config.yaml``. An entry
+  whose ``auth_type`` is not ``v3applicationcredential`` is a ``WARN``.
+  The file is opened with :data:`CLOUDS_FLAGS` and checked with ``fstat`` on
+  the same descriptor; it is parsed only by ``yaml.safe_load``. Nothing of
+  the file (values, secrets, ``auth_url``) is ever shown: only the cloud
+  name from the validated config. No network, no process;
 - ``profile``: the deploy root (from the config, else
   :data:`ostack_agent.launcher.DEFAULT_DEPLOY_ROOT`) with its skills
   directory, the runtime profile (not a symlink, a regular file, sha256 =
@@ -52,9 +64,9 @@ number. The ``nodes`` check runs ssh through the runner of the read tool
 (:func:`ostack_agent.platform.rhosp.run_ssh`, the same environment and
 argv as ``ostack logs``/``ostack node``) and only ever sends ``version``.
 Every I/O function is injectable (:class:`DoctorIO`) so the checks are
-tested with fakes. Only the standard library and the package's config,
-launcher and RHOSP platform modules are used; no read tool module imports
-this one.
+tested with fakes. Only the standard library, PyYAML (``safe_load`` of
+``clouds.yaml``) and the package's config, launcher and RHOSP platform
+modules are used; no read tool module imports this one.
 """
 
 import errno
@@ -65,6 +77,8 @@ import re
 import stat
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import yaml
 
 from ostack_agent import launcher
 from ostack_agent.config import Config, ConfigError, load_config
@@ -83,6 +97,21 @@ OVERCLOUDRC_FLAGS = (
 )
 # Errors that prove the file cannot be opened by this user.
 NOT_OPENABLE_ERRNOS = (errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+#: The agent's clouds.yaml below the passwd home (fixed, as written by
+#: the operator's reader credential script, README step 2; the script is
+#: deliberately never named in the agent package).
+CLOUDS_REL = ".config/openstack/clouds.yaml"
+#: Opened read-only, never following a final symlink, never blocking.
+CLOUDS_FLAGS = (
+    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_CLOEXEC", 0)
+)
+#: Largest clouds.yaml that is parsed.
+CLOUDS_MAX_BYTES = 1024 * 1024
+#: Bytes asked for per read of clouds.yaml.
+CLOUDS_READ_CHUNK = 65536
+#: The ``auth_type`` written by the reader credential script.
+CLOUDS_AUTH_TYPE = "v3applicationcredential"
 
 #: The only command of ``isolation-sudo`` (fixed absolute path, no shell).
 SUDO_ARGV: Tuple[str, ...] = ("/usr/bin/sudo", "-n", "true")
@@ -109,6 +138,34 @@ EXTRAS: Tuple[Tuple[str, str, str], ...] = (
 UNEXPECTED_HINT = "the check failed unexpectedly; run it again or report it"
 CONFIG_OK = "config.yaml is valid"
 CONFIG_BAD = "config.yaml is invalid or unreadable; 'ostack detect' shows why"
+CLOUDS_NO_CONFIG = "clouds.yaml not checked: config.yaml is invalid"
+CLOUDS_NO_CLOUD = (
+    "config.yaml sets no cloud; set cloud: overcloud-reader "
+    "(the entry of the reader credential, README step 2)"
+)
+CLOUDS_NO_HOME = "clouds.yaml not checked: this user has no absolute passwd home directory"
+CLOUDS_MISSING = (
+    "clouds.yaml of this user is missing; an operator creates the reader credential (README step 2)"
+)
+CLOUDS_SYMLINK = "clouds.yaml of this user is a symlink; replace it with a regular file"
+CLOUDS_NOT_REGULAR = "clouds.yaml of this user is not a regular file; replace it"
+CLOUDS_NOT_OWNED = (
+    "clouds.yaml is not owned by this user; an operator recreates the reader credential "
+    "(README step 2)"
+)
+CLOUDS_MODE = "clouds.yaml is accessible to group or others; run chmod 600 on it as this user"
+CLOUDS_TOO_LARGE = "clouds.yaml is larger than 1 MiB; it is not parsed"
+CLOUDS_UNKNOWN = "clouds.yaml of this user cannot be checked (permission or I/O error)"
+CLOUDS_BAD_YAML = "clouds.yaml is not valid YAML or not a mapping with a clouds mapping"
+CLOUDS_NO_ENTRY = (
+    "clouds.yaml has no entry '{cloud}' (or it is not a mapping); "
+    "an operator creates the reader credential (README step 2)"
+)
+CLOUDS_OK = "clouds.yaml is private to this user and has the entry '{cloud}'"
+CLOUDS_NOT_APPCRED = (
+    "clouds.yaml entry '{cloud}' is not an application credential; "
+    "an operator creates the reader credential (README step 2: reader role, expiring)"
+)
 PROFILE_OK = "deploy root, skills and runtime profile match this version"
 PROFILE_NO_ROOT = "deploy root or its .claude/skills directory is missing; check deploy_root"
 PROFILE_BAD = (
@@ -187,6 +244,9 @@ class DoctorIO:
     read_profile: Optional[Callable[[str], bytes]] = None  # None: the launcher's reader
     open_fn: Callable[[str, int], int] = field(default=lambda path, flags: os.open(path, flags))
     close_fn: Callable[[int], None] = field(default=lambda fd: os.close(fd))
+    fstat_fn: Callable[[int], os.stat_result] = field(default=lambda fd: os.fstat(fd))
+    read_fn: Callable[[int, int], bytes] = field(default=lambda fd, size: os.read(fd, size))
+    geteuid: Callable[[], int] = field(default=lambda: os.geteuid())
     find_spec: Callable[[str], Any] = field(default=lambda name: importlib.util.find_spec(name))
     overcloudrc: Optional[str] = None  # None: OVERCLOUDRC_PATH at call time
     access_fn: Callable[[str, int], bool] = field(default=lambda path, mode: os.access(path, mode))
@@ -252,6 +312,97 @@ def check_config(io: DoctorIO, state: _State) -> CheckResult:
     except ConfigError:
         return CheckResult("config", FAIL, CONFIG_BAD)
     return CheckResult("config", PASS, CONFIG_OK)
+
+
+class _CloudsError(Exception):
+    """A clouds.yaml problem with its fixed hint (never file content)."""
+
+    def __init__(self, hint: str) -> None:
+        super().__init__(hint)
+        self.hint = hint
+
+
+def _read_clouds(io: DoctorIO, path: str) -> bytes:
+    """The checked bytes of clouds.yaml (at most :data:`CLOUDS_MAX_BYTES`).
+
+    Opened with :data:`CLOUDS_FLAGS`, checked with ``fstat`` on the same
+    descriptor, read with a bound of one byte over the limit; the
+    descriptor is always closed. Every problem is a :class:`_CloudsError`.
+    """
+    try:
+        fd = io.open_fn(path, CLOUDS_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise _CloudsError(CLOUDS_MISSING) from None
+        if exc.errno == errno.ELOOP:
+            raise _CloudsError(CLOUDS_SYMLINK) from None
+        raise _CloudsError(CLOUDS_UNKNOWN) from None
+    try:
+        try:
+            info = io.fstat_fn(fd)
+        except OSError:
+            raise _CloudsError(CLOUDS_UNKNOWN) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise _CloudsError(CLOUDS_NOT_REGULAR)
+        if info.st_uid != io.geteuid():
+            raise _CloudsError(CLOUDS_NOT_OWNED)
+        if info.st_mode & 0o077:
+            raise _CloudsError(CLOUDS_MODE)
+        if info.st_size > CLOUDS_MAX_BYTES:
+            raise _CloudsError(CLOUDS_TOO_LARGE)
+        chunks: List[bytes] = []
+        total = 0
+        while total <= CLOUDS_MAX_BYTES:
+            want = min(CLOUDS_READ_CHUNK, CLOUDS_MAX_BYTES + 1 - total)
+            try:
+                chunk = io.read_fn(fd, want)
+            except OSError:
+                raise _CloudsError(CLOUDS_UNKNOWN) from None
+            if not chunk:
+                break
+            chunks.append(chunk[:want])
+            total += len(chunks[-1])
+        if total > CLOUDS_MAX_BYTES:
+            raise _CloudsError(CLOUDS_TOO_LARGE)
+        return b"".join(chunks)
+    finally:
+        io.close_fn(fd)
+
+
+def _cloud_entry(data: bytes, cloud: str) -> Dict[Any, Any]:
+    """The mapping ``clouds.<cloud>`` of the parsed file (fixed hints only)."""
+    try:
+        doc = yaml.safe_load(data)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        raise _CloudsError(CLOUDS_BAD_YAML) from None
+    if not isinstance(doc, dict) or not isinstance(doc.get("clouds"), dict):
+        raise _CloudsError(CLOUDS_BAD_YAML)
+    entry = doc["clouds"].get(cloud)
+    if not isinstance(entry, dict):
+        raise _CloudsError(CLOUDS_NO_ENTRY.format(cloud=cloud))
+    return entry
+
+
+def check_clouds(io: DoctorIO, state: _State) -> CheckResult:
+    name = "clouds"
+    config = state.config
+    if config is None:
+        return CheckResult(name, FAIL, CLOUDS_NO_CONFIG)  # nothing is opened
+    cloud = config.cloud  # validated by the config loader (a plain name)
+    if not cloud:
+        return CheckResult(name, FAIL, CLOUDS_NO_CLOUD)
+    home = io.passwd_home()
+    if not isinstance(home, str) or not os.path.isabs(home):
+        return CheckResult(name, FAIL, CLOUDS_NO_HOME)
+    path = os.path.join(os.path.normpath(home), CLOUDS_REL)
+    try:
+        entry = _cloud_entry(_read_clouds(io, path), cloud)
+    except _CloudsError as exc:
+        return CheckResult(name, FAIL, exc.hint)
+    # Only the type of the entry is looked at; no value is ever shown.
+    if entry.get("auth_type") != CLOUDS_AUTH_TYPE:
+        return CheckResult(name, WARN, CLOUDS_NOT_APPCRED.format(cloud=cloud))
+    return CheckResult(name, PASS, CLOUDS_OK.format(cloud=cloud))
 
 
 def _profile_kwargs(io: DoctorIO) -> dict:
@@ -400,6 +551,7 @@ def check_extras(io: DoctorIO, state: _State) -> CheckResult:
 #: ``(name, check)`` in the fixed order of the output.
 CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
+    ("clouds", check_clouds),
     ("profile", check_profile),
     ("nodes", check_nodes),
     ("provider-cli", check_provider_cli),
