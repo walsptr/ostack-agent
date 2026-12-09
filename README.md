@@ -48,7 +48,69 @@ cd ostack-agent-src
 sudo runtime/setup-runtime-user.sh
 ```
 
-What the script does:
+#### One command: `runtime/install.sh`
+
+On a RHOSP director, `runtime/install.sh` runs the scripts of this setup in
+a fixed order, as the `stack` user (it exits 2 for root, `ostack-agent` or
+any other user):
+
+```sh
+source ~/overcloudrc
+runtime/install.sh
+# options (values are passed on as they are and never echoed):
+runtime/install.sh --skip-credential --skip-config
+runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
+    --inventory "$PWD/tripleo-ansible-inventory.yaml" --force \
+    --claude-version stable          # or --claude-binary /absolute/path/to/claude
+```
+
+| install.sh step | what runs | README step |
+| --- | --- | --- |
+| 1 runtime user | `sudo -n -- runtime/setup-runtime-user.sh` (`--claude-binary`/`--claude-version` passed on) | 1 |
+| 2-3 node wrapper | not automated yet | 5 (`node-wrapper/install.yml`) |
+| 4 reader credential | `runtime/create-reader-credential.sh` (`--dedicated-user`, `--expires-in-days` passed on) | 2 |
+| 5 agent config and ssh trust | `runtime/write-agent-config.sh` (`--inventory`, `--force`), then `runtime/write-agent-ssh-trust.sh` (`--inventory`) | 4 and 5 |
+| 6 doctor | `ostack-agent doctor` as `ostack-agent` | 6 |
+| 7 next steps | prints `ostack-agent login` and `ostack-agent` | 7 |
+
+- Each step prints `== step N: <name> ==` (or `(skipped)`). The first
+  failing step stops the run with `install: step N (<name>) failed` and
+  the exit code of the child script (1 or 2; any other code becomes 1).
+- The child scripts are taken only from the directory of `install.sh`
+  itself (symlinks of `install.sh` resolved), never from `PATH`; each must
+  be a regular executable file (not a symlink), and neither it nor that
+  directory may be writable by group or other, else exit 1 before any step.
+- Step 4 needs `OS_AUTH_URL`: `install.sh` never reads `overcloudrc`, so
+  `source ~/overcloudrc` first. Without it the run stops at step 4 with
+  exit 1 (step 1 is already done). `--skip-credential` skips step 4, for
+  example on a rerun, as `create-reader-credential.sh` stops when the
+  credential already exists; it cannot be combined with `--dedicated-user`
+  or `--expires-in-days`.
+- `--skip-config` skips step 5 (`config.yaml` and the node host keys); it
+  cannot be combined with `--inventory` or `--force`. `--inventory` needs
+  an absolute path.
+- The y/N confirmations of step 5 stay with its two scripts (the terminal
+  is passed on to them); `install.sh` has no option to skip them. Steps 1
+  and 4 run with stdin from `/dev/null`.
+- Step 6 runs `sudo -n /usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i
+  HOME=<home of ostack-agent> PATH=/usr/bin:/bin LANG=C.UTF-8
+  ~ostack-agent/venv/bin/ostack-agent doctor`, so no `OS_*`,
+  `OSTACK_AGENT_SESSION` or `CLAUDECODE` variable of the operator reaches
+  it. Any exit code other than 0 stops with `install: doctor reported FAIL`
+  (exit 1).
+- Root is used only for `setup-runtime-user.sh` and the doctor `runuser`
+  above (`sudo -n`: the TripleO default sudo rule of `stack` is enough).
+- The node wrapper (`node-wrapper/install.yml`, step 5 below) is still run
+  by hand until the node steps are added to `install.sh`. It needs the
+  public key written by step 1, and the doctor `nodes` check fails without
+  it: either run `sudo runtime/setup-runtime-user.sh` and `install.yml`
+  first and then `install.sh`, or run `install.yml` after a first
+  `install.sh` and then `ostack-agent doctor` again as `ostack-agent`.
+
+The sections below describe each script and remain the reference for the
+manual steps.
+
+What `setup-runtime-user.sh` does:
 
 - Creates the user `ostack-agent` with its own group, no sudo rules and no
   supplementary groups. If the user already exists with `wheel` or another
