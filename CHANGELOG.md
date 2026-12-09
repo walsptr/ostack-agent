@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to `ostack-agent` are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/). `ostack-agent --version` prints
+the package version and, when the build wrote `src/ostack_agent/BUILD_COMMIT`,
+the commit it was built from.
+
+## [Unreleased]
+
+### Added
+- `ostack-agent --version` shows the build commit
+  (`ostack-agent X.Y.Z (commit <hash>)`) when the git-ignored package-data
+  file `BUILD_COMMIT` holds a valid hash; without it the output is unchanged.
+- This changelog.
+
+## [0.1.0]
+
+First version, used in RHOSP 17.1 lab tests. Strictly read-only throughout.
+
+### Added
+- M0: scaffold and guardrails: read-only allowlist guard (`readonly.py`),
+  secret redaction, normalized log line format.
+- M1: platform-agnostic OpenStack API reads (`ostack info`, `ostack events`).
+- M2: RHOSP 17.1 adapter: ssh node wrapper (whitelisted checks only),
+  `ostack logs`, `ostack node`, `ostack cp-health` (pacemaker, bundles,
+  containers).
+- M3, M3.5, M3.6: skills `openstack-info`, `trace-request-id`,
+  `check-control-plane`, `openstack-rca`; lab fixes from two RHOSP 17.1
+  lab tests; guarded `ostack os` (`list`/`show` only).
+- M4: RHOSO 18 adapter (preview): CR status, EDPM node checks, pod logs
+  without `pods/exec`.
+- M4.5: operator launcher `ostack chat` / `ostack ask` with the read-only
+  runtime profile and the nesting guard.
+- M4.6: Ansible installer for the node wrapper (`install.yml`,
+  `uninstall.yml`).
+- M4.7: reader application credential helper
+  (`runtime/create-reader-credential.sh`).
+- M5: agent application `ostack-agent` (`chat`, `ask`, `eval`) with the
+  `claude-code` and `openai-compat` providers and a full-screen chat.
+- M5.1: lab fixes from the third RHOSP 17.1 lab test.
+- M5.2: chat polish (banner, progress, markdown, scrolling), persona,
+  `ostack-agent login` / `logout` / `status`.
+- M5.3: install completeness: runtime user setup, Claude CLI install,
+  `config.yaml` and ssh trust writers, `runtime/install.sh`,
+  `ostack-agent doctor`.
+- M5.4: append-only audit log and `ostack-agent audit`,
+  `setup-runtime-user.sh --upgrade`, `runtime/remove-runtime-user.sh`.

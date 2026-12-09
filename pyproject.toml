@@ -42,6 +42,11 @@ version = { attr = "ostack_agent.__version__" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# Build commit shown by `ostack-agent --version`; git-ignored, installed only
+# when a build or deploy step wrote it.
+[tool.setuptools.package-data]
+ostack_agent = ["BUILD_COMMIT"]
+
 [tool.ruff]
 target-version = "py39"
 line-length = 100

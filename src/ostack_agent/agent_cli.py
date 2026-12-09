@@ -68,6 +68,7 @@ import typer
 from typer.core import TyperCommand, TyperGroup
 
 from ostack_agent import __version__, agent_app, audit, cli, doctor, normalize, provider_token
+from ostack_agent import version as version_info
 from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.exit_signals import ExitSignals
 
@@ -196,7 +197,9 @@ app = typer.Typer(
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"ostack-agent {__version__}")
+        # Build commit only from the package-data file; no git, no process.
+        commit = version_info.read_build_commit()
+        typer.echo(version_info.version_line("ostack-agent", __version__, commit))
         raise typer.Exit()
 
 

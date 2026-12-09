@@ -1772,6 +1772,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
 | `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
 | `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
+| `ostack-agent --version` | package version, plus `(commit <hash>)` when the build wrote `src/ostack_agent/BUILD_COMMIT`; no process, no network, no write |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -3418,6 +3419,33 @@ argument exits 2 with the fixed line `ostack-agent audit: invalid arguments
 (see 'ostack-agent audit --help')` and is never echoed. Inside an agent
 session it exits 1 before reading the log, like every `ostack-agent`
 command. There is no `ostack audit`: the tool CLI cannot read the log.
+
+### `ostack-agent --version`
+
+`ostack-agent --version` prints the package version and exits 0:
+
+```
+$ ostack-agent --version
+ostack-agent 0.1.0
+```
+
+When the build or deploy step wrote the git-ignored package-data file
+`src/ostack_agent/BUILD_COMMIT` (one lower-case hex git hash of 7 to 40
+characters, at most one trailing newline), the commit is added; a full
+40-character hash is shortened to its first 12 characters:
+
+```
+$ ostack-agent --version
+ostack-agent 0.1.0 (commit 0123456789ab)
+```
+
+The commit appears only when `BUILD_COMMIT` exists in the installed
+package; `--version` never runs `git` or any other process, uses no
+network, reads no `config.yaml`, token or audit log and writes nothing. A
+missing, invalid, oversized or symlinked `BUILD_COMMIT` is ignored without
+a message and its content is never printed. It also works inside an agent
+session. `ostack --version` is unchanged and never shows a commit. Changes
+per version are listed in `CHANGELOG.md`.
 
 ## Skills
 

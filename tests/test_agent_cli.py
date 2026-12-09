@@ -250,10 +250,21 @@ def test_ostack_chat_ask_ignore_claude_code_agent(deploy, monkeypatch, args):
 # --------------------------------------------------------------------------
 
 
-def test_version():
+def test_version(monkeypatch, tmp_path):
+    # A developer checkout may hold a BUILD_COMMIT file: point at none.
+    monkeypatch.setattr(agent_cli.version_info, "BUILD_COMMIT_PATH", str(tmp_path / "none"))
     result = runner.invoke(agent_cli.app, ["--version"])
     assert result.exit_code == 0
     assert result.stdout.strip() == f"ostack-agent {__version__}"
+
+
+def test_version_with_build_commit(monkeypatch, tmp_path):
+    path = tmp_path / "BUILD_COMMIT"
+    path.write_bytes(b"0123456789abcdef0123456789abcdef01234567\n")
+    monkeypatch.setattr(agent_cli.version_info, "BUILD_COMMIT_PATH", str(path))
+    result = runner.invoke(agent_cli.app, ["--version"])
+    assert result.exit_code == 0
+    assert result.stdout == f"ostack-agent {__version__} (commit 0123456789ab)\n"
 
 
 def _help_commands(text):
@@ -534,6 +545,8 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 # Reader and renderers of `ostack-agent audit` (M5.4 item 1f-b).
                 "ostack_agent.audit",
                 "ostack_agent.normalize",
+                # Build commit of `--version` (M5.4 item 3a).
+                "ostack_agent.version",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",

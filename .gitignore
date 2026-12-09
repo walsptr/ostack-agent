@@ -9,3 +9,4 @@ build/
 dist/
 loop.out
 prompts/lab-*.md
+/src/ostack_agent/BUILD_COMMIT

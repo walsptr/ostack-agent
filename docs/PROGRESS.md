@@ -592,10 +592,15 @@ Runtime user M5.4 (item 2e-b) selesai: README punya subbagian baru `#### Remove:
 
 Follow-up M5.4 item 2e-b (reviewer Info): README langkah 1 bisa menyebut bahwa setelah user OS dihapus, `--revoke` berhenti di pra-cek (`test -d` config dir sebagai agent) sehingga credential tidak lagi terhapus; klaim mail spool bergantung pada `MAIL_DIR` di `/etc/login.defs` (default RHEL 9 `/var/spool/mail`). Dua LOW reviewer (rumusan "only when that succeeded" untuk kasus user sudah tidak ada, dan pra-cek passwd "when the user exists") diperbaiki langsung.
 
+Versi M5.4 (item 3a) selesai: modul baru `src/ostack_agent/version.py` (hanya `os`/`re`/`stat`/`typing`, tanpa proses/jaringan/tulis) membaca file data `src/ostack_agent/BUILD_COMMIT` (di-gitignore, ikut terpasang lewat `[tool.setuptools.package-data]`) dengan `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` pada fd yang sama, paling banyak 129 byte, ASCII, regex `[0-9a-f]{7,40}`; file tidak valid diabaikan diam-diam tanpa gema isi. `ostack-agent --version` kini `ostack-agent 0.1.0` atau `ostack-agent 0.1.0 (commit <hash>)` (hash 40 karakter disingkat 12, DECISIONS); `ostack --version` tidak berubah. `CHANGELOG.md` baru (`[Unreleased]`, `[0.1.0]`), README/AGENTS.md diperbarui, `tests/test_version.py` (53 test). 15922 test (9 skip).
+
+Follow-up M5.4 item 3a (reviewer Info): item 3b harus menulis `BUILD_COMMIT` ke deploy copy sebelum `pip install` venv agar ikut terpasang (package-data). LOW reviewer (test path `BUILD_COMMIT_PATH` mengasumsikan instalasi editable) diperbaiki langsung memakai `Path(version.__file__).parent`. Berikutnya: M5.4 item 3b.
+
 ## Next task
--
+(kosong — planner berikutnya memilih M5.4 item 3b)
 
 ## Selesai
+2026-12-10 | M5.4 item 3a: `ostack-agent --version` dengan commit build dari `BUILD_COMMIT` (package data, dibaca aman tanpa proses/jaringan, invalid diabaikan diam-diam) + `CHANGELOG.md`, README/AGENTS/DECISIONS (diuji)
 2026-12-10 | M5.4 item 2e-b: README `#### Remove` (revoke → hapus user Keystone opsional → `uninstall.yml` → `remove-runtime-user.sh`) diikat test ke script; teks ringkasan/galat script (mail spool, `failed or was incomplete`), DECISIONS — item 2 M5.4 selesai
 2026-12-10 | M5.4 item 2e-a: `runtime/remove-runtime-user.sh` — hapus user OS `ostack-agent` + home + `/var/lib/ostack-agent` dengan konstanta tetap, pra-cek fail-closed, konfirmasi ketik nama user, `userdel --remove` lalu `rm -f`/`rmdir` tanpa rekursif (68 test), DECISIONS
 2026-12-10 | M5.4 item 2d: `setup-runtime-user.sh --upgrade` menjalankan `ostack-agent doctor` di akhir — sekali sebagai agent (env bersih, `setsid`/`timeout` 300 s, stdin `/dev/null`, output difilter `tr`/`head`), exit 0/1/lain → pesan tetap, tanpa rollback, tidak pada instalasi pertama/setelah langkah gagal; README/header/usage (diuji), DECISIONS
@@ -1069,3 +1074,5 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-10 | M5.4: item 2e-a — `runtime/remove-runtime-user.sh` | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 1 LOW + 3 Info; LOW rumusan "non-interactive" diperbaiki langsung di header/DECISIONS, sisanya follow-up), 15830 test (9 skip), ruff/bandit/shellcheck bersih; berikutnya 2e-b (README "Remove") | M5.4: item 2e-a — runtime/remove-runtime-user.sh
 2026-12-10 | planner: next task = M5.4 item 2e-b (README "Remove" + follow-up teks 2e-a) | 2e-a dicocokkan dengan kode | -
 2026-12-10 | M5.4: item 2e-b — README "Remove" untuk remove-runtime-user.sh + follow-up teks 2e-a | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 3 Info; kedua LOW rumusan README diperbaiki langsung, sisanya follow-up), 15866 test (9 skip), ruff/bandit/shellcheck bersih; item 2 M5.4 selesai, berikutnya item 3 | M5.4: item 2e-b — README Remove section for remove-runtime-user.sh
+2026-12-10 | planner: next task = M5.4 item 3a (item 3 dipecah 3a–3d) | item 2 dicocokkan dengan kode | -
+2026-12-10 | M5.4: item 3a — `ostack-agent --version` dengan commit build + CHANGELOG.md | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 1 LOW + 2 Info; LOW path test diperbaiki langsung, sisanya follow-up), 15922 test (9 skip), ruff/bandit bersih; berikutnya 3b | M5.4: item 3a — ostack-agent --version with build commit + CHANGELOG.md
