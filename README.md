@@ -385,6 +385,82 @@ only `ostack-agent doctor` at the end checks its version as `ostack-agent`)
 and the audit log in `~/.local/state/ostack-agent/`. `ostack-agent doctor`
 itself is read-only.
 
+#### Remove: `runtime/remove-runtime-user.sh`
+
+To take the agent off the director or bastion again, follow these steps in
+this order:
+
+1. Revoke the reader credential, run as the `stack` user (the user that
+   created it), with the same mode as the create run:
+
+   ```sh
+   runtime/create-reader-credential.sh --revoke
+   runtime/create-reader-credential.sh --revoke --dedicated-user <project>   # dedicated mode
+   ```
+
+   This must come before the OS user is removed: `--revoke` also removes the
+   `overcloud-reader` entry from the agent's `clouds.yaml`, which it writes
+   as `ostack-agent` (see
+   [Create it with the script](#create-it-with-the-script-primary-way)).
+2. Optional, dedicated mode only: delete the Keystone user `ostack-agent`
+   and its `reader` role assignment by hand, as the operator, with the
+   manual reference commands under `--dedicated-user PROJECT` in
+   [Create it with the script](#create-it-with-the-script-primary-way)
+   (`--revoke` never deletes the Keystone user).
+3. On the nodes: run `node-wrapper/uninstall.yml` as described in
+   [node-wrapper/INSTALL.md, Remove](node-wrapper/INSTALL.md#remove). Read
+   its note on log ACL entries of `ostack-ro` that must be removed by hand
+   before `uninstall.yml` runs.
+4. As root on the agent host, remove the OS user and type `ostack-agent`
+   when asked:
+
+   ```sh
+   sudo runtime/remove-runtime-user.sh
+   ```
+
+The script takes no option except `-h`/`--help`; the user name and every
+path are fixed in the script, and no option skips the confirmation. Before
+any change it checks, and stops with exit 1 and `nothing was changed` when
+one check fails:
+
+- the passwd entry of `ostack-agent`, when the user exists, has a uid of at
+  least `1000` (never `0`, never a system user) and the home
+  `/home/ostack-agent`, which must not be a symlink;
+- no process runs as `ostack-agent` (end its sessions first);
+- `/var/lib/ostack-agent`, when present, is a root-owned directory (not a
+  symlink) that holds nothing but the regular file `ostack-ro.pub`.
+
+When neither the user nor `/var/lib/ostack-agent` exists, it prints
+`nothing to remove` and exits 0 without asking. Otherwise it prints what it
+removes and what it does not touch, then asks `Type ostack-agent to confirm:`
+and reads one line from stdin. Only exactly `ostack-agent` confirms; any
+other answer or EOF stops with exit 1 and `not confirmed; nothing was
+changed`. The answer is never echoed.
+
+It then runs `userdel --remove -- ostack-agent` (never `--force`) and, unless
+`userdel` failed, `rm -f` of `/var/lib/ostack-agent/ostack-ro.pub` and
+`rmdir` of `/var/lib/ostack-agent`; when the user no longer exists, only
+`/var/lib/ostack-agent` is removed. It never runs a recursive `rm`. If
+`userdel` fails or is incomplete (for example the user is gone but not its
+home), the script exits 1 and keeps `/var/lib/ostack-agent`; check the user
+and `/home/ostack-agent` by hand.
+
+What it removes: the OS user `ostack-agent` and its private group, its whole
+home `/home/ostack-agent` (deploy copy, venv, `config.yaml`, provider
+token, `clouds.yaml`, ssh keys, Claude CLI and audit log), its mail spool
+`/var/spool/mail/ostack-agent` and `/var/lib/ostack-agent` (the published
+public key). What it does not touch: the Keystone user and application
+credential of the agent (steps 1 and 2), the nodes (step 3) and
+`/home/stack`.
+
+The audit log `~/.local/state/ostack-agent/` is removed with the home: copy
+it first if you need to keep it. If the user no longer exists but
+`/home/ostack-agent` is still there, the script does not touch that
+directory; check it and remove it by hand.
+
+Exit codes: `0` removed or nothing to remove, `1` stopped for safety, not
+confirmed or a removal step failed, `2` usage error or not run as root.
+
 ### 2. Reader application credential (operator, human step)
 
 The operator creates one application credential for the agent, with the

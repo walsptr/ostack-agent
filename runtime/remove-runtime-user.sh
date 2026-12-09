@@ -25,7 +25,9 @@
 #      line is read from stdin; it must be exactly "ostack-agent" (anything
 #      else, including EOF, stops with exit 1 "nothing was changed"). The
 #      answer is never echoed.
-#   4. userdel --remove -- ostack-agent (never --force); on failure exit 1 and
+#   4. userdel --remove -- ostack-agent (never --force), which also removes
+#      the home and the mail spool /var/spool/mail/ostack-agent; on failure
+#      (including exit 12: user removed but not its home) exit 1 and
 #      /var/lib/ostack-agent is kept. Then rm -f -- the public key copy and
 #      rmdir -- /var/lib/ostack-agent (never a recursive rm).
 #
@@ -156,6 +158,7 @@ summary() {
         say "  - the OS user $AGENT_USER and its private group"
         say "  - its whole home $AGENT_HOME: deploy copy, venv, config.yaml,"
         say "    provider token, clouds.yaml, ssh keys, Claude CLI and audit log"
+        say "  - its mail spool /var/spool/mail/$AGENT_USER"
     fi
     if [ "$DIR_PRESENT" = 1 ]; then
         say "  - $PUB_DIR (the published public key ostack-ro.pub)"
@@ -181,7 +184,7 @@ confirm() {
 remove() {
     if [ "$USER_PRESENT" = 1 ]; then
         userdel --remove -- "$AGENT_USER" ||
-            fail 1 "userdel failed; $PUB_DIR was not removed; check $AGENT_USER manually"
+            fail 1 "userdel failed or was incomplete; $PUB_DIR was not removed; check $AGENT_USER and $AGENT_HOME manually"
     fi
     if [ "$DIR_PRESENT" = 1 ]; then
         rm -f -- "$PUB_FILE" || fail 1 "cannot remove $PUB_FILE; remove it manually"

@@ -319,6 +319,7 @@ def test_summary_and_next_steps_text(tmp_path):
         "the OS user ostack-agent and its private group",
         f"its whole home {tmp_path / 'home'}",
         "provider token, clouds.yaml, ssh keys, Claude CLI and audit log",
+        "its mail spool /var/spool/mail/ostack-agent",
         f"{tmp_path / 'pub'} (the published public key ostack-ro.pub)",
         "the Keystone user and application credential of the agent",
         "node-wrapper/uninstall.yml",
@@ -496,11 +497,31 @@ def test_userdel_failure_keeps_pub_dir(tmp_path):
     _layout(tmp_path)
     result, calls = _run(tmp_path, userdel_rc=8)
     assert result.returncode == 1
-    assert "userdel failed" in result.stderr
-    assert "was not removed" in result.stderr
+    assert result.stderr == (
+        "remove-runtime-user: userdel failed or was incomplete; "
+        f"{tmp_path / 'pub'} was not removed; check ostack-agent and "
+        f"{tmp_path / 'home'} manually\n"
+    )
     assert _writes(calls) == [["userdel", "--remove", "--", "ostack-agent"]]
     assert (tmp_path / "pub" / "ostack-ro.pub").exists()
     assert "removed.\n" not in result.stdout
+
+
+def test_userdel_exit_12_home_not_removed_is_a_failure(tmp_path):
+    # userdel exit 12: the user is gone but its home could not be removed.
+    _layout(tmp_path)
+    result, calls = _run(tmp_path, userdel_rc=12)
+    assert result.returncode == 1
+    assert "userdel failed or was incomplete" in result.stderr
+    assert _writes(calls) == [["userdel", "--remove", "--", "ostack-agent"]]
+    assert (tmp_path / "pub" / "ostack-ro.pub").exists()
+
+
+def test_mail_spool_line_only_with_user(tmp_path):
+    _layout(tmp_path, home=False)
+    result, _ = _run(tmp_path, user="absent")
+    assert result.returncode == 0, result.stderr
+    assert "mail spool" not in result.stdout
 
 
 def test_rm_failure_exit_1(tmp_path):

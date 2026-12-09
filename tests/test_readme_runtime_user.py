@@ -13,6 +13,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
 SCRIPT = ROOT / "runtime" / "setup-runtime-user.sh"
+REMOVE_SCRIPT = ROOT / "runtime" / "remove-runtime-user.sh"
+INSTALL_MD = ROOT / "node-wrapper" / "INSTALL.md"
 SETUP_HEADING = "## Setup (RHOSP 17.1)"
 ASSIGN_RE = re.compile(r'^readonly ([A-Z_]+)=("?)([^"\n]*)\2$', re.MULTILINE)
 VAR_RE = re.compile(r"\$([A-Z_]+)")
@@ -37,10 +39,10 @@ def _subsection(prefix: str) -> str:
     return section[start:] if end == -1 else section[start:end]
 
 
-def _script_constants() -> Dict[str, str]:
+def _script_constants(script: Path = SCRIPT) -> Dict[str, str]:
     """Simple ``readonly NAME=value`` constants of the script, $VARs expanded."""
     values: Dict[str, str] = {}
-    for name, _, raw in ASSIGN_RE.findall(SCRIPT.read_text(encoding="utf-8")):
+    for name, _, raw in ASSIGN_RE.findall(script.read_text(encoding="utf-8")):
         values[name] = VAR_RE.sub(lambda m: values[m.group(1)], raw)
     return values
 
@@ -510,3 +512,147 @@ def test_readme_upgrade_doctor_matches_script() -> None:
     assert f'*) fail 1 "{incomplete}" ;;' in flat
     for message in (passed, failed, incomplete):
         assert f"`{message}`" in upgrade, message
+
+
+def _remove() -> str:
+    section = _subsection("### 1. Install")
+    start = section.index("#### Remove: `runtime/remove-runtime-user.sh`")
+    end = section.find("\n#### ", start + 1)
+    return section[start:] if end == -1 else section[start:end]
+
+
+REMOVE_PHRASES = (
+    # order of the steps and their commands
+    "1. Revoke the reader credential, run as the `stack` user",
+    "runtime/create-reader-credential.sh --revoke\n",
+    "runtime/create-reader-credential.sh --revoke --dedicated-user <project>",
+    "This must come before the OS user is removed: `--revoke` also removes the"
+    " `overcloud-reader` entry from the agent's `clouds.yaml`",
+    "2. Optional, dedicated mode only: delete the Keystone user `ostack-agent`",
+    "(`--revoke` never deletes the Keystone user)",
+    "3. On the nodes: run `node-wrapper/uninstall.yml`",
+    "log ACL entries of `ostack-ro` that must be removed by hand before `uninstall.yml` runs",
+    "4. As root on the agent host, remove the OS user and type `ostack-agent` when asked",
+    "sudo runtime/remove-runtime-user.sh\n",
+    # behaviour of the script
+    "no option skips the confirmation",
+    "stops with exit 1 and `nothing was changed` when one check fails",
+    "has a uid of at least `1000` (never `0`, never a system user)",
+    "the home `/home/ostack-agent`, which must not be a symlink",
+    "no process runs as `ostack-agent`",
+    "`/var/lib/ostack-agent`, when present, is a root-owned directory (not a symlink)"
+    " that holds nothing but the regular file `ostack-ro.pub`",
+    "it prints `nothing to remove` and exits 0 without asking",
+    "asks `Type ostack-agent to confirm:` and reads one line from stdin",
+    "Only exactly `ostack-agent` confirms; any other answer or EOF stops with exit 1 and"
+    " `not confirmed; nothing was changed`. The answer is never echoed.",
+    "`userdel --remove -- ostack-agent` (never `--force`)",
+    "It never runs a recursive `rm`",
+    "when the user no longer exists, only `/var/lib/ostack-agent` is removed",
+    "unless `userdel` failed, `rm -f` of `/var/lib/ostack-agent/ostack-ro.pub`",
+    "If `userdel` fails or is incomplete",
+    "keeps `/var/lib/ostack-agent`",
+    "the OS user `ostack-agent` and its private group",
+    "its whole home `/home/ostack-agent` (deploy copy, venv, `config.yaml`, provider token,"
+    " `clouds.yaml`, ssh keys, Claude CLI and audit log)",
+    "its mail spool `/var/spool/mail/ostack-agent`",
+    "What it does not touch: the Keystone user and application credential of the agent"
+    " (steps 1 and 2), the nodes (step 3) and `/home/stack`",
+    "The audit log `~/.local/state/ostack-agent/` is removed with the home: copy it first",
+    "If the user no longer exists but `/home/ostack-agent` is still there, the script does"
+    " not touch that directory; check it and remove it by hand.",
+    "Exit codes: `0` removed or nothing to remove, `1` stopped for safety, not confirmed or a"
+    " removal step failed, `2` usage error or not run as root.",
+)
+
+
+@pytest.mark.parametrize("phrase", REMOVE_PHRASES)
+def test_readme_documents_remove(phrase: str) -> None:
+    assert _normalized(phrase) in _normalized(_remove())
+
+
+def test_readme_remove_matches_script() -> None:
+    constants = _script_constants(REMOVE_SCRIPT)
+    user = constants["AGENT_USER"]
+    home = constants["AGENT_HOME"]
+    pub_dir = constants["PUB_DIR"]
+    assert (user, home, pub_dir) == ("ostack-agent", "/home/ostack-agent", "/var/lib/ostack-agent")
+    assert constants["PUB_FILE"] == pub_dir + "/ostack-ro.pub"
+    assert constants["MIN_UID"] == "1000"
+    # The setup script creates the same user, home and key copy.
+    setup = _script_constants()
+    assert (setup["AGENT_USER"], setup["AGENT_HOME"]) == (user, home)
+    assert setup["PUB_FILE"] == constants["PUB_FILE"]
+    remove = _normalized(_remove())
+    for value in (f"`{user}`", f"`{home}`", f"`{pub_dir}`", f"`{constants['MIN_UID']}`"):
+        assert value in remove, value
+    assert f"`{constants['PUB_FILE'].rsplit('/', 1)[1]}`" in remove
+    assert f"`{constants['PUB_FILE']}`" in remove
+    assert f"`/var/spool/mail/{user}`" in remove
+    # Fixed messages quoted by the README are the script's.
+    script = REMOVE_SCRIPT.read_text(encoding="utf-8")
+    assert 'say "nothing to remove"' in script
+    assert 'refuse "not confirmed"' in script
+    assert 'fail 1 "$*; nothing was changed"' in script
+    assert "printf 'Type %s to confirm: ' \"$AGENT_USER\"" in script
+    assert f"`Type {user} to confirm:`" in remove
+    assert 'userdel --remove -- "$AGENT_USER"' in script
+    assert "userdel failed or was incomplete" in script
+    assert 'say "  - its mail spool /var/spool/mail/$AGENT_USER"' in script
+    assert "--yes" not in [ln.strip() for ln in script.splitlines() if not ln.startswith("#")]
+
+
+def test_readme_remove_step_order() -> None:
+    remove = _remove()
+    revoke = remove.index("runtime/create-reader-credential.sh --revoke")
+    keystone = remove.index("2. Optional, dedicated mode only")
+    nodes = remove.index("node-wrapper/uninstall.yml")
+    os_user = remove.index("sudo runtime/remove-runtime-user.sh")
+    assert revoke < keystone < nodes < os_user
+
+
+def _github_anchor(heading: str) -> str:
+    text = heading.strip().lstrip("#").strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+def _anchors(text: str) -> List[str]:
+    return [_github_anchor(m) for m in re.findall(r"^#{1,6} .+$", text, flags=re.MULTILINE)]
+
+
+def test_github_anchor_helper() -> None:
+    assert _github_anchor("#### Create it with the script (primary way)") == (
+        "create-it-with-the-script-primary-way"
+    )
+    assert _github_anchor("#### Upgrade: `setup-runtime-user.sh --upgrade`") == (
+        "upgrade-setup-runtime-usersh---upgrade"
+    )
+
+
+def test_readme_remove_links_are_valid() -> None:
+    remove = _remove()
+    links = re.findall(r"\]\(([^)]+)\)", remove)
+    assert "node-wrapper/INSTALL.md#remove" in links
+    assert "#create-it-with-the-script-primary-way" in links
+    readme_anchors = _anchors(README.read_text(encoding="utf-8"))
+    install_text = INSTALL_MD.read_text(encoding="utf-8")
+    install_anchors = _anchors(install_text)
+    for link in links:
+        path, _, anchor = link.partition("#")
+        if path == "":
+            assert readme_anchors.count(anchor) == 1, link
+        else:
+            assert path == "node-wrapper/INSTALL.md", link
+            assert install_anchors.count(anchor) == 1, link
+    # The step 2 target holds the manual Keystone commands the README points to.
+    step2 = _subsection("### 2. Reader application credential")
+    assert "openstack user delete --domain <domain> ostack-agent" in step2
+    assert "openstack role remove --user ostack-agent" in step2
+    # The Remove section does not copy other Keystone commands.
+    assert "openstack user delete" not in remove
+    assert "openstack role remove" not in remove
+    # The INSTALL.md Remove section holds the ACL note the README refers to.
+    start = install_text.index("\n### Remove\n")
+    install_remove = install_text[start : install_text.index("\n### ", start + 1)]
+    assert "**before** running `uninstall.yml`" in install_remove
