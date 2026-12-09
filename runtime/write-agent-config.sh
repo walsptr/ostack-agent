@@ -17,13 +17,18 @@
 #     only <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml
 #     (home from passwd); none or more than one: exit 1, use --inventory
 #   - runs "ansible-inventory -i INVENTORY --list" once, as the operator
-#     (stderr discarded). Its JSON holds passwords in host variables: it is
-#     kept in a shell variable only (at most 8 MiB), never written to a file
-#     and never printed
-#   - pipes that JSON to "python -I -m ostack_agent.config_writer preview" run
-#     as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent; a root-only
-#     sudo rule such as the TripleO default for stack is enough) and shows the
-#     config.yaml it would write, with its warnings
+#     (stderr discarded). Its JSON holds passwords in group and host
+#     variables: it is kept in a shell variable only (at most 8 MiB), never
+#     written to a file and never printed
+#   - strips that JSON, still as the operator, with the trusted system python3
+#     ("python3 -I -S runtime/minimize-inventory.py", next to this script) to
+#     the group hosts/children lists and the ctlplane_ip host variable; only
+#     this minimal JSON ever reaches the ostack-agent user, whose python and
+#     packages that user can change
+#   - pipes the minimal JSON to "python -I -m ostack_agent.config_writer
+#     preview" run as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent;
+#     a root-only sudo rule such as the TripleO default for stack is enough)
+#     and shows the config.yaml it would write, with its warnings
 #   - asks for confirmation on the terminal (stdin must be a TTY); only y or
 #     yes continues. Then pipes the same bytes to "... config_writer write"
 #     (with --force when given: the old file is backed up first), which writes
@@ -34,13 +39,17 @@
 #
 # Exit codes: 0 written, 1 failed or not confirmed (missing prerequisite,
 # inventory not found or ambiguous, ansible-inventory failed or too large,
-# preview or write failed, no terminal, answer other than y/yes), 2 usage
-# error (including an unusable --inventory file) or wrong user (root or
-# ostack-agent). A failing config writer passes its exit code (1 or 2) on.
+# inventory filter missing, untrusted or failed, preview or write failed, no
+# terminal, answer other than y/yes), 2 usage error (including an unusable
+# --inventory file) or wrong user (root or ostack-agent). A failing config
+# writer passes its exit code (1 or 2) on.
 set +x
 set -euo pipefail
 umask 077
 export LC_ALL=C
+# The inventory filter lives next to this script (symlinks resolved); found
+# before the cd below, as the script may be started with a relative path.
+SCRIPT_REAL=$(/usr/bin/readlink -f -- "${BASH_SOURCE[0]}") || SCRIPT_REAL=""
 cd /
 
 readonly AGENT_USER=ostack-agent
@@ -52,6 +61,11 @@ readonly MAX_INPUT_BYTES=$((8 * 1024 * 1024))
 readonly CONFIG_DISPLAY="~$AGENT_USER/.config/ostack-agent/config.yaml"
 # shellcheck disable=SC2088 # literal text shown to the operator
 readonly INVENTORY_GLOB_HINT="~/overcloud-deploy/*/tripleo-ansible-inventory.yaml"
+if [[ "$SCRIPT_REAL" != /* ]]; then
+    printf 'write-agent-config: cannot find the directory of this script\n' >&2
+    exit 1
+fi
+readonly FILTER="${SCRIPT_REAL%/*}/minimize-inventory.py"
 
 say() {
     printf '%s\n' "$*"
@@ -207,11 +221,20 @@ ANSIBLE_INVENTORY=$(resolve ansible-inventory)
 SUDO=$(resolve sudo)
 GETENT=$(resolve getent)
 ID_CMD=$(resolve id)
-readonly ANSIBLE_INVENTORY SUDO GETENT ID_CMD
+PYTHON3=$(resolve python3)
+readonly ANSIBLE_INVENTORY SUDO GETENT ID_CMD PYTHON3
 check_trusted "$ANSIBLE_INVENTORY" ansible-inventory
+check_trusted "$PYTHON3" python3
 check_trusted "$SUDO" sudo
 check_trusted "$GETENT" getent
 check_trusted "$ID_CMD" id
+# The filter sees the full listing: a regular file (not a symlink) that only
+# its owner can change, in a directory that only its owner can change.
+if [ -L "$FILTER" ] || [ ! -f "$FILTER" ] || [ ! -r "$FILTER" ] ||
+    ! not_group_other_writable "$FILTER" ||
+    ! not_group_other_writable "${FILTER%/*}/"; then
+    fail 1 "runtime/minimize-inventory.py is missing or writable by group/other"
+fi
 
 # --- user checks -------------------------------------------------------------
 uid=$("$ID_CMD" -u </dev/null) || fail 1 "cannot determine the current user"
@@ -312,18 +335,39 @@ raw=$(
 )
 set -e
 statuses=${raw##*$'\n'}
-INVENTORY_JSON=${raw%$'\n'*}
+listing=${raw%$'\n'*}
 raw=""
-if [ "${#INVENTORY_JSON}" -gt "$MAX_INPUT_BYTES" ]; then
+if [ "${#listing}" -gt "$MAX_INPUT_BYTES" ]; then
     fail 1 "the ansible-inventory output is larger than 8 MiB"
 fi
-if [ "$statuses" != "0 0" ] || [ -z "$INVENTORY_JSON" ]; then
+if [ "$statuses" != "0 0" ] || [ -z "$listing" ]; then
     fail 1 "ansible-inventory --list failed; check the inventory file"
+fi
+
+# --- minimal inventory: filtered as the operator, before the user boundary ------
+# Only group hosts/children and the ctlplane_ip host variable are kept; the
+# passwords of the listing never reach the agent user. Same pipe and
+# status-line technique as above: no file, no here-string.
+set +e
+raw=$(
+    printf '%s' "$listing" |
+        "$PYTHON3" -I -S "$FILTER" |
+        "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
+    printf '\n%s %s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[2]}"
+)
+set -e
+listing=""
+statuses=${raw##*$'\n'}
+INVENTORY_JSON=${raw%$'\n'*}
+raw=""
+if [ "$statuses" != "0 0 0" ] || [ -z "$INVENTORY_JSON" ] ||
+    [ "${#INVENTORY_JSON}" -gt "$MAX_INPUT_BYTES" ]; then
+    fail 1 "the inventory filter failed; nothing sent to $AGENT_USER"
 fi
 readonly INVENTORY_JSON
 
-# Run the config writer as the agent user with the listing on stdin; returns
-# the writer's exit code mapped to 0, 1 or 2.
+# Run the config writer as the agent user with the minimal inventory on stdin;
+# returns the writer's exit code mapped to 0, 1 or 2.
 run_writer() {
     local rc
     set +e

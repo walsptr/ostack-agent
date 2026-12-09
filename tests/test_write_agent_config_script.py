@@ -1,16 +1,19 @@
 """Tests for runtime/write-agent-config.sh (config.yaml from the TripleO inventory).
 
-Fakes for ``ansible-inventory``, ``sudo``, ``getent`` and ``id`` are put first
-in the PATH given to the script. The script has no test-only switch: the fakes
-read their configuration from the directory named by ``FAKE_STATE`` (the fake
-agent python has that path built in, because ``env -i`` clears the
-environment). The fake ``sudo`` runs the rest of its argv (``/usr/bin/env -i
-...``) as the test user. The fake agent python records its argv and stdin and
-runs the real ``config_writer`` for ``preview`` (which opens no file); ``write``
-is faked so that nothing is written to the real home of the test user. The
-confirmation is answered through a pseudo terminal.
+Fakes for ``ansible-inventory``, ``sudo``, ``getent``, ``id`` and ``python3``
+are put first in the PATH given to the script (the fake ``python3`` logs its
+argv and runs the real interpreter, so the real inventory filter runs). The
+script has no test-only switch: the fakes read their configuration from the
+directory named by ``FAKE_STATE`` (the fake agent python has that path built
+in, because ``env -i`` clears the environment). The fake ``sudo`` runs the
+rest of its argv (``/usr/bin/env -i ...``) as the test user. The fake agent
+python records its argv and stdin and runs the real ``config_writer`` for
+``preview`` (which opens no file); ``write`` is faked so that nothing is
+written to the real home of the test user. The confirmation is answered
+through a pseudo terminal.
 """
 
+import importlib.util
 import json
 import os
 import pty
@@ -32,6 +35,20 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 BASH = shutil.which("bash") or "/bin/bash"
 FIXTURES = ROOT / "tests" / "fixtures" / "rhosp" / "inventory"
 LEAK = (FIXTURES / "leak.json").read_bytes()
+FILTER = ROOT / "runtime" / "minimize-inventory.py"
+_spec = importlib.util.spec_from_file_location("minimize_inventory", FILTER)
+mi = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mi)
+MINIMAL = mi.minimize_bytes(LEAK)
+SECRET_KEYS = (
+    b"overcloud_admin_password",
+    b"ansible_password",
+    b"transport_url",
+    b"mysql_root_password",
+    b"keystone_admin_token",
+    b"ssh_private_key",
+    b'"vars"',
+)
 SUDO_PREFIX = ["-n", "/usr/sbin/runuser", "-u", "ostack-agent", "--", "/usr/bin/env", "-i"]
 WRITER = ["-I", "-m", "ostack_agent.config_writer"]
 MAX = 8 * 1024 * 1024
@@ -94,6 +111,22 @@ elif args == ["passwd", value("uid", "")] and not flag("no_operator"):
     print("stack:x:" + args[1] + ":1000:Stack:" + value("op_home", "") + ":/bin/bash")
 else:
     sys.exit(2)
+""",
+    "python3": f"""
+log({{"cmd": "python3", "argv": sys.argv[1:], "stdin_tty": os.isatty(0)}})
+if flag("filter_rc"):
+    sys.stdin.buffer.read()
+    sys.exit(int(value("filter_rc", "1")))
+if flag("filter_big"):
+    sys.stdin.buffer.read()
+    try:
+        sys.stdout.buffer.write(b"{{}}" + b" " * int(value("filter_big", "0")))
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(141)
+    sys.exit(0)
+os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])
 """,
     "id": """
 log({"cmd": "id", "argv": sys.argv[1:]})
@@ -310,7 +343,7 @@ def test_success_preview_confirm_write(env):
         ["preview", "--cloud", "overcloud-reader"],
         ["write", "--cloud", "overcloud-reader"],
     ]
-    assert env.stdins() == [LEAK, LEAK]
+    assert env.stdins() == [MINIMAL, MINIMAL]
     # No temporary file, nothing new in TMPDIR, cwd or either home.
     assert env.files() == before
     assert os.listdir(env.tmpdir) == []
@@ -385,12 +418,186 @@ def test_other_answers_not_written(env, answer):
     assert "wrote" not in result.stdout
 
 
-def test_trailing_newlines_and_bytes_kept(env):
+def test_trailing_newlines_ignored_same_bytes_for_preview_and_write(env):
     data = LEAK.rstrip(b"\n") + b"\n\n\n"
     env.set_output(data)
     result = env.run_tty()
     assert result.returncode == 0, result.stderr
-    assert env.stdins() == [data, data]
+    assert env.stdins() == [MINIMAL, MINIMAL]
+
+
+# --- minimal inventory: what crosses to the agent user -------------------------------
+
+
+def test_secrets_never_reach_the_agent_user(env):
+    for key in (b"overcloud_admin_password", b"ansible_password", b"transport_url"):
+        assert key in LEAK
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    stdins = env.stdins()
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+    assert len(stdins) == 2
+    for data in stdins:
+        assert b"FAKE-" not in data
+        assert b"rabbit://" not in data
+        for key in SECRET_KEYS:
+            assert key not in data, key
+        inventory = json.loads(data)
+        for name, body in inventory.items():
+            if name == "_meta":
+                for vars_ in body["hostvars"].values():
+                    assert set(vars_) <= {"ctlplane_ip"}
+            else:
+                assert set(body) <= {"hosts", "children"}
+    for entry in env.log():
+        if entry["cmd"] in ("sudo", "python"):
+            assert "FAKE-" not in json.dumps(entry)
+
+
+def test_filter_runs_once_as_operator_with_fixed_argv(env):
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    order = [e["cmd"] for e in env.log()]
+    assert env.calls("python3") == [["-I", "-S", str(FILTER)]]
+    (entry,) = [e for e in env.log() if e["cmd"] == "python3"]
+    assert entry["stdin_tty"] is False
+    # After the listing, before any writer run; never through sudo.
+    assert order.index("ansible-inventory") < order.index("python3") < order.index("python")
+    for argv in env.calls("sudo"):
+        assert str(FILTER) not in argv
+        assert "-S" not in argv
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"not json FAKE-x\n", b"[1]\n", b'{"Controller": {"hosts": "FAKE-x"}}\n', b"{" * 100000],
+    ids=["text", "list", "bad-type", "deep"],
+)
+def test_bad_listing_rejected_before_the_agent_user(env, data):
+    env.set_output(data)
+    before = env.files()
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert result.stderr.endswith(
+        "write-agent-config: the inventory filter failed; nothing sent to ostack-agent\n"
+    )
+    assert "FAKE-" not in result.stdout + result.stderr
+    assert env.writer_calls() == []
+    assert env.stdins() == []
+    assert len(env.calls("sudo")) == 1  # only the prerequisite check
+    assert env.files() == before
+
+
+def test_filter_failure_writer_not_called(env):
+    env.set("filter_rc", "1")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "inventory filter failed" in result.stderr
+    assert env.writer_calls() == []
+
+
+def test_filter_output_over_8_mib_writer_not_called(env):
+    env.set("filter_big", str(MAX))
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "inventory filter failed" in result.stderr
+    assert env.writer_calls() == []
+    assert len(result.stdout + result.stderr) < 1000
+
+
+def _copy_script(env):
+    """A copy of the script and filter in their own directory (mode 755)."""
+    runtime = env.tmp / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o755)
+    shutil.copy2(SCRIPT, runtime / SCRIPT.name)
+    shutil.copy2(FILTER, runtime / FILTER.name)
+    (runtime / FILTER.name).chmod(0o644)
+    return runtime
+
+
+def _run_copy(env, script):
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(  # noqa: S603  # nosec B603 - fixed argv, no shell
+            [BASH, str(script)],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env._env(None, ()),
+            cwd=str(env.cwd),
+        )
+    finally:
+        os.close(slave)
+    try:
+        os.write(master, b"y\n")
+        out, err = proc.communicate(timeout=60)
+    finally:
+        os.close(master)
+    return proc.returncode, out.decode(), err.decode()
+
+
+def test_filter_next_to_the_script_is_used(env):
+    runtime = _copy_script(env)
+    rc, _out, err = _run_copy(env, runtime / SCRIPT.name)
+    assert rc == 0, err
+    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+
+
+def test_symlinked_script_uses_the_real_directory(env):
+    runtime = _copy_script(env)
+    link = env.tmp / "cwd" / "wac.sh"
+    link.symlink_to(runtime / SCRIPT.name)
+    rc, _out, err = _run_copy(env, link)
+    assert rc == 0, err
+    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+
+
+def test_relative_script_path(env):
+    runtime = _copy_script(env)
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(  # noqa: S603  # nosec B603 - fixed argv, no shell
+            [BASH, "runtime/" + SCRIPT.name],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env._env(None, ()),
+            cwd=str(env.tmp),
+        )
+    finally:
+        os.close(slave)
+    try:
+        os.write(master, b"y\n")
+        _out, err = proc.communicate(timeout=60)
+    finally:
+        os.close(master)
+    assert proc.returncode == 0, err
+    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+
+
+@pytest.mark.parametrize("kind", ["missing", "group-writable", "dir-writable", "symlink"])
+def test_untrusted_filter_exit_1(env, kind):
+    runtime = _copy_script(env)
+    target = runtime / FILTER.name
+    if kind == "missing":
+        target.unlink()
+    elif kind == "group-writable":
+        target.chmod(0o664)
+    elif kind == "dir-writable":
+        runtime.chmod(0o777)
+    elif kind == "symlink":
+        target.unlink()
+        target.symlink_to(FILTER)
+    rc, _out, err = _run_copy(env, runtime / SCRIPT.name)
+    runtime.chmod(0o755)
+    assert rc == 1
+    assert err.endswith(
+        "write-agent-config: runtime/minimize-inventory.py is missing or writable by group/other\n"
+    )
+    assert env.calls("ansible-inventory") == []
+    assert env.calls("python3") == []
+    assert env.calls("sudo") == []
 
 
 # --- no terminal ----------------------------------------------------------------
@@ -438,12 +645,12 @@ def test_preview_other_code_is_1(env):
     assert [c[0] for c in env.writer_calls()] == ["preview"]
 
 
-def test_real_preview_rejects_bad_json(env):
-    env.set_output(b"not json\n")
+def test_real_preview_rejects_inventory_without_controller(env):
+    env.set_output(b'{"Compute": {"hosts": ["c0"]}, "_meta": {"hostvars": {}}}\n')
     result = env.run_tty()
     assert result.returncode == 1
-    assert config_writer.ERR_JSON in result.stderr
-    assert "not json" not in result.stderr + result.stdout
+    assert "no host in group Controller" in result.stderr
+    assert result.stderr.endswith("write-agent-config: preview failed; nothing written\n")
     assert [c[0] for c in env.writer_calls()] == ["preview"]
 
 
@@ -571,7 +778,7 @@ def test_relative_or_empty_path_entry_exit_2(env, path):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id", "python3"])
 def test_untrusted_command_dir_exit_1(env, cmd):
     bad = env.tmp / "badbin"
     bad.mkdir()
@@ -583,7 +790,7 @@ def test_untrusted_command_dir_exit_1(env, cmd):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id", "python3"])
 def test_symlink_to_untrusted_dir_exit_1(env, cmd):
     loose = env.tmp / "loose"
     loose.mkdir()
@@ -597,7 +804,7 @@ def test_symlink_to_untrusted_dir_exit_1(env, cmd):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "python3"])
 def test_symlink_to_trusted_dir_ok(env, cmd):
     tight = env.tmp / "tight"
     tight.mkdir()
@@ -737,15 +944,10 @@ def test_output_over_8_mib_exit_1(env):
 
 
 def test_output_of_8_mib_passed_on(env):
-    env.set("inv_big", str(MAX))
-    env.set("preview_rc", "0")
-    env.set("write_rc", "0")
+    env.set_output(LEAK.rstrip(b"\n") + b" " * (MAX - len(LEAK.rstrip(b"\n"))))
     result = env.run_tty()
     assert result.returncode == 0, result.stderr
-    stdins = env.stdins()
-    assert [len(s) for s in stdins] == [MAX, MAX]
-    assert stdins[0] == stdins[1]
-    assert len(result.stdout + result.stderr) < 1000
+    assert env.stdins() == [MINIMAL, MINIMAL]
 
 
 @pytest.mark.parametrize(
@@ -824,3 +1026,17 @@ def test_readme_documents_the_script():
     assert "backup" in text
     assert "never written to a file" in text
     assert "is planned" not in text
+
+
+def test_readme_documents_the_minimal_inventory():
+    text = " ".join(README.split())
+    assert "runtime/minimize-inventory.py" in text
+    assert "Only this minimal JSON (group and host names plus `ctlplane_ip`)" in text
+    assert "never pipe the full listing to `runuser`" in text
+    # Every manual pipe to runuser has the filter right before it.
+    lines = README.splitlines()
+    runuser = [i for i, line in enumerate(lines) if "| sudo runuser -u ostack-agent" in line]
+    assert len(runuser) == 2
+    for i in runuser:
+        assert "minimize-inventory.py" in lines[i - 1]
+        assert "--list" in lines[i - 2]

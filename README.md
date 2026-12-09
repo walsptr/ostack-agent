@@ -524,10 +524,21 @@ runtime/write-agent-config.sh --inventory ~/overcloud-deploy/<stack>/tripleo-ans
 
 The script runs `ansible-inventory -i <inventory> --list` once, as the operator,
 and keeps its JSON (it holds passwords) in a shell variable only: it is
-never written to a file and never printed. It pipes that JSON to the
-config writer run as `ostack-agent` (`sudo -n /usr/sbin/runuser -u
-ostack-agent`, so the TripleO root sudo rule of `stack` is enough), shows
-the preview with its warnings, and asks for confirmation:
+never written to a file and never printed. Still as the operator, it strips
+that JSON with the system `python3` (`python3 -I -S
+runtime/minimize-inventory.py`, next to the script; `python3` must come from
+a `PATH` directory that group/other cannot write, and the filter file and
+its directory must not be writable by group/other either) to the group
+names with their `hosts`/`children` lists and the `ctlplane_ip` host
+variable. Only this minimal JSON (group and host names plus `ctlplane_ip`)
+ever reaches `ostack-agent`: group and host variables such as
+`overcloud_admin_password` or `transport_url` are dropped before the user
+boundary, because the agent user can change its own `venv` python. A
+listing that is not a JSON inventory object stops here (exit 1), before the
+agent user gets anything. The script pipes the minimal JSON to the config
+writer run as `ostack-agent` (`sudo -n /usr/sbin/runuser -u ostack-agent`,
+so the TripleO root sudo rule of `stack` is enough), shows the preview with
+its warnings, and asks for confirmation:
 `Write this to ~ostack-agent/.config/ostack-agent/config.yaml? [y/N]`. Only
 `y` or `yes` writes; any other answer, end of input or a stdin that is not
 a terminal writes nothing (exit 1). There is no option to skip the
@@ -551,18 +562,22 @@ Exit 0 = written, 1 = failed or not confirmed (the exit code 1 or 2 of a
 failing config writer is passed on), 2 = usage error (one fixed line,
 argument values are never echoed) or wrong user.
 
-The script only wraps the config writer; for reference, the same by hand
-(pipe it, do not save the listing to a file: the inventory holds
-passwords):
+The script only wraps the filter and the config writer; for reference, the
+same by hand, from the repository directory. Pipe it, do not save the
+listing to a file, and never pipe the full listing to `runuser`: the
+inventory holds passwords, so always put the filter in between, run as you
+(not as `ostack-agent`):
 
 ```bash
 # as stack on the director: preview (prints config.yaml, writes nothing)
 ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
+  | /usr/bin/python3 -I -S runtime/minimize-inventory.py \
   | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
       preview --cloud overcloud-reader
 # write ~ostack-agent/.config/ostack-agent/config.yaml
 # (add --log-timezone +07:00 for non-UTC nodes, --force to replace a file)
 ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
+  | /usr/bin/python3 -I -S runtime/minimize-inventory.py \
   | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
       write --cloud overcloud-reader
 ```
