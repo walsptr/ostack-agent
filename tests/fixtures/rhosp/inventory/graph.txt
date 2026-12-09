@@ -1,0 +1,34 @@
+@all:
+  |--@ungrouped:
+  |--@CephStorage:
+  |  |--overcloud-cephstorage-0
+  |--@Compute:
+  |  |--overcloud-novacompute-0
+  |  |--overcloud-novacompute-1
+  |--@ComputeEmpty:
+  |--@ComputeInstanceHA:
+  |  |--overcloud-computeiha-0
+  |--@Controller:
+  |  |--overcloud-controller-0
+  |  |--overcloud-controller-1
+  |  |--overcloud-controller-2
+  |--@ControllerSriov:
+  |  |--overcloud-controllersriov-0
+  |--@Undercloud:
+  |  |--undercloud
+  |--@nova_compute:
+  |  |--@Compute:
+  |  |  |--overcloud-novacompute-0
+  |  |  |--overcloud-novacompute-1
+  |--@overcloud:
+  |  |--@CephStorage:
+  |  |  |--overcloud-cephstorage-0
+  |  |--@Compute:
+  |  |  |--overcloud-novacompute-0
+  |  |  |--overcloud-novacompute-1
+  |  |--@ComputeInstanceHA:
+  |  |  |--overcloud-computeiha-0
+  |  |--@Controller:
+  |  |  |--overcloud-controller-0
+  |  |  |--overcloud-controller-1
+  |  |  |--overcloud-controller-2

@@ -72,6 +72,11 @@ Optional inputs of `install.yml`:
 
 ### Install
 
+`runtime/install.sh --agent-addr <IPv4>` (README, "One command") runs the
+steps below for the `Controller` and `Compute*` groups of the inventory
+(`--check --diff`, the real run and a second run that must report
+`changed=0`); run them by hand for custom roles or another agent host.
+
 Run as `stack` on the director, from the root of the repository checkout
 (`<stack>` is the overcloud stack name, `overcloud` by default). First a dry
 run with `--check`, then the real run:

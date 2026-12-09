@@ -1,13 +1,17 @@
-"""Tests for runtime/install.sh (one-run install flow, steps 1, 4, 5, 6, 7).
+"""Tests for runtime/install.sh (one-run install flow, steps 1 to 7).
 
 The script is copied into a temporary ``runtime`` directory together with fake
 child scripts (``setup-runtime-user.sh``, ``create-reader-credential.sh``,
 ``write-agent-config.sh``, ``write-agent-ssh-trust.sh``) that log their argv,
 whether stdin is a terminal and whether ``OS_AUTH_URL`` is set, and exit with
-a configured code. Fakes for ``sudo``, ``id`` and ``getent`` come first in
-PATH. The fake ``sudo`` runs ``-n -- <script> ...`` (step 1) and only logs the
-doctor ``runuser`` command (step 6), printing one fake doctor line. The real
-child scripts are never run.
+a configured code, and a copy of ``node-wrapper/install.yml`` next to it.
+Fakes for ``sudo``, ``id``, ``getent``, ``ansible-inventory`` and
+``ansible-playbook`` come first in PATH. The fake ``sudo`` runs ``-n --
+<script> ...`` (step 1) and only logs the doctor ``runuser`` command (step 6),
+printing one fake doctor line. The fake ``ansible-inventory`` prints the
+``--graph`` fixture (fictional hosts only); the fake ``ansible-playbook``
+prints a short play with a ``PLAY RECAP``. The real child scripts, Ansible
+and the playbook are never run.
 """
 
 import json
@@ -27,6 +31,8 @@ SCRIPT = ROOT / "runtime" / "install.sh"
 RAW = SCRIPT.read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 BASH = shutil.which("bash") or "/bin/bash"
+FIXTURES = ROOT / "tests" / "fixtures" / "rhosp" / "inventory"
+GRAPH = (FIXTURES / "graph.txt").read_text(encoding="utf-8")
 SECRET = "FAKE-arg-0042"  # noqa: S105 - fake value, must never be echoed
 CHILDREN = (
     "setup-runtime-user.sh",
@@ -35,6 +41,12 @@ CHILDREN = (
     "write-agent-ssh-trust.sh",
 )
 USAGE_LINE = "install: invalid arguments (see --help)\n"
+SKIP = "--skip-nodes"
+ADDR = "192.0.2.10"
+NODES = ("--agent-addr", ADDR)
+YES = "y\ny\n"
+SKIP_VERIFY = '{"ostack_skip_ssh_verify": true}'
+TARGET_GROUPS = ["Controller", "Compute", "ComputeInstanceHA"]
 DOCTOR_LINE = "doctor: 9 pass, 0 warn, 0 fail (fake)\n"
 NEXT_STEPS = (
     "== step 7: next steps ==\n"
@@ -94,8 +106,50 @@ else:
 log({"cmd": "getent", "argv": sys.argv[1:]})
 if sys.argv[1:] == ["passwd", "ostack-agent"] and not flag("no_user"):
     print("ostack-agent:x:1500:1500:OStack Agent:" + value("home", "") + ":/bin/bash")
+elif sys.argv[1:] == ["passwd", value("uid", "1000")]:
+    print("stack:x:" + value("uid", "1000") + ":1000::" + value("op_home", "") + ":/bin/bash")
 else:
     sys.exit(2)
+""",
+    "ansible-inventory": """
+log({"cmd": "ansible-inventory", "argv": sys.argv[1:]})
+if flag("inv_fail"):
+    sys.exit(1)
+with open(os.path.join(STATE, "graph"), encoding="utf-8") as fh:
+    sys.stdout.write(fh.read())
+""",
+    "ansible-playbook": """
+import stat
+args = sys.argv[1:]
+group = [a.split("=", 1)[1] for a in args if a.startswith("ostack_target_group=")][0]
+check = "--check" in args
+runs = int(value("runs_" + group, "0"))
+if check:
+    phase = "check"
+else:
+    phase = "apply" if runs == 0 else "rerun"
+    with open(os.path.join(STATE, "runs_" + group), "w", encoding="utf-8") as fh:
+        fh.write(str(runs + 1))
+st = os.fstat(0)
+null = os.stat("/dev/null")
+log({"cmd": "ansible-playbook", "argv": args, "phase": phase,
+     "stdin_null": stat.S_ISCHR(st.st_mode) and st.st_rdev == null.st_rdev})
+print("PLAY [Install ostack-node-wrapper] ***")
+print(phase + "-" + group + "-output")
+if flag("pb_" + phase + "_big"):
+    sys.stdout.write("x" * (8 * 1024 * 1024 + 1))
+if not flag("pb_" + phase + "_norecap"):
+    changed = value("pb_" + phase + "_changed", "0" if phase == "rerun" else "2")
+    esc = "\x1b[0;33m" if flag("pb_color") else ""
+    end = "\x1b[0m" if flag("pb_color") else ""
+    print("")
+    print("PLAY RECAP *********************************************************")
+    print("localhost                  : ok=2    changed=0    unreachable=0    "
+          "failed=0    skipped=0    rescued=0    ignored=0")
+    print(esc + group.lower() + "-node-0" + end + "        : ok=9    " + esc
+          + "changed=" + changed + end + "    unreachable=0    failed=0    "
+          "skipped=1    rescued=0    ignored=0")
+sys.exit(int(value("pb_" + phase + "_rc", "0")))
 """,
 }
 
@@ -120,10 +174,23 @@ class Env:
         self.runtime = tmp_path / "runtime"
         self.cwd = tmp_path / "cwd"
         self.home = tmp_path / "agent-home"
-        for path in (self.bin, self.state, self.runtime, self.cwd, self.home):
+        self.op_home = tmp_path / "stack-home"
+        self.wrapper = tmp_path / "node-wrapper"
+        dirs = (self.bin, self.state, self.runtime, self.cwd, self.home, self.op_home, self.wrapper)
+        for path in dirs:
             path.mkdir()
         self.bin.chmod(0o755)
         self.runtime.chmod(0o755)
+        self.wrapper.chmod(0o755)
+        self.playbook = self.wrapper / "install.yml"
+        self.playbook.write_text("---\n# fake playbook, never run\n", encoding="utf-8")
+        self.playbook.chmod(0o644)
+        deploy = self.op_home / "overcloud-deploy" / "overcloud"
+        deploy.mkdir(parents=True)
+        self.inventory = deploy / "tripleo-ansible-inventory.yaml"
+        self.inventory.write_text("Controller: {}\n", encoding="utf-8")
+        self.inventory.chmod(0o600)
+        (self.state / "graph").write_text(GRAPH, encoding="utf-8")
         self.script = self.runtime / "install.sh"
         _write_exec(self.script, RAW)
         for name, text in FAKE_BIN.items():
@@ -131,6 +198,8 @@ class Env:
         for name in CHILDREN:
             _write_exec(self.runtime / name, f"#!{sys.executable}\n{_FAKE_COMMON}{FAKE_CHILD}")
         self.set("home", str(self.home))
+        self.set("op_home", str(self.op_home))
+        self.set("uid", str(os.getuid()))
         self.path = f"{self.bin}:/usr/bin:/bin"
 
     def set(self, name, value="1"):
@@ -147,10 +216,11 @@ class Env:
             full.pop(key, None)
         return full
 
-    def run(self, *args, env=None, drop=(), script=None):
+    def run(self, *args, env=None, drop=(), script=None, input=None):
+        extra = {"stdin": subprocess.DEVNULL} if input is None else {"input": input}
         return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
             [BASH, str(script or self.script), *args],
-            stdin=subprocess.DEVNULL,
+            **extra,
             capture_output=True,
             text=True,
             timeout=60,
@@ -199,6 +269,24 @@ class Env:
                 out.append("doctor")
         return out
 
+    def steps(self):
+        """Child scripts, Ansible runs and the doctor, in the order they ran."""
+        out = []
+        for entry in self.log():
+            if entry["cmd"] in CHILDREN:
+                out.append(entry["cmd"])
+            elif entry["cmd"] == "ansible-inventory":
+                out.append("inventory")
+            elif entry["cmd"] == "ansible-playbook":
+                group = [a for a in entry["argv"] if a.startswith("ostack_target_group=")]
+                out.append(entry["phase"] + ":" + group[0].split("=", 1)[1])
+            elif entry["cmd"] == "sudo" and entry["argv"][:7] == DOCTOR_PREFIX:
+                out.append("doctor")
+        return out
+
+    def ansible(self):
+        return [e for e in self.log() if e["cmd"].startswith("ansible")]
+
     def doctor_argv(self):
         return [argv for argv in self.calls("sudo") if argv[:7] == DOCTOR_PREFIX]
 
@@ -230,13 +318,80 @@ ALL = [
 # --- success -----------------------------------------------------------------
 
 
+NODE_STEPS = [
+    "inventory",
+    "check:Controller",
+    "check:Compute",
+    "check:ComputeInstanceHA",
+    "apply:Controller",
+    "apply:Compute",
+    "apply:ComputeInstanceHA",
+    "rerun:Controller",
+    "rerun:Compute",
+    "rerun:ComputeInstanceHA",
+]
+
+
+def _recap(group, changed):
+    return (
+        f"{group.lower()}-node-0        : ok=9    changed={changed}    unreachable=0    "
+        "failed=0    skipped=1    rescued=0    ignored=0"
+    )
+
+
+RECAP_HEADER = "PLAY RECAP *********************************************************\n"
+LOCAL_RECAP = (
+    "localhost                  : ok=2    changed=0    unreachable=0    "
+    "failed=0    skipped=0    rescued=0    ignored=0"
+)
+
+
+def _check_output(group):
+    return (
+        f"-- check: {group} --\n"
+        "PLAY [Install ostack-node-wrapper] ***\n"
+        f"check-{group}-output\n\n" + RECAP_HEADER + f"{LOCAL_RECAP}\n{_recap(group, 2)}\n"
+    )
+
+
+def _node_output(env):
+    out = "== step 2: node inventory ==\n"
+    out += f"inventory: {env.inventory}\n"
+    out += (
+        "Controller: overcloud-controller-0 overcloud-controller-1 overcloud-controller-2\n"
+        "Compute: overcloud-novacompute-0 overcloud-novacompute-1\n"
+        "ComputeInstanceHA: overcloud-computeiha-0\n"
+        "Install the node wrapper on these nodes (a --check run comes first)? [y/N] "
+        "== step 3: node wrapper ==\n"
+    )
+    out += "".join(_check_output(g) for g in TARGET_GROUPS)
+    out += "check summary (PLAY RECAP):\n"
+    for group in TARGET_GROUPS:
+        out += f"  {group}: {LOCAL_RECAP}\n  {group}: {_recap(group, 2)}\n"
+    out += "Apply node-wrapper/install.yml to these nodes? [y/N] "
+    for group in TARGET_GROUPS:
+        out += f"-- apply: {group} --\nPLAY [Install ostack-node-wrapper] ***\n"
+        out += f"apply-{group}-output\n\n" + RECAP_HEADER
+        out += f"{LOCAL_RECAP}\n{_recap(group, 2)}\n"
+    for group in TARGET_GROUPS:
+        out += f"-- second run: {group} --\n  {LOCAL_RECAP}\n  {_recap(group, 0)}\n"
+    return out
+
+
 def test_success_order_and_output(env):
-    result = env.run()
+    result = env.run(*NODES, input=YES)
     assert result.returncode == 0, result.stderr
     assert env.children() == ALL
+    assert env.steps() == [
+        "setup-runtime-user.sh",
+        *NODE_STEPS,
+        "create-reader-credential.sh",
+        "write-agent-config.sh",
+        "write-agent-ssh-trust.sh",
+        "doctor",
+    ]
     assert result.stdout == (
-        "== step 1: runtime user ==\n"
-        "== step 4: reader credential ==\n"
+        "== step 1: runtime user ==\n" + _node_output(env) + "== step 4: reader credential ==\n"
         "== step 5: agent config and ssh trust ==\n"
         "== step 6: doctor ==\n" + DOCTOR_LINE + NEXT_STEPS
     )
@@ -244,7 +399,7 @@ def test_success_order_and_output(env):
 
 
 def test_exact_argv_without_options(env):
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 0, result.stderr
     sudo = env.calls("sudo")
     assert sudo == [["-n", "--", str(env.runtime / "setup-runtime-user.sh")], _doctor_call(env)]
@@ -258,6 +413,7 @@ def test_exact_argv_without_options(env):
 def test_options_are_passed_on(env):
     inv = "/home/stack/overcloud-deploy/overcloud/tripleo-ansible-inventory.yaml"
     result = env.run(
+        SKIP,
         "--dedicated-user",
         "reader-project",
         "--expires-in-days",
@@ -287,14 +443,14 @@ def test_options_are_passed_on(env):
 
 
 def test_claude_binary_is_passed_on(env):
-    result = env.run("--claude-binary", "/opt/claude/claude")
+    result = env.run(SKIP, "--claude-binary", "/opt/claude/claude")
     assert result.returncode == 0, result.stderr
     assert env.calls("setup-runtime-user.sh") == [["--claude-binary", "/opt/claude/claude"]]
     assert "/opt/claude" not in result.stdout + result.stderr
 
 
 def test_option_order_does_not_matter(env):
-    result = env.run("--expires-in-days", "3", "--force", "--dedicated-user", "p1")
+    result = env.run(SKIP, "--expires-in-days", "3", "--force", "--dedicated-user", "p1")
     assert result.returncode == 0, result.stderr
     assert env.calls("create-reader-credential.sh") == [
         ["--dedicated-user", "p1", "--expires-in-days", "3"]
@@ -303,7 +459,7 @@ def test_option_order_does_not_matter(env):
 
 
 def test_stdin_only_passed_to_step_5(env):
-    result = env.run_tty()
+    result = env.run_tty(SKIP)
     assert result.returncode == 0, result.stderr
     tty = {e["cmd"]: e["stdin_tty"] for e in env.log() if e["cmd"] in CHILDREN}
     assert tty == {
@@ -315,7 +471,7 @@ def test_stdin_only_passed_to_step_5(env):
 
 
 def test_children_run_from_root_dir_with_operator_env(env):
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 0, result.stderr
     for entry in env.log():
         if entry["cmd"] in CHILDREN:
@@ -326,12 +482,13 @@ def test_children_run_from_root_dir_with_operator_env(env):
 
 def test_doctor_runs_with_clean_env(env):
     result = env.run(
+        SKIP,
         env={
             "OSTACK_AGENT_SESSION": "1",
             "CLAUDECODE": "1",
             "OS_PASSWORD": SECRET,
             "OS_CLOUD": "overcloud",
-        }
+        },
     )
     # The nesting guard variables reach install.sh itself; it never passes
     # them to the doctor.
@@ -348,7 +505,7 @@ def test_symlinked_script_finds_children_next_to_target(env, tmp_path):
     other.mkdir()
     link = other / "install.sh"
     link.symlink_to(env.script)
-    result = env.run(script=link)
+    result = env.run(SKIP, script=link)
     assert result.returncode == 0, result.stderr
     assert env.children() == ALL
 
@@ -357,7 +514,7 @@ def test_symlinked_script_finds_children_next_to_target(env, tmp_path):
 
 
 def test_skip_credential(env):
-    result = env.run("--skip-credential", drop=("OS_AUTH_URL",))
+    result = env.run(SKIP, "--skip-credential", drop=("OS_AUTH_URL",))
     assert result.returncode == 0, result.stderr
     assert env.children() == [
         "setup-runtime-user.sh",
@@ -370,18 +527,20 @@ def test_skip_credential(env):
 
 
 def test_skip_config(env):
-    result = env.run("--skip-config")
+    result = env.run(SKIP, "--skip-config")
     assert result.returncode == 0, result.stderr
     assert env.children() == ["setup-runtime-user.sh", "create-reader-credential.sh", "doctor"]
     assert "== step 5: agent config and ssh trust (skipped) ==\n" in result.stdout
 
 
 def test_skip_both(env):
-    result = env.run("--skip-config", "--skip-credential")
+    result = env.run(SKIP, "--skip-config", "--skip-credential")
     assert result.returncode == 0, result.stderr
     assert env.children() == ["setup-runtime-user.sh", "doctor"]
     assert result.stdout == (
         "== step 1: runtime user ==\n"
+        "== step 2: node inventory (skipped) ==\n"
+        "== step 3: node wrapper (skipped) ==\n"
         "== step 4: reader credential (skipped) ==\n"
         "== step 5: agent config and ssh trust (skipped) ==\n"
         "== step 6: doctor ==\n" + DOCTOR_LINE + NEXT_STEPS
@@ -392,8 +551,389 @@ def test_skipped_children_are_not_required(env):
     (env.runtime / "create-reader-credential.sh").unlink()
     (env.runtime / "write-agent-config.sh").unlink()
     (env.runtime / "write-agent-ssh-trust.sh").unlink()
-    result = env.run("--skip-config", "--skip-credential")
+    result = env.run(SKIP, "--skip-config", "--skip-credential")
     assert result.returncode == 0, result.stderr
+
+
+# --- node steps (2-3) ---------------------------------------------------------------
+
+CANCELLED = "install: cancelled; nothing changed on the nodes\n"
+ADDR_MISSING = "install: --agent-addr IPV4 is required for the node steps (or use --skip-nodes)\n"
+ADDR_INVALID = "install: --agent-addr must be one IPv4 address (dotted quad, no leading zeros)\n"
+
+
+def _playbook_argv(env, group, *extra):
+    return [
+        "-i",
+        str(env.inventory),
+        os.path.realpath(env.playbook),
+        "-e",
+        f"ostack_target_group={group}",
+        "-e",
+        f"ostack_agent_addr={ADDR}",
+        "-e",
+        SKIP_VERIFY,
+        *extra,
+    ]
+
+
+def test_node_argv_exact(env):
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--graph"]]
+    runs = env.calls("ansible-playbook")
+    expected = [_playbook_argv(env, g, "--check", "--diff") for g in TARGET_GROUPS]
+    expected += [_playbook_argv(env, g) for g in TARGET_GROUPS] * 2
+    assert runs == expected
+    assert all(e["stdin_null"] for e in env.log() if e["cmd"] == "ansible-playbook")
+    # never through sudo: sudo only runs step 1 and the doctor
+    sudo = env.calls("sudo")
+    assert sudo == [["-n", "--", str(env.runtime / "setup-runtime-user.sh")], _doctor_call(env)]
+    assert env.calls("getent") == [["passwd", str(os.getuid())], ["passwd", "ostack-agent"]]
+
+
+def test_inventory_only_with_graph(env):
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    for argv in env.calls("ansible-inventory"):
+        assert "--graph" in argv
+        for word in ("--list", "--vars", "--host", "--yaml", "--toml", "--output"):
+            assert word not in argv
+    code = "\n".join(_code_lines())
+    assert "--list" not in code
+    assert "--vars" not in code
+
+
+def test_given_inventory_is_used_for_nodes_and_step_5(env):
+    result = env.run(*NODES, "--inventory", str(env.inventory), input=YES)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--graph"]]
+    assert env.calls("write-agent-config.sh") == [["--inventory", str(env.inventory)]]
+    assert env.calls("write-agent-ssh-trust.sh") == [["--inventory", str(env.inventory)]]
+    assert "inventory:" not in result.stdout
+    assert str(env.inventory) not in result.stdout + result.stderr
+    assert ["passwd", str(os.getuid())] not in env.calls("getent")
+
+
+def test_inventory_with_skip_config_runs_nodes(env):
+    result = env.run(*NODES, "--skip-config", "--inventory", str(env.inventory), input=YES)
+    assert result.returncode == 0, result.stderr
+    assert env.steps()[-1] == "doctor"
+    assert "rerun:ComputeInstanceHA" in env.steps()
+
+
+def test_answers_yes_words(env):
+    result = env.run(*NODES, input="yes\nYES\n")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "", "yess\n", " y\n", "no\ny\n"])
+def test_cancel_at_step_2(env, answer):
+    result = env.run(*NODES, input=answer)
+    assert result.returncode == 1
+    assert result.stderr == CANCELLED
+    assert env.steps() == ["setup-runtime-user.sh", "inventory"]
+    assert env.calls("ansible-playbook") == []
+    assert "== step 3" not in result.stdout
+    assert "== step 4" not in result.stdout
+
+
+@pytest.mark.parametrize("answer", ["y\nn\n", "y\n", "y\n\n", "y\nnope\n"])
+def test_cancel_at_step_3_no_apply(env, answer):
+    result = env.run(*NODES, input=answer)
+    assert result.returncode == 1
+    assert result.stderr == CANCELLED
+    assert env.steps() == ["setup-runtime-user.sh", "inventory", *NODE_STEPS[1:4]]
+    assert all(e["phase"] == "check" for e in env.log() if e["cmd"] == "ansible-playbook")
+    assert "check summary (PLAY RECAP):" in result.stdout
+    assert "== step 4" not in result.stdout
+
+
+@pytest.mark.parametrize("changed", ["1", "12"])
+def test_rerun_with_changes_fails(env, changed):
+    env.set("pb_rerun_changed", changed)
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "install: step 3 (node wrapper) not idempotent: the second run of Controller "
+        "reported changes\n"
+    )
+    assert env.steps()[-1] == "rerun:Controller"
+    assert f"changed={changed}" in result.stdout
+    assert "== step 4" not in result.stdout
+
+
+def test_rerun_without_recap_fails(env):
+    env.set("pb_rerun_norecap")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "install: step 3 (node wrapper) not idempotent: no PLAY RECAP in the second run "
+        "of Controller\n"
+    )
+    assert env.steps()[-1] == "rerun:Controller"
+
+
+def test_check_without_recap_is_reported(env):
+    env.set("pb_check_norecap")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert "  Controller: no PLAY RECAP line\n" in result.stdout
+
+
+def test_colored_recap(env):
+    env.set("pb_color")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    env.set("pb_rerun_changed", "1")
+    for name in TARGET_GROUPS:
+        (env.state / ("runs_" + name)).unlink()
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert "not idempotent" in result.stderr
+
+
+@pytest.mark.parametrize(("phase", "before"), [("check", 1), ("apply", 4), ("rerun", 7)])
+@pytest.mark.parametrize(("rc", "expected"), [(1, 1), (2, 2), (4, 1), (99, 1)])
+def test_playbook_failure_stops(env, phase, before, rc, expected):
+    env.set(f"pb_{phase}_rc", str(rc))
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == expected
+    assert result.stderr == "install: step 3 (node wrapper) failed\n"
+    assert env.steps() == ["setup-runtime-user.sh", *NODE_STEPS[: before + 1]]
+    assert f"{phase}-Controller-output" in result.stdout
+    if phase == "check":
+        assert "apply:" not in " ".join(env.steps())
+    assert "== step 4" not in result.stdout
+
+
+@pytest.mark.parametrize("phase", ["check", "rerun"])
+def test_playbook_output_too_large(env, phase):
+    env.set(f"pb_{phase}_big")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    # the fake may report its broken pipe on stderr first
+    assert result.stderr.endswith(
+        "install: step 3 (node wrapper): the ansible-playbook output is larger than 8 MiB\n"
+    )
+    assert env.steps()[-1] == f"{phase}:Controller"
+    assert "== step 4" not in result.stdout
+
+
+def test_inventory_failure(env):
+    env.set("inv_fail")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == "install: ansible-inventory --graph failed; check the inventory file\n"
+    assert env.calls("ansible-playbook") == []
+
+
+def test_inventory_output_too_large(env):
+    (env.state / "graph").write_text("@all:\n" + "x" * (1024 * 1024 + 1), encoding="utf-8")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == "install: the ansible-inventory --graph output is larger than 1 MiB\n"
+    assert env.calls("ansible-playbook") == []
+
+
+GRAPH_ERRORS = [
+    ("@all:\n  |--@Controller:\n  |  |--bad;host\n", "a host name of group Controller"),
+    ("@all:\n  |--@Compute:\n  |  |--bad host\n", "a host name of group Compute"),
+    ("@all:\n  |--@CephStorage:\n  |  |--ceph-0\n  |--@ComputeEmpty:\n", "no host in the"),
+    ("@all:\n  |--@ungrouped:\n", "no host in the"),
+    ("not a graph\n", "unexpected ansible-inventory --graph output"),
+    ("@all:\n  |  |  |--@Controller:\n", "unexpected ansible-inventory --graph output"),
+    ("@all:\n  |--@Controller:\nstray\n", "unexpected ansible-inventory --graph output"),
+    ("  |--@Controller:\n  |  |--node-0\n", "unexpected ansible-inventory --graph output"),
+]
+
+
+@pytest.mark.parametrize(("graph", "message"), GRAPH_ERRORS)
+def test_bad_graph(env, graph, message):
+    (env.state / "graph").write_text(graph, encoding="utf-8")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr.startswith("install: " + message)
+    assert "bad;host" not in result.stderr
+    assert env.calls("ansible-playbook") == []
+
+
+def test_other_groups_bad_names_ignored(env):
+    graph = (
+        "@all:\n  |--@Undercloud:\n  |  |--under cloud\n"
+        "  |--@overcloud:\n  |  |--@Controller:\n  |  |  |--ctl-0\n  |  |  |--ctl-0\n"
+    )
+    (env.state / "graph").write_text(graph, encoding="utf-8")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert "Controller: ctl-0\n" in result.stdout
+    assert [e for e in env.steps() if ":" in e] == [
+        "check:Controller",
+        "apply:Controller",
+        "rerun:Controller",
+    ]
+
+
+def test_hosts_of_child_groups_belong_to_target(env):
+    graph = "@all:\n  |--@Compute:\n  |  |--@ComputeLeaf:\n  |  |  |--cmp-0\n  |  |--cmp-1\n"
+    (env.state / "graph").write_text(graph, encoding="utf-8")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert "Compute: cmp-0 cmp-1\nComputeLeaf: cmp-0\n" in result.stdout
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_inventory_glob_not_single(env, count):
+    deploy = env.op_home / "overcloud-deploy"
+    if count == 0:
+        env.inventory.unlink()
+    else:
+        other = deploy / "second"
+        other.mkdir()
+        (other / "tripleo-ansible-inventory.yaml").write_text("x: {}\n", encoding="utf-8")
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "install: no single ~/overcloud-deploy/*/tripleo-ansible-inventory.yaml found; "
+        "use --inventory PATH\n"
+    )
+    assert env.ansible() == []
+    assert env.steps() == ["setup-runtime-user.sh"]
+
+
+def test_given_inventory_owned_by_other_user(env):
+    env.set("uid", str(os.getuid() + 1))
+    result = env.run(*NODES, "--inventory", str(env.inventory), input=YES)
+    assert result.returncode == 2
+    assert result.stderr == "install: --inventory file is not owned by the current user\n"
+    assert env.ansible() == []
+    assert env.steps() == []
+    assert str(env.inventory) not in result.stderr
+
+
+def test_given_inventory_missing(env, tmp_path):
+    result = env.run(*NODES, "--inventory", str(tmp_path / SECRET), input=YES)
+    assert result.returncode == 2
+    assert result.stderr == (
+        "install: --inventory file is missing, not a regular file or not readable\n"
+    )
+    assert env.steps() == []
+    assert SECRET not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing", "symlink", "group-writable", "other-writable", "dir-writable", "dir"]
+)
+def test_untrusted_playbook(env, tmp_path, kind):
+    if kind == "missing":
+        env.playbook.unlink()
+    elif kind == "symlink":
+        real = env.wrapper / "real.yml"
+        env.playbook.rename(real)
+        env.playbook.symlink_to(real)
+    elif kind == "group-writable":
+        env.playbook.chmod(0o664)
+    elif kind == "other-writable":
+        env.playbook.chmod(0o646)
+    elif kind == "dir-writable":
+        env.wrapper.chmod(0o775)
+    else:
+        env.playbook.unlink()
+        env.playbook.mkdir()
+    try:
+        result = env.run(*NODES, input=YES)
+    finally:
+        env.wrapper.chmod(0o755)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "install: node-wrapper/install.yml is missing, not a regular file, a symlink "
+        "or writable by group/other\n"
+    )
+    assert str(tmp_path) not in result.stderr
+    assert result.stdout == ""
+    assert env.steps() == []
+    assert env.calls("sudo") == []
+
+
+@pytest.mark.parametrize("name", ["ansible-inventory", "ansible-playbook"])
+def test_untrusted_ansible_in_path(env, name):
+    (env.bin / name).chmod(0o777)
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"install: untrusted {name} command (directory or file writable by group/other); fix PATH\n"
+    )
+    assert env.steps() == []
+
+
+@pytest.mark.parametrize("name", ["ansible-inventory", "ansible-playbook"])
+def test_untrusted_ansible_dir_in_path(env, tmp_path, name):
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    (env.bin / name).rename(wide / name)
+    wide.chmod(0o777)
+    try:
+        result = env.run(*NODES, input=YES, env={"PATH": f"{wide}:{env.path}"})
+    finally:
+        wide.chmod(0o755)
+    assert result.returncode == 1
+    assert f"untrusted {name} command" in result.stderr
+    assert env.steps() == []
+
+
+def test_skip_nodes_needs_no_ansible_nor_playbook(env):
+    (env.bin / "ansible-inventory").unlink()
+    (env.bin / "ansible-playbook").unlink()
+    env.playbook.unlink()
+    result = env.run(SKIP)
+    assert result.returncode == 0, result.stderr
+    assert env.ansible() == []
+    assert "== step 2: node inventory (skipped) ==\n== step 3: node wrapper (skipped) ==\n" in (
+        result.stdout
+    )
+
+
+def test_missing_agent_addr(env):
+    result = env.run(input=YES)
+    assert result.returncode == 2
+    assert result.stderr == ADDR_MISSING
+    assert result.stdout == ""
+    assert env.log() == []
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "256.1.1.1",
+        "1.2.3",
+        "::1",
+        "192.0.2.1 ",
+        " 192.0.2.1",
+        "192.0.2 .1",
+        "192.0.2.1\n",
+        "192.0.2.010",
+        "192.0.2.1/32",
+        "192.0.2.1.5",
+        "",
+        "host.example.test",
+        SECRET,
+    ],
+)
+def test_invalid_agent_addr(env, addr):
+    result = env.run("--agent-addr", addr, input=YES)
+    assert result.returncode == 2
+    assert result.stderr == ADDR_INVALID
+    assert result.stdout == ""
+    assert env.log() == []
+    assert SECRET not in result.stderr
+
+
+@pytest.mark.parametrize("addr", ["1.0.0.0", "10.0.0.1", "255.255.255.255", "192.0.2.199"])
+def test_valid_agent_addr(env, addr):
+    result = env.run("--agent-addr", addr, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert all(f"ostack_agent_addr={addr}" in argv for argv in env.calls("ansible-playbook"))
+    assert addr not in result.stdout + result.stderr
 
 
 # --- failures ----------------------------------------------------------------
@@ -420,7 +960,7 @@ FAILS = [
 @pytest.mark.parametrize(("rc", "expected"), [(1, 1), (2, 2), (3, 1), (126, 1), (255, 1)])
 def test_child_failure_stops(env, child, step, name, before, rc, expected):
     env.set(child + "_rc", str(rc))
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == expected
     assert env.children() == [*before, child]
     assert result.stderr == f"install: step {step} ({name}) failed\n"
@@ -429,7 +969,7 @@ def test_child_failure_stops(env, child, step, name, before, rc, expected):
 
 def test_sudo_denied_fails_step_1(env):
     env.set("sudo_deny")
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 1
     assert env.children() == []
     assert result.stderr.endswith("install: step 1 (runtime user) failed\n")
@@ -438,7 +978,7 @@ def test_sudo_denied_fails_step_1(env):
 @pytest.mark.parametrize("rc", ["1", "2", "3"])
 def test_doctor_failure(env, rc):
     env.set("doctor_rc", rc)
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 1
     assert env.children() == ALL
     assert result.stderr == "install: doctor reported FAIL\n"
@@ -447,7 +987,7 @@ def test_doctor_failure(env, rc):
 
 def test_missing_agent_user_before_doctor(env):
     env.set("no_user")
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 1
     assert env.children() == ALL[:-1]
     assert result.stderr == "install: user ostack-agent does not exist\n"
@@ -456,9 +996,9 @@ def test_missing_agent_user_before_doctor(env):
 @pytest.mark.parametrize("value", ["", None])
 def test_os_auth_url_missing(env, value):
     if value is None:
-        result = env.run(drop=("OS_AUTH_URL",))
+        result = env.run(SKIP, drop=("OS_AUTH_URL",))
     else:
-        result = env.run(env={"OS_AUTH_URL": value})
+        result = env.run(SKIP, env={"OS_AUTH_URL": value})
     assert result.returncode == 1
     assert env.children() == ["setup-runtime-user.sh"]
     assert result.stderr == (
@@ -483,7 +1023,7 @@ def test_os_auth_url_missing(env, value):
 def test_wrong_user(env, uid, uname, message):
     env.set("uid", uid)
     env.set("uname", uname)
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 2
     assert result.stderr == f"install: {message}\n"
     assert result.stdout == ""
@@ -515,7 +1055,14 @@ USAGE_CASES = [
     ["--skip-credential", "--dedicated-user", SECRET],
     ["--dedicated-user", SECRET, "--skip-credential"],
     ["--skip-credential", "--expires-in-days", SECRET],
-    ["--skip-config", "--inventory", "/" + SECRET],
+    ["--skip-nodes", "--skip-config", "--inventory", "/" + SECRET],
+    ["--skip-config", "--skip-nodes", "--inventory", "/" + SECRET],
+    ["--skip-nodes", "--skip-nodes"],
+    ["--agent-addr", "192.0.2.1", "--agent-addr", "192.0.2.1"],
+    ["--agent-addr", SECRET, "--agent-addr", SECRET],
+    ["--agent-addr"],
+    ["--skip-nodes", "--agent-addr", "192.0.2.1"],
+    ["--agent-addr", SECRET, "--skip-nodes"],
     ["--skip-config", "--force"],
     ["--claude-binary", "/" + SECRET, "--claude-version", SECRET],
     ["--" + SECRET],
@@ -533,7 +1080,7 @@ def test_usage_errors(env, args):
 
 
 def test_relative_inventory(env):
-    result = env.run("--inventory", SECRET)
+    result = env.run(SKIP, "--inventory", SECRET)
     assert result.returncode == 2
     assert result.stderr == 'install: --inventory needs an absolute path, e.g. "$PWD/<file>"\n'
     assert env.log() == []
@@ -546,6 +1093,8 @@ def test_help(env, flag):
     assert result.stdout.startswith("usage: install.sh ")
     assert "--skip-credential" in result.stdout
     assert "--skip-config" in result.stdout
+    assert "--skip-nodes" in result.stdout
+    assert "--agent-addr IPV4" in result.stdout
     assert "--yes" not in result.stdout
     assert env.log() == []
 
@@ -577,7 +1126,7 @@ def test_untrusted_child(env, tmp_path, child, kind):
     else:
         path.unlink()
         path.mkdir()
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 1
     assert result.stderr == (
         f"install: runtime/{child} is missing, not a regular executable file, "
@@ -593,7 +1142,7 @@ def test_untrusted_child(env, tmp_path, child, kind):
 def test_writable_runtime_dir(env, mode):
     env.runtime.chmod(mode)
     try:
-        result = env.run()
+        result = env.run(SKIP)
     finally:
         env.runtime.chmod(0o755)
     assert result.returncode == 1
@@ -604,7 +1153,7 @@ def test_writable_runtime_dir(env, mode):
 
 def test_untrusted_sudo_in_path(env):
     (env.bin / "sudo").chmod(0o777)
-    result = env.run()
+    result = env.run(SKIP)
     assert result.returncode == 1
     assert result.stderr == (
         "install: untrusted sudo command (directory or file writable by group/other); fix PATH\n"
@@ -614,7 +1163,7 @@ def test_untrusted_sudo_in_path(env):
 
 @pytest.mark.parametrize("path", ["", "relative/bin:/usr/bin", "/usr/bin::/bin"])
 def test_bad_path(env, path):
-    result = env.run(env={"PATH": path})
+    result = env.run(SKIP, env={"PATH": path})
     assert result.returncode == 2
     assert env.log() == []
 
@@ -713,5 +1262,24 @@ def test_readme_documents_install_sh():
     assert "--skip-credential" in text
     assert "--skip-config" in text
     assert "node-wrapper/install.yml" in text
-    assert "still run by hand" in text
+    assert "--agent-addr" in text
+    assert "--skip-nodes" in text
+    assert "ansible-inventory -i <inventory> --graph" in text
+    assert "--check --diff" in text
+    assert "changed=0" in text
+    assert "ostack_skip_ssh_verify" in text
+    assert "still run by hand" not in text
+    assert "not automated yet" not in text
     assert "--yes" not in text
+
+
+def test_readme_install_table_lists_node_steps():
+    text = _install_section()
+    assert "| 2 node inventory |" in text
+    assert "| 3 node wrapper |" in text
+    assert "2-3 node wrapper" not in text
+
+
+def test_install_md_points_to_install_sh():
+    text = " ".join((ROOT / "node-wrapper" / "INSTALL.md").read_text(encoding="utf-8").split())
+    assert "runtime/install.sh" in text

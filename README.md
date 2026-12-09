@@ -56,10 +56,10 @@ any other user):
 
 ```sh
 source ~/overcloudrc
-runtime/install.sh
+runtime/install.sh --agent-addr 192.0.2.10
 # options (values are passed on as they are and never echoed):
-runtime/install.sh --skip-credential --skip-config
-runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
+runtime/install.sh --skip-nodes --skip-credential --skip-config
+runtime/install.sh --agent-addr 192.0.2.10 --dedicated-user <project> --expires-in-days 7 \
     --inventory "$PWD/tripleo-ansible-inventory.yaml" --force \
     --claude-version stable          # or --claude-binary /absolute/path/to/claude
 ```
@@ -67,7 +67,8 @@ runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
 | install.sh step | what runs | README step |
 | --- | --- | --- |
 | 1 runtime user | `sudo -n -- runtime/setup-runtime-user.sh` (`--claude-binary`/`--claude-version` passed on) | 1 |
-| 2-3 node wrapper | not automated yet | 5 (`node-wrapper/install.yml`) |
+| 2 node inventory | `ansible-inventory -i <inventory> --graph`: hosts of `Controller` and every `Compute*` group, then a y/N answer | 5 |
+| 3 node wrapper | `ansible-playbook -i <inventory> node-wrapper/install.yml` per group: `--check --diff`, a y/N answer, the real run, then a second run that must report `changed=0` | 5 |
 | 4 reader credential | `runtime/create-reader-credential.sh` (`--dedicated-user`, `--expires-in-days` passed on) | 2 |
 | 5 agent config and ssh trust | `runtime/write-agent-config.sh` (`--inventory`, `--force`), then `runtime/write-agent-ssh-trust.sh` (`--inventory`) | 4 and 5 |
 | 6 doctor | `ostack-agent doctor` as `ostack-agent` | 6 |
@@ -75,7 +76,42 @@ runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
 
 - Each step prints `== step N: <name> ==` (or `(skipped)`). The first
   failing step stops the run with `install: step N (<name>) failed` and
-  the exit code of the child script (1 or 2; any other code becomes 1).
+  the exit code of the child script or of `ansible-playbook` (1 or 2; any
+  other code becomes 1).
+- `--agent-addr IPV4` is required for steps 2-3: the IPv4 address of the
+  agent host (dotted quad, no leading zeros), the only source address the
+  nodes accept for the read-only ssh user (`ostack_agent_addr` of
+  `install.yml`). A missing or invalid value stops with exit 2 before any
+  step. `--skip-nodes` skips steps 2-3 (the node wrapper is already
+  installed, for example on a rerun) and cannot be combined with
+  `--agent-addr`.
+- Step 2 takes the inventory from `--inventory` or else the only
+  `~/overcloud-deploy/*/tripleo-ansible-inventory.yaml` (none or more than
+  one: exit 1, use `--inventory`) and reads it once with
+  `ansible-inventory -i <inventory> --graph`, which prints only group and
+  host names (never `--list` or `--vars`: the inventory variables hold
+  passwords). The target groups are `Controller` and every
+  `Compute[A-Za-z0-9]*` group with hosts (as in `config.yaml`); custom
+  controller roles such as `ControllerSriov` are not installed, see
+  `node-wrapper/INSTALL.md`. The nodes are printed per group and only `y`
+  or `yes` continues; anything else or end of input stops with exit 1
+  (`cancelled`) before any playbook run.
+- Step 3 runs, as the operator (never with sudo) and with stdin from
+  `/dev/null`, `ansible-playbook -i <inventory> node-wrapper/install.yml
+  -e ostack_target_group=<group> -e ostack_agent_addr=<addr> -e
+  '{"ostack_skip_ssh_verify": true}'`: first with `--check --diff` for
+  every group (output shown, then a summary of the `PLAY RECAP` lines),
+  then a y/N answer (nothing is applied without `y`), the real run per
+  group and a second run per group whose `PLAY RECAP` must show
+  `changed=0` on every host, else exit 1 (`not idempotent`). The
+  playbook's own ssh check is skipped with `ostack_skip_ssh_verify`
+  because the agent's `known_hosts` is only written in step 5; the doctor
+  `nodes` check of step 6 sends the same wrapper `version` request to
+  every node. `ansible-inventory` and `ansible-playbook` come from `PATH`
+  and must be trusted like `sudo`; `node-wrapper/install.yml` (next to the
+  `runtime` directory of `install.sh`) must be a regular file, not a
+  symlink, and neither it nor its directory may be writable by group or
+  other, else exit 1 before any step.
 - The child scripts are taken only from the directory of `install.sh`
   itself (symlinks of `install.sh` resolved), never from `PATH`; each must
   be a regular executable file (not a symlink), and neither it nor that
@@ -87,11 +123,13 @@ runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
   credential already exists; it cannot be combined with `--dedicated-user`
   or `--expires-in-days`.
 - `--skip-config` skips step 5 (`config.yaml` and the node host keys); it
-  cannot be combined with `--inventory` or `--force`. `--inventory` needs
-  an absolute path.
-- The y/N confirmations of step 5 stay with its two scripts (the terminal
-  is passed on to them); `install.sh` has no option to skip them. Steps 1
-  and 4 run with stdin from `/dev/null`.
+  cannot be combined with `--force`. `--inventory` (an absolute path to a
+  readable regular file owned by `stack`) is used by steps 2-3 and 5, so
+  it is refused only together with both `--skip-nodes` and `--skip-config`.
+- Steps 2 and 3 each ask y/N on stdin; the y/N confirmations of step 5
+  stay with its two scripts (the terminal is passed on to them);
+  `install.sh` has no option to skip any of them. Steps 1 and 4 and every
+  Ansible command run with stdin from `/dev/null`.
 - Step 6 runs `sudo -n /usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i
   HOME=<home of ostack-agent> PATH=/usr/bin:/bin LANG=C.UTF-8
   ~ostack-agent/venv/bin/ostack-agent doctor`, so no `OS_*`,
@@ -100,12 +138,6 @@ runtime/install.sh --dedicated-user <project> --expires-in-days 7 \
   (exit 1).
 - Root is used only for `setup-runtime-user.sh` and the doctor `runuser`
   above (`sudo -n`: the TripleO default sudo rule of `stack` is enough).
-- The node wrapper (`node-wrapper/install.yml`, step 5 below) is still run
-  by hand until the node steps are added to `install.sh`. It needs the
-  public key written by step 1, and the doctor `nodes` check fails without
-  it: either run `sudo runtime/setup-runtime-user.sh` and `install.yml`
-  first and then `install.sh`, or run `install.yml` after a first
-  `install.sh` and then `ostack-agent doctor` again as `ostack-agent`.
 
 The sections below describe each script and remain the reference for the
 manual steps.

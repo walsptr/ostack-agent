@@ -4,7 +4,8 @@
 #
 # Run by a human operator as the stack user on the director, e.g.:
 #     source ~/overcloudrc
-#     runtime/install.sh [--skip-credential] [--skip-config] [options]
+#     runtime/install.sh --agent-addr IPV4 [--skip-credential] [--skip-config]
+#         [options]
 # The agent never runs this script: it refuses to run as root, as the
 # ostack-agent user or as any user other than stack, and the runtime profile
 # denies sudo.
@@ -12,8 +13,23 @@
 # Steps (each prints a header "== step N: NAME ==", or "(skipped)"):
 #   1 runtime user: "sudo -n -- <dir>/setup-runtime-user.sh" (with
 #     --claude-binary or --claude-version when given)
-#   2-3 node wrapper: not automated yet; node-wrapper/install.yml is still run
-#     by hand (README, step 5)
+#   2 node inventory: the inventory (--inventory, or else the only
+#     <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml) is
+#     read once with "ansible-inventory -i INV --graph" as the operator (never
+#     --list or --vars: the inventory variables hold passwords; output at most
+#     1 MiB, kept in a shell variable only). Target groups: Controller and
+#     every ^Compute[A-Za-z0-9]*$ group with hosts. They are printed per group
+#     and a y/N answer on stdin is asked (only y or yes continues)
+#   3 node wrapper: "ansible-playbook -i INV <dir>/../node-wrapper/install.yml
+#     -e ostack_target_group=G -e ostack_agent_addr=ADDR
+#     -e '{"ostack_skip_ssh_verify": true}'" per target group G, as the
+#     operator (never sudo), stdin /dev/null: first "--check --diff" for every
+#     group (output shown, then the PLAY RECAP lines), a y/N answer, the real
+#     run per group, then a second run per group whose PLAY RECAP must show
+#     changed=0 on every host. The ssh check of install.yml is skipped (the
+#     agent known_hosts is written in step 5); doctor "nodes" (step 6) runs
+#     the same wrapper "version" request on every node
+#   --skip-nodes skips steps 2 and 3 (then --agent-addr is not allowed)
 #   4 reader credential: "<dir>/create-reader-credential.sh" (with
 #     --dedicated-user and --expires-in-days when given); needs OS_AUTH_URL
 #     (source ~/overcloudrc first). This script never reads overcloudrc
@@ -24,6 +40,11 @@
 #     (sudo -n /usr/sbin/runuser -u ostack-agent -- /usr/bin/env -i ...)
 #   7 next steps: prints how to log in and start the agent
 #
+# ansible-inventory and ansible-playbook come from the operator's PATH and
+# must be trusted like sudo (checked only when steps 2-3 run). The playbook
+# must be a regular file (not a symlink) that neither it nor its directory is
+# writable by group or other.
+#
 # The child scripts are only taken from the directory of this script
 # (symlinks of this script resolved), never from PATH: each must be a regular
 # executable file (not a symlink), and neither it nor that directory may be
@@ -32,9 +53,11 @@
 # fixed commands above (setup-runtime-user.sh and the doctor runuser); the
 # script itself opens no path in the agent's home.
 #
-# Exit codes: 0 done, 1 a step failed (a child exit code of 1 or 2 is passed
-# on, any other becomes 1; doctor reported FAIL; OS_AUTH_URL not set; a child
-# script missing or untrusted), 2 usage error or wrong user.
+# Exit codes: 0 done, 1 a step failed (a child or ansible-playbook exit code
+# of 1 or 2 is passed on, any other becomes 1; doctor reported FAIL;
+# OS_AUTH_URL not set; a child script or the playbook missing or untrusted;
+# no single inventory found; a confirmation not answered y; the second
+# playbook run not idempotent), 2 usage error or wrong user.
 set +x
 set -euo pipefail
 umask 077
@@ -57,6 +80,16 @@ readonly SETUP_SCRIPT="$SCRIPT_DIR/setup-runtime-user.sh"
 readonly CREDENTIAL_SCRIPT="$SCRIPT_DIR/create-reader-credential.sh"
 readonly CONFIG_SCRIPT="$SCRIPT_DIR/write-agent-config.sh"
 readonly TRUST_SCRIPT="$SCRIPT_DIR/write-agent-ssh-trust.sh"
+readonly PLAYBOOK="${SCRIPT_DIR%/*}/node-wrapper/install.yml"
+readonly HEAD=/usr/bin/head
+readonly MAX_GRAPH_BYTES=1048576
+readonly MAX_PLAYBOOK_BYTES=8388608
+# shellcheck disable=SC2088 # literal text shown to the operator
+readonly INVENTORY_GLOB_HINT="~/overcloud-deploy/*/tripleo-ansible-inventory.yaml"
+# One IPv4 dotted quad, no leading zeros (ostack_agent_addr_regex of
+# node-wrapper/install-vars.yml).
+readonly OCTET='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+readonly ADDR_RE="^($OCTET\.){3}$OCTET\$"
 
 say() {
     printf '%s\n' "$*"
@@ -70,23 +103,31 @@ fail() {
 }
 
 usage() {
-    say "usage: install.sh [--skip-credential | [--dedicated-user PROJECT]"
-    say "                  [--expires-in-days N]] [--skip-config | [--inventory PATH]"
-    say "                  [--force]] [--claude-binary PATH | --claude-version V]"
+    say "usage: install.sh [--agent-addr IPV4 | --skip-nodes]"
+    say "                  [--skip-credential | [--dedicated-user PROJECT]"
+    say "                  [--expires-in-days N]] [--skip-config | [--force]]"
+    say "                  [--inventory PATH] [--claude-binary PATH | --claude-version V]"
     say "                  | -h | --help"
     say "Run as the stack user on the director, after 'source ~/overcloudrc'. Runs in"
-    say "order: 1 setup-runtime-user.sh (with sudo), 4 create-reader-credential.sh,"
+    say "order: 1 setup-runtime-user.sh (with sudo), 2 node inventory"
+    say "(ansible-inventory --graph: Controller and Compute* groups), 3 node wrapper"
+    say "(node-wrapper/install.yml per group: --check --diff, then the real run and a"
+    say "second run that must report changed=0), 4 create-reader-credential.sh,"
     say "5 write-agent-config.sh and write-agent-ssh-trust.sh, 6 ostack-agent doctor"
-    say "(as $AGENT_USER), 7 prints the next steps. Steps 2-3 (node wrapper,"
-    say "node-wrapper/install.yml) are not automated yet: run them by hand."
+    say "(as $AGENT_USER), 7 prints the next steps."
+    say "--agent-addr IPV4: IPv4 address of the agent host, the only source address"
+    say "  allowed for the read-only ssh user on the nodes (required for steps 2-3)."
+    say "--skip-nodes: skip steps 2-3 (the node wrapper is already installed)."
     say "--skip-credential: skip step 4 (the reader credential already exists)."
     say "--dedicated-user PROJECT, --expires-in-days N: passed to"
     say "  create-reader-credential.sh."
     say "--skip-config: skip step 5 (config.yaml and the node host keys)."
-    say "--inventory PATH: absolute path of the TripleO inventory, passed to both"
-    say "  scripts of step 5. --force: passed to write-agent-config.sh."
+    say "--inventory PATH: absolute path of the TripleO inventory for steps 2-3 and"
+    say "  both scripts of step 5 (default: the only $INVENTORY_GLOB_HINT)."
+    say "--force: passed to write-agent-config.sh."
     say "--claude-binary PATH, --claude-version V: passed to setup-runtime-user.sh."
-    say "Confirmations stay with the scripts of step 5; there is no option to skip them."
+    say "Steps 2 and 3 each ask y/N on stdin; the confirmations of step 5 stay with its"
+    say "scripts. There is no option to skip them."
     say "Exit codes: 0 done, 1 a step failed, 2 usage error or wrong user."
 }
 
@@ -97,7 +138,9 @@ usage_error() {
 # --- arguments (values are never echoed back) -------------------------------
 SKIP_CREDENTIAL=0
 SKIP_CONFIG=0
+SKIP_NODES=0
 FORCE=0
+seen_agent_addr=0
 seen_dedicated=0
 seen_days=0
 seen_inventory=0
@@ -106,6 +149,7 @@ seen_claude_version=0
 DEDICATED=""
 DAYS=""
 INVENTORY=""
+AGENT_ADDR=""
 CLAUDE_BINARY=""
 CLAUDE_VERSION=""
 while [ "$#" -gt 0 ]; do
@@ -123,6 +167,17 @@ while [ "$#" -gt 0 ]; do
             [ "$SKIP_CONFIG" -eq 0 ] || usage_error
             SKIP_CONFIG=1
             shift
+            ;;
+        --skip-nodes)
+            [ "$SKIP_NODES" -eq 0 ] || usage_error
+            SKIP_NODES=1
+            shift
+            ;;
+        --agent-addr)
+            { [ "$seen_agent_addr" -eq 0 ] && [ "$#" -ge 2 ]; } || usage_error
+            seen_agent_addr=1
+            AGENT_ADDR=$2
+            shift 2
             ;;
         --force)
             [ "$FORCE" -eq 0 ] || usage_error
@@ -167,11 +222,24 @@ done
 if [ "$SKIP_CREDENTIAL" -ne 0 ] && { [ "$seen_dedicated" -ne 0 ] || [ "$seen_days" -ne 0 ]; }; then
     usage_error
 fi
-if [ "$SKIP_CONFIG" -ne 0 ] && { [ "$seen_inventory" -ne 0 ] || [ "$FORCE" -ne 0 ]; }; then
+if [ "$SKIP_CONFIG" -ne 0 ] && [ "$FORCE" -ne 0 ]; then
+    usage_error
+fi
+# --inventory is used by steps 2-3 and 5: refused only when both are skipped.
+if [ "$SKIP_CONFIG" -ne 0 ] && [ "$SKIP_NODES" -ne 0 ] && [ "$seen_inventory" -ne 0 ]; then
     usage_error
 fi
 if [ "$seen_claude_binary" -ne 0 ] && [ "$seen_claude_version" -ne 0 ]; then
     usage_error
+fi
+if [ "$SKIP_NODES" -ne 0 ] && [ "$seen_agent_addr" -ne 0 ]; then
+    usage_error
+fi
+if [ "$SKIP_NODES" -eq 0 ] && [ "$seen_agent_addr" -eq 0 ]; then
+    fail 2 "--agent-addr IPV4 is required for the node steps (or use --skip-nodes)"
+fi
+if [ "$seen_agent_addr" -ne 0 ] && [[ ! "$AGENT_ADDR" =~ $ADDR_RE ]]; then
+    fail 2 "--agent-addr must be one IPv4 address (dotted quad, no leading zeros)"
 fi
 # The script runs from / (cd above), so only absolute paths work. The message
 # is static on purpose (the value is never echoed).
@@ -179,7 +247,7 @@ if [ "$seen_inventory" -ne 0 ] && [[ "$INVENTORY" != /* ]]; then
     # shellcheck disable=SC2016
     fail 2 '--inventory needs an absolute path, e.g. "$PWD/<file>"'
 fi
-readonly SKIP_CREDENTIAL SKIP_CONFIG FORCE DEDICATED DAYS INVENTORY
+readonly SKIP_CREDENTIAL SKIP_CONFIG SKIP_NODES FORCE DEDICATED DAYS INVENTORY AGENT_ADDR
 readonly CLAUDE_BINARY CLAUDE_VERSION
 
 if [ "$EUID" -eq 0 ]; then
@@ -248,6 +316,13 @@ readonly SUDO GETENT ID_CMD
 check_trusted "$SUDO" sudo
 check_trusted "$GETENT" getent
 check_trusted "$ID_CMD" id
+if [ "$SKIP_NODES" -eq 0 ]; then
+    ANSIBLE_INVENTORY=$(resolve ansible-inventory)
+    ANSIBLE_PLAYBOOK=$(resolve ansible-playbook)
+    readonly ANSIBLE_INVENTORY ANSIBLE_PLAYBOOK
+    check_trusted "$ANSIBLE_INVENTORY" ansible-inventory
+    check_trusted "$ANSIBLE_PLAYBOOK" ansible-playbook
+fi
 
 # --- user checks: only the stack user ------------------------------------------
 uid=$("$ID_CMD" -u </dev/null) || fail 1 "cannot determine the current user"
@@ -282,6 +357,27 @@ fi
 if [ "$SKIP_CONFIG" -eq 0 ]; then
     check_child "$CONFIG_SCRIPT"
     check_child "$TRUST_SCRIPT"
+fi
+# The playbook: a regular readable file, not a symlink, that neither it nor
+# its directory is writable by group or other. The path is never printed.
+if [ "$SKIP_NODES" -eq 0 ]; then
+    if [ -L "$PLAYBOOK" ] || [ ! -f "$PLAYBOOK" ] || [ ! -r "$PLAYBOOK" ] ||
+        ! not_group_other_writable "$PLAYBOOK" ||
+        ! not_group_other_writable "${PLAYBOOK%/*}/"; then
+        fail 1 "node-wrapper/install.yml is missing, not a regular file, a symlink or writable by group/other"
+    fi
+fi
+
+# --inventory for steps 2-3 (step 5 checks it again itself): a readable
+# regular file owned by the operator. The path is never echoed.
+if [ "$SKIP_NODES" -eq 0 ] && [ "$seen_inventory" -ne 0 ]; then
+    if [ ! -f "$INVENTORY" ] || [ ! -r "$INVENTORY" ]; then
+        fail 2 "--inventory file is missing, not a regular file or not readable"
+    fi
+    owner=$("$STAT" -L -c %u -- "$INVENTORY") || owner=""
+    if [ "$owner" != "$uid" ]; then
+        fail 2 "--inventory file is not owned by the current user"
+    fi
 fi
 
 # Print the home field of passwd line $2 after checking that it has exactly
@@ -334,6 +430,257 @@ rc=0
 "$SUDO" -n -- "$SETUP_SCRIPT" "${setup_args[@]}" </dev/null || rc=$?
 if [ "$rc" -ne 0 ]; then
     step_failed "$rc" 1 "runtime user"
+fi
+
+# --- step 2: node inventory (as the operator, --graph only) ------------------------
+# Target groups: Controller and every Compute* group (as tripleo_inventory.py).
+is_target_group() {
+    [ "$1" = Controller ] || [[ "$1" =~ ^Compute[A-Za-z0-9]*$ ]]
+}
+
+# Print the PLAY RECAP host lines of the playbook output $1 (colour codes
+# removed), one per line.
+recap_lines() {
+    local line in_recap=0
+    local -a lines=()
+    mapfile -t lines < <(printf '%s' "$1")
+    for line in "${lines[@]}"; do
+        while [[ "$line" =~ $ANSI_RE ]]; do
+            line=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+        done
+        if [[ "$line" == "PLAY RECAP"* ]]; then
+            in_recap=1
+        elif [ "$in_recap" -eq 1 ] && [[ "$line" =~ $RECAP_RE ]]; then
+            printf '%s\n' "$line"
+        fi
+    done
+}
+readonly ANSI_RE=$'^(.*)\e\\[[0-9;]*m(.*)$'
+readonly RECAP_RE='^[^[:space:]]+[[:space:]]+:[[:space:]]+ok=[0-9]+[[:space:]]+changed=([0-9]+)([[:space:]]|$)'
+
+# Print captured output $1 as it was, with a final newline.
+show_output() {
+    if [ -n "$1" ]; then
+        printf '%s' "$1"
+        if [[ "$1" != *$'\n' ]]; then
+            printf '\n'
+        fi
+    fi
+}
+
+# Ask y/N on stdin; anything but y or yes (or end of input) stops the run.
+confirm() {
+    local answer=""
+    printf '%s [y/N] ' "$1"
+    if ! IFS= read -r answer; then
+        printf '\n'
+        fail 1 "cancelled; nothing changed on the nodes"
+    fi
+    case "${answer,,}" in
+        y | yes) ;;
+        *) fail 1 "cancelled; nothing changed on the nodes" ;;
+    esac
+}
+
+# One install.yml run on target group $1, as the operator (never sudo), with
+# a fixed argv; extra options ($2...) follow.
+playbook() {
+    local group=$1
+    shift
+    "$ANSIBLE_PLAYBOOK" -i "$NODE_INVENTORY" "$PLAYBOOK" \
+        -e "ostack_target_group=$group" -e "ostack_agent_addr=$AGENT_ADDR" \
+        -e '{"ostack_skip_ssh_verify": true}' "$@" </dev/null
+}
+
+# Run playbook "$@" with its stdout captured into PLAYBOOK_OUT (at most
+# MAX_PLAYBOOK_BYTES) and its exit code into PLAYBOOK_RC. Same status-line
+# technique as the inventory: no file.
+captured_playbook() {
+    local raw statuses
+    set +e
+    raw=$(
+        playbook "$@" | "$HEAD" -c "$((MAX_PLAYBOOK_BYTES + 1))"
+        printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    )
+    set -e
+    statuses=${raw##*$'\n'}
+    PLAYBOOK_OUT=${raw%$'\n'*}
+    if [ "${#PLAYBOOK_OUT}" -gt "$MAX_PLAYBOOK_BYTES" ]; then
+        fail 1 "step 3 (node wrapper): the ansible-playbook output is larger than 8 MiB"
+    fi
+    PLAYBOOK_RC=${statuses%% *}
+    if [[ ! "$PLAYBOOK_RC" =~ ^[0-9]+$ ]] || [ "${statuses#* }" != 0 ]; then
+        PLAYBOOK_RC=1
+    fi
+}
+
+TARGET_GROUPS=()
+declare -A GROUP_HOSTS=()
+if [ "$SKIP_NODES" -ne 0 ]; then
+    skipped 2 "node inventory"
+    skipped 3 "node wrapper"
+else
+    header 2 "node inventory"
+    if [ "$seen_inventory" -ne 0 ]; then
+        NODE_INVENTORY=$INVENTORY
+    else
+        oppw=$("$GETENT" passwd "$uid" </dev/null) ||
+            fail 1 "cannot find the home directory of the current user"
+        op_home=$(passwd_home uid "$oppw" "$uid") ||
+            fail 1 "cannot find the home directory of the current user"
+        shopt -s nullglob
+        found=("$op_home"/overcloud-deploy/*/tripleo-ansible-inventory.yaml)
+        shopt -u nullglob
+        if [ "${#found[@]}" -ne 1 ]; then
+            fail 1 "no single $INVENTORY_GLOB_HINT found; use --inventory PATH"
+        fi
+        NODE_INVENTORY=${found[0]}
+        if [[ "$NODE_INVENTORY" =~ [[:cntrl:]] ]]; then
+            fail 1 "the inventory path found has control characters; use --inventory PATH"
+        fi
+        owner=$("$STAT" -L -c %u -- "$NODE_INVENTORY") || owner=""
+        if [ ! -f "$NODE_INVENTORY" ] || [ ! -r "$NODE_INVENTORY" ] || [ "$owner" != "$uid" ]; then
+            fail 1 "the inventory found is not a readable regular file owned by the current user; use --inventory PATH"
+        fi
+        say "inventory: $NODE_INVENTORY"
+    fi
+    readonly NODE_INVENTORY
+
+    # Once, --graph only (group and host names, never a variable), into a
+    # shell variable; the exit codes of both sides of the pipe are appended
+    # after a newline.
+    set +e
+    raw=$(
+        "$ANSIBLE_INVENTORY" -i "$NODE_INVENTORY" --graph </dev/null |
+            "$HEAD" -c "$((MAX_GRAPH_BYTES + 1))"
+        printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    )
+    set -e
+    statuses=${raw##*$'\n'}
+    graph=${raw%$'\n'*}
+    raw=""
+    if [ "${#graph}" -gt "$MAX_GRAPH_BYTES" ]; then
+        fail 1 "the ansible-inventory --graph output is larger than 1 MiB"
+    fi
+    if [ "$statuses" != "0 0" ] || [ -z "$graph" ]; then
+        fail 1 "ansible-inventory --graph failed; check the inventory file"
+    fi
+
+    # Graph lines: "@all:", then "  |" per level, "--", and "@group:" or a
+    # host name. A host belongs to every group above it (child groups
+    # included, as for an Ansible host pattern).
+    graph_lines=()
+    mapfile -t graph_lines < <(printf '%s' "$graph")
+    graph=""
+    group_stack=()
+    declare -A seen_host=()
+    for line in "${graph_lines[@]}"; do
+        if [ -z "$line" ]; then
+            continue
+        fi
+        if [ "$line" = "@all:" ] && [ "${#group_stack[@]}" -eq 0 ]; then
+            group_stack=(all)
+            continue
+        fi
+        if [ "${#group_stack[@]}" -eq 0 ] || [[ ! "$line" =~ ^((\ \ \|)+)--(.+)$ ]]; then
+            fail 1 "unexpected ansible-inventory --graph output"
+        fi
+        depth=$((${#BASH_REMATCH[1]} / 3))
+        item=${BASH_REMATCH[3]}
+        if [ "$depth" -gt "${#group_stack[@]}" ]; then
+            fail 1 "unexpected ansible-inventory --graph output"
+        fi
+        if [[ "$item" =~ ^@(.+):$ ]]; then
+            group_stack=("${group_stack[@]:0:depth}" "${BASH_REMATCH[1]}")
+            continue
+        fi
+        for ((i = 0; i < depth; i++)); do
+            group=${group_stack[i]}
+            if ! is_target_group "$group"; then
+                continue
+            fi
+            if [[ ! "$item" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                fail 1 "a host name of group $group has unexpected characters"
+            fi
+            if [ -n "${seen_host["$group/$item"]:-}" ]; then
+                continue
+            fi
+            seen_host["$group/$item"]=1
+            if [ -z "${GROUP_HOSTS["$group"]:-}" ]; then
+                GROUP_HOSTS["$group"]=$item
+                if [ "$group" = Controller ]; then
+                    TARGET_GROUPS=("$group" "${TARGET_GROUPS[@]}")
+                else
+                    TARGET_GROUPS+=("$group")
+                fi
+            else
+                GROUP_HOSTS["$group"]+=" $item"
+            fi
+        done
+    done
+    graph_lines=()
+    if [ "${#TARGET_GROUPS[@]}" -eq 0 ]; then
+        fail 1 "no host in the Controller or Compute* groups of the inventory"
+    fi
+    for group in "${TARGET_GROUPS[@]}"; do
+        say "$group: ${GROUP_HOSTS["$group"]}"
+    done
+    confirm "Install the node wrapper on these nodes (a --check run comes first)?"
+
+    # --- step 3: node wrapper (install.yml per group, as the operator) ----------------
+    header 3 "node wrapper"
+    summary=()
+    for group in "${TARGET_GROUPS[@]}"; do
+        say "-- check: $group --"
+        captured_playbook "$group" --check --diff
+        show_output "$PLAYBOOK_OUT"
+        if [ "$PLAYBOOK_RC" -ne 0 ]; then
+            step_failed "$PLAYBOOK_RC" 3 "node wrapper"
+        fi
+        mapfile -t recap < <(recap_lines "$PLAYBOOK_OUT")
+        if [ "${#recap[@]}" -eq 0 ]; then
+            summary+=("$group: no PLAY RECAP line")
+        fi
+        for line in "${recap[@]}"; do
+            summary+=("$group: $line")
+        done
+    done
+    say "check summary (PLAY RECAP):"
+    for line in "${summary[@]}"; do
+        say "  $line"
+    done
+    confirm "Apply node-wrapper/install.yml to these nodes?"
+    for group in "${TARGET_GROUPS[@]}"; do
+        say "-- apply: $group --"
+        rc=0
+        playbook "$group" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            step_failed "$rc" 3 "node wrapper"
+        fi
+    done
+    for group in "${TARGET_GROUPS[@]}"; do
+        say "-- second run: $group --"
+        captured_playbook "$group"
+        if [ "$PLAYBOOK_RC" -ne 0 ]; then
+            show_output "$PLAYBOOK_OUT"
+            step_failed "$PLAYBOOK_RC" 3 "node wrapper"
+        fi
+        mapfile -t recap < <(recap_lines "$PLAYBOOK_OUT")
+        if [ "${#recap[@]}" -eq 0 ]; then
+            fail 1 "step 3 (node wrapper) not idempotent: no PLAY RECAP in the second run of $group"
+        fi
+        changed=0
+        for line in "${recap[@]}"; do
+            say "  $line"
+            [[ "$line" =~ $RECAP_RE ]]
+            if [ "$((10#${BASH_REMATCH[1]}))" -ne 0 ]; then
+                changed=1
+            fi
+        done
+        if [ "$changed" -ne 0 ]; then
+            fail 1 "step 3 (node wrapper) not idempotent: the second run of $group reported changes"
+        fi
+    done
 fi
 
 # --- step 4: reader credential (as the operator) ---------------------------------
