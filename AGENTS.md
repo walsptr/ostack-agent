@@ -40,6 +40,7 @@ src/ostack_agent/          Python package, two entry points (below)
   provider_token.py        the other file writer: provider token in ~/.config/ostack-agent (passwd home, 0700/0600, atomic, stdlib)
   tripleo_inventory.py     pure: TripleO `ansible-inventory --list` JSON -> config.yaml text (no I/O)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
+  ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation

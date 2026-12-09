@@ -161,7 +161,7 @@ def _address(name: str, hostvars: Dict[Any, Any]) -> str:
         address = ipaddress.ip_address(value)
     except ValueError:
         raise error from None
-    if _unusable(address):
+    if unusable_address(address):
         raise InventoryError(
             f"inventory: host {shown} has an unusable ctlplane_ip "
             "(unspecified, loopback, multicast or link-local address)"
@@ -169,7 +169,7 @@ def _address(name: str, hostvars: Dict[Any, Any]) -> str:
     return str(address)
 
 
-def _unusable(address: Any) -> bool:
+def unusable_address(address: Any) -> bool:
     """True for an address no node can be reached at over ssh."""
     mapped = getattr(address, "ipv4_mapped", None)
     candidates = (address, mapped) if mapped is not None else (address,)
