@@ -42,7 +42,7 @@ src/ostack_agent/          Python package, two entry points (below)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
-  doctor.py                `ostack-agent doctor`: local read-only install checks (config, profile, overcloudrc isolation, extras; injected I/O, no process/socket/write)
+  doctor.py                `ostack-agent doctor`: local read-only install checks (config, profile, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runner, only fixed `sudo -n true`/`claude --version`, no socket/write)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -62,8 +62,10 @@ store/remove the provider token pasted by the operator, without reading
 `config.yaml` or running a process, `status` = provider, model and login
 state from `config.yaml` and the token file, no process, no write, never a
 secret or path, `doctor` = local installation checks (config, runtime
-profile, `overcloudrc` isolation, extras; PASS/WARN/FAIL lines or
-`--json`, exit 1 on FAIL), no process, no socket, no write; it reuses the
+profile, Claude CLI version and login, `overcloudrc` and sudo isolation,
+extras; PASS/WARN/FAIL lines or `--json`, exit 1 on FAIL), only the fixed
+`/usr/bin/sudo -n true` and `claude --version` with a minimal env, no
+socket, no write; it reuses the
 launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
 command or option with exit 2 and a fixed line that never echoes it; every

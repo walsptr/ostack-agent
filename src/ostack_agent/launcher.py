@@ -307,6 +307,24 @@ def _installed_claude(
     return path
 
 
+def passwd_home(uid: int) -> str:
+    """The passwd home directory of ``uid`` (``""`` when there is no entry)."""
+    return _home_dir(uid)
+
+
+def installed_claude(
+    passwd_home: str,
+    lstat_fn: Callable[[str], os.stat_result] = os.lstat,
+    stat_fn: Callable[[str], os.stat_result] = os.stat,
+    access_fn: Callable[[str, int], bool] = os.access,
+) -> Optional[str]:
+    """Public form of the installed Claude CLI lookup used by :func:`preflight`.
+
+    Same result and the same :class:`LaunchError` as the private helper.
+    """
+    return _installed_claude(passwd_home, lstat_fn, stat_fn, access_fn)
+
+
 def _check_project_settings(
     path: str,
     lstat_fn: Callable[[str], os.stat_result],

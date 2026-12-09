@@ -1491,7 +1491,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | local read-only installation checks (config, runtime profile, `overcloudrc` isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; no process, socket or write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | local read-only installation checks (config, runtime profile, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `sudo -n true` and `claude --version` are started, no socket or write; exit 1 when a check fails |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -2955,9 +2955,11 @@ fixed hint), then a summary line:
 $ ostack-agent doctor
 PASS  config  config.yaml is valid
 PASS  profile  deploy root, skills and runtime profile match this version
+PASS  provider-cli  provider CLI: installed (version 2.1.7)
 PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack user
+PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
-doctor: 3 pass, 1 warn, 0 fail
+doctor: 5 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
@@ -2971,11 +2973,33 @@ The checks, always in this order:
   `.claude/settings.json` other than an exact copy of the profile. These
   are the same checks as before `ostack chat` / `ostack ask` and the
   `claude-code` provider start.
+- `provider-cli`: with the `claude-code` provider (the default, also when
+  `config.yaml` is invalid) the Claude CLI installed for the agent user at
+  `~/.local/bin/claude` (below the passwd home, the path `ostack chat`
+  uses) exists, is a regular executable file and answers `claude
+  --version` with a version number (`major.minor.patch`); only that
+  validated number is shown. Missing CLI: `FAIL` (run
+  `runtime/setup-runtime-user.sh`); not executable, a dangling symlink,
+  a failing or timed-out `--version` or output that is not a version:
+  `FAIL` with a fixed hint (the output is never shown). Then the login
+  state: `~/.claude/.credentials.json` must exist as a regular file. It is
+  only looked up (`lstat`), never opened or read. When it is missing the
+  line is `WARN` ("not logged in": run `claude` once as the agent user and
+  log in); a symlink or anything other than a regular file is also `WARN`.
+  A `WARN` here does not change the exit code. With the `openai-compat`
+  provider no CLI is used: `PASS` without starting a process (its token
+  state is shown by `ostack-agent status`).
 - `isolation-overcloudrc`: the agent user cannot open
   `/home/stack/overcloudrc` (the director admin credentials). The file is
   only opened (read-only, no symlink followed, non-blocking) and closed at
   once; not one byte is read. `FAIL` when it opens; "permission denied",
   "not found", "not a directory" and "symlink" are `PASS`.
+- `isolation-sudo`: runs `/usr/bin/sudo -n true` (non-interactive, never
+  asks for a password). Exit 0 means the agent user has password-less
+  sudo: `FAIL`. Any other exit code, or no `/usr/bin/sudo` at all, is
+  `PASS`; a timeout or another error is `FAIL` ("cannot tell"). The output
+  of `sudo` is never shown. Note that a refused `sudo` may be logged (and
+  mailed to root) by sudo itself as a denied attempt.
 - `extras`: the optional extras `[tui]` (full-screen chat) and `[osc]`
   (`ostack os`) are installed. A missing extra is a `WARN`, never a
   `FAIL`.
@@ -2984,8 +3008,13 @@ The checks, always in this order:
 `{"checks": [{"name": ..., "state": ..., "hint": ...}, ...], "summary":
 {"pass": N, "warn": N, "fail": N}}`.
 
-`doctor` is read-only: it writes no file, starts no process (no `ssh`,
-`sudo` or `claude`) and opens no network connection. Its output is fixed
+`doctor` is read-only: it writes no file and opens no network connection.
+It starts only two fixed commands, `/usr/bin/sudo -n true` and
+`<passwd home>/.local/bin/claude --version` (no shell, no input, error
+output discarded, 10 second timeout, output capped at 4 KiB), each with a
+minimal environment of its own (`PATH=/usr/bin:/bin`, `LANG=C.UTF-8`,
+`DISABLE_AUTOUPDATER=1`, plus `HOME` for `claude`): no variable of the
+caller (such as `OS_PASSWORD` or a provider key) reaches them. No `ssh`. Its output is fixed
 ASCII text, redacted the same way as `status`; it never prints a path
 below a home directory, the content of a file or a secret. A check that
 fails in an unexpected way is a `FAIL` line, never a traceback. Exit code

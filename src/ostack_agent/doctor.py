@@ -1,4 +1,4 @@
-"""``ostack-agent doctor``: local checks of the agent installation (R3-24a).
+"""``ostack-agent doctor``: local checks of the agent installation (R3-24a/b).
 
 Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 ``FAIL`` with a fixed hint). The checks of this module, in this order:
@@ -12,11 +12,20 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   ``.claude/settings.local.json`` and no ``.claude/settings.json`` other
   than an exact copy of the profile: the same helpers as
   :func:`ostack_agent.launcher.preflight`;
+- ``provider-cli``: for the ``claude-code`` provider (the default, also when
+  the config is invalid) the Claude CLI installed below the passwd home
+  (:func:`ostack_agent.launcher.installed_claude`) answers ``--version``
+  with a strict version string, and its login file
+  :data:`CLAUDE_CREDENTIALS_REL` exists as a regular file (only
+  ``lstat``: its content is never read; missing means ``WARN``). The
+  ``openai-compat`` provider uses no CLI: ``PASS`` without a process;
 - ``isolation-overcloudrc``: :data:`OVERCLOUDRC_PATH` (the director
   credentials of the TripleO ``stack`` user) must not open for this user.
   It is opened with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and closed at
   once: not one byte is read. Opened means ``FAIL``; ``EACCES``,
   ``ENOENT``, ``ENOTDIR`` and ``ELOOP`` mean ``PASS``;
+- ``isolation-sudo``: ``sudo -n true`` (:data:`SUDO_ARGV`) must fail: a
+  password-less sudo is a ``FAIL``; no ``sudo`` at all is a ``PASS``;
 - ``extras``: the optional extras ``[tui]`` (``prompt_toolkit``) and
   ``[osc]`` (``openstackclient``) are found by
   :func:`importlib.util.find_spec` (nothing is imported); a missing extra is
@@ -26,18 +35,24 @@ A check that raises anything unexpected is a ``FAIL`` with the fixed
 :data:`UNEXPECTED_HINT`, so ``doctor`` never prints a traceback. Hints are
 constants: no path below a home directory, no file content, no secret.
 
-Read-only: no file is written, no process is started and no socket is
-opened. Every I/O function is injectable (:class:`DoctorIO`) so the checks
-are tested with fakes. Only the standard library and the package's config
-and launcher modules are used; no read tool module imports this one.
+Read-only: no file is written and no socket is opened. The only processes
+are the two fixed argument lists above, started by :func:`run_process`
+(no shell, no stdin, stderr discarded, :data:`RUN_TIMEOUT`, an explicit
+minimal environment, never ``os.environ``); their output is never shown,
+only a validated version number. Every I/O function is injectable
+(:class:`DoctorIO`) so the checks are tested with fakes. Only the
+standard library and the package's config and launcher modules are used;
+no read tool module imports this one.
 """
 
 import errno
 import importlib.util
 import json
 import os
+import re
+import stat
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ostack_agent import launcher
 from ostack_agent.config import Config, ConfigError, load_config
@@ -55,6 +70,22 @@ OVERCLOUDRC_FLAGS = (
 )
 # Errors that prove the file cannot be opened by this user.
 NOT_OPENABLE_ERRNOS = (errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+#: The only command of ``isolation-sudo`` (fixed absolute path, no shell).
+SUDO_ARGV: Tuple[str, ...] = ("/usr/bin/sudo", "-n", "true")
+#: ``PATH`` of every child process (never the caller's).
+CHILD_PATH = "/usr/bin:/bin"
+CHILD_LANG = "C.UTF-8"
+#: Working directory of every child process.
+CHILD_CWD = "/"
+#: Seconds before a child process is killed.
+RUN_TIMEOUT = 10
+#: Bytes of child stdout kept before anything is parsed.
+MAX_STDOUT_BYTES = 4096
+#: The login file of the Claude CLI below the passwd home (only ``lstat``).
+CLAUDE_CREDENTIALS_REL = ".claude/.credentials.json"
+#: A strict version at the start of the first line of ``claude --version``.
+VERSION_RE = re.compile(r"\A(\d{1,4}\.\d{1,4}\.\d{1,4})(?:[ \t]|\Z)")
 
 #: ``(module, extra, purpose)`` of the optional extras.
 EXTRAS: Tuple[Tuple[str, str, str], ...] = (
@@ -83,6 +114,28 @@ OVERCLOUDRC_OPENABLE = (
 )
 OVERCLOUDRC_OK = "this user cannot open the overcloudrc of the stack user"
 OVERCLOUDRC_UNKNOWN = "cannot tell whether this user can open the overcloudrc of the stack user"
+SUDO_PASSWORDLESS = (
+    "this user has password-less sudo; remove its sudo rights (the agent user must not have any)"
+)
+SUDO_OK = "this user has no password-less sudo"
+SUDO_UNKNOWN = "cannot tell whether this user has password-less sudo"
+PROVIDER_OPENAI = "provider openai-compat: no CLI is used"
+PROVIDER_CLI_OK = "provider CLI: installed (version {version})"
+PROVIDER_CLI_MISSING = (
+    "Claude CLI is not installed for this user; run runtime/setup-runtime-user.sh"
+)
+PROVIDER_CLI_BAD = (
+    "installed Claude CLI is a dangling symlink, not a regular executable file "
+    "or cannot be checked; reinstall it"
+)
+PROVIDER_CLI_BROKEN = "Claude CLI --version failed, timed out or printed no version; reinstall it"
+PROVIDER_CLI_NO_LOGIN = (
+    "Claude CLI {version} is not logged in; run 'claude' once as the agent user and log in"
+)
+PROVIDER_CLI_LOGIN_ODD = (
+    "Claude CLI {version}: its login file is a symlink, not a regular file "
+    "or cannot be checked; log in again"
+)
 EXTRAS_OK = "optional extras [tui] and [osc] are installed"
 EXTRAS_MISSING = (
     "optional extra missing: {missing}; install with pip install 'ostack-agent[{names}]'"
@@ -112,6 +165,50 @@ class DoctorIO:
     close_fn: Callable[[int], None] = field(default=lambda fd: os.close(fd))
     find_spec: Callable[[str], Any] = field(default=lambda name: importlib.util.find_spec(name))
     overcloudrc: Optional[str] = None  # None: OVERCLOUDRC_PATH at call time
+    access_fn: Callable[[str, int], bool] = field(default=lambda path, mode: os.access(path, mode))
+    passwd_home: Callable[[], str] = field(default=lambda: launcher.passwd_home(os.geteuid()))
+    # (argv, env) -> (returncode, stdout); raises TimeoutError or OSError.
+    run_fn: Callable[[List[str], Dict[str, str]], Tuple[int, bytes]] = field(
+        default=lambda argv, env: run_process(argv, env)
+    )
+
+
+def run_process(argv: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
+    """Default runner: argv list, no shell, no stdin, stderr discarded.
+
+    The child gets exactly ``env`` (never ``os.environ``), the working
+    directory :data:`CHILD_CWD` and :data:`RUN_TIMEOUT` seconds. Only the
+    first :data:`MAX_STDOUT_BYTES` of stdout are returned. A timeout is
+    raised as :class:`TimeoutError`; ``FileNotFoundError`` and other
+    ``OSError`` propagate (the checks map them to fixed hints).
+    """
+    # Imported here so subprocess is used nowhere else in this module.
+    import subprocess  # nosec B404  # fixed argv lists of the doctor checks, no shell
+
+    try:
+        proc = subprocess.run(  # noqa: S603  # nosec B603  # fixed argv, shell=False
+            list(argv),
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=RUN_TIMEOUT,
+            check=False,
+            env=dict(env),
+            cwd=CHILD_CWD,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("doctor check timed out") from None
+    return proc.returncode, (proc.stdout or b"")[:MAX_STDOUT_BYTES]
+
+
+def _child_env(home: Optional[str] = None) -> Dict[str, str]:
+    """The whole environment of a child process (nothing inherited)."""
+    env = {"PATH": CHILD_PATH, "LANG": CHILD_LANG}
+    if home is not None:
+        env["HOME"] = home
+    env.update(launcher.AUTOUPDATE_ENV_VARS)
+    return env
 
 
 @dataclass
@@ -171,6 +268,66 @@ def check_overcloudrc(io: DoctorIO, state: _State) -> CheckResult:
     return CheckResult(name, FAIL, OVERCLOUDRC_OPENABLE)
 
 
+def check_sudo(io: DoctorIO, state: _State) -> CheckResult:
+    name = "isolation-sudo"
+    try:
+        code, _out = io.run_fn(list(SUDO_ARGV), _child_env())
+    except FileNotFoundError:
+        return CheckResult(name, PASS, SUDO_OK)  # no sudo at all
+    except (TimeoutError, OSError):
+        return CheckResult(name, FAIL, SUDO_UNKNOWN)
+    # The output of sudo is never shown.
+    if code == 0:
+        return CheckResult(name, FAIL, SUDO_PASSWORDLESS)
+    return CheckResult(name, PASS, SUDO_OK)
+
+
+def _version(code: int, out: bytes) -> Optional[str]:
+    """The validated version of ``claude --version`` output, else None."""
+    if code != 0:
+        return None
+    first = out[:MAX_STDOUT_BYTES].split(b"\n", 1)[0]
+    try:
+        text = first.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    match = VERSION_RE.match(text)
+    return match.group(1) if match else None
+
+
+def check_provider_cli(io: DoctorIO, state: _State) -> CheckResult:
+    name = "provider-cli"
+    agent = state.config.agent if state.config is not None else None
+    if agent is not None and agent.provider == "openai-compat":
+        return CheckResult(name, PASS, PROVIDER_OPENAI)
+    home = io.passwd_home()
+    try:
+        path = launcher.installed_claude(home, io.lstat_fn, io.stat_fn, io.access_fn)
+    except launcher.LaunchError:
+        return CheckResult(name, FAIL, PROVIDER_CLI_BAD)
+    if path is None:
+        return CheckResult(name, FAIL, PROVIDER_CLI_MISSING)
+    # installed_claude returned a path, so home is absolute.
+    home = os.path.normpath(home)
+    try:
+        code, out = io.run_fn([path, "--version"], _child_env(home))
+    except (TimeoutError, OSError):
+        return CheckResult(name, FAIL, PROVIDER_CLI_BROKEN)
+    version = _version(code, out)
+    if version is None:
+        return CheckResult(name, FAIL, PROVIDER_CLI_BROKEN)
+    credentials = os.path.join(home, CLAUDE_CREDENTIALS_REL)
+    try:
+        mode = io.lstat_fn(credentials).st_mode  # never opened, never read
+    except FileNotFoundError:
+        return CheckResult(name, WARN, PROVIDER_CLI_NO_LOGIN.format(version=version))
+    except OSError:
+        return CheckResult(name, WARN, PROVIDER_CLI_LOGIN_ODD.format(version=version))
+    if not stat.S_ISREG(mode):
+        return CheckResult(name, WARN, PROVIDER_CLI_LOGIN_ODD.format(version=version))
+    return CheckResult(name, PASS, PROVIDER_CLI_OK.format(version=version))
+
+
 def _found(io: DoctorIO, module: str) -> bool:
     try:
         return io.find_spec(module) is not None
@@ -193,7 +350,9 @@ def check_extras(io: DoctorIO, state: _State) -> CheckResult:
 CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
     ("profile", check_profile),
+    ("provider-cli", check_provider_cli),
     ("isolation-overcloudrc", check_overcloudrc),
+    ("isolation-sudo", check_sudo),
     ("extras", check_extras),
 )
 
