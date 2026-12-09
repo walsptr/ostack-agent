@@ -355,14 +355,20 @@ def test_failed_venv_setup_removed_and_fails():
         # upgrade_venv: previous copy, only after pip succeeded
         'if as_agent rm -rf -- "$PREV_DEPLOY_DIR"; then',
         'rm -f -- "$tmp"',
+        # stage_claude_binary: failed copy, size check or chmod
+        'as_agent rm -f -- "$CLAUDE_TMP"',
         # install_claude_online: download, installer and missing CLI failures
         'as_agent rm -f -- "$tmp"',
         'as_agent rm -f -- "$tmp"',
         'as_agent rm -f -- "$tmp"',
         'as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"',
+        # upgrade_provider_cli_offline: no version, failed rename
+        'as_agent rm -f -- "$CLAUDE_TMP"',
+        'as_agent rm -f -- "$CLAUDE_TMP"',
         # setup_provider_cli (--claude-binary)
-        'as_agent rm -f -- "$tmp"',
-        'as_agent rm -f -- "$tmp" || say "warning: temporary file $tmp left in place"',
+        'as_agent rm -f -- "$CLAUDE_TMP"',
+        'as_agent rm -f -- "$CLAUDE_TMP" || say "warning: temporary file $CLAUDE_TMP left'
+        ' in place"',
     ]
 
 
@@ -414,7 +420,7 @@ _ROOT_HOME_ALLOWED = {
 # only prints: no file access by root.
 _AGENT_PREFIX = re.compile(
     r"^(as_agent |agent_exists |tmp_name_ok |say |fail |cli_fail |readonly |for d in "
-    r"|(pub|tmp|out|size)=\$\(as_agent )"
+    r"|(pub|tmp|out|size|CLAUDE_TMP)=\$\(as_agent )"
 )
 
 
@@ -1168,6 +1174,7 @@ def _cli_probe(hook=""):
         "read_claude_version",
         "report_claude_version",
         "copy_claude_binary",
+        "stage_claude_binary",
         "agent_fetch_installer",
         "install_claude_online",
         "prepare_local_dirs",
@@ -1532,21 +1539,29 @@ def test_claude_paths_are_fixed_constants():
         assert not re.search(rf"\$\{{{name}:?[-=+?]", TEXT), name
         assert f"export {name}" not in TEXT
     assert "readonly CLAUDE_VERSION_RE='^([0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6})( |$)'" in CODE
-    # The only write of CLAUDE_BIN is the agent's no-clobber hard link.
+    # The only writes of CLAUDE_BIN: the agent's no-clobber hard link of a
+    # first run and the agent's atomic rename of --upgrade --claude-binary
+    # (after the temporary copy reported a version).
     writes = _lines_with(r"\b(mv|cp|tee|dd|ln|install|rm|chmod)\b.*\$CLAUDE_BIN")
-    assert writes == ['as_agent ln -T -- "$tmp" "$CLAUDE_BIN"; }; then']
-    # CLAUDE_BIN is executed only in report_claude_version, in a new session.
-    runs = [line for line in CODE if re.search(r'as_agent [^|]*"\$CLAUDE_BIN" --version', line)]
-    assert runs == [
-        'if out=$(as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 30 "$CLAUDE_BIN" --version \\'
+    assert writes == [
+        'if ! as_agent mv -f -T -- "$CLAUDE_TMP" "$CLAUDE_BIN" 2>/dev/null; then',
+        'if ! { stage_claude_binary && as_agent ln -T -- "$CLAUDE_TMP" "$CLAUDE_BIN"; }; then',
     ]
+    # CLAUDE_BIN (or the temporary copy given as $1) is executed only in
+    # read_claude_version, in a new session.
+    runs = [line for line in CODE if re.search(r"as_agent [^|]*CLAUDE_BIN\}?\"? --version", line)]
+    assert runs == [
+        "if out=$(as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 30"
+        ' "${1:-$CLAUDE_BIN}" --version \\'
+    ]
+    assert CODE.count('read_claude_version "$CLAUDE_TMP"') == 1
     assert _index("if out=$(as_agent /usr/bin/setsid") + 1 == _index(
         "2>/dev/null </dev/null | head -c 256) &&"
     )
     # Called once per install path (offline copy, official installer).
     assert CODE.count("report_claude_version") == 2
     # Root only opens the validated source, on stdin of the copy function.
-    assert 'copy_claude_binary "$tmp" 2>/dev/null <"$CLAUDE_SRC" &&' in CODE
+    assert 'copy_claude_binary "$CLAUDE_TMP" 2>/dev/null <"$CLAUDE_SRC" &&' in CODE
     assert len(_lines_with(r"<\s*\"?\$CLAUDE_SRC")) == 1
 
 

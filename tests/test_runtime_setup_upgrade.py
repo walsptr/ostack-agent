@@ -10,6 +10,9 @@ file in the "home" is written by a command that went through runuser.
 Usage errors run the real script, which stops before any change.
 The network is never used: the curl call of the agent is answered by
 fake_curl, which writes a fake official installer (FAKE_BODY).
+FAKE_CLI_FAIL makes the agent command of that name fail when its argv names
+~/.local/bin (the offline CLI upgrade); FAKE_CLI_MKTEMP replaces the output
+of the agent's mktemp in ~/.local/bin.
 """
 
 import os
@@ -81,6 +84,11 @@ runuser() {
     fake_log runuser "$@"
     local a=("$@")
     shift 8
+    if [ -n "$FAKE_CLI_FAIL" ] && [ "$1" = "$FAKE_CLI_FAIL" ] &&
+        [[ "$*" == *"$FAKE_HOME/.local/bin/"* ]]; then
+        [ "$1" != tee ] || /usr/bin/cat >/dev/null
+        return 1
+    fi
     case "$1" in
         /usr/bin/timeout)
             if [ "${5:-}" = /usr/bin/curl ]; then
@@ -91,6 +99,10 @@ runuser() {
         mktemp)
             if [ -n "$FAKE_MKTEMP" ] && [ "$2" = -d ]; then
                 printf '%s\n' "$FAKE_MKTEMP"
+                return 0
+            fi
+            if [ -n "$FAKE_CLI_MKTEMP" ] && [[ "$3" == */.local/bin/* ]]; then
+                printf '%s\n' "$FAKE_CLI_MKTEMP"
                 return 0
             fi
             ;;
@@ -228,6 +240,9 @@ def _run(tmp_path, args=("--upgrade",), **fake):
         "FAKE_TAR": fake.get("tar", "ok"),
         "FAKE_MV": fake.get("mv", "ok"),
         "FAKE_MKTEMP": fake.get("mktemp", ""),
+        "FAKE_CLI_FAIL": fake.get("cli_fail", ""),
+        "FAKE_CLI_MKTEMP": fake.get("cli_mktemp", ""),
+        "SUDO_UID": str(os.getuid()),
         "FAKE_CURL": fake.get("curl", "ok"),
         "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
         "FAKE_BODY": _installer(tmp_path, fake.get("installer", "ok")),
@@ -563,7 +578,7 @@ def _run_real(args, tmp_path):
     )
 
 
-CONFLICT = "setup-runtime-user: --upgrade cannot be used with --claude-binary (see --help)\n"
+CONFLICT = "setup-runtime-user: --claude-version cannot be used with --claude-binary (see --help)\n"
 PIN_ONLY = "setup-runtime-user: --upgrade --claude-version must be X.Y.Z (see --help)\n"
 
 
@@ -571,9 +586,13 @@ PIN_ONLY = "setup-runtime-user: --upgrade --claude-version must be X.Y.Z (see --
     ("args", "stderr"),
     [
         (["--upgrade", "--upgrade"], "setup-runtime-user: --upgrade given more than once\n"),
-        (["--upgrade", "--claude-binary", f"/{MARK}"], CONFLICT),
-        (["--claude-binary", f"/{MARK}", "--upgrade"], CONFLICT),
         (["--upgrade", "--claude-binary", f"/{MARK}", "--claude-version", "2.1.5"], CONFLICT),
+        (["--claude-version", "2.1.5", "--claude-binary", f"/{MARK}", "--upgrade"], CONFLICT),
+        (["--claude-binary", f"/{MARK}", "--upgrade", "--claude-version", "2.1.5"], CONFLICT),
+        (
+            ["--upgrade", "--claude-binary", f"/{MARK}", "--claude-binary", f"/{MARK}"],
+            "setup-runtime-user: --claude-binary given more than once\n",
+        ),
         (["--upgrade", "--claude-version", "latest"], PIN_ONLY),
         (["--claude-version", "stable", "--upgrade"], PIN_ONLY),
         (["--upgrade", "--claude-version", MARK], PIN_ONLY),
@@ -621,13 +640,18 @@ def test_help_and_header_document_upgrade(tmp_path):
     result = _run_real(["--upgrade", "--help"], tmp_path)
     assert result.returncode == 0
     assert (
-        "       setup-runtime-user.sh --upgrade [--no-extras] [--claude-version X.Y.Z]"
-        in result.stdout
-    )
+        "       setup-runtime-user.sh --upgrade [--no-extras] [--claude-version X.Y.Z |\n"
+        "                             --claude-binary PATH]\n"
+    ) in result.stdout
     assert "  --upgrade    update the deploy copy and the venv of an existing" in result.stdout
     help_text = " ".join(result.stdout.split())
     assert "the Claude CLI only with --claude-version X.Y.Z (official installer" in help_text
     assert "with --upgrade only X.Y.Z, the version the Claude CLI is upgraded to" in help_text
+    assert (
+        "or --claude-binary PATH (offline; the file must report an X.Y.Z version before it"
+        " atomically replaces the CLI)"
+    ) in help_text
+    assert "(with --upgrade: replaced after the file reports a version)" in help_text
     header = []
     for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
         if not line.startswith("#"):
@@ -643,12 +667,18 @@ def test_help_and_header_document_upgrade(tmp_path):
         "The previous copy is removed only after pip succeeds",
         "never touches ~/.config/ostack-agent",
         "The final /home/stack check still runs.",
-        "~/.local/bin/claude (unless --claude-version is given)",
+        "~/.local/bin/claude (unless --claude-version or --claude-binary is given)",
         "--upgrade --claude-version X.Y.Z also moves the Claude CLI to that pinned version",
         "(only a strict X.Y.Z, no stable/latest; exit 2 before any change)",
         "its version must be exactly the pin",
         "the upgraded deploy copy and venv are kept",
-        "--upgrade is not accepted with --claude-binary.",
+        "--upgrade --claude-binary PATH upgrades the Claude CLI offline from that file",
+        "(not with --claude-version, exit 2)",
+        'the same checks as a first run before any host change (else exit 1 "nothing was',
+        "must report a strict X.Y.Z version; only then it is renamed over ~/.local/bin/claude",
+        "(mv -T, atomic; a symlink left by the official installer is replaced as a link,",
+        "keeps the old CLI unchanged (exit 1, fixed message)",
+        "The old CLI is never run, no network access is made and no claude.previous copy",
         "with --upgrade only X.Y.Z",
     ):
         assert phrase in text, phrase
@@ -942,3 +972,332 @@ def test_upgrade_unexpected_temp_dir_name_stops_without_change(tmp_path, name):
     assert not any(c[0] in ("tar", "mv", "rm") for c in agent)
     assert _pip(agent, home) == []
     _assert_protected_untouched(calls, before, home)
+
+
+# --upgrade --claude-binary PATH: the Claude CLI replaced offline from a file
+# (no curl, no installer, the old CLI never run).
+
+NEW_VERSION = "2.1.9"
+# Fake CLI file brought by the operator: prints its version (or garbage) and
+# noise on stderr that must never be shown.
+NEW_CLI = "#!/bin/sh\necho '{noise}' >&2\nprintf '%s\\n' '{out}'\nexit {rc}\n"
+OFFLINE_TAIL = (
+    "; provider CLI not upgraded (the upgraded deploy copy and venv are kept; rerun --upgrade"
+    " --claude-binary PATH to retry)\n"
+)
+
+
+def _new_cli(tmp_path, out=f"{NEW_VERSION} (Claude Code)", rc=0, mode=0o755):
+    path = tmp_path / "media" / "claude"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(NEW_CLI.format(noise=NOISE, out=out, rc=rc), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _old_cli_runs_marker(home, tmp_path):
+    """Replace the old CLI with one that leaves a marker when it is run."""
+    marker = tmp_path / "old-cli-ran"
+    claude = home / ".local" / "bin" / "claude"
+    claude.write_text(f"#!/bin/sh\ntouch '{marker}'\necho 1.0.0\n", encoding="utf-8")
+    claude.chmod(0o755)
+    return marker
+
+
+def _cli_state(home):
+    claude = home / ".local" / "bin" / "claude"
+    st = os.lstat(claude)
+    body = os.readlink(claude) if claude.is_symlink() else claude.read_bytes()
+    return (claude.is_symlink(), body, st.st_mode, st.st_ino)
+
+
+def _cli_leftovers(home):
+    return sorted(
+        p.name for p in (home / ".local" / "bin").iterdir() if p.name.startswith(".claude.")
+    )
+
+
+def _assert_offline_rest_untouched(calls, before, home, tmp_path):
+    _assert_cli_path_rest_untouched(calls, before, home, tmp_path)
+    assert _curl_log(tmp_path) == []
+    assert _installer_log(tmp_path) == []
+    for call in calls:
+        joined = " ".join(call)
+        assert "/usr/bin/curl" not in joined, call
+        assert ".claude-install." not in joined, call
+
+
+@pytest.mark.parametrize("order", ["upgrade-first", "binary-first"])
+def test_upgrade_claude_binary_replaces_cli_after_version_check(tmp_path, order):
+    home = _home(tmp_path)
+    before = _snapshot(home, cli=False)
+    marker = _old_cli_runs_marker(home, tmp_path)
+    src = _new_cli(tmp_path)
+    src_before = (src.read_bytes(), src.stat().st_mode, src.stat().st_mtime_ns)
+    if order == "upgrade-first":
+        args = ("--upgrade", "--claude-binary", str(src))
+    else:
+        args = ("--claude-binary", str(src), "--no-extras", "--upgrade")
+    result, calls, _ = _run(tmp_path, args)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    _assert_deploy_and_venv_upgraded(calls, home)
+    claude = home / ".local" / "bin" / "claude"
+    assert not claude.is_symlink()
+    assert claude.read_bytes() == src.read_bytes()
+    assert claude.stat().st_mode & 0o7777 == 0o755
+    assert (src.read_bytes(), src.stat().st_mode, src.stat().st_mtime_ns) == src_before
+    assert not marker.exists()
+    assert _cli_leftovers(home) == []
+    assert f"provider CLI: upgraded (version {NEW_VERSION}, from --claude-binary)" in result.stdout
+    assert "OK: ostack-agent cannot read the checked /home/stack secrets" in result.stdout
+    assert "the Claude CLI\n" not in result.stdout
+    assert "the audit log were not touched" in result.stdout
+    assert NOISE not in result.stdout + result.stderr
+    agent = _agent(calls, home)
+    bin_dir = f"{home}/.local/bin"
+    writes = [c for c in agent if bin_dir in " ".join(c) and c[0] != "test"]
+    tmp = writes[1][-1]
+    assert tmp.startswith(f"{bin_dir}/.claude.") and len(tmp) == len(f"{bin_dir}/.claude.") + 6
+    assert writes == [
+        ["mktemp", "--", f"{bin_dir}/.claude.XXXXXX"],
+        ["tee", "--", tmp],
+        ["stat", "-c", "%s", "--", tmp],
+        ["chmod", "0755", "--", tmp],
+        ["/usr/bin/setsid", "-w", "/usr/bin/timeout", "-k", "5", "30", tmp, "--version"],
+        ["mv", "-f", "-T", "--", tmp, str(claude)],
+    ]
+    # The old CLI is never run.
+    assert not any(str(claude) in c and "--version" in c for c in agent)
+    # The CLI step comes after the deploy copy and the venv were upgraded.
+    first_cli = next(i for i, c in enumerate(agent) if f"{home}/.local" in " ".join(c))
+    assert agent.index(["rm", "-rf", "--", f"{home}/ostack-agent.previous"]) < first_cli
+    assert agent.index(_pip(agent, home)[-1]) < first_cli
+    _assert_offline_rest_untouched(calls, before, home, tmp_path)
+
+
+def test_upgrade_claude_binary_replaces_installer_symlink_as_link(tmp_path):
+    home = _home(tmp_path)
+    claude = home / ".local" / "bin" / "claude"
+    claude.unlink()
+    versions = home / ".local" / "share" / "claude" / "versions"
+    versions.mkdir(parents=True)
+    old = versions / "2.1.3"
+    old.write_text("#!/bin/sh\necho 2.1.3\n", encoding="utf-8")
+    old.chmod(0o755)
+    claude.symlink_to(old)
+    src = _new_cli(tmp_path)
+    result, _, _ = _run(tmp_path, ("--upgrade", "--claude-binary", str(src)))
+    assert result.returncode == 0, result.stderr
+    assert not claude.is_symlink()
+    assert claude.read_bytes() == src.read_bytes()
+    assert old.read_text(encoding="utf-8") == "#!/bin/sh\necho 2.1.3\n"
+    assert f"provider CLI: upgraded (version {NEW_VERSION}, from --claude-binary)" in result.stdout
+
+
+def test_upgrade_claude_binary_installs_missing_cli(tmp_path):
+    home = _home(tmp_path)
+    shutil.rmtree(home / ".local" / "bin")
+    before = _snapshot(home, cli=False)
+    src = _new_cli(tmp_path)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-binary", str(src)))
+    assert result.returncode == 0, result.stderr
+    claude = home / ".local" / "bin" / "claude"
+    assert claude.read_bytes() == src.read_bytes()
+    assert ["mkdir", "-m", "0700", "--", f"{home}/.local/bin"] in _agent(calls, home)
+    assert f"provider CLI: upgraded (version {NEW_VERSION}, from --claude-binary)" in result.stdout
+    _assert_offline_rest_untouched(calls, before, home, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("fake", "cli", "reason"),
+    [
+        (
+            {"cli_fail": "mktemp"},
+            {},
+            "cannot create a temporary file in {home}/.local/bin",
+        ),
+        (
+            {"cli_mktemp": "{home}/.local/bin/sub/.claude.abcdef"},
+            {},
+            "unexpected temporary file name",
+        ),
+        (
+            {"cli_fail": "tee"},
+            {},
+            "copying --claude-binary failed (or its size changed); temporary file removed",
+        ),
+        (
+            {"cli_fail": "stat"},
+            {},
+            "copying --claude-binary failed (or its size changed); temporary file removed",
+        ),
+        (
+            {"cli_fail": "chmod"},
+            {},
+            "copying --claude-binary failed (or its size changed); temporary file removed",
+        ),
+        (
+            {},
+            {"out": NOISE},
+            "the --claude-binary file does not report an X.Y.Z version (--version); temporary"
+            " file removed",
+        ),
+        (
+            {},
+            {"rc": 1},
+            "the --claude-binary file does not report an X.Y.Z version (--version); temporary"
+            " file removed",
+        ),
+        (
+            {"cli_fail": "mv"},
+            {},
+            "cannot put the new provider CLI in place as {home}/.local/bin/claude (a directory is"
+            " never replaced); temporary file removed",
+        ),
+    ],
+)
+def test_upgrade_claude_binary_failures_keep_old_cli(tmp_path, fake, cli, reason):
+    home = _home(tmp_path)
+    before = _snapshot(home, cli=False)
+    marker = _old_cli_runs_marker(home, tmp_path)
+    old = _cli_state(home)
+    src = _new_cli(tmp_path, **cli)
+    fake = {k: v.format(home=home) for k, v in fake.items()}
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-binary", str(src)), **fake)
+    assert result.returncode == 1
+    assert result.stderr == "setup-runtime-user: " + reason.format(home=home) + OFFLINE_TAIL
+    assert _cli_state(home) == old
+    assert not marker.exists()
+    assert _cli_leftovers(home) == []
+    assert NOISE not in result.stdout + result.stderr
+    assert "provider CLI: upgraded" not in result.stdout
+    assert "OK:" not in result.stdout
+    _assert_deploy_and_venv_upgraded(calls, home)
+    _assert_offline_rest_untouched(calls, before, home, tmp_path)
+
+
+def test_upgrade_claude_binary_never_replaces_a_directory(tmp_path):
+    home = _home(tmp_path)
+    claude = home / ".local" / "bin" / "claude"
+    claude.unlink()
+    claude.mkdir()
+    (claude / "keep").write_text("x\n", encoding="utf-8")
+    src = _new_cli(tmp_path)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-binary", str(src)))
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"setup-runtime-user: cannot put the new provider CLI in place as {claude} (a directory"
+        " is never replaced); temporary file removed" + OFFLINE_TAIL
+    )
+    assert claude.is_dir() and [p.name for p in claude.iterdir()] == ["keep"]
+    assert _cli_leftovers(home) == []
+    _assert_deploy_and_venv_upgraded(calls, home)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_upgrade_claude_binary_refuses_local_bin_symlink_or_file(tmp_path, kind):
+    home = _home(tmp_path)
+    bin_dir = home / ".local" / "bin"
+    shutil.rmtree(bin_dir)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if kind == "symlink":
+        bin_dir.symlink_to(target)
+    else:
+        bin_dir.write_text("x\n")
+    src = _new_cli(tmp_path)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-binary", str(src)))
+    assert result.returncode == 1
+    what = "is a symlink" if kind == "symlink" else "is not a directory"
+    assert result.stderr == f"setup-runtime-user: {bin_dir} {what}; remove it first" + OFFLINE_TAIL
+    assert list(target.iterdir()) == []
+    assert not any(
+        c[0] in ("mktemp", "tee") and ".local" in " ".join(c) for c in _agent(calls, home)
+    )
+    _assert_deploy_and_venv_upgraded(calls, home)
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("relative", "--claude-binary must be an absolute path; nothing was changed"),
+        ("symlink", "--claude-binary is a symlink; give the file itself; nothing was changed"),
+        ("missing", "--claude-binary file not found; nothing was changed"),
+        ("directory", "--claude-binary is not a regular file; nothing was changed"),
+        (
+            "not-executable",
+            "--claude-binary is not a readable executable file; nothing was changed",
+        ),
+        ("group-writable", "--claude-binary is writable by group or others; nothing was changed"),
+        ("empty", "--claude-binary is empty or larger than 1 GiB; nothing was changed"),
+    ],
+)
+def test_upgrade_claude_binary_invalid_file_changes_nothing(tmp_path, kind, message):
+    home = _home(tmp_path)
+    before = _snapshot(home)
+    src = _new_cli(tmp_path)
+    arg = str(src)
+    if kind == "relative":
+        arg = "media/claude"
+    elif kind == "symlink":
+        link = tmp_path / "media" / "link"
+        link.symlink_to(src)
+        arg = str(link)
+    elif kind == "missing":
+        arg = str(tmp_path / "media" / "absent")
+    elif kind == "directory":
+        arg = str(tmp_path / "media")
+    elif kind == "not-executable":
+        src.chmod(0o644)
+    elif kind == "group-writable":
+        src.chmod(0o775)
+    elif kind == "empty":
+        src.write_bytes(b"")
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-binary", arg))
+    assert result.returncode == 1
+    assert result.stderr == f"setup-runtime-user: {message}\n"
+    assert result.stdout == ""
+    assert calls == []
+    assert (home / "ostack-agent" / "OLD_ONLY").exists()
+    assert not (home / "ostack-agent.previous").exists()
+    assert _snapshot(home) == before
+
+
+def test_upgrade_claude_binary_other_owner_changes_nothing(tmp_path):
+    """Owned by neither root nor SUDO_UID (the test user is given another uid)."""
+    home = _home(tmp_path)
+    before = _snapshot(home)
+    src = _new_cli(tmp_path)
+    probe = _repo(tmp_path)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_LOG": str(tmp_path / "calls.log"),
+        "SUDO_UID": str(os.getuid() + 1),
+    }
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, str(probe), "--upgrade", "--claude-binary", str(src)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=env,
+        cwd=str(tmp_path),
+    )
+    assert result.returncode == 1
+    assert result.stderr == (
+        "setup-runtime-user: --claude-binary is not owned by root or the invoking user"
+        " (SUDO_UID); nothing was changed\n"
+    )
+    assert not (tmp_path / "calls.log").exists()
+    assert _snapshot(home) == before
+
+
+def test_upgrade_claude_binary_real_script_relative_path_not_echoed(tmp_path):
+    result = _run_real(["--upgrade", "--claude-binary", MARK], tmp_path)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "setup-runtime-user: --claude-binary must be an absolute path; nothing was changed\n"
+    )
+    assert MARK not in result.stdout + result.stderr
+    assert list(tmp_path.iterdir()) == []

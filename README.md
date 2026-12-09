@@ -286,16 +286,17 @@ update the checkout and run:
 sudo runtime/setup-runtime-user.sh --upgrade
 sudo runtime/setup-runtime-user.sh --upgrade --no-extras   # without [osc,tui]
 sudo runtime/setup-runtime-user.sh --upgrade --claude-version 2.1.7   # also the Claude CLI
+sudo runtime/setup-runtime-user.sh --upgrade --claude-binary /root/claude   # Claude CLI offline
 ```
 
 The user `ostack-agent` must already exist; otherwise the script exits 1
 with `run without --upgrade first` and changes nothing (no `useradd`). The
 same sudoers and user checks as a first run apply (uid 0, `wheel`,
-supplementary groups, home). `--upgrade` may be given once and cannot be
-combined with `--claude-binary` (exit 2 before any change). With
+supplementary groups, home). `--upgrade` may be given once. With
 `--upgrade`, `--claude-version` accepts only an exact version `X.Y.Z`;
 `stable`, `latest` or anything else exits 2 before any change, without
-echoing the value.
+echoing the value. `--claude-binary` and `--claude-version` cannot be
+combined (exit 2 before any change).
 
 What is updated, every step as `ostack-agent` (root only reads the
 checkout):
@@ -330,15 +331,39 @@ checkout):
   another or unreadable version exits 1 with a fixed message that ends with
   `provider CLI not upgraded (the upgraded deploy copy and venv are kept;
   ...)`; rerun `--upgrade --claude-version X.Y.Z` to retry.
+- Claude CLI `~/.local/bin/claude` offline, only with `--claude-binary
+  PATH` (for a host without internet; copy the new `claude` file there
+  first). The file gets the same checks as the offline install of a first
+  run (absolute path, regular file, not a symlink, executable, at most 1
+  GiB, owned by root or the invoking user, not writable by group or
+  others) before any host change; a failed check exits 1 with `nothing was
+  changed` and the deploy copy and venv are not touched. After the deploy
+  copy and the venv were upgraded: the same checks of `~/.local` and
+  `~/.local/bin`, then root only reads the file and streams it to a new
+  temporary file of `ostack-agent` in `~/.local/bin` (device, inode and size
+  checked again, `chmod 0755`). That temporary file is run once as
+  `ostack-agent` (`--version`, new session without terminal, stdin
+  `/dev/null`, output never shown) and must report an `X.Y.Z` version; only
+  then it is renamed over `~/.local/bin/claude` (`mv -T`, atomic: a symlink
+  left by the official installer is replaced as a link and its target is
+  not followed; a directory is never replaced): `provider CLI: upgraded
+  (version X.Y.Z, from --claude-binary)`. A missing CLI is installed the
+  same way. The old CLI is never run, no network access is made (no `curl`,
+  no official installer) and no copy of the old CLI is kept. Any failure
+  (temporary file, copy or size, `chmod`, no or unreadable version, a
+  directory at `~/.local/bin/claude`, the rename) removes the temporary file,
+  leaves the old CLI exactly as it was and exits 1 with a fixed message
+  ending with `provider CLI not upgraded (...; rerun --upgrade
+  --claude-binary PATH to retry)`.
 - The final check of the `/home/stack` secrets still runs (`FAIL` → exit 1).
 
 What `--upgrade` never touches: `~/.config/ostack-agent/` (`config.yaml`,
 provider token), `~/.config/openstack/clouds.yaml` (neither read nor
 `chmod`), `~/.ssh/` (keys, `known_hosts`, `config`; no `ssh-keygen`), the
 public key copy `/var/lib/ostack-agent/ostack-ro.pub`, the Claude CLI
-`~/.local/bin/claude` (unless `--claude-version X.Y.Z` is given; without it
-the CLI is neither run nor downloaded) and the audit log in
-`~/.local/state/ostack-agent/`.
+`~/.local/bin/claude` (unless `--claude-version X.Y.Z` or `--claude-binary
+PATH` is given; without them the CLI is neither run nor downloaded) and the
+audit log in `~/.local/state/ostack-agent/`.
 
 ### 2. Reader application credential (operator, human step)
 

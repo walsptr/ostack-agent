@@ -379,7 +379,22 @@ UPGRADE_PHRASES = (
     "sudo runtime/setup-runtime-user.sh --upgrade",
     "sudo runtime/setup-runtime-user.sh --upgrade --no-extras",
     "with `run without --upgrade first` and changes nothing (no `useradd`)",
-    "cannot be combined with `--claude-binary` (exit 2 before any change)",
+    "`--claude-binary` and `--claude-version` cannot be combined (exit 2 before any change)",
+    "sudo runtime/setup-runtime-user.sh --upgrade --claude-binary /root/claude",
+    "Claude CLI `~/.local/bin/claude` offline, only with `--claude-binary PATH`",
+    "a failed check exits 1 with `nothing was changed` and the deploy copy and venv are not"
+    " touched",
+    "That temporary file is run once as `ostack-agent` (`--version`, new session without"
+    " terminal, stdin `/dev/null`, output never shown) and must report an `X.Y.Z` version;"
+    " only then it is renamed over `~/.local/bin/claude` (`mv -T`, atomic",
+    "a symlink left by the official installer is replaced as a link and its target is not"
+    " followed; a directory is never replaced",
+    "`provider CLI: upgraded (version X.Y.Z, from --claude-binary)`",
+    "A missing CLI is installed the same way.",
+    "The old CLI is never run, no network access is made (no `curl`, no official installer)"
+    " and no copy of the old CLI is kept.",
+    "leaves the old CLI exactly as it was and exits 1",
+    "rerun --upgrade --claude-binary PATH to retry)`",
     "sudo runtime/setup-runtime-user.sh --upgrade --claude-version 2.1.7",
     "`--claude-version` accepts only an exact version `X.Y.Z`; `stable`, `latest` or anything"
     " else exits 2 before any change, without echoing the value",
@@ -389,7 +404,8 @@ UPGRADE_PHRASES = (
     "the temporary file is always removed; its output is never shown",
     "must report exactly the requested version: `provider CLI: upgraded (version X.Y.Z)`",
     "`provider CLI not upgraded (the upgraded deploy copy and venv are kept;",
-    "unless `--claude-version X.Y.Z` is given; without it the CLI is neither run nor downloaded",
+    "unless `--claude-version X.Y.Z` or `--claude-binary PATH` is given; without them the CLI"
+    " is neither run nor downloaded",
     "root only reads the checkout",
     "renamed to `~/ostack-agent.previous` and the new one renamed into place (`mv -T`",
     "the temporary directory is removed and the old copy stays as it was",
@@ -428,7 +444,17 @@ def test_readme_upgrade_matches_script() -> None:
     assert constants["CLAUDE_BIN"] == home + "/.local/bin/claude"
     assert "readonly CLAUDE_PIN_RE='^[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}$'" in script
     assert '"--upgrade --claude-version must be X.Y.Z (see --help)"' in script
-    assert '"--upgrade cannot be used with --claude-binary (see --help)"' in script
+    assert "--upgrade cannot be used with --claude-binary" not in script
+    # --upgrade --claude-binary PATH (README text matches the script).
+    assert '"--claude-version cannot be used with --claude-binary (see --help)"' in script
+    assert 'read_claude_version "$CLAUDE_TMP"' in script
+    assert 'as_agent mv -f -T -- "$CLAUDE_TMP" "$CLAUDE_BIN"' in script
+    assert (
+        'say "provider CLI: upgraded (version $INSTALLED_VERSION, from --claude-binary)"' in script
+    )
+    assert '[ -z "$CLAUDE_SRC" ] || retry="--claude-binary PATH"' in script
+    assert "upgrade_provider_cli_offline" in script
+    assert "claude.previous" not in script.replace("no claude.previous copy is kept", "")
     assert 'say "provider CLI: upgraded (version $CLAUDE_VERSION)"' in script
     assert "provider CLI not upgraded (the upgraded deploy copy and venv are" in script
     assert "upgrade_provider_cli" in script
