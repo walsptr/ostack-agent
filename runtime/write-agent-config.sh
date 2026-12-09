@@ -25,6 +25,18 @@
 #     the group hosts/children lists and the ctlplane_ip host variable; only
 #     this minimal JSON ever reaches the ostack-agent user, whose python and
 #     packages that user can change
+#   - without --log-timezone: reads the zone of the node logs from the nodes.
+#     "python3 -I -S runtime/node-timezones.py hosts" (next to this script)
+#     prints the Controller and Compute* hosts that go into config.yaml;
+#     "ansible -i INVENTORY --one-line -m ansible.builtin.stat -a
+#     'path=/etc/localtime ...' HOSTS" runs once as the operator (from PATH,
+#     trusted; under timeout, stdin /dev/null, stderr discarded, output at
+#     most 4 MiB, no become option, no other module); "node-timezones.py zone
+#     HOSTS" maps the /etc/localtime symlinks to one zone name, printed as
+#     "log_timezone: ZONE (from /etc/localtime on N nodes)". A node
+#     unreachable or failed, not a symlink, an unknown or mixed zone: exit 1,
+#     use --log-timezone (never a silent UTC). With --log-timezone, ansible
+#     is not run at all
 #   - pipes the minimal JSON to "python -I -m ostack_agent.config_writer
 #     preview" run as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent;
 #     a root-only sudo rule such as the TripleO default for stack is enough)
@@ -39,7 +51,8 @@
 #
 # Exit codes: 0 written, 1 failed or not confirmed (missing prerequisite,
 # inventory not found or ambiguous, ansible-inventory failed or too large,
-# inventory filter missing, untrusted or failed, preview or write failed, no
+# inventory filter missing, untrusted or failed, node time zone not found,
+# preview or write failed, no
 # terminal, answer other than y/yes), 2 usage error (including an unusable
 # --inventory file) or wrong user (root or ostack-agent). A failing config
 # writer passes its exit code (1 or 2) on.
@@ -66,6 +79,10 @@ if [[ "$SCRIPT_REAL" != /* ]]; then
     exit 1
 fi
 readonly FILTER="${SCRIPT_REAL%/*}/minimize-inventory.py"
+readonly TZ_FILTER="${SCRIPT_REAL%/*}/node-timezones.py"
+readonly TIMEOUT=/usr/bin/timeout
+readonly ANSIBLE_TIMEOUT=300
+readonly MAX_ANSIBLE_BYTES=$((4 * 1024 * 1024))
 
 say() {
     printf '%s\n' "$*"
@@ -87,7 +104,9 @@ usage() {
     say "--inventory PATH: absolute path of the inventory (default: the only"
     say "  $INVENTORY_GLOB_HINT)."
     say "--cloud NAME: cloud name in clouds.yaml (default $DEFAULT_CLOUD)."
-    say "--log-timezone TZ: time zone of the node logs (default UTC, e.g. +07:00)."
+    say "--log-timezone TZ: time zone of the node logs (e.g. UTC, +07:00, Asia/Jakarta)."
+    say "  Without it the zone is read from /etc/localtime of the Controller and"
+    say "  Compute nodes (one ad-hoc Ansible stat as you); it must be one zone."
     say "--force: replace an existing config.yaml (the old file is backed up first)."
     say "The confirmation needs a terminal; there is no option to skip it."
     say "Exit codes: 0 written, 1 failed or not confirmed, 2 usage error or wrong user."
@@ -156,7 +175,7 @@ if [ "$seen_inventory" -ne 0 ] && [[ "$INVENTORY" != /* ]]; then
     # shellcheck disable=SC2016
     fail 2 '--inventory needs an absolute path, e.g. "$PWD/<file>"'
 fi
-readonly CLOUD LOG_TZ FORCE
+readonly CLOUD FORCE
 
 if [ "$EUID" -eq 0 ]; then
     fail 2 "must not be run as root; run it as the stack user"
@@ -228,12 +247,27 @@ check_trusted "$PYTHON3" python3
 check_trusted "$SUDO" sudo
 check_trusted "$GETENT" getent
 check_trusted "$ID_CMD" id
-# The filter sees the full listing: a regular file (not a symlink) that only
-# its owner can change, in a directory that only its owner can change.
-if [ -L "$FILTER" ] || [ ! -f "$FILTER" ] || [ ! -r "$FILTER" ] ||
-    ! not_group_other_writable "$FILTER" ||
-    ! not_group_other_writable "${FILTER%/*}/"; then
-    fail 1 "runtime/minimize-inventory.py is missing or writable by group/other"
+# Ansible is only needed to read the zone of the nodes (no --log-timezone).
+ANSIBLE=""
+if [ "$seen_tz" -eq 0 ]; then
+    ANSIBLE=$(resolve ansible)
+    check_trusted "$ANSIBLE" ansible
+fi
+readonly ANSIBLE
+
+# A filter run by the trusted python3: a regular file (not a symlink) that
+# only its owner can change, in a directory that only its owner can change.
+check_filter() {
+    if [ -L "$1" ] || [ ! -f "$1" ] || [ ! -r "$1" ] ||
+        ! not_group_other_writable "$1" ||
+        ! not_group_other_writable "${1%/*}/"; then
+        fail 1 "runtime/${1##*/} is missing or writable by group/other"
+    fi
+}
+# The inventory filter sees the full listing.
+check_filter "$FILTER"
+if [ "$seen_tz" -eq 0 ]; then
+    check_filter "$TZ_FILTER"
 fi
 
 # --- user checks -------------------------------------------------------------
@@ -317,12 +351,6 @@ if ! as_agent /usr/bin/test -x "$AGENT_PYTHON" </dev/null; then
     fail 1 "$AGENT_PYTHON is missing or 'sudo -n /usr/sbin/runuser -u $AGENT_USER' is not allowed; run runtime/setup-runtime-user.sh first"
 fi
 
-WRITER_ARGS=(--cloud "$CLOUD")
-if [ "$seen_tz" -ne 0 ]; then
-    WRITER_ARGS+=(--log-timezone "$LOG_TZ")
-fi
-readonly WRITER_ARGS
-
 # --- inventory listing: once, into a shell variable only ----------------------
 # The exit codes of ansible-inventory and head are appended after a newline,
 # so the listing itself keeps its trailing newlines. Nothing is written to a
@@ -365,6 +393,82 @@ if [ "$statuses" != "0 0 0" ] || [ -z "$INVENTORY_JSON" ] ||
     fail 1 "the inventory filter failed; nothing sent to $AGENT_USER"
 fi
 readonly INVENTORY_JSON
+
+# --- log time zone: given, or read from /etc/localtime of the nodes ---------------
+# Without --log-timezone: the Controller and Compute* hosts that go into
+# config.yaml (names checked by the filter, never another host) get one
+# ad-hoc "stat /etc/localtime" from Ansible as the operator, over the
+# inventory's own connection; no become option, no other module. TripleO containers
+# mount the host /etc/localtime, so its zone is the zone of the logs. Any
+# doubt (node unreachable, not a symlink, unknown or mixed zones) stops here:
+# the zone is never guessed and never defaults to UTC.
+TZ_HINT="cannot read the time zone of the nodes; nothing written; set it with --log-timezone TZ"
+readonly TZ_HINT
+if [ "$seen_tz" -eq 0 ]; then
+    set +e
+    raw=$(
+        printf '%s' "$INVENTORY_JSON" |
+            "$PYTHON3" -I -S "$TZ_FILTER" hosts |
+            "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
+        printf '\n%s %s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[2]}"
+    )
+    set -e
+    statuses=${raw##*$'\n'}
+    hosts=${raw%$'\n'*}
+    raw=""
+    hosts=${hosts%$'\n'}
+    if [ "$statuses" != "0 0 0" ] ||
+        [[ ! "$hosts" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}(,[A-Za-z0-9][A-Za-z0-9._-]{0,62})*$ ]]; then
+        fail 1 "$TZ_HINT"
+    fi
+    commas=${hosts//[^,]/}
+    node_count=$((${#commas} + 1))
+
+    set +e
+    raw=$(
+        ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_LOAD_CALLBACK_PLUGINS=0 \
+            "$TIMEOUT" -k 10 "$ANSIBLE_TIMEOUT" \
+            "$ANSIBLE" -i "$INVENTORY" --one-line -m ansible.builtin.stat \
+            -a 'path=/etc/localtime get_checksum=false get_mime=false get_attributes=false' \
+            "$hosts" </dev/null 2>/dev/null |
+            "$HEAD" -c "$((MAX_ANSIBLE_BYTES + 1))"
+        printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    )
+    set -e
+    statuses=${raw##*$'\n'}
+    stat_out=${raw%$'\n'*}
+    raw=""
+    if [ "${#stat_out}" -gt "$MAX_ANSIBLE_BYTES" ]; then
+        fail 1 "the ansible output is larger than 4 MiB; $TZ_HINT"
+    fi
+    if [ "$statuses" != "0 0" ]; then
+        fail 1 "ansible could not stat /etc/localtime on every node (unreachable, failed or timed out); $TZ_HINT"
+    fi
+
+    set +e
+    raw=$(
+        printf '%s' "$stat_out" |
+            "$PYTHON3" -I -S "$TZ_FILTER" zone "$hosts" |
+            "$HEAD" -c 1024
+        printf '\n%s %s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[2]}"
+    )
+    set -e
+    stat_out=""
+    statuses=${raw##*$'\n'}
+    zone=${raw%$'\n'*}
+    raw=""
+    zone=${zone%$'\n'}
+    if [ "$statuses" != "0 0 0" ] ||
+        [[ ! "$zone" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$ ]]; then
+        fail 1 "$TZ_HINT"
+    fi
+    LOG_TZ=$zone
+    say "log_timezone: $LOG_TZ (from /etc/localtime on $node_count nodes)"
+fi
+readonly LOG_TZ
+
+WRITER_ARGS=(--cloud "$CLOUD" --log-timezone "$LOG_TZ")
+readonly WRITER_ARGS
 
 # Run the config writer as the agent user with the minimal inventory on stdin;
 # returns the writer's exit code mapped to 0, 1 or 2.

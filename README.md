@@ -535,7 +535,45 @@ ever reaches `ostack-agent`: group and host variables such as
 `overcloud_admin_password` or `transport_url` are dropped before the user
 boundary, because the agent user can change its own `venv` python. A
 listing that is not a JSON inventory object stops here (exit 1), before the
-agent user gets anything. The script pipes the minimal JSON to the config
+agent user gets anything.
+
+Without `--log-timezone`, the script then reads the time zone of the node
+logs from the nodes themselves (TripleO containers mount the host
+`/etc/localtime`, so the host zone is the log zone). `python3 -I -S
+runtime/node-timezones.py hosts` (next to the script, same trust checks as
+the inventory filter) prints the `Controller` and `Compute*` hosts that go
+into `config.yaml`; every name must be a valid node name and not a group
+name, and no other host is ever contacted. Then, as you (never as root or
+`ostack-agent`), it runs exactly one ad-hoc Ansible command over the
+inventory's own connection (the `tripleo-admin` channel), only to `stat
+/etc/localtime`:
+
+```bash
+ansible -i <inventory> --one-line -m ansible.builtin.stat \
+  -a 'path=/etc/localtime get_checksum=false get_mime=false get_attributes=false' <hosts>
+```
+
+`ansible` comes from your `PATH` with the same trust checks as the other
+commands; there is no `--become` option and no other module (`command`,
+`shell` and `raw` are never used). It runs under `timeout` (300 s), with
+stdin from `/dev/null`, stderr discarded and at most 4 MiB of output.
+`runtime/node-timezones.py zone` maps the `/etc/localtime` symlink of every
+node (`../usr/share/zoneinfo/Asia/Jakarta` gives `Asia/Jakarta`; `UTC`,
+`Etc/UTC`, `Etc/Universal`, `Etc/Zulu`, `Universal` and `Zulu` give `UTC`;
+`posix/` and `right/` zones are refused) and the script prints one line,
+e.g. `log_timezone: Asia/Jakarta (from /etc/localtime on 6 nodes)`, and
+passes that zone to both the preview and the write. It stops with exit 1 and
+writes nothing, never falling back to `UTC`, when a node is unreachable or
+fails, is missing from the output, has an `/etc/localtime` that is not a
+symlink or points to an unknown zone, when the nodes have different zones,
+or when `ansible` fails, times out or prints more than 4 MiB; the message
+never shows a host name and asks for `--log-timezone`. Use `--log-timezone
+TZ` when the nodes cannot be reached from the director with Ansible, when
+their zones differ (per-node zones are not written by this script; edit
+`config.yaml` by hand), or to skip this step: with `--log-timezone` Ansible
+is not run at all.
+
+The script pipes the minimal JSON to the config
 writer run as `ostack-agent` (`sudo -n /usr/sbin/runuser -u ostack-agent`,
 so the TripleO root sudo rule of `stack` is enough), shows the preview with
 its warnings, and asks for confirmation:
@@ -552,8 +590,9 @@ Options:
   for `--inventory`.
 - `--cloud NAME`: cloud name in `clouds.yaml` (default `overcloud-reader`,
   the name `create-reader-credential.sh` writes).
-- `--log-timezone TZ`: time zone of the node logs (default `UTC`, e.g.
-  `+07:00`).
+- `--log-timezone TZ`: time zone of the node logs (`UTC`, an offset such
+  as `+07:00` or an IANA zone such as `Asia/Jakarta`). Without it the zone
+  is read from `/etc/localtime` of the nodes as described above.
 - `--force`: replace an existing `config.yaml`; the old file is first kept
   as a backup (see below). Without it an existing file is never replaced.
 - `--help`: usage.
@@ -575,7 +614,8 @@ ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml -
   | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
       preview --cloud overcloud-reader
 # write ~ostack-agent/.config/ostack-agent/config.yaml
-# (add --log-timezone +07:00 for non-UTC nodes, --force to replace a file)
+# (the writer does not read the node zone: add --log-timezone +07:00 for
+# non-UTC nodes; --force to replace a file)
 ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
   | /usr/bin/python3 -I -S runtime/minimize-inventory.py \
   | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \

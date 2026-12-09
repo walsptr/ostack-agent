@@ -1,9 +1,12 @@
 """Tests for runtime/write-agent-config.sh (config.yaml from the TripleO inventory).
 
-Fakes for ``ansible-inventory``, ``sudo``, ``getent``, ``id`` and ``python3``
-are put first in the PATH given to the script (the fake ``python3`` logs its
-argv and runs the real interpreter, so the real inventory filter runs). The
-script has no test-only switch: the fakes read their configuration from the
+Fakes for ``ansible-inventory``, ``ansible``, ``sudo``, ``getent``, ``id`` and
+``python3`` are put first in the PATH given to the script (the fake
+``python3`` logs its argv and runs the real interpreter, so the real
+inventory and time zone filters run). The fake ``ansible`` prints a
+``--one-line`` stat result for every host of its pattern (``UTC`` by
+default) or the canned output of the test. The script has no test-only
+switch: the fakes read their configuration from the
 directory named by ``FAKE_STATE`` (the fake agent python has that path built
 in, because ``env -i`` clears the environment). The fake ``sudo`` runs the
 rest of its argv (``/usr/bin/env -i ...``) as the test user. The fake agent
@@ -36,6 +39,18 @@ BASH = shutil.which("bash") or "/bin/bash"
 FIXTURES = ROOT / "tests" / "fixtures" / "rhosp" / "inventory"
 LEAK = (FIXTURES / "leak.json").read_bytes()
 FILTER = ROOT / "runtime" / "minimize-inventory.py"
+TZ_FILTER = ROOT / "runtime" / "node-timezones.py"
+NODES = (
+    "overcloud-computeinstanceha-0,overcloud-controller-0,overcloud-controller-1,"
+    "overcloud-controller-2,overcloud-novacompute-0,overcloud-novacompute-1"
+)
+STAT_ARGS = "path=/etc/localtime get_checksum=false get_mime=false get_attributes=false"
+ANSIBLE_ARGV = ["--one-line", "-m", "ansible.builtin.stat", "-a", STAT_ARGS]
+TZ_LINE = "log_timezone: UTC (from /etc/localtime on 6 nodes)\n"
+TZ_HINT = (
+    "write-agent-config: cannot read the time zone of the nodes; nothing written;"
+    " set it with --log-timezone TZ\n"
+)
 _spec = importlib.util.spec_from_file_location("minimize_inventory", FILTER)
 mi = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mi)
@@ -94,6 +109,30 @@ if flag("inv_big"):
 with open(os.path.join(STATE, "inventory_output"), "rb") as fh:
     sys.stdout.buffer.write(fh.read())
 sys.exit(int(value("inv_rc", "0")))
+""",
+    "ansible": """
+log({"cmd": "ansible", "argv": sys.argv[1:], "stdin_tty": os.isatty(0), "cwd": os.getcwd(),
+     "env": {k: v for k, v in os.environ.items() if k.startswith("ANSIBLE_")}})
+sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
+out = sys.stdout.buffer
+if flag("ansible_big"):
+    try:
+        out.write(b"x" * int(value("ansible_big", "0")))
+        out.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(141)
+    sys.exit(0)
+if flag("ansible_output"):
+    with open(os.path.join(STATE, "ansible_output"), "rb") as fh:
+        out.write(fh.read())
+else:
+    target = value("ansible_zone", "../usr/share/zoneinfo/UTC")
+    for host in sys.argv[-1].split(","):
+        result = {"changed": False, "stat": {"exists": True, "islnk": True,
+                  "lnk_target": target, "lnk_source": "/usr/share/zoneinfo/UTC"}}
+        out.write((host + " | SUCCESS => " + json.dumps(result) + "\\n").encode())
+sys.exit(int(value("ansible_rc", "0")))
 """,
     "sudo": f"""
 log({{"cmd": "sudo", "argv": sys.argv[1:], "env": dict(os.environ)}})
@@ -331,17 +370,19 @@ def test_success_preview_confirm_write(env):
     before = env.files()
     result = env.run_tty()
     assert result.returncode == 0, result.stderr
-    preview, warnings = _preview_text()
+    preview, warnings = _preview_text("--log-timezone", "UTC")
     assert result.stdout == (
         f"inventory: {env.inventory}\n"
+        + TZ_LINE
         + preview
         + "config writer: wrote ~/.config/ostack-agent/config.yaml (6 nodes)\n"
     )
     assert result.stderr == warnings + PROMPT
     assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--list"]]
+    assert env.calls("ansible") == [["-i", str(env.inventory), *ANSIBLE_ARGV, NODES]]
     assert env.writer_calls() == [
-        ["preview", "--cloud", "overcloud-reader"],
-        ["write", "--cloud", "overcloud-reader"],
+        ["preview", "--cloud", "overcloud-reader", "--log-timezone", "UTC"],
+        ["write", "--cloud", "overcloud-reader", "--log-timezone", "UTC"],
     ]
     assert env.stdins() == [MINIMAL, MINIMAL]
     # No temporary file, nothing new in TMPDIR, cwd or either home.
@@ -458,9 +499,14 @@ def test_filter_runs_once_as_operator_with_fixed_argv(env):
     result = env.run_tty()
     assert result.returncode == 0, result.stderr
     order = [e["cmd"] for e in env.log()]
-    assert env.calls("python3") == [["-I", "-S", str(FILTER)]]
-    (entry,) = [e for e in env.log() if e["cmd"] == "python3"]
-    assert entry["stdin_tty"] is False
+    assert env.calls("python3") == [
+        ["-I", "-S", str(FILTER)],
+        ["-I", "-S", str(TZ_FILTER), "hosts"],
+        ["-I", "-S", str(TZ_FILTER), "zone", NODES],
+    ]
+    for entry in env.log():
+        if entry["cmd"] == "python3":
+            assert entry["stdin_tty"] is False
     # After the listing, before any writer run; never through sudo.
     assert order.index("ansible-inventory") < order.index("python3") < order.index("python")
     for argv in env.calls("sudo"):
@@ -506,14 +552,23 @@ def test_filter_output_over_8_mib_writer_not_called(env):
 
 
 def _copy_script(env):
-    """A copy of the script and filter in their own directory (mode 755)."""
+    """A copy of the script and filters in their own directory (mode 755)."""
     runtime = env.tmp / "runtime"
     runtime.mkdir()
     runtime.chmod(0o755)
     shutil.copy2(SCRIPT, runtime / SCRIPT.name)
-    shutil.copy2(FILTER, runtime / FILTER.name)
-    (runtime / FILTER.name).chmod(0o644)
+    for path in (FILTER, TZ_FILTER):
+        shutil.copy2(path, runtime / path.name)
+        (runtime / path.name).chmod(0o644)
     return runtime
+
+
+def _copy_calls(runtime):
+    return [
+        ["-I", "-S", str(runtime / FILTER.name)],
+        ["-I", "-S", str(runtime / TZ_FILTER.name), "hosts"],
+        ["-I", "-S", str(runtime / TZ_FILTER.name), "zone", NODES],
+    ]
 
 
 def _run_copy(env, script):
@@ -541,7 +596,7 @@ def test_filter_next_to_the_script_is_used(env):
     runtime = _copy_script(env)
     rc, _out, err = _run_copy(env, runtime / SCRIPT.name)
     assert rc == 0, err
-    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+    assert env.calls("python3") == _copy_calls(runtime)
 
 
 def test_symlinked_script_uses_the_real_directory(env):
@@ -550,7 +605,7 @@ def test_symlinked_script_uses_the_real_directory(env):
     link.symlink_to(runtime / SCRIPT.name)
     rc, _out, err = _run_copy(env, link)
     assert rc == 0, err
-    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+    assert env.calls("python3") == _copy_calls(runtime)
 
 
 def test_relative_script_path(env):
@@ -573,7 +628,7 @@ def test_relative_script_path(env):
     finally:
         os.close(master)
     assert proc.returncode == 0, err
-    assert env.calls("python3") == [["-I", "-S", str(runtime / FILTER.name)]]
+    assert env.calls("python3") == _copy_calls(runtime)
 
 
 @pytest.mark.parametrize("kind", ["missing", "group-writable", "dir-writable", "symlink"])
@@ -600,6 +655,282 @@ def test_untrusted_filter_exit_1(env, kind):
     assert env.calls("sudo") == []
 
 
+# --- log time zone from the nodes ---------------------------------------------------
+
+TZ_OUTPUTS = ROOT / "tests" / "fixtures" / "rhosp" / "node_timezones"
+
+
+def _stat_line(host, target):
+    stat_ = {"exists": True, "islnk": True, "lnk_target": target}
+    return f"{host} | SUCCESS => {json.dumps({'changed': False, 'stat': stat_})}\n"
+
+
+def _stat_output(targets):
+    hosts = NODES.split(",")
+    if isinstance(targets, str):
+        targets = [targets] * len(hosts)
+    return "".join(_stat_line(h, t) for h, t in zip(hosts, targets)).encode()
+
+
+def test_zone_step_order_and_argv(env):
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    steps = []
+    for entry in env.log():
+        if entry["cmd"] == "python3":
+            steps.append("zone" if "zone" in entry["argv"] else entry["argv"][-1])
+        elif entry["cmd"] == "python" and entry["argv"][:3] == WRITER:
+            steps.append(entry["argv"][3])
+        elif entry["cmd"] in ("ansible-inventory", "ansible"):
+            steps.append(entry["cmd"])
+    assert steps == [
+        "ansible-inventory", str(FILTER), "hosts", "ansible", "zone", "preview", "write",
+    ]  # fmt: skip
+    # The zone line comes before the preview and the prompt.
+    assert result.stdout.index(TZ_LINE) < result.stdout.index("platform: rhosp")
+    (entry,) = [e for e in env.log() if e["cmd"] == "ansible"]
+    assert entry["argv"] == ["-i", str(env.inventory), *ANSIBLE_ARGV, NODES]
+    assert entry["stdin_tty"] is False
+    assert entry["cwd"] == "/"
+    assert entry["env"]["ANSIBLE_NOCOLOR"] == "1"
+    assert entry["env"]["ANSIBLE_FORCE_COLOR"] == "0"
+    assert entry["env"]["ANSIBLE_LOAD_CALLBACK_PLUGINS"] == "0"
+    for word in ("-b", "--become", "-K", "-e", "--extra-vars", "-l", "--limit"):
+        assert word not in entry["argv"]
+    # Never through sudo, never as the agent user.
+    for argv in env.calls("sudo"):
+        assert "ansible" not in " ".join(argv)
+    assert "ansible-stderr-marker" not in result.stderr
+    _assert_no_leak(env, result)
+
+
+def test_zone_uses_inventory_option_path(env):
+    other = env.tmp / "inv" / SECRET_ARG
+    other.parent.mkdir()
+    other.write_text("# other\n", encoding="utf-8")
+    result = env.run_tty("--inventory", str(other))
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible") == [["-i", str(other), *ANSIBLE_ARGV, NODES]]
+    assert SECRET_ARG not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "target,zone",
+    [
+        ("../usr/share/zoneinfo/Asia/Jakarta", "Asia/Jakarta"),
+        ("/usr/share/zoneinfo/Etc/UTC", "UTC"),
+        ("../usr/share/zoneinfo/Europe/Amsterdam", "Europe/Amsterdam"),
+    ],
+)
+def test_detected_zone_previewed_and_written(env, target, zone):
+    env.set("ansible_zone", target)
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    assert f"log_timezone: {zone} (from /etc/localtime on 6 nodes)\n" in result.stdout
+    common = ["--cloud", "overcloud-reader", "--log-timezone", zone]
+    assert env.writer_calls() == [["preview", *common], ["write", *common]]
+    preview, _warnings = _preview_text("--log-timezone", zone)
+    assert preview in result.stdout
+    assert f"log_timezone: {zone}" in preview
+
+
+def test_explicit_timezone_never_runs_ansible(env):
+    _write_exec(env.bin / "ansible", f"#!{sys.executable}\nimport sys\nsys.exit(99)\n")
+    env.set("ansible_rc", "99")
+    result = env.run_tty("--log-timezone", "+07:00")
+    assert result.returncode == 0, result.stderr
+    assert env.calls("ansible") == []
+    assert env.calls("python3") == [["-I", "-S", str(FILTER)]]
+    assert "from /etc/localtime" not in result.stdout
+    common = ["--cloud", "overcloud-reader", "--log-timezone", "+07:00"]
+    assert env.writer_calls() == [["preview", *common], ["write", *common]]
+
+
+def test_explicit_timezone_needs_no_ansible_command(env):
+    (env.bin / "ansible").unlink()
+    result = env.run_tty("--log-timezone", "UTC", env={"PATH": str(env.bin)})
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_ansible_without_timezone_exit_1(env):
+    (env.bin / "ansible").unlink()
+    result = env.run_tty(env={"PATH": str(env.bin)})
+    assert result.returncode == 1
+    assert "command not found in PATH: ansible\n" in result.stderr
+    assert env.log() == []
+
+
+def _assert_zone_failure(env, result, *expected):
+    assert result.returncode == 1
+    assert result.stderr.endswith(expected[-1])
+    for text in expected[:-1]:
+        assert text in result.stderr
+    assert env.writer_calls() == []
+    assert env.stdins() == []
+    assert PROMPT not in result.stderr
+    assert "log_timezone:" not in result.stdout
+    for name in NODES.split(","):
+        assert name not in result.stdout + result.stderr
+    assert "ansible-stderr-marker" not in result.stderr
+    _assert_no_leak(env, result)
+
+
+@pytest.mark.parametrize(
+    "name,message",
+    [
+        ("unreachable", "is unreachable or its stat of /etc/localtime failed"),
+        ("failed", "is unreachable or its stat of /etc/localtime failed"),
+        ("not_symlink", "is not a symlink"),
+        ("right", "unknown zone"),
+        ("traversal", "unknown zone"),
+        ("missing_host", "missing from the ansible output"),
+    ],
+)
+def test_zone_failures_fail_closed(env, name, message):
+    # The fixture hosts are a subset of the six nodes: never a silent UTC.
+    env.set("ansible_output", "")
+    (env.state / "ansible_output").write_bytes((TZ_OUTPUTS / f"{name}.txt").read_bytes())
+    result = env.run_tty()
+    _assert_zone_failure(env, result, message, TZ_HINT)
+
+
+@pytest.mark.parametrize(
+    "targets,message",
+    [
+        (["../usr/share/zoneinfo/UTC"] * 5 + ["../usr/share/zoneinfo/Asia/Jakarta"], "different"),
+        ("../usr/share/zoneinfo/posix/Asia/Jakarta", "unknown zone"),
+        ("../usr/share/zoneinfo/../../etc/passwd", "unknown zone"),
+    ],
+    ids=["mixed", "posix", "traversal"],
+)
+def test_zone_failures_six_nodes(env, targets, message):
+    env.set("ansible_output", "")
+    (env.state / "ansible_output").write_bytes(_stat_output(targets))
+    result = env.run_tty()
+    _assert_zone_failure(env, result, message, TZ_HINT)
+
+
+def test_zone_empty_ansible_output(env):
+    env.set("ansible_output", "")
+    (env.state / "ansible_output").write_bytes(b"")
+    result = env.run_tty()
+    _assert_zone_failure(env, result, "missing from the ansible output", TZ_HINT)
+
+
+@pytest.mark.parametrize("code", ["2", "4", "124", "137"])
+def test_ansible_failure_or_timeout_exit_1(env, code):
+    env.set("ansible_rc", code)
+    result = env.run_tty()
+    _assert_zone_failure(
+        env,
+        result,
+        "write-agent-config: ansible could not stat /etc/localtime on every node"
+        " (unreachable, failed or timed out); " + TZ_HINT[len("write-agent-config: ") :],
+    )
+    assert env.calls("python3") == [
+        ["-I", "-S", str(FILTER)],
+        ["-I", "-S", str(TZ_FILTER), "hosts"],
+    ]
+
+
+def test_ansible_output_over_4_mib_exit_1(env):
+    env.set("ansible_big", str(4 * 1024 * 1024 + 1))
+    before = env.files()
+    result = env.run_tty()
+    _assert_zone_failure(env, result, "larger than 4 MiB", TZ_HINT[len("write-agent-config: ") :])
+    assert len(result.stdout + result.stderr) < 1000
+    assert env.files() == before
+
+
+def test_ansible_runs_under_timeout():
+    code = "\n".join(_code_lines())
+    assert "readonly TIMEOUT=/usr/bin/timeout" in code
+    assert '"$TIMEOUT" -k 10 "$ANSIBLE_TIMEOUT"' in code
+    assert re.search(r"^readonly ANSIBLE_TIMEOUT=\d+$", code, re.M)
+
+
+def test_host_named_like_a_group_stops_before_ansible(env):
+    inventory = {
+        "Controller": {"hosts": ["Compute"]},
+        "Compute": {"hosts": []},
+        "_meta": {"hostvars": {"Compute": {"ctlplane_ip": "192.0.2.10"}}},
+    }
+    env.set_output(json.dumps(inventory).encode())
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "also a group name" in result.stderr
+    assert result.stderr.endswith(TZ_HINT)
+    assert env.calls("ansible") == []
+    assert env.writer_calls() == []
+
+
+@pytest.mark.parametrize("kind", ["missing", "group-writable", "dir-writable", "symlink"])
+def test_untrusted_tz_filter_exit_1(env, kind):
+    runtime = _copy_script(env)
+    target = runtime / TZ_FILTER.name
+    if kind == "missing":
+        target.unlink()
+    elif kind == "group-writable":
+        target.chmod(0o664)
+    elif kind == "dir-writable":
+        runtime.chmod(0o777)
+    elif kind == "symlink":
+        target.unlink()
+        target.symlink_to(TZ_FILTER)
+    rc, _out, err = _run_copy(env, runtime / SCRIPT.name)
+    runtime.chmod(0o755)
+    assert rc == 1
+    if kind == "dir-writable":
+        assert err.endswith("is missing or writable by group/other\n")
+    else:
+        assert err.endswith(
+            "write-agent-config: runtime/node-timezones.py is missing or writable by group/other\n"
+        )
+    assert env.calls("ansible-inventory") == []
+    assert env.calls("ansible") == []
+    assert env.calls("sudo") == []
+
+
+def test_tz_filter_not_needed_with_explicit_timezone(env):
+    runtime = _copy_script(env)
+    (runtime / TZ_FILTER.name).unlink()
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(  # noqa: S603  # nosec B603 - fixed argv, no shell
+            [BASH, str(runtime / SCRIPT.name), "--log-timezone", "UTC"],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env._env(None, ()),
+            cwd=str(env.cwd),
+        )
+    finally:
+        os.close(slave)
+    try:
+        os.write(master, b"y\n")
+        _out, err = proc.communicate(timeout=60)
+    finally:
+        os.close(master)
+    assert proc.returncode == 0, err
+
+
+def test_ansible_command_is_fixed_stat_only():
+    code = "\n".join(_code_lines())
+    assert code.count('"$ANSIBLE" -i') == 1
+    assert code.count("-m ansible.builtin.stat") == 1
+    assert (
+        "-a 'path=/etc/localtime get_checksum=false get_mime=false get_attributes=false'"
+    ) in code
+    for word in (
+        "--become", " -b ", "-b\n", "ansible.builtin.command", "ansible.builtin.shell",
+        "ansible.builtin.raw", "-m command", "-m shell", "-m raw", "--extra-vars",
+    ):  # fmt: skip
+        assert word not in code, word
+    # The module list is exactly one stat.
+    modules = re.findall(r"-m\s+(\S+)", code)
+    assert modules == ["ansible.builtin.stat", "ostack_agent.config_writer"]
+
+
 # --- no terminal ----------------------------------------------------------------
 
 
@@ -607,8 +938,8 @@ def test_no_tty_shows_preview_and_never_writes(env):
     before = env.files()
     result = env.run()
     assert result.returncode == 1
-    preview, warnings = _preview_text()
-    assert result.stdout == f"inventory: {env.inventory}\n" + preview
+    preview, warnings = _preview_text("--log-timezone", "UTC")
+    assert result.stdout == f"inventory: {env.inventory}\n" + TZ_LINE + preview
     assert result.stderr == (
         warnings + "write-agent-config: stdin is not a terminal; the confirmation needs one;"
         " not written\n"
@@ -647,11 +978,21 @@ def test_preview_other_code_is_1(env):
 
 def test_real_preview_rejects_inventory_without_controller(env):
     env.set_output(b'{"Compute": {"hosts": ["c0"]}, "_meta": {"hostvars": {}}}\n')
-    result = env.run_tty()
+    result = env.run_tty("--log-timezone", "UTC")
     assert result.returncode == 1
     assert "no host in group Controller" in result.stderr
     assert result.stderr.endswith("write-agent-config: preview failed; nothing written\n")
     assert [c[0] for c in env.writer_calls()] == ["preview"]
+
+
+def test_inventory_without_controller_stops_before_ansible(env):
+    env.set_output(b'{"Compute": {"hosts": ["c0"]}, "_meta": {"hostvars": {}}}\n')
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert "no host in group Controller" in result.stderr
+    assert result.stderr.endswith(TZ_HINT)
+    assert env.calls("ansible") == []
+    assert env.writer_calls() == []
 
 
 def test_existing_config_without_force_is_not_retried(env):
@@ -778,7 +1119,7 @@ def test_relative_or_empty_path_entry_exit_2(env, path):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id", "python3"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "ansible", "sudo", "getent", "id", "python3"])
 def test_untrusted_command_dir_exit_1(env, cmd):
     bad = env.tmp / "badbin"
     bad.mkdir()
@@ -790,7 +1131,7 @@ def test_untrusted_command_dir_exit_1(env, cmd):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "getent", "id", "python3"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "ansible", "sudo", "getent", "id", "python3"])
 def test_symlink_to_untrusted_dir_exit_1(env, cmd):
     loose = env.tmp / "loose"
     loose.mkdir()
@@ -804,7 +1145,7 @@ def test_symlink_to_untrusted_dir_exit_1(env, cmd):
     assert env.log() == []
 
 
-@pytest.mark.parametrize("cmd", ["ansible-inventory", "sudo", "python3"])
+@pytest.mark.parametrize("cmd", ["ansible-inventory", "ansible", "sudo", "python3"])
 def test_symlink_to_trusted_dir_ok(env, cmd):
     tight = env.tmp / "tight"
     tight.mkdir()
@@ -1040,3 +1381,15 @@ def test_readme_documents_the_minimal_inventory():
     for i in runuser:
         assert "minimize-inventory.py" in lines[i - 1]
         assert "--list" in lines[i - 2]
+
+
+def test_readme_documents_the_zone_detection():
+    text = " ".join(README.split())
+    assert "runtime/node-timezones.py" in text
+    assert "only to `stat /etc/localtime`" in text
+    assert "`tripleo-admin` channel" in text
+    assert STAT_ARGS in text
+    assert "never falling back to `UTC`" in text
+    assert "log_timezone: Asia/Jakarta (from /etc/localtime on 6 nodes)" in text
+    assert "with `--log-timezone` Ansible is not run at all" in text
+    assert "(default `UTC`, e.g." not in text
