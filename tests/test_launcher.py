@@ -1183,6 +1183,8 @@ _LAUNCHER_TYPE_IMPORTS = {
     },
     # `ostack-agent ask` with openai-compat: the lighter agent preflight only.
     "agent_app.py": {"ostack_agent.launcher"},
+    # `ostack-agent doctor`: the shared profile helpers of preflight (R3-24a).
+    "doctor.py": {"ostack_agent.launcher"},
 }
 
 

@@ -30,11 +30,13 @@ pasted by the operator (:mod:`ostack_agent.provider_token`) and ``logout``
 removes it; both work without ``config.yaml`` and run no process.
 ``status`` prints the provider, the model and the login state (fixed,
 redacted lines; it reads ``config.yaml`` and the token file, runs no
-process and writes no file). Any other subcommand or unknown option is a
+process and writes no file). ``doctor [--json]`` runs the local,
+read-only installation checks of :mod:`ostack_agent.doctor` (no process,
+no socket, no write; exit 1 when a check fails). Any other subcommand or unknown option is a
 usage error (exit 2) with the fixed :data:`UNKNOWN_COMMAND` line that never
 repeats the argument (:class:`AgentGroup`), so the runtime profile only
 needs ``Bash(ostack:*)`` and a token typed in the wrong place is not echoed.
-A usage error of ``chat``, ``ask`` or ``eval`` is the fixed
+A usage error of ``chat``, ``ask``, ``eval`` or ``doctor`` is the fixed
 :func:`invalid_arguments` line of that command (:class:`AgentCommand`),
 also exit 2 and before the nesting guard. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
@@ -44,7 +46,7 @@ start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli`,
 :mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals`,
-:mod:`ostack_agent.provider_token` (and
+:mod:`ostack_agent.provider_token`, :mod:`ostack_agent.doctor` (and
 :mod:`ostack_agent.tui.run` inside :func:`_full_screen_or_line` only); no
 read tool module may import this one.
 """
@@ -58,7 +60,7 @@ from typing import Any, Callable, List, Mapping, NoReturn, Optional, Sequence, T
 import typer
 from typer.core import TyperCommand, TyperGroup
 
-from ostack_agent import __version__, agent_app, cli, provider_token
+from ostack_agent import __version__, agent_app, cli, doctor, provider_token
 from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.exit_signals import ExitSignals
 
@@ -129,7 +131,7 @@ class AgentGroup(TyperGroup):
 
 
 #: The subcommands parsed by :class:`AgentCommand` (their fixed names).
-ARGUMENT_CHECKED_COMMANDS = ("chat", "ask", "eval")
+ARGUMENT_CHECKED_COMMANDS = ("chat", "ask", "eval", "doctor")
 
 
 def invalid_arguments(command: str) -> str:
@@ -171,7 +173,8 @@ app = typer.Typer(
         "Without a command it starts an interactive session (same as 'chat'); "
         "'eval' scores the agent on recorded fixture scenarios; "
         "'login'/'logout' store/remove the provider token; "
-        "'status' shows the provider, the model and the login state. "
+        "'status' shows the provider, the model and the login state; "
+        "'doctor' checks the local installation. "
         "The read-only commands (detect, info, events, logs, cp-health, node, os) "
         "are in 'ostack'."
     ),
@@ -573,9 +576,19 @@ def status_lines(environ: Mapping[str, str]) -> Tuple[int, List[str]]:
             secrets.append(token)
         lines.append(STATUS_NOT_LOGGED_IN if token is None else STATUS_LOGGED_IN)
     secrets.sort(key=len, reverse=True)
-    shown = [agent_app.display_line(line, secrets=secrets) for line in lines]
+    return code, shown_lines(lines, secrets)
+
+
+def shown_line(line: str, secrets: Sequence[str] = ()) -> str:
+    """One redacted output line of ``status``/``doctor``; ``?`` when not ASCII."""
+    shown = agent_app.display_line(line, secrets=secrets)
     # Fixed ASCII lines only: anything else would come from outside this module.
-    return code, [line if line.isascii() else "?" for line in shown]
+    return shown if shown.isascii() else "?"
+
+
+def shown_lines(lines: Sequence[str], secrets: Sequence[str] = ()) -> List[str]:
+    """:func:`shown_line` of every line (the redaction path of ``status``)."""
+    return [shown_line(line, secrets) for line in lines]
 
 
 @app.command("status", context_settings=_NO_ARGS_SETTINGS)
@@ -595,3 +608,28 @@ def status(ctx: typer.Context) -> None:
     for line in lines:
         typer.echo(line, color=False)
     raise typer.Exit(code=code)
+
+
+@app.command("doctor", cls=AgentCommand)
+def doctor_command(json_out: bool = typer.Option(False, "--json", help="JSON output.")) -> None:
+    """Check the local installation (read-only).
+
+    One line per check (PASS, WARN or FAIL with a hint), in this order:
+    config (config.yaml is valid), profile (deploy root, skills directory,
+    runtime profile, no .claude/settings.local.json), isolation-overcloudrc
+    (this user cannot open the overcloudrc of the stack user; the file is
+    never read) and extras (the optional [tui] and [osc] extras; missing is
+    a WARN). Runs no process, opens no network connection and writes
+    nothing; never prints a path below a home directory, file content or a
+    secret. Exit code 1 when any check fails, else 0.
+    """
+    cli.refuse_nested_session(PROG)
+    results = doctor.run_checks()
+    # Each field is redacted on its own (status's path), so the columns stay.
+    shown = doctor.cleaned(results, shown_line)
+    if json_out:
+        typer.echo(doctor.render_json(shown), color=False)
+    else:
+        for line in doctor.render_text(shown):
+            typer.echo(line, color=False)
+    raise typer.Exit(code=doctor.exit_code(results))

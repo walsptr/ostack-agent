@@ -144,7 +144,7 @@ def test_invalid_arguments_lines_are_fixed():
     for command, line in INVALID.items():
         assert agent_cli.invalid_arguments(command) + "\n" == line
         assert line.isascii() and line.rstrip("\n").isprintable()
-    assert agent_cli.ARGUMENT_CHECKED_COMMANDS == ("chat", "ask", "eval")
+    assert agent_cli.ARGUMENT_CHECKED_COMMANDS == ("chat", "ask", "eval", "doctor")
     # A name that is not a known constant never reaches the line.
     assert agent_cli.invalid_arguments(TOKEN) == agent_cli.UNKNOWN_COMMAND
 
@@ -383,4 +383,6 @@ def test_readme_documents_subcommand_usage_errors():
 
 def test_agents_md_mentions_subcommand_usage_errors():
     text = " ".join((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
-    assert "every usage error of `chat`/`ask`/`eval` is also exit 2 with a fixed line" in text
+    assert (
+        "every usage error of `chat`/`ask`/`eval`/`doctor` is also exit 2 with a fixed line" in text
+    )

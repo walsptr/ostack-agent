@@ -174,6 +174,7 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
         "login": agent_cli.login,
         "logout": agent_cli.logout,
         "status": agent_cli.status,
+        "doctor": agent_cli.doctor_command,
     }
 
 
@@ -262,7 +263,15 @@ def _help_commands(text):
 def test_help_lists_only_agent_commands():
     result = runner.invoke(agent_cli.app, ["--help"])
     assert result.exit_code == 0
-    assert _help_commands(result.stdout) == ["chat", "ask", "eval", "login", "logout", "status"]
+    assert _help_commands(result.stdout) == [
+        "chat",
+        "ask",
+        "eval",
+        "login",
+        "logout",
+        "status",
+        "doctor",
+    ]
     flat = " ".join(result.stdout.split())
     assert "are in 'ostack'" in flat
 
@@ -518,6 +527,8 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 "ostack_agent.exit_signals.ExitSignals",
                 # Token store of login/logout (M5.2 item 13a).
                 "ostack_agent.provider_token",
+                # Local checks of `ostack-agent doctor` (R3-24a).
+                "ostack_agent.doctor",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",

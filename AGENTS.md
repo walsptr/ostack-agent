@@ -22,7 +22,7 @@ Supported platforms (in this order of implementation):
   openstack-rca/           RCA workflow + references/<platform>.md
 src/ostack_agent/          Python package, two entry points (below)
   cli.py                   `ostack`: read-only tool CLI; subcommands below
-  agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`, `eval`)
+  agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`, `eval`, `doctor`)
   agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat); `ask` via claude_runner (claude-code); `eval` replays fixture scenarios (openai-compat)
   agent/prompt.py          fixed system prompt + first-turn messages (pure)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
@@ -42,6 +42,7 @@ src/ostack_agent/          Python package, two entry points (below)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
+  doctor.py                `ostack-agent doctor`: local read-only install checks (config, profile, overcloudrc isolation, extras; injected I/O, no process/socket/write)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
   readonly.py              guard: refuses any non-read operation
@@ -60,22 +61,25 @@ on recorded fixture scenarios without running any tool, `login`/`logout` =
 store/remove the provider token pasted by the operator, without reading
 `config.yaml` or running a process, `status` = provider, model and login
 state from `config.yaml` and the token file, no process, no write, never a
-secret or path; it reuses the launcher of
+secret or path, `doctor` = local installation checks (config, runtime
+profile, `overcloudrc` isolation, extras; PASS/WARN/FAIL lines or
+`--json`, exit 1 on FAIL), no process, no socket, no write; it reuses the
+launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
 command or option with exit 2 and a fixed line that never echoes it; every
-usage error of `chat`/`ask`/`eval` is also exit 2 with a fixed line, before
+usage error of `chat`/`ask`/`eval`/`doctor` is also exit 2 with a fixed line, before
 the nesting guard).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched
 session gets `OSTACK_AGENT_SESSION=1` (`launcher.launch_env`), and every agent
 entry point (`ostack chat`/`ask`, `ostack-agent` with or without
-`chat`/`ask`/`eval`/`login`/`logout`/`status`)
+`chat`/`ask`/`eval`/`login`/`logout`/`status`/`doctor`)
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
-`providers/`, `tui/`, `export`, `provider_token`, `config_writer` nor
-`ssh_writer`.
+`providers/`, `tui/`, `export`, `provider_token`, `config_writer`,
+`ssh_writer` nor `doctor`.
 
 `ostack` CLI surface (skills only ever call these):
 - `ostack detect`

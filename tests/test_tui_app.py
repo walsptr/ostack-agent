@@ -765,7 +765,11 @@ def test_only_app_imports_prompt_toolkit() -> None:
         if rel == "tui/app.py":
             continue
         text = path.read_text(encoding="utf-8")
-        if "prompt_toolkit" in text or "prompt-toolkit" in text:
+        # doctor.py only names it for importlib.util.find_spec (the [tui]
+        # extra check of `ostack-agent doctor`); the import check below
+        # still covers it (tests/test_doctor.py: no import, no prompt_toolkit
+        # loaded).
+        if rel != "doctor.py" and ("prompt_toolkit" in text or "prompt-toolkit" in text):
             offenders.append(rel)
         for name in _imported_modules(path):
             if name.split(".")[0] == "prompt_toolkit":

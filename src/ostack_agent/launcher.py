@@ -440,6 +440,80 @@ def _check_deploy_root(
     return root, skills
 
 
+def resolve_deploy_root(
+    deploy_root: Optional[str], stat_fn: Callable[[str], os.stat_result] = os.stat
+) -> Tuple[str, str]:
+    """Absolute deploy root and its skills directory; raise :class:`LaunchError`.
+
+    The same check as :func:`preflight` and :func:`agent_preflight`
+    (``None`` means :data:`DEFAULT_DEPLOY_ROOT`); both must be directories.
+    """
+    return _check_deploy_root(deploy_root, stat_fn)
+
+
+def check_runtime_profile(
+    root: str,
+    *,
+    lstat_fn: Callable[[str], os.stat_result] = os.lstat,
+    read_profile: Callable[[str], bytes] = _read_profile,
+) -> str:
+    """Path of the runtime profile below ``root``; raise :class:`LaunchError`.
+
+    The profile must exist, must not be a symlink, must be a regular file
+    and its sha256 must equal :data:`PROFILE_SHA256` (the check of
+    :func:`preflight`, shared with ``ostack-agent doctor``).
+    """
+    profile = os.path.join(root, PROFILE_REL)
+    try:
+        mode = lstat_fn(profile).st_mode
+    except OSError:
+        raise LaunchError(f"runtime profile not found: {profile}") from None
+    if stat.S_ISLNK(mode):
+        raise LaunchError(f"runtime profile must not be a symlink: {profile}")
+    if not stat.S_ISREG(mode):
+        raise LaunchError(f"runtime profile is not a regular file: {profile}")
+    try:
+        data = read_profile(profile)
+    except OSError as exc:
+        raise LaunchError(f"cannot read runtime profile {profile}: {type(exc).__name__}") from None
+    if hashlib.sha256(data).hexdigest() != PROFILE_SHA256:
+        raise LaunchError(
+            f"runtime profile {profile} does not match this ostack-agent version "
+            "(sha256 mismatch); redeploy runtime/claude-settings.json unchanged"
+        )
+    return profile
+
+
+def check_local_settings(
+    root: str, *, lstat_fn: Callable[[str], os.stat_result] = os.lstat
+) -> None:
+    """Raise :class:`LaunchError` when ``.claude/settings.local.json`` exists below ``root``.
+
+    It could widen the permissions; a failing ``lstat`` other than "not
+    found" also refuses (the check of :func:`preflight`).
+    """
+    local_settings = os.path.join(root, LOCAL_SETTINGS_REL)
+    try:
+        lstat_fn(local_settings)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise LaunchError(f"cannot check {local_settings}; refusing to start") from None
+    raise LaunchError(
+        f"{local_settings} exists and could widen the permissions; remove it to start"
+    )
+
+
+def check_project_settings(
+    root: str,
+    *,
+    lstat_fn: Callable[[str], os.stat_result] = os.lstat,
+    read_profile: Callable[[str], bytes] = _read_profile,
+) -> None:
+    """Allow ``.claude/settings.json`` below ``root`` only as an exact copy of the profile."""
+    _check_project_settings(os.path.join(root, PROJECT_SETTINGS_REL), lstat_fn, read_profile)
+
+
 def agent_preflight(
     deploy_root: Optional[str],
     allow_user: Optional[str] = None,
@@ -505,37 +579,9 @@ def preflight(
 
     root, _skills = _check_deploy_root(deploy_root, stat_fn)
 
-    profile = os.path.join(root, PROFILE_REL)
-    try:
-        mode = lstat_fn(profile).st_mode
-    except OSError:
-        raise LaunchError(f"runtime profile not found: {profile}") from None
-    if stat.S_ISLNK(mode):
-        raise LaunchError(f"runtime profile must not be a symlink: {profile}")
-    if not stat.S_ISREG(mode):
-        raise LaunchError(f"runtime profile is not a regular file: {profile}")
-    try:
-        data = read_profile(profile)
-    except OSError as exc:
-        raise LaunchError(f"cannot read runtime profile {profile}: {type(exc).__name__}") from None
-    if hashlib.sha256(data).hexdigest() != PROFILE_SHA256:
-        raise LaunchError(
-            f"runtime profile {profile} does not match this ostack-agent version "
-            "(sha256 mismatch); redeploy runtime/claude-settings.json unchanged"
-        )
-
-    local_settings = os.path.join(root, LOCAL_SETTINGS_REL)
-    try:
-        lstat_fn(local_settings)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        raise LaunchError(f"cannot check {local_settings}; refusing to start") from None
-    else:
-        raise LaunchError(
-            f"{local_settings} exists and could widen the permissions; remove it to start"
-        )
-    _check_project_settings(os.path.join(root, PROJECT_SETTINGS_REL), lstat_fn, read_profile)
+    profile = check_runtime_profile(root, lstat_fn=lstat_fn, read_profile=read_profile)
+    check_local_settings(root, lstat_fn=lstat_fn)
+    check_project_settings(root, lstat_fn=lstat_fn, read_profile=read_profile)
 
     passwd_home = home_dir(euid)
     home = environ.get("HOME") or passwd_home
