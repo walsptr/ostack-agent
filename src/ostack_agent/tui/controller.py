@@ -48,6 +48,19 @@ Input rules are those of the line-based chat (:func:`view.parse_command`):
   refuses it (never echoed) or when the conversation is too long (the
   provider is not called); otherwise a turn starts (:data:`RESULT_STARTED`).
 
+Audit log (M5.4 item 1c): with ``audit`` (an
+:class:`~ostack_agent.agent_app.AuditSession`, one id for the whole chat)
+the turn thread writes the ``question`` record of each started turn (the
+active model of that turn) before ``run_turn`` is called, outside the
+lock; when it fails the provider is never called and the turn is closed
+with the fixed note :data:`~ostack_agent.agent_app.AUDIT_QUESTION_FAILED`
+(history and :attr:`~ChatController.last_turn` unchanged). Each tool call
+that gets an output is written as one ``tool`` record by an
+:class:`~ostack_agent.agent_app.AuditToolRecorder` (never the output); a
+failed write stops the turn (``error``, no further tool) with the fixed
+note :data:`~ostack_agent.agent_app.AUDIT_TOOL_FAILED`. Refused questions,
+commands and blank lines are never written.
+
 A turn runs ``run_turn`` (default :func:`ostack_agent.agent.loop.run_turn`,
 looked up at call time) in one daemon thread named :data:`THREAD_NAME`
 with a fresh ``threading.Event`` as ``cancel``. Every event is applied to
@@ -76,12 +89,17 @@ from ostack_agent.agent.prompt import build_messages
 from ostack_agent.agent.provider import ROLE_USER, Message, Provider, Usage
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent_app import (
+    AUDIT_QUESTION_FAILED,
+    AUDIT_TOOL_FAILED,
     CHAT_HELP,
     CONVERSATION_CLEARED,
     CONVERSATION_TOO_LONG,
     PROG,
     TURN_NOT_STARTED,
     UNKNOWN_COMMAND,
+    AuditError,
+    AuditSession,
+    AuditToolRecorder,
     Console,
     Exporter,
     ModelProvider,
@@ -184,8 +202,13 @@ class ChatController:
         run_turn: Optional[RunTurn] = None,
         on_change: Optional[Callable[[], None]] = None,
         model_provider: Optional[ModelProvider] = None,
+        audit: Optional[AuditSession] = None,
     ) -> None:
         _check_on_change(on_change)
+        if audit is not None and not isinstance(audit, AuditSession):
+            raise TypeError("audit must be an AuditSession")
+        # The audit session of the whole chat (one id across /clear and /model).
+        self._audit = audit
         self._secrets: Tuple[str, ...] = checked_secrets(secrets)
         self._view = ChatView(self._secrets, clock=clock)
         self._provider = provider
@@ -435,7 +458,7 @@ class ChatController:
         # The turn keeps the provider and limits it started with.
         thread = threading.Thread(
             target=self._run,
-            args=(self._provider, self._agent_cfg, messages, cancel),
+            args=(self._provider, self._agent_cfg, messages, cancel, text),
             name=THREAD_NAME,
             daemon=True,
         )
@@ -459,10 +482,29 @@ class ChatController:
         agent_cfg: AgentConfig,
         messages: List[Message],
         cancel: threading.Event,
+        question: str,
     ) -> None:
         result: Optional[TurnResult] = None
         note: Optional[str] = None
+        # Set by the recorder when a tool record cannot be written.
+        tool_failed: List[bool] = []
         try:
+            on_event = self._on_event
+            session = self._audit
+            if session is not None:
+                # In this thread, outside the lock: the provider is called
+                # only once the question record was written.
+                try:
+                    session.question(agent_cfg.model, question)
+                except AuditError:
+                    note = AUDIT_QUESTION_FAILED
+                    return
+                recorder = AuditToolRecorder(session, self._clock, lambda: tool_failed.append(True))
+
+                def on_event(event: Any) -> None:
+                    self._on_event(event)
+                    recorder.on_event(event)
+
             run_turn = self._run_turn if self._run_turn is not None else loop.run_turn
             result = run_turn(
                 provider,
@@ -471,7 +513,7 @@ class ChatController:
                 timeout_s=agent_cfg.timeout_s,
                 clock=self._clock,
                 cancel=cancel,
-                on_event=self._on_event,
+                on_event=on_event,
                 skills=self._skills,
             )
             if not isinstance(result, TurnResult):
@@ -484,6 +526,8 @@ class ChatController:
         except Exception as exc:  # never a traceback or exception text on screen
             note = TURN_FAILED.format(name=type(exc).__name__)
         finally:
+            if tool_failed and note is None:
+                note = AUDIT_TOOL_FAILED
             seconds = turn_duration(self._clock, self._turn_started)
             with self._lock:
                 finished = finished_turn(seconds, result)

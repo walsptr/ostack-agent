@@ -123,7 +123,11 @@ provider is asked; each answered tool call as a ``tool`` record
 (:func:`audit_argv`, exit code, duration), never its output. Fail-closed: a
 question whose record cannot be written is not sent (:data:`AUDIT_QUESTION_FAILED`;
 ``ask`` exits 1, chat goes on), a failed ``tool`` record stops the turn
-(:data:`AUDIT_TOOL_FAILED`, ``error``). ``eval`` never writes it.
+(:data:`AUDIT_TOOL_FAILED`, ``error``). ``eval`` never writes it. The
+pairing of tool calls and outputs is :class:`AuditToolRecorder`, shared
+with the full-screen openai-compat chat (``tui/run.py``,
+``tui/controller.py``, M5.4 item 1c), which gets :class:`AuditLog`,
+:class:`AuditSession` and :class:`AuditError` from this module.
 
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
@@ -461,6 +465,57 @@ def audit_question(console: "Console", audit: AuditSession, model: Any, question
     return True
 
 
+class AuditToolRecorder:
+    """Pairs the tool calls of one turn with their outputs for the audit log.
+
+    Give every ``on_event`` event of one turn to :meth:`on_event` (after it
+    was shown). Each :class:`ToolOutput` of a seen :class:`ToolCall` is
+    written as one ``tool`` record (:func:`audit_argv`, the exit code and
+    the duration; never the output). The duration is measured with
+    ``clock`` (the clock of the turn) up to the output, from the later of
+    the call event and the previous event of the turn: the calls of one
+    step run one after the other once the step has streamed, so a call
+    never counts the stream tail or the calls before it. A call without an
+    output (turn cancelled) is never written. A failed write calls
+    ``on_failure()`` and raises the :class:`AuditError` again, so the loop
+    stops the turn (``error``) and runs no further tool. One recorder per
+    turn, used by one thread.
+    """
+
+    def __init__(
+        self,
+        session: AuditSession,
+        clock: Callable[[], float],
+        on_failure: Callable[[], None],
+    ) -> None:
+        self._session = session
+        self._clock = clock
+        self._on_failure = on_failure
+        # Tool calls seen but not answered yet, in order: (id, argv).
+        self._started: List[Tuple[str, List[Any]]] = []
+        # Clock reading at the end of the last event handled.
+        self._last_event = 0.0
+
+    def on_event(self, event: Any) -> None:
+        """Note a tool call, or write the record of a tool output (see class doc)."""
+        if isinstance(event, ToolCall):
+            self._started.append((event.id, audit_argv(event)))
+        elif isinstance(event, ToolOutput):
+            self._record(event)
+        self._last_event = self._clock()
+
+    def _record(self, output: ToolOutput) -> None:
+        ids = [call_id for call_id, _argv in self._started]
+        if output.tool_call_id not in ids:
+            return
+        _call_id, argv = self._started.pop(ids.index(output.tool_call_id))
+        try:
+            self._session.tool(argv, output.exit_code, self._clock() - self._last_event)
+        except AuditError:
+            self._on_failure()
+            raise
+
+
 def tool_call_line(call: ToolCall, secrets: Sequence[str] = ()) -> str:
     """The stderr line of one tool call (never the raw model data)."""
     if call.name == OSTACK_TOOL_NAME:
@@ -781,31 +836,17 @@ def _turn(
     answer) is never printed here.
 
     With ``audit`` every tool call that gets a :class:`ToolOutput` is
-    written as one ``tool`` record (:func:`audit_argv`, the exit code and
-    the duration; never the output). The duration is measured with the
-    same ``clock`` up to the output, from the later of the call event and
-    the previous event of the turn: the calls of one step run one after
-    the other once the step has streamed, so a call never counts the
-    stream tail or the calls before it. A failed write prints
-    :data:`AUDIT_TOOL_FAILED` and raises in the callback, so the loop stops
-    the turn (``error``) and runs no further tool.
+    written as one ``tool`` record by an :class:`AuditToolRecorder` with
+    the same ``clock``. A failed write prints :data:`AUDIT_TOOL_FAILED` and
+    raises in the callback, so the loop stops the turn (``error``) and runs
+    no further tool.
     """
     pending: List[str] = []
-    # Tool calls seen but not answered yet, in order: (id, argv).
-    started: List[Tuple[str, List[Any]]] = []
-    # Clock reading at the end of the last event handled (audit only).
-    last_event = [0.0]
-
-    def record_tool(session: AuditSession, output: ToolOutput) -> None:
-        ids = [call_id for call_id, _argv in started]
-        if output.tool_call_id not in ids:
-            return
-        _call_id, argv = started.pop(ids.index(output.tool_call_id))
-        try:
-            session.tool(argv, output.exit_code, clock() - last_event[0])
-        except AuditError:
-            console.err(AUDIT_TOOL_FAILED)
-            raise
+    recorder = (
+        None
+        if audit is None
+        else AuditToolRecorder(audit, clock, lambda: console.err(AUDIT_TOOL_FAILED))
+    )
 
     def flush() -> None:
         if pending:
@@ -825,12 +866,8 @@ def _turn(
             # Kept until the step shows whether it calls a tool.
             pending.append(event.text)
         # Otherwise TextDelta is not printed live; the answer is redacted at the end.
-        if audit is not None:
-            if isinstance(event, ToolCall):
-                started.append((event.id, audit_argv(event)))
-            elif isinstance(event, ToolOutput):
-                record_tool(audit, event)
-            last_event[0] = clock()
+        if recorder is not None:
+            recorder.on_event(event)
 
     return run_turn(
         provider,

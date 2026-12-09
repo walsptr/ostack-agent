@@ -753,8 +753,8 @@ def test_read_tool_modules_do_not_import_audit():
 
 
 def test_only_agent_app_imports_the_writer():
-    # M5.4 item 1b: openai-compat `ask` and line chat; 1c adds the TUI and
-    # the claude-code paths.
+    # M5.4 items 1b/1c: openai-compat `ask`, line chat and full-screen chat
+    # (tui/ gets the audit classes through agent_app); 1d adds claude-code.
     users = [
         path.relative_to(PKG).as_posix()
         for path in PKG.rglob("*.py")

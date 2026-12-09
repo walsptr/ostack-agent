@@ -10,6 +10,14 @@ failure prints the same fixed message on stderr as the line-based chat and
 returns 1; the application is then never built and the provider never
 called. Preflight warnings go to stderr before the screen opens.
 
+Audit log (M5.4 item 1c): after a successful setup one
+:class:`~ostack_agent.agent_app.AuditSession` (one session id for the whole
+chat, kept across ``/clear`` and ``/model``) is made on the ``audit``
+argument or :func:`~ostack_agent.agent_app.new_audit_log` and given to the
+controller, which records each question it sends and each answered tool
+call (fail-closed, see :mod:`ostack_agent.tui.controller`). A failed setup
+makes no log.
+
 On success one :class:`~ostack_agent.tui.controller.ChatController` is made
 (with :func:`~ostack_agent.agent_app.model_provider_for` for ``/model NAME``)
 and handed with the status bar (a callable without arguments building
@@ -52,6 +60,8 @@ from ostack_agent.agent_app import (
     PROG,
     PROVIDER_NAME,
     AgentPreflightFn,
+    AuditLog,
+    AuditSession,
     ClaudePreflightFn,
     Console,
     OutputFailed,
@@ -90,12 +100,16 @@ def run_tui(
     app_runner: Optional[AppRunner] = None,
     now: Optional[Callable[[], datetime]] = None,
     clock: Callable[[], float] = time.monotonic,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Full-screen chat with the agent loop; return the exit code (see module doc).
 
     Defaults as in :func:`ostack_agent.agent_app.run_chat`; ``err`` is the
     stderr writer of the setup messages, ``app_runner(controller, status)``
     runs the application (``status()`` is the status bar of the active model).
+    ``audit`` (default :func:`ostack_agent.agent_app.new_audit_log`, looked
+    up at call time) gets one session id for the whole chat, made after a
+    successful setup.
     """
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     writer = agent_app.write_stderr if err is None else err
@@ -121,6 +135,11 @@ def run_tui(
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
+        # One audit session (one id) for the whole chat, kept across /clear
+        # and /model; made only once the setup succeeded.
+        session = AuditSession(
+            audit if audit is not None else agent_app.new_audit_log(), PROVIDER_NAME
+        )
 
         model_provider = model_provider_for(agent_cfg, environ, provider_factory)
 
@@ -134,6 +153,7 @@ def run_tui(
                 clock=clock,
                 now=now,
                 model_provider=model_provider,
+                audit=session,
             )
 
             def status() -> str:

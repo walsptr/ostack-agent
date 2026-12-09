@@ -309,6 +309,9 @@ def test_controller_gets_the_same_setup(env: Dict[str, Any], monkeypatch) -> Non
     assert list(secrets) == agent_app.agent_secrets(cfg.agent, {ENV_NAME: FAKE_KEY})
     assert FAKE_KEY in secrets
     model_provider = kwargs.pop("model_provider")
+    session = kwargs.pop("audit")
+    assert isinstance(session, agent_app.AuditSession)
+    assert session.provider == agent_app.PROVIDER_NAME
     assert kwargs == {"clock": clock, "now": now}
     assert isinstance(app.calls[0][0], Recording)
     # /model NAME: the same factory (it returns ``provider`` for any model).
