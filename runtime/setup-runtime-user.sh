@@ -56,6 +56,28 @@
 #     the stack user; prints FAIL and exits 1 otherwise (it never changes
 #     permissions under /home/stack)
 #
+# Build commit (first run and --upgrade): src/ostack_agent/BUILD_COMMIT of
+# the checkout is never deployed (excluded from the tar). The commit of the
+# checkout is read by root from $REPO_DIR/.git by reading files only, git is
+# never run (no hooks, config or safe.directory of the operator's repo):
+# .git must be a directory (not a symlink; a .git file of a worktree or
+# submodule is not used), HEAD a regular file (not a symlink, at most 256
+# bytes, first line only) holding a 40-hex hash (detached) or
+# "ref: refs/heads/<name>" (name [A-Za-z0-9._/-], no "..", "//", "/.", final
+# "/" or ".lock"), then .git/refs/heads/<name> (regular file, no symlink on
+# the way, first line a 40-hex hash) or, when that file is missing, the exact
+# line "<hash> refs/heads/<name>" of .git/packed-refs (regular file, at most
+# 1 MiB). Anything else (SHA-256 repos, other refs, missing, invalid or too
+# large files) is "unknown", never an error. A known commit is written as
+# the agent (one line, 40 hex) to src/ostack_agent/BUILD_COMMIT of the new
+# deploy copy before pip (--upgrade: in the temporary directory before the
+# swap; first run: right after the extraction), after checking that path
+# does not exist; "ostack-agent --version" then shows it. Prints "build
+# commit: <first 12 hex>" or "build commit: unknown (no usable git
+# metadata); --version shows the package version only". An existing deploy
+# copy skipped by a first run is not touched. A failed write stops (exit 1;
+# --upgrade removes the temporary directory and keeps the old copy).
+#
 # --upgrade updates an existing installation to this checkout instead. The
 # user must already exist (else exit 1 "run without --upgrade first", no
 # useradd and nothing changed) and passes the same sudoers and user checks.
@@ -190,6 +212,15 @@ readonly CLAUDE_PIN_RE='^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
 # time limit (seconds) and the most bytes of its output that are shown.
 readonly DOCTOR_SECONDS=300
 readonly DOCTOR_MAX_BYTES=65536
+# Build commit file of the package (relative to a deploy copy or the repo):
+# never taken from the repo, written as the agent from BUILD_COMMIT.
+readonly BUILD_COMMIT_REL=src/ostack_agent/BUILD_COMMIT
+# Read limits of .git/HEAD (and a loose ref) and .git/packed-refs (bytes).
+readonly GIT_HEAD_MAX_BYTES=256
+readonly GIT_PACKED_REFS_MAX_BYTES=1048576
+# A full SHA-1 commit (lower-case hex) and a HEAD on a local branch.
+readonly GIT_HASH_RE='^[0-9a-f]{40}$'
+readonly GIT_BRANCH_RE='^ref: refs/heads/([A-Za-z0-9._/-]+)$'
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -228,6 +259,9 @@ usage() {
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
     say "the default ostack_agent_pubkey_file of node-wrapper/install.yml."
+    say "A new deploy copy gets src/ostack_agent/BUILD_COMMIT with the commit of this"
+    say "checkout, read from .git without running git (for 'ostack-agent --version');"
+    say "an unknown commit is reported, not an error."
     say "  --no-extras  install the package without the [osc,tui] extras"
     say "  --upgrade    update the deploy copy and the venv of an existing $AGENT_USER"
     say "               to this checkout (package reinstalled, extras unless"
@@ -412,6 +446,82 @@ fail_previous_kept() {
         "remove it as $AGENT_USER, then rerun --upgrade)"
 }
 
+# Print at most $2 bytes of the file $1 below $REPO_DIR/.git, read by root
+# (NUL bytes shown as "?"). Returns 1 without output when $1 is a symlink,
+# not a regular file or larger than $2 bytes.
+read_git_file() {
+    local size
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    size=$(stat -c %s -- "$1" 2>/dev/null) || return 1
+    [[ "$size" =~ ^[0-9]{1,10}$ ]] && [ "$size" -le "$2" ] || return 1
+    head -c "$2" -- "$1" 2>/dev/null | tr '\000' '?'
+}
+
+# True when no directory from $REPO_DIR/.git/refs down to the loose ref file
+# of branch $1 is a symlink.
+ref_dirs_ok() {
+    local dir="$REPO_DIR/.git/refs" rest="heads/$1"
+    while [[ "$rest" == */* ]]; do
+        [ ! -L "$dir" ] || return 1
+        dir+="/${rest%%/*}"
+        rest=${rest#*/}
+    done
+    [ ! -L "$dir" ]
+}
+
+# Set BUILD_COMMIT to the 40-hex commit of the checkout, or empty when it is
+# unknown, by reading files of $REPO_DIR/.git only (git is never run, see
+# the header). Never fails.
+resolve_build_commit() {
+    local git="$REPO_DIR/.git" name ref line packed nl=$'\n'
+    BUILD_COMMIT=
+    [ ! -L "$git" ] && [ -d "$git" ] || return 0
+    line=$(read_git_file "$git/HEAD" "$GIT_HEAD_MAX_BYTES") || return 0
+    line=${line%%"$nl"*}
+    if [[ "$line" =~ $GIT_HASH_RE ]]; then
+        BUILD_COMMIT=$line
+        return 0
+    fi
+    [[ "$line" =~ $GIT_BRANCH_RE ]] || return 0
+    name=${BASH_REMATCH[1]}
+    ref="refs/heads/$name"
+    case "$ref" in
+        *..* | *//* | */.* | */ | *.lock) return 0 ;;
+    esac
+    ref_dirs_ok "$name" || return 0
+    if [ -e "$git/$ref" ] || [ -L "$git/$ref" ]; then
+        line=$(read_git_file "$git/$ref" "$GIT_HEAD_MAX_BYTES") || return 0
+        line=${line%%"$nl"*}
+        if [[ "$line" =~ $GIT_HASH_RE ]]; then
+            BUILD_COMMIT=$line
+        fi
+        return 0
+    fi
+    packed=$(read_git_file "$git/packed-refs" "$GIT_PACKED_REFS_MAX_BYTES") || return 0
+    # The first exact line "<40 hex> refs/heads/<name>" (the quoted ref is
+    # matched literally; "#" and "^" lines never match).
+    if [[ "$nl$packed$nl" =~ $nl([0-9a-f]{40})" $ref"$nl ]]; then
+        BUILD_COMMIT=${BASH_REMATCH[1]}
+    fi
+    return 0
+}
+
+# Write BUILD_COMMIT (when known) as the agent to BUILD_COMMIT_REL of the new
+# deploy copy $1, before pip: src/ostack_agent must be a directory (not a
+# symlink) and the file must not exist (nor a symlink); tee as the agent, no
+# shell, only the validated hash is written. Prints the build commit line.
+# Returns 1 when the file could not be written.
+write_build_commit() {
+    local dir="$1/${BUILD_COMMIT_REL%/*}" dest="$1/$BUILD_COMMIT_REL"
+    if [[ ! "${BUILD_COMMIT:-}" =~ $GIT_HASH_RE ]]; then
+        say "build commit: unknown (no usable git metadata); --version shows the package version only"
+        return 0
+    fi
+    as_agent test -d "$dir" && ! as_agent test -L "$dir" && ! agent_exists "$dest" &&
+        printf '%s\n' "$BUILD_COMMIT" | as_agent tee -- "$dest" >/dev/null || return 1
+    say "build commit: ${BUILD_COMMIT:0:12}"
+}
+
 # Create the venv and install the deploy copy into it, as the agent user.
 # An existing venv is left alone (upgrades are a separate step).
 setup_venv() {
@@ -468,12 +578,17 @@ upgrade_deploy_copy() {
     tmp_name_ok "$tmp" "$AGENT_HOME" .ostack-agent.new. ||
         fail 1 "unexpected temporary directory name; deploy copy not changed"
     # Root only reads the repo; the user extracts into its own directory.
-    if ! tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
+    if ! tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' --exclude="$BUILD_COMMIT_REL" \
         -cf - -- "${DEPLOY_ITEMS[@]}" |
         as_agent tar -C "$tmp" --no-same-permissions -xf -; then
         as_agent rm -rf -- "$tmp"
         fail 1 "extracting the new deploy copy failed; temporary directory removed;" \
             "the deploy copy is not changed"
+    fi
+    if ! write_build_commit "$tmp"; then
+        as_agent rm -rf -- "$tmp"
+        fail 1 "writing the build commit into the new deploy copy failed; temporary" \
+            "directory removed; the deploy copy is not changed"
     fi
     if [ "$HAVE_PREV" -eq 1 ] && ! as_agent mv -T -- "$DEPLOY_DIR" "$PREV_DEPLOY_DIR"; then
         as_agent rm -rf -- "$tmp"
@@ -842,6 +957,8 @@ cd /
 if [ ! -d "$REPO_DIR/src/ostack_agent" ] || [ ! -f "$REPO_DIR/pyproject.toml" ]; then
     fail 1 "repo checkout not found next to this script"
 fi
+resolve_build_commit
+readonly BUILD_COMMIT
 
 # Fail-safe: refuse when any sudoers file mentions or is named after the user.
 shopt -s nullglob
@@ -905,10 +1022,13 @@ else
     else
         as_agent mkdir -m 0700 "$DEPLOY_DIR"
         # Root only reads the repo; the user extracts into its own directory.
-        tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
+        tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' --exclude="$BUILD_COMMIT_REL" \
             -cf - -- "${DEPLOY_ITEMS[@]}" |
             as_agent tar -C "$DEPLOY_DIR" --no-same-permissions -xf -
         say "deploy copy created in $DEPLOY_DIR"
+        write_build_commit "$DEPLOY_DIR" ||
+            fail 1 "writing the build commit into $DEPLOY_DIR failed; remove that deploy" \
+                "copy as $AGENT_USER and rerun"
     fi
 
     setup_venv

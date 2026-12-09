@@ -12,6 +12,11 @@ the commit it was built from.
 - `ostack-agent --version` shows the build commit
   (`ostack-agent X.Y.Z (commit <hash>)`) when the git-ignored package-data
   file `BUILD_COMMIT` holds a valid hash; without it the output is unchanged.
+- `runtime/setup-runtime-user.sh` (first run and `--upgrade`) writes
+  `BUILD_COMMIT` into the new deploy copy before pip, with the commit read
+  from the checkout's `.git` files without running `git`; it prints
+  `build commit: <hash>` or `build commit: unknown (...)` (not an error).
+  A `BUILD_COMMIT` file in the checkout is never deployed.
 - This changelog.
 
 ## [0.1.0]

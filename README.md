@@ -152,7 +152,10 @@ What `setup-runtime-user.sh` does:
 - Home `/home/ostack-agent` with mode `0700`; `~/.ssh` and
   `~/.config/openstack` with mode `0700`.
 - Deploy copy `~/ostack-agent`: only the code, skills, runtime profile and
-  examples (no tests, docs, `.git` or development settings).
+  examples (no tests, docs, `.git` or development settings), plus
+  `src/ostack_agent/BUILD_COMMIT` with the commit of the checkout when it
+  can be read from `.git` without running `git` (see
+  [`ostack-agent --version`](#ostack-agent---version)).
 - Virtualenv `~/venv` (Python 3.9, RHEL 9 `python3 -m venv`) with the deploy
   copy installed by `pip install .` (by default as `.[osc,tui]`, see below), which provides the commands
   `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index.
@@ -308,7 +311,10 @@ checkout):
   symlink at `~/ostack-agent`, or an `~/ostack-agent.previous` left by an
   earlier upgrade, stops the script (exit 1) without any change. When the
   extraction fails the temporary directory is removed and the old copy
-  stays as it was.
+  stays as it was. When the commit of the checkout is known, the build
+  commit is written into the temporary directory before the swap (see
+  [`ostack-agent --version`](#ostack-agent---version)); a failed write also
+  removes the temporary directory and keeps the old copy (exit 1).
 - Virtualenv `~/venv`: the package is reinstalled from the new deploy copy
   even when its version did not change (`pip install --upgrade` of
   `~/ostack-agent[osc,tui]`, then `pip install --force-reinstall --no-deps`
@@ -3438,6 +3444,22 @@ characters, at most one trailing newline), the commit is added; a full
 $ ostack-agent --version
 ostack-agent 0.1.0 (commit 0123456789ab)
 ```
+
+`runtime/setup-runtime-user.sh` writes `BUILD_COMMIT` into a new deploy copy
+(first run and `--upgrade`), before pip installs it, with the commit read
+from the `.git` directory of the checkout, without running `git` (root
+only reads files there; no hooks, git config or `safe.directory` of the
+checkout are involved). It uses a `.git` directory (not a symlink; the
+`.git` file of a worktree or submodule is not used) whose `HEAD` holds a
+40-character SHA-1 hash (detached) or `ref: refs/heads/<branch>`; the
+branch hash comes from `.git/refs/heads/<branch>` or, when that file is
+missing, from the exact `<hash> refs/heads/<branch>` line of
+`.git/packed-refs`. Symlinks, oversized files, SHA-256 repositories and
+any other ref leave the commit unknown, which is not an error: the script
+prints `build commit: <first 12 hex>` or `build commit: unknown (no usable
+git metadata); --version shows the package version only`. A
+`BUILD_COMMIT` file in the checkout itself is never deployed, and an
+existing deploy copy that a first run skips is not touched.
 
 The commit appears only when `BUILD_COMMIT` exists in the installed
 package; `--version` never runs `git` or any other process, uses no

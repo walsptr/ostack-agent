@@ -201,6 +201,8 @@ def test_only_validated_public_key_printed():
     assert _lines_with(r"\bcat\b") == []
     # The agent's .pub is read as the agent; root reads only its own copy.
     assert _lines_with(r"\bhead\b") == [
+        # Build commit: root reads files of the checkout's .git (size checked).
+        "head -c \"$2\" -- \"$1\" 2>/dev/null | tr '\\000' '?'",
         'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
         'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
         "2>/dev/null </dev/null | head -c 256) &&",
@@ -350,7 +352,9 @@ def test_failed_venv_setup_removed_and_fails():
     assert CODE[venv + 11].startswith("fail 1 ")
     assert _lines_with(r"\brm\b") == [
         'as_agent rm -rf -- "$VENV_DIR"',
-        # upgrade_deploy_copy: failed extraction or rename, temporary dir only
+        # upgrade_deploy_copy: failed extraction, build commit write or
+        # rename, temporary dir only
+        'as_agent rm -rf -- "$tmp"',
         'as_agent rm -rf -- "$tmp"',
         'as_agent rm -rf -- "$tmp"',
         'as_agent rm -rf -- "$tmp"',
@@ -419,9 +423,12 @@ _ROOT_HOME_ALLOWED = {
     'chmod 0700 "$AGENT_HOME"',
 }
 # tmp_name_ok only compares strings (the agent's mktemp output), cli_fail
-# only prints: no file access by root.
+# only prints: no file access by root. write_build_commit touches the deploy
+# copy only as the agent (locked by test_write_build_commit_only_as_agent in
+# test_runtime_setup_build_commit.py).
 _AGENT_PREFIX = re.compile(
-    r"^(as_agent |agent_exists |tmp_name_ok |say |fail |cli_fail |readonly |for d in "
+    r"^(as_agent |agent_exists |tmp_name_ok |write_build_commit |say |fail |cli_fail "
+    r"|readonly |for d in "
     r"|(pub|tmp|out|size|CLAUDE_TMP)=\$\(as_agent )"
 )
 

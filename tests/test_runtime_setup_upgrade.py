@@ -172,7 +172,13 @@ FORBIDDEN_IN_CALLS = (
 )
 
 
-def _repo(tmp_path):
+PARSE_LINE = 'parse_args "$@"\n'
+
+
+def _repo(tmp_path, prepare=None, overrides=""):
+    """Fake checkout with the probe script; ``prepare(repo)`` may add files
+    (e.g. ``.git``) and ``overrides`` (bash) is inserted before the main
+    program, after every function of the script."""
     repo = tmp_path / "repo"
     files = {
         "src/ostack_agent/__init__.py": "VERSION = 'new'\n",
@@ -194,6 +200,10 @@ def _repo(tmp_path):
     home = tmp_path / "home"
     text = text.replace(HOME_LINE, f"readonly AGENT_HOME={home}\n")
     text = text.replace(UMASK_LINE, UMASK_LINE + FAKES)
+    assert text.count(PARSE_LINE) == 1
+    text = text.replace(PARSE_LINE, overrides + PARSE_LINE)
+    if prepare is not None:
+        prepare(repo)
     probe = repo / "runtime" / "setup-runtime-user.sh"
     probe.parent.mkdir(parents=True)
     probe.write_text(text, encoding="utf-8")
@@ -236,7 +246,7 @@ def _snapshot(home, cli=True):
 
 
 def _run(tmp_path, args=("--upgrade",), **fake):
-    probe = _repo(tmp_path)
+    probe = _repo(tmp_path, fake.get("prepare"), fake.get("overrides", ""))
     home = tmp_path / "home"
     log = tmp_path / "calls.log"
     env = {
