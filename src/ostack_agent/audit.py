@@ -47,7 +47,9 @@ with ``O_NOFOLLOW`` and checked on the open descriptor, at most
 :data:`MAX_BYTES` + :data:`MAX_RECORD_BYTES` bytes per file. Every line is
 validated fail-closed against the exact record shape (anything else is
 counted as malformed, never returned) and every string is redacted and made
-one line again before it is returned.
+one line again before it is returned. :func:`render_text` and
+:func:`render_json` (M5.4 item 1f-b) are the pure renderers of
+``ostack-agent audit``; they do no I/O.
 
 :class:`AuditSession` binds one log to one random session id
 (:func:`new_session_id`) and one provider name; the agent application makes one per
@@ -914,3 +916,66 @@ def read_records(
         raise
     except Exception:  # noqa: BLE001 - the contract is AuditError only
         raise AuditError(ERR_READ) from None
+
+
+# --------------------------------------------------------------------------
+# rendering (M5.4 item 1f-b): pure, no I/O; used by ``ostack-agent audit``
+# --------------------------------------------------------------------------
+
+NO_RECORDS = "no audit records"
+OMITTED_LINE = "{count} older records omitted (use --since/--limit)"
+MALFORMED_LINE = "{count} malformed lines skipped"
+MISSING = "-"
+_SEP = " | "
+
+
+def _shown(value: object) -> str:
+    """One field of a text line; ``None`` is :data:`MISSING`."""
+    return MISSING if value is None else str(value)
+
+
+def record_line(record: Mapping[str, Any]) -> str:
+    """The text line of one record returned by :func:`read_records`.
+
+    ``question``: ``ts | session | operator | question | provider/model |
+    question``; ``tool``: ``ts | session | operator | tool | exit=N |
+    Nms | argv joined by spaces``. ``None`` is shown as :data:`MISSING`.
+    Not yet cleaned for a terminal: the caller does that.
+    """
+    head = [_shown(record.get(key)) for key in ("ts", "session", "operator")]
+    if record.get("event") == "question":
+        model = f"{_shown(record.get('provider'))}/{_shown(record.get('model'))}"
+        tail = ["question", model, _shown(record.get("question"))]
+    else:
+        argv = record.get("argv") or []
+        tail = [
+            "tool",
+            f"exit={_shown(record.get('exit'))}",
+            f"{_shown(record.get('duration_ms'))}ms",
+            " ".join(str(item) for item in argv),
+        ]
+    return _SEP.join(head + tail)
+
+
+def render_text(result: AuditReadResult) -> List[str]:
+    """The text lines of ``ostack-agent audit``: records, then the footers.
+
+    :data:`NO_RECORDS` when there is no record; the omitted and malformed
+    footers only when their count is above zero.
+    """
+    lines = [record_line(record) for record in result.records] or [NO_RECORDS]
+    if result.omitted > 0:
+        lines.append(OMITTED_LINE.format(count=result.omitted))
+    if result.malformed > 0:
+        lines.append(MALFORMED_LINE.format(count=result.malformed))
+    return lines
+
+
+def render_json(result: AuditReadResult) -> str:
+    """One JSON document ``{"records": [...], "omitted": n, "malformed": m}`` (ASCII)."""
+    document = {
+        "records": [dict(record) for record in result.records],
+        "omitted": result.omitted,
+        "malformed": result.malformed,
+    }
+    return json.dumps(document, ensure_ascii=True)

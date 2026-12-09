@@ -1532,14 +1532,14 @@ Two commands are installed:
   `agent: provider: claude-code`. `ostack-agent eval` scores the agent on
   recorded scenarios (below); `ostack-agent login` / `logout` store and
   remove the provider token, `ostack-agent status` shows the provider,
-  the model and the login state and `ostack-agent doctor` checks the local
-  installation (below). It has no
+  the model and the login state, `ostack-agent doctor` checks the local
+  installation and `ostack-agent audit` shows the audit log (below). It has no
   read commands: `ostack-agent detect` (or
   any other tool command, unknown command or unknown option) is a usage
   error (exit 2) with the fixed line `ostack-agent: unknown command (see
   'ostack-agent --help')`; the argument is never repeated, so a token
   pasted in the wrong place is not printed. Every usage error of `chat`,
-  `ask`, `eval` and `doctor` (an extra argument, an unknown option, an invalid or
+  `ask`, `eval`, `doctor` and `audit` (an extra argument, an unknown option, an invalid or
   missing option value, `ask` without a question) is the same kind of
   fixed line, for example `ostack-agent chat: invalid arguments (see
   'ostack-agent chat --help')` (exit 2, nothing on stdout); an invalid
@@ -1554,7 +1554,7 @@ Two commands are installed:
 
 Inside an agent session (`OSTACK_AGENT_SESSION` or `CLAUDECODE` in the
 environment) `ostack chat`, `ostack ask` and `ostack-agent` (every
-subcommand, including `login`, `logout`, `status` and `doctor`) refuse to start
+subcommand, including `login`, `logout`, `status`, `doctor` and `audit`) refuse to start
 (exit 1, one line on stderr) before reading `config.yaml`; the read
 commands work as usual.
 
@@ -1586,6 +1586,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
 | `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
+| `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
 | `ostack ask [--json] [--allow-user NAME] QUESTION` | deprecated (one note on stderr), use `ostack-agent ask`; ask the agent one question (`claude -p`); the question goes on stdin only |
 
@@ -3182,6 +3183,56 @@ than `--json` (`ostack-agent doctor extra`, `--foo`) exits 2 with the fixed
 line `ostack-agent doctor: invalid arguments (see 'ostack-agent doctor
 --help')` and is never echoed. Inside an agent session it exits 1 before
 reading `config.yaml`, like every `ostack-agent` command.
+
+### `ostack-agent audit` (audit log)
+
+`ostack-agent ask` and `chat` (both providers, line-based and full-screen)
+append one JSON line per question and per tool call to the audit log of the
+agent user, `~/.local/state/ostack-agent/audit.jsonl` (home from the passwd
+database; directory `0700`, file `0600`). A `question` record holds the
+time (UTC), a session id per process or chat, the operator (the login user,
+also through `sudo`), `SUDO_USER`, the runtime user, the provider, the
+model and the redacted question (at most 2000 characters). A `tool` record
+holds the same identity fields, the redacted command (`argv`), its exit
+code and its duration. Tool output is never logged. The question is
+written before it is sent to the provider; when the log cannot be written
+the turn stops (fail-closed). The file rotates at 5 MiB to `.1`, `.2` and
+`.3` (3 copies; the oldest is dropped).
+
+The log is an operator's record, not a tamper-proof log: the agent user
+owns it and can change or remove it.
+
+`ostack-agent audit` reads it back, oldest first:
+
+```
+$ ostack-agent audit --since 1h
+2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question | claude-code/sonnet | why is vm-a in ERROR?
+2026-12-09T10:00:01.250Z | 0123456789abcdef | stack | tool | exit=0 | 1250ms | ostack info server vm-a
+```
+
+- `--since <n>(s|m|h|d)` keeps the records of the last period (at most
+  `30d`, like `ostack logs --since`).
+- `--limit N` keeps the newest N records (1 to 1000, default 100); when
+  more records are in range, a last line `<n> older records omitted (use
+  --since/--limit)` says so. Lines that are not a valid record are never
+  shown, only counted (`<m> malformed lines skipped`). Without records the
+  output is `no audit records`.
+- `--json` prints one document `{"records": [...], "omitted": n,
+  "malformed": m}` with the record fields as written.
+- A missing value is shown as `-`. Every value is redacted again when it
+  is read and every line is cleaned of terminal control characters, so the
+  log content cannot move the cursor or start a new line.
+
+`audit` is read-only: it creates, writes or locks no file (without a log
+it prints `no audit records` and creates no directory), reads neither
+`config.yaml` nor the token file and starts no process. A log directory or
+file that is a symlink, belongs to another user or is open to group or
+others is refused with one fixed line and exit code 1. Exit code 0
+otherwise. An invalid `--since`, a `--limit` out of range or any other
+argument exits 2 with the fixed line `ostack-agent audit: invalid arguments
+(see 'ostack-agent audit --help')` and is never echoed. Inside an agent
+session it exits 1 before reading the log, like every `ostack-agent`
+command. There is no `ostack audit`: the tool CLI cannot read the log.
 
 ## Skills
 

@@ -32,12 +32,17 @@ removes it; both work without ``config.yaml`` and run no process.
 redacted lines; it reads ``config.yaml`` and the token file, runs no
 process and writes no file). ``doctor [--json]`` runs the local,
 read-only installation checks of :mod:`ostack_agent.doctor` (no process,
-no socket, no write; exit 1 when a check fails). Any other subcommand or unknown option is a
-usage error (exit 2) with the fixed :data:`UNKNOWN_COMMAND` line that never
-repeats the argument (:class:`AgentGroup`), so the runtime profile only
-needs ``Bash(ostack:*)`` and a token typed in the wrong place is not echoed.
-A usage error of ``chat``, ``ask``, ``eval`` or ``doctor`` is the fixed
-:func:`invalid_arguments` line of that command (:class:`AgentCommand`),
+no socket, no write; exit 1 when a check fails). ``audit [--since]
+[--limit] [--json]`` reads the audit log back
+(:func:`ostack_agent.audit.read_records`, read-only: it creates, writes or
+locks nothing, reads neither ``config.yaml`` nor the token file and runs no
+process) and prints one cleaned, redacted line per record. Any other
+subcommand or unknown option is a usage error (exit 2) with the fixed
+:data:`UNKNOWN_COMMAND` line that never repeats the argument
+(:class:`AgentGroup`), so the runtime profile only needs
+``Bash(ostack:*)`` and a token typed in the wrong place is not echoed. A
+usage error of ``chat``, ``ask``, ``eval``, ``doctor`` or ``audit`` is the
+fixed :func:`invalid_arguments` line of that command (:class:`AgentCommand`),
 also exit 2 and before the nesting guard. Inside an agent
 session (``OSTACK_AGENT_SESSION`` or ``CLAUDECODE`` in the environment) every
 entry point exits 1 before reading the config
@@ -46,7 +51,9 @@ start a nested agent.
 
 Import direction: this module imports :mod:`ostack_agent.cli`,
 :mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals`,
-:mod:`ostack_agent.provider_token`, :mod:`ostack_agent.doctor` (and
+:mod:`ostack_agent.provider_token`, :mod:`ostack_agent.doctor`,
+:mod:`ostack_agent.audit` (the reader and renderers only),
+:mod:`ostack_agent.normalize` (``parse_since``) (and
 :mod:`ostack_agent.tui.run` inside :func:`_full_screen_or_line` only); no
 read tool module may import this one.
 """
@@ -60,7 +67,7 @@ from typing import Any, Callable, List, Mapping, NoReturn, Optional, Sequence, T
 import typer
 from typer.core import TyperCommand, TyperGroup
 
-from ostack_agent import __version__, agent_app, cli, doctor, provider_token
+from ostack_agent import __version__, agent_app, audit, cli, doctor, normalize, provider_token
 from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.exit_signals import ExitSignals
 
@@ -131,7 +138,7 @@ class AgentGroup(TyperGroup):
 
 
 #: The subcommands parsed by :class:`AgentCommand` (their fixed names).
-ARGUMENT_CHECKED_COMMANDS = ("chat", "ask", "eval", "doctor")
+ARGUMENT_CHECKED_COMMANDS = ("chat", "ask", "eval", "doctor", "audit")
 
 
 def invalid_arguments(command: str) -> str:
@@ -174,7 +181,8 @@ app = typer.Typer(
         "'eval' scores the agent on recorded fixture scenarios; "
         "'login'/'logout' store/remove the provider token; "
         "'status' shows the provider, the model and the login state; "
-        "'doctor' checks the local installation. "
+        "'doctor' checks the local installation; "
+        "'audit' shows the audit log. "
         "The read-only commands (detect, info, events, logs, cp-health, node, os) "
         "are in 'ostack'."
     ),
@@ -633,3 +641,66 @@ def doctor_command(json_out: bool = typer.Option(False, "--json", help="JSON out
         for line in doctor.render_text(shown):
             typer.echo(line, color=False)
     raise typer.Exit(code=doctor.exit_code(results))
+
+
+#: Line cap of ``audit`` text output: a full question (2000 characters) or
+#: argv (32 x 200) plus the other fields fits; ``display_line`` cuts beyond.
+AUDIT_LINE_CHARS = audit.MAX_RECORD_BYTES
+AUDIT_DEFAULT_LIMIT = 100
+AUDIT_READ_FAILED = f"{PROG}: {audit.ERR_READ}"
+
+
+def _check_since(value: Optional[str]) -> Optional[str]:
+    """``--since`` must parse (``<n>(s|m|h|d)``, at most 30d); never echoed."""
+    if value is not None:
+        try:
+            normalize.parse_since(value)
+        except ValueError:
+            # Caught by AgentCommand: the fixed usage line, not this text.
+            raise typer.BadParameter("invalid --since") from None
+    return value
+
+
+@app.command("audit", cls=AgentCommand)
+def audit_command(
+    since: Optional[str] = typer.Option(
+        None,
+        "--since",
+        metavar="AGE",
+        callback=_check_since,
+        help="Only records of the last <n>(s|m|h|d), at most 30d (e.g. 1h).",
+    ),
+    limit: int = typer.Option(
+        AUDIT_DEFAULT_LIMIT,
+        "--limit",
+        metavar="N",
+        min=1,
+        max=audit.MAX_READ_RECORDS,
+        help=f"The newest N records (1..{audit.MAX_READ_RECORDS}).",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="JSON output."),
+) -> None:
+    """Show the audit log (questions and tool calls), oldest first.
+
+    Reads ~/.local/state/ostack-agent/audit.jsonl and its rotated copies of
+    this user. One line per record: question lines show the provider/model
+    and the question, tool lines the exit code, the duration and the
+    command; tool output is never logged. Read-only: creates, writes or
+    locks nothing, reads neither config.yaml nor the token file and runs no
+    process. An operator's record, not a tamper-proof log. Exit code 0, or
+    1 when the log cannot be read safely.
+    """
+    cli.refuse_nested_session(PROG)
+    delta = None if since is None else normalize.parse_since(since)
+    try:
+        result = audit.read_records(since=delta, limit=limit)
+    except audit.AuditError as exc:
+        _fail(shown_line(f"{PROG}: {exc}"))
+    except ValueError:  # the arguments are checked above: never a traceback
+        _fail(AUDIT_READ_FAILED)
+    if json_out:
+        typer.echo(audit.render_json(result), color=False)
+        raise typer.Exit(code=agent_app.OK_EXIT)
+    for line in audit.render_text(result):
+        typer.echo(agent_app.display_line(line, limit=AUDIT_LINE_CHARS), color=False)
+    raise typer.Exit(code=agent_app.OK_EXIT)

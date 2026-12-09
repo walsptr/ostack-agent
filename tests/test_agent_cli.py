@@ -166,7 +166,7 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
     # chat and ask choose between the agent loop (openai-compat) and
     # cli.run_chat / cli.run_ask (tests/test_agent_app.py, tests/test_agent_app_chat.py).
     # eval: tests/test_agent_eval_cli.py. login/logout: tests/test_agent_login.py.
-    # status: tests/test_agent_status.py.
+    # status: tests/test_agent_status.py. audit: tests/test_agent_cli_audit.py.
     assert commands == {
         "chat": agent_cli.chat,
         "ask": agent_cli.ask,
@@ -175,6 +175,7 @@ def test_chat_reuses_cli_function_and_ask_dispatches():
         "logout": agent_cli.logout,
         "status": agent_cli.status,
         "doctor": agent_cli.doctor_command,
+        "audit": agent_cli.audit_command,
     }
 
 
@@ -271,6 +272,7 @@ def test_help_lists_only_agent_commands():
         "logout",
         "status",
         "doctor",
+        "audit",
     ]
     flat = " ".join(result.stdout.split())
     assert "are in 'ostack'" in flat
@@ -529,6 +531,9 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 "ostack_agent.provider_token",
                 # Local checks of `ostack-agent doctor` (R3-24a).
                 "ostack_agent.doctor",
+                # Reader and renderers of `ostack-agent audit` (M5.4 item 1f-b).
+                "ostack_agent.audit",
+                "ostack_agent.normalize",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",

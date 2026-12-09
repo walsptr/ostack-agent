@@ -42,7 +42,7 @@ src/ostack_agent/          Python package, two entry points (below)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
-  audit.py                 fifth file writer: append-only audit log ~/.local/state/ostack-agent/audit.jsonl (passwd home, dir 0700 O_NOFOLLOW, file 0600 O_APPEND|O_NOFOLLOW, one redacted JSON line per question/tool event, never tool output, operator from loginuid, size rotation x3; used by openai-compat `ask`, line chat and full-screen chat and by claude-code `ask`, line chat and full-screen chat: one session id per process/chat, question recorded before it is sent, fail-closed)
+  audit.py                 fifth file writer: append-only audit log ~/.local/state/ostack-agent/audit.jsonl (passwd home, dir 0700 O_NOFOLLOW, file 0600 O_APPEND|O_NOFOLLOW, one redacted JSON line per question/tool event, never tool output, operator from loginuid, size rotation x3; used by openai-compat `ask`, line chat and full-screen chat and by claude-code `ask`, line chat and full-screen chat: one session id per process/chat, question recorded before it is sent, fail-closed; read back by `ostack-agent audit` via `read_records` + pure `render_text`/`render_json`)
   doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, cloud-auth via a child `ostack info quota`, profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `<venv bin>/ostack info quota`/`sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, network only in those children, no socket in-process, no OpenStack import, no write)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
@@ -69,18 +69,21 @@ isolation, extras; PASS/WARN/FAIL lines or `--json`, exit 1 on FAIL), only
 the fixed `<venv bin>/ostack info quota` (child process with a minimal env,
 the only connection to the cloud, output never shown), `/usr/bin/sudo -n
 true` and `claude --version` with a minimal env and the allowlisted
-`ssh <node> version`, no in-process socket, no write; it reuses the
+`ssh <node> version`, no in-process socket, no write, `audit [--since]
+[--limit] [--json]` = read the audit log back (oldest first, one cleaned
+redacted line per record, read-only: no file/dir created, no lock, no
+config/token read, no process); it reuses the
 launcher of
 `ostack chat`/`ostack ask` and rejects every tool subcommand and any unknown
 command or option with exit 2 and a fixed line that never echoes it; every
-usage error of `chat`/`ask`/`eval`/`doctor` is also exit 2 with a fixed line, before
+usage error of `chat`/`ask`/`eval`/`doctor`/`audit` is also exit 2 with a fixed line, before
 the nesting guard).
 `ostack` is the read-only tool CLI that the skills call; the runtime profile
 allows only `Bash(ostack:*)` and denies `Bash(ostack chat:*)`,
 `Bash(ostack ask:*)` and `Bash(ostack-agent:*)`. Nesting guard: every launched
 session gets `OSTACK_AGENT_SESSION=1` (`launcher.launch_env`), and every agent
 entry point (`ostack chat`/`ask`, `ostack-agent` with or without
-`chat`/`ask`/`eval`/`login`/`logout`/`status`/`doctor`)
+`chat`/`ask`/`eval`/`login`/`logout`/`status`/`doctor`/`audit`)
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,

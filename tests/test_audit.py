@@ -762,13 +762,14 @@ def test_read_tool_modules_do_not_import_audit():
         assert not re.search(r"\baudit\b", path.read_text(encoding="utf-8")), path
 
 
-def test_only_agent_app_imports_the_writer():
+def test_only_agent_app_and_agent_cli_import_audit():
     # M5.4 items 1b/1c: openai-compat `ask`, line chat and full-screen chat
     # (tui/ gets the audit classes through agent_app); 1d/1e add claude-code.
+    # 1f-b: agent_cli uses the reader only (tests/test_agent_cli_audit.py).
     users = [
         path.relative_to(PKG).as_posix()
         for path in PKG.rglob("*.py")
         if path.name != "audit.py"
         and re.search(r"ostack_agent\.audit|from \.? *import audit|\baudit\.", path.read_text())
     ]
-    assert users == ["agent_app.py"]
+    assert sorted(users) == ["agent_app.py", "agent_cli.py"]
