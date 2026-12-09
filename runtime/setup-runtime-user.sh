@@ -102,6 +102,19 @@
 # keeps the old CLI unchanged (exit 1, fixed message). The old CLI is never
 # run, no network access is made and no claude.previous copy is kept.
 #
+# --upgrade ends, only after every step above and the final /home/stack
+# check passed, with one run of "ostack-agent doctor" of the upgraded venv
+# as the agent (clean environment, new session without terminal, stdin
+# /dev/null, fixed time limit DOCTOR_SECONDS, no option): root never runs
+# ostack-agent itself. Its output (the redacted PASS/WARN/FAIL lines) is
+# shown through a pipe, never root's terminal, and is not parsed; only
+# printable ASCII, tabs and newlines are kept, at most DOCTOR_MAX_BYTES.
+# Exit 0 prints "upgrade: ostack-agent doctor passed" (exit 0); exit 1 (a
+# FAIL) or any other exit (time limit, missing command, ...) stops with exit
+# 1 and a fixed message; the upgrade is kept, never rolled back. A first run
+# (no --upgrade) never runs doctor (no config.yaml exists yet). The doctor
+# itself is read-only; it may run "claude --version" as the agent.
+#
 # Everything inside the user's home is created by the user itself (runuser
 # with a clean environment), so root never writes through paths that user
 # controls. The only root writes are useradd, the ownership/mode of the
@@ -170,6 +183,10 @@ readonly CLAUDE_INSTALL_SECONDS=900
 readonly CLAUDE_CHANNEL_RE='^(stable|latest|[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$'
 # With --upgrade only a pinned version is accepted (no channel).
 readonly CLAUDE_PIN_RE='^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
+# --upgrade ends with "ostack-agent doctor" of the upgraded venv: its fixed
+# time limit (seconds) and the most bytes of its output that are shown.
+readonly DOCTOR_SECONDS=300
+readonly DOCTOR_MAX_BYTES=65536
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -216,7 +233,9 @@ usage() {
     say "               only with --claude-version X.Y.Z (official installer, the"
     say "               new CLI must report exactly that version) or --claude-binary"
     say "               PATH (offline; the file must report an X.Y.Z version before"
-    say "               it atomically replaces the CLI)"
+    say "               it atomically replaces the CLI); ends with one run of"
+    say "               'ostack-agent doctor' as $AGENT_USER (exit 1 when it reports"
+    say "               FAIL or does not complete; the upgrade is not rolled back)"
     say "  --claude-binary PATH"
     say "               install the Claude CLI offline from this file (absolute"
     say "               path, regular executable file owned by root or the invoking"
@@ -750,6 +769,33 @@ upgrade_provider_cli_offline() {
     say "provider CLI: upgraded (version $INSTALLED_VERSION, from --claude-binary)"
 }
 
+# --upgrade, last step (after the final /home/stack check passed): run
+# "ostack-agent doctor" of the upgraded venv once as the agent, with the
+# clean environment of as_agent, in a new session without terminal, stdin
+# /dev/null, under the fixed time limit DOCTOR_SECONDS and without any
+# option. Its stdout and stderr go through a pipe (the agent never gets
+# root's terminal) and are shown unparsed, only printable ASCII, tabs and
+# newlines kept, at most DOCTOR_MAX_BYTES. Only its exit code is used: 0
+# passed, 1 FAIL reported, anything else did not complete (never echoed).
+# The upgrade is never rolled back.
+run_upgrade_doctor() {
+    local rc
+    say "upgrade: running ostack-agent doctor as $AGENT_USER"
+    set +e
+    as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 "$DOCTOR_SECONDS" "$VENV_DIR/bin/ostack-agent" doctor </dev/null 2>&1 |
+        /usr/bin/tr -cd '\011\012\040-\176' | /usr/bin/head -c "$DOCTOR_MAX_BYTES"
+    rc=${PIPESTATUS[0]}
+    set -e
+    case "$rc" in
+        0) say "upgrade: ostack-agent doctor passed" ;;
+        1) fail 1 "upgrade done, but ostack-agent doctor reported FAIL (see above); fix it," \
+            "then run 'ostack-agent doctor' as $AGENT_USER (the upgrade is not rolled back)" ;;
+        *) fail 1 "upgrade done, but ostack-agent doctor did not complete (time limit or" \
+            "missing command); run 'ostack-agent doctor' as $AGENT_USER (the upgrade is not" \
+            "rolled back)" ;;
+    esac
+}
+
 # Claude CLI of the agent at CLAUDE_BIN: an existing one is kept (no network
 # access, never run); a missing one is installed from --claude-binary (root
 # only reads the source, the agent writes every file in its home) or online
@@ -907,3 +953,6 @@ if [ "$status" -ne 0 ]; then
     fail 1 "fix the permissions under /home/stack (this script does not change them)"
 fi
 say "OK: $AGENT_USER cannot read the checked /home/stack secrets"
+if [ "$UPGRADE" -eq 1 ]; then
+    run_upgrade_doctor
+fi

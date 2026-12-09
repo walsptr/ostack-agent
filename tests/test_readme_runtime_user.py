@@ -404,8 +404,19 @@ UPGRADE_PHRASES = (
     "the temporary file is always removed; its output is never shown",
     "must report exactly the requested version: `provider CLI: upgraded (version X.Y.Z)`",
     "`provider CLI not upgraded (the upgraded deploy copy and venv are kept;",
-    "unless `--claude-version X.Y.Z` or `--claude-binary PATH` is given; without them the CLI"
-    " is neither run nor downloaded",
+    "unless `--claude-version X.Y.Z` or `--claude-binary PATH` is given; without them the"
+    " script neither runs nor downloads the CLI, only `ostack-agent doctor` at the end checks"
+    " its version as `ostack-agent`",
+    "`ostack-agent doctor` itself is read-only.",
+    "only after every step above and the `/home/stack` check passed, the script runs"
+    " `ostack-agent doctor` of the upgraded venv once, as `ostack-agent` (root never runs"
+    " `ostack-agent` itself)",
+    "with a clean environment (only `HOME`, `PATH` and `LC_ALL`; no `OS_*`,"
+    " `OSTACK_AGENT_SESSION`, `CLAUDECODE` or `SUDO_*`)",
+    "(no option, no `--json`), stdin `/dev/null`",
+    "shown as they are (through a pipe, never your terminal; not parsed",
+    "In both cases the upgrade is kept, never rolled back.",
+    "A first run (without `--upgrade`) never runs doctor",
     "root only reads the checkout",
     "renamed to `~/ostack-agent.previous` and the new one renamed into place (`mv -T`",
     "the temporary directory is removed and the old copy stays as it was",
@@ -461,3 +472,41 @@ def test_readme_upgrade_matches_script() -> None:
     assert "(see [Upgrade](#upgrade-setup-runtime-usersh---upgrade) below)" in (
         _normalized(_subsection("### 1. Install"))
     )
+
+
+def test_readme_upgrade_doctor_matches_script() -> None:
+    """The doctor command, time limit and messages of the README are the script's."""
+    constants = _script_constants()
+    seconds = constants["DOCTOR_SECONDS"]
+    assert seconds == "300"
+    upgrade = _normalized(_upgrade())
+    assert (
+        f"`/usr/bin/setsid -w /usr/bin/timeout -k 5 {seconds} ~/venv/bin/ostack-agent doctor`"
+        in upgrade
+    )
+    assert f"a time limit of {seconds} seconds" in upgrade
+    script = SCRIPT.read_text(encoding="utf-8")
+    assert (
+        'as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 "$DOCTOR_SECONDS"'
+        ' "$VENV_DIR/bin/ostack-agent" doctor </dev/null 2>&1 |'
+    ) in script
+    assert constants["VENV_DIR"] == constants["AGENT_HOME"] + "/venv"
+    # Messages: the script's fixed lines (fail arguments joined by a space).
+    lines = [ln.strip() for ln in script.splitlines()]
+    start = lines.index("run_upgrade_doctor() {")
+    body = " ".join(lines[start : lines.index("}", start)])
+    flat = re.sub(r'" \\ "', " ", body).replace("$AGENT_USER", constants["AGENT_USER"])
+    passed = "upgrade: ostack-agent doctor passed"
+    failed = (
+        "upgrade done, but ostack-agent doctor reported FAIL (see above); fix it, then run"
+        " 'ostack-agent doctor' as ostack-agent (the upgrade is not rolled back)"
+    )
+    incomplete = (
+        "upgrade done, but ostack-agent doctor did not complete (time limit or missing"
+        " command); run 'ostack-agent doctor' as ostack-agent (the upgrade is not rolled back)"
+    )
+    assert f'0) say "{passed}" ;;' in flat
+    assert f'1) fail 1 "{failed}" ;;' in flat
+    assert f'*) fail 1 "{incomplete}" ;;' in flat
+    for message in (passed, failed, incomplete):
+        assert f"`{message}`" in upgrade, message

@@ -13,6 +13,10 @@ fake_curl, which writes a fake official installer (FAKE_BODY).
 FAKE_CLI_FAIL makes the agent command of that name fail when its argv names
 ~/.local/bin (the offline CLI upgrade); FAKE_CLI_MKTEMP replaces the output
 of the agent's mktemp in ~/.local/bin.
+"ostack-agent doctor" at the end of --upgrade is run for real through
+env -i, setsid and timeout, with FAKE_DOCTOR (a script outside the home that
+logs its argv, environment and stdio, then exits with a set code) in place
+of ~/venv/bin/ostack-agent.
 """
 
 import os
@@ -90,6 +94,13 @@ runuser() {
         return 1
     fi
     case "$1" in
+        /usr/bin/setsid)
+            if [[ "${7:-}" == */venv/bin/ostack-agent ]]; then
+                set -- "${@:1:6}" "$FAKE_DOCTOR" "${@:8}"
+                "${a[@]:3:5}" "$@"
+                return
+            fi
+            ;;
         /usr/bin/timeout)
             if [ "${5:-}" = /usr/bin/curl ]; then
                 fake_curl "$@"
@@ -246,6 +257,13 @@ def _run(tmp_path, args=("--upgrade",), **fake):
         "FAKE_CURL": fake.get("curl", "ok"),
         "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
         "FAKE_BODY": _installer(tmp_path, fake.get("installer", "ok")),
+        "FAKE_DOCTOR": _doctor(tmp_path, fake.get("doctor", 0)),
+        # Never passed on to the doctor (clean environment of as_agent).
+        "OS_CLOUD": "fake-cloud",
+        "OS_PASSWORD": "fake-password",
+        "OSTACK_AGENT_SESSION": "1",
+        "CLAUDECODE": "1",
+        "SUDO_USER": "fake-admin",
     }
     result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
         [BASH, str(probe), *args],
@@ -263,9 +281,9 @@ def _run(tmp_path, args=("--upgrade",), **fake):
     return result, calls, home
 
 
-def _agent(calls, home):
-    """argv of every runuser call (after the fixed clean-env prefix)."""
-    prefix = [
+def _agent_prefix(home):
+    """The fixed runuser arguments of as_agent (clean environment)."""
+    return [
         "-u",
         "ostack-agent",
         "--",
@@ -275,6 +293,11 @@ def _agent(calls, home):
         "PATH=/usr/bin",
         "LC_ALL=C",
     ]
+
+
+def _agent(calls, home):
+    """argv of every runuser call (after the fixed clean-env prefix)."""
+    prefix = _agent_prefix(home)
     out = []
     for call in calls:
         if call[0] == "runuser":
@@ -726,6 +749,56 @@ fi
 chmod 0755 "$d/$version"
 ln -sfn -- "$d/$version" "$HOME/.local/bin/claude"
 """
+
+
+# Fake "ostack-agent doctor" (FAKE_DOCTOR, outside the home): logs its argv,
+# initial environment and stdio, prints a doctor table with terminal control
+# bytes and a stderr line, then exits with the code given to _run(doctor=).
+FAKE_DOCTOR = r"""#!/bin/bash
+fd0=$(readlink /proc/$$/fd/0)
+fd1=$(readlink /proc/$$/fd/1)
+fd2=$(readlink /proc/$$/fd/2)
+{{
+    printf 'args=%s\n' "$*"
+    printf 'stdin=%s\nstdout=%s\nstderr=%s\n' "$fd0" "$fd1" "$fd2"
+    printf 'env=%s\n' "$(tr '\0' ' ' </proc/$$/environ)"
+    printf 'cwd=%s\n' "$PWD"
+}} >>'{log}'
+printf 'PASS  config    config.yaml valid\n'
+printf 'FAIL  clouds    \033]0;title\007\033[31mred\033[0m\r\n'
+printf 'doctor-stderr-line\n' >&2
+exit {rc}
+"""
+DOCTOR_TABLE = "PASS  config    config.yaml valid\nFAIL  clouds    ]0;title[31mred[0m\n"
+DOCTOR_PASSED = "upgrade: ostack-agent doctor passed\n"
+DOCTOR_FAIL = (
+    "setup-runtime-user: upgrade done, but ostack-agent doctor reported FAIL (see above); fix"
+    " it, then run 'ostack-agent doctor' as ostack-agent (the upgrade is not rolled back)\n"
+)
+DOCTOR_INCOMPLETE = (
+    "setup-runtime-user: upgrade done, but ostack-agent doctor did not complete (time limit"
+    " or missing command); run 'ostack-agent doctor' as ostack-agent (the upgrade is not"
+    " rolled back)\n"
+)
+
+
+def _doctor(tmp_path, rc):
+    """Path of the fake doctor exiting with ``rc``; "missing" = no such file."""
+    if rc == "missing":
+        return str(tmp_path / "no-such-doctor")
+    path = tmp_path / "fake-doctor"
+    path.write_text(FAKE_DOCTOR.format(log=tmp_path / "doctor.log", rc=int(rc)), encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _doctor_log(tmp_path):
+    log = tmp_path / "doctor.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _doctor_calls(calls):
+    return [c for c in calls if any(x.endswith("/bin/ostack-agent") for x in c)]
 
 
 def _installer(tmp_path, mode):
@@ -1301,3 +1374,165 @@ def test_upgrade_claude_binary_real_script_relative_path_not_echoed(tmp_path):
     )
     assert MARK not in result.stdout + result.stderr
     assert list(tmp_path.iterdir()) == []
+
+
+# --upgrade ends with "ostack-agent doctor" as the agent (item 2d).
+
+
+def _doctor_argv(home):
+    return [
+        "/usr/bin/setsid",
+        "-w",
+        "/usr/bin/timeout",
+        "-k",
+        "5",
+        "300",
+        f"{home}/venv/bin/ostack-agent",
+        "doctor",
+    ]
+
+
+def test_upgrade_runs_doctor_once_as_agent_after_final_check(tmp_path):
+    home = _home(tmp_path)
+    before = _snapshot(home)
+    result, calls, _ = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    # Exactly one doctor call, through runuser with the clean env prefix.
+    assert _doctor_calls(calls) == [["runuser"] + _agent_prefix(home) + _doctor_argv(home)]
+    agent = _agent(calls, home)
+    assert agent[-1] == _doctor_argv(home)
+    # After the final /home/stack check and after pip.
+    last_stack = max(i for i, c in enumerate(agent) if c[:2] == ["test", "-r"])
+    assert last_stack < len(agent) - 1
+    assert agent.index(_pip(agent, home)[-1]) < len(agent) - 1
+    # Fixed argv, stdin /dev/null, output through a pipe (never a terminal),
+    # environment exactly HOME/PATH/LC_ALL (no OS_*, session or sudo vars).
+    log = _doctor_log(tmp_path)
+    assert log[0] == "args=doctor"
+    assert log[1] == "stdin=/dev/null"
+    assert log[2].startswith("stdout=pipe:")
+    assert log[3] == log[2].replace("stdout=", "stderr=")
+    assert log[4] == f"env=HOME={home} PATH=/usr/bin LC_ALL=C "
+    assert log[5] == "cwd=/"
+    assert len(log) == 6
+    # Output shown as is (only control bytes dropped), then the fixed line.
+    ok = "OK: ostack-agent cannot read the checked /home/stack secrets\n"
+    start = "upgrade: running ostack-agent doctor as ostack-agent\n"
+    shown = DOCTOR_TABLE + "doctor-stderr-line\n"
+    assert result.stdout.endswith(ok + start + shown + DOCTOR_PASSED)
+    assert "\x1b" not in result.stdout and "\r" not in result.stdout and "\x07" not in result.stdout
+    _assert_protected_untouched(calls, before, home)
+
+
+@pytest.mark.parametrize(
+    ("doctor", "stderr"),
+    [
+        (1, DOCTOR_FAIL),
+        (2, DOCTOR_INCOMPLETE),
+        (124, DOCTOR_INCOMPLETE),
+        (137, DOCTOR_INCOMPLETE),
+        ("missing", DOCTOR_INCOMPLETE),
+    ],
+)
+def test_upgrade_doctor_failure_exits_1_without_rollback(tmp_path, doctor, stderr):
+    home = _home(tmp_path)
+    before = _snapshot(home)
+    result, calls, _ = _run(tmp_path, doctor=doctor)
+    assert result.returncode == 1
+    assert result.stderr == stderr
+    # The raw exit code is never echoed (the fixed messages have no digit).
+    assert not any(ch.isdigit() for ch in result.stderr)
+    assert DOCTOR_PASSED not in result.stdout
+    assert len(_doctor_calls(calls)) == 1
+    # The upgrade is kept: new deploy copy in place, previous copy removed.
+    deploy = home / "ostack-agent"
+    assert (deploy / "src" / "ostack_agent" / "__init__.py").read_text() == "VERSION = 'new'\n"
+    assert not (home / "ostack-agent.previous").exists()
+    agent = _agent(calls, home)
+    assert agent[-1] == _doctor_argv(home)
+    _assert_protected_untouched(calls, before, home)
+
+
+@pytest.mark.parametrize(
+    ("args", "fake"),
+    [
+        (("--upgrade",), {"stack": "readable"}),
+        (("--upgrade",), {"pip_rc": 1}),
+        (("--upgrade",), {"pip_rc": "force"}),
+        (("--upgrade",), {"tar": "fail"}),
+        (("--upgrade",), {"mv": "fail-new"}),
+        (("--upgrade", "--claude-version", PIN), {"installer": "fail"}),
+        (("--upgrade", "--claude-version", PIN), {"curl": "offline"}),
+        (("--upgrade", "--claude-version", PIN), {"stack": "readable"}),
+    ],
+)
+def test_upgrade_doctor_not_run_after_failed_step(tmp_path, args, fake):
+    _home(tmp_path)
+    result, calls, _ = _run(tmp_path, args, **fake)
+    assert result.returncode == 1
+    assert _doctor_calls(calls) == []
+    assert _doctor_log(tmp_path) == []
+    assert "ostack-agent doctor" not in result.stdout + result.stderr
+
+
+def test_upgrade_claude_version_runs_doctor_after_cli_step(tmp_path):
+    home = _home(tmp_path)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--claude-version", PIN))
+    assert result.returncode == 0, result.stderr
+    agent = _agent(calls, home)
+    assert agent[-1] == _doctor_argv(home)
+    cli = max(i for i, c in enumerate(agent) if f"{home}/.local" in " ".join(c))
+    assert cli < len(agent) - 1
+    assert result.stdout.index(f"provider CLI: upgraded (version {PIN})") < result.stdout.index(
+        DOCTOR_PASSED
+    )
+
+
+def test_doctor_step_is_fixed_in_the_script():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "readonly DOCTOR_SECONDS=300\n" in text
+    assert "readonly DOCTOR_MAX_BYTES=65536\n" in text
+    run = (
+        'as_agent /usr/bin/setsid -w /usr/bin/timeout -k 5 "$DOCTOR_SECONDS"'
+        ' "$VENV_DIR/bin/ostack-agent" doctor </dev/null 2>&1 |'
+    )
+    assert text.count(run) == 1
+    # ostack-agent is only ever run there (never by root, never with --json).
+    code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    runs = [ln for ln in code if "bin/ostack-agent" in ln]
+    assert [ln.strip() for ln in runs] == [run]
+    assert "--json" not in text
+    assert text.count("run_upgrade_doctor") == 2
+    tail = text[text.index('say "OK: $AGENT_USER cannot read the checked /home/stack secrets"') :]
+    assert tail.split("\n")[1:4] == [
+        'if [ "$UPGRADE" -eq 1 ]; then',
+        "    run_upgrade_doctor",
+        "fi",
+    ]
+
+
+def test_help_and_header_document_doctor(tmp_path):
+    result = _run_real(["--upgrade", "--help"], tmp_path)
+    assert result.returncode == 0
+    help_text = " ".join(result.stdout.split())
+    assert (
+        "ends with one run of 'ostack-agent doctor' as ostack-agent (exit 1 when it reports"
+        " FAIL or does not complete; the upgrade is not rolled back)"
+    ) in help_text
+    header = []
+    for line in SCRIPT.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    text = " ".join(" ".join(header).replace("#", " ").split())
+    for phrase in (
+        "--upgrade ends, only after every step above and the final /home/stack check passed,"
+        ' with one run of "ostack-agent doctor" of the upgraded venv as the agent',
+        "fixed time limit DOCTOR_SECONDS, no option): root never runs ostack-agent itself",
+        "shown through a pipe, never root's terminal, and is not parsed",
+        'Exit 0 prints "upgrade: ostack-agent doctor passed" (exit 0)',
+        "the upgrade is kept, never rolled back",
+        "A first run (no --upgrade) never runs doctor",
+    ):
+        assert phrase in text, phrase

@@ -205,6 +205,8 @@ def test_only_validated_public_key_printed():
         'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
         "2>/dev/null </dev/null | head -c 256) &&",
         '[ "$(as_agent head -c 2 -- "$tmp")" = \'#!\' ]; }; then',
+        # Size cap of the doctor output (a pipe, no file is opened).
+        "/usr/bin/tr -cd '\\011\\012\\040-\\176' | /usr/bin/head -c \"$DOCTOR_MAX_BYTES\"",
     ]
     assert 'if [[ ! "$pub" =~ $PUBKEY_RE ]]; then' in CODE
     assert _index('if [[ ! "$pub" =~ $PUBKEY_RE ]]') < _index('say "$pub"')
@@ -2053,3 +2055,84 @@ def test_installer_run_as_agent_in_new_session_with_limits():
     ):
         assert f"readonly {name}={value}" in CODE
         assert len(_lines_with(rf"\b{name}=")) == 1
+
+
+# 10. ostack-agent doctor only at the end of --upgrade: the real final block
+# of the script (from the /home/stack check to the end) runs with a fake
+# runuser; a first run (UPGRADE=0) never calls ostack-agent.
+
+FINAL_BLOCK_START = "# Final check: the user must not read the stack user's TripleO secrets."
+FAKE_FINAL_RUNUSER = r"""
+runuser() {
+    printf '%s\037' "$@" >>"$FAKE_LOG"
+    printf '\n' >>"$FAKE_LOG"
+    shift 8
+    case "$1" in
+        test) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+"""
+DOCTOR_ARGV = [
+    "/usr/bin/setsid",
+    "-w",
+    "/usr/bin/timeout",
+    "-k",
+    "5",
+    "300",
+    "/home/ostack-agent/venv/bin/ostack-agent",
+    "doctor",
+]
+
+
+def _run_final_block(tmp_path, upgrade):
+    raw = SCRIPT.read_text(encoding="utf-8")
+    constants = re.findall(r"^readonly [A-Z_]+=[^(\n]*$", raw, flags=re.MULTILINE)
+    functions = [_raw_function(name) for name in ("say", "fail", "as_agent", "run_upgrade_doctor")]
+    probe = "\n".join(
+        [
+            "set -euo pipefail",
+            *constants,
+            "STACK_SECRETS=(/home/stack/overcloudrc)",
+            f"UPGRADE={1 if upgrade else 0}",
+            *functions,
+            FAKE_FINAL_RUNUSER,
+            raw[raw.index(FINAL_BLOCK_START) :],
+        ]
+    )
+    log = tmp_path / "runuser.log"
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-c", probe, "probe"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={"PATH": "/usr/bin:/bin", "FAKE_LOG": str(log)},
+        cwd=str(tmp_path),
+    )
+    calls = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            argv = line.split("\x1f")[:-1]
+            assert argv[:8] == AGENT_ENV, argv
+            calls.append(argv[8:])
+    return result, calls
+
+
+def test_first_run_never_runs_doctor(tmp_path):
+    result, calls = _run_final_block(tmp_path, upgrade=False)
+    assert result.returncode == 0, result.stderr
+    assert calls == [["test", "-r", "/home/stack/overcloudrc"]]
+    assert not any("ostack-agent" in arg for call in calls for arg in call)
+    assert "doctor" not in result.stdout + result.stderr
+
+
+def test_upgrade_final_block_runs_doctor_last(tmp_path):
+    result, calls = _run_final_block(tmp_path, upgrade=True)
+    assert result.returncode == 0, result.stderr
+    assert calls == [["test", "-r", "/home/stack/overcloudrc"], DOCTOR_ARGV]
+    assert result.stdout.endswith(
+        "OK: ostack-agent cannot read the checked /home/stack secrets\n"
+        "upgrade: running ostack-agent doctor as ostack-agent\n"
+        "upgrade: ostack-agent doctor passed\n"
+    )

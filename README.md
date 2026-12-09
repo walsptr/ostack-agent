@@ -356,14 +356,34 @@ checkout):
   ending with `provider CLI not upgraded (...; rerun --upgrade
   --claude-binary PATH to retry)`.
 - The final check of the `/home/stack` secrets still runs (`FAIL` → exit 1).
+- Last, only after every step above and the `/home/stack` check passed, the
+  script runs `ostack-agent doctor` of the upgraded venv once, as
+  `ostack-agent` (root never runs `ostack-agent` itself), with a clean
+  environment (only `HOME`, `PATH` and `LC_ALL`; no `OS_*`,
+  `OSTACK_AGENT_SESSION`, `CLAUDECODE` or `SUDO_*`), the fixed command
+  `/usr/bin/setsid -w /usr/bin/timeout -k 5 300 ~/venv/bin/ostack-agent
+  doctor` (no option, no `--json`), stdin `/dev/null` and a time limit of
+  300 seconds. Its PASS/WARN/FAIL lines are shown as they are (through a
+  pipe, never your terminal; not parsed, only printable ASCII kept). Doctor
+  exit 0: `upgrade: ostack-agent doctor passed` and exit 0. Doctor exit 1
+  (a `FAIL`): exit 1 with `upgrade done, but ostack-agent doctor reported
+  FAIL (see above); fix it, then run 'ostack-agent doctor' as ostack-agent
+  (the upgrade is not rolled back)`. Any other result (time limit, missing
+  command, ...): exit 1 with `upgrade done, but ostack-agent doctor did not
+  complete (time limit or missing command); run 'ostack-agent doctor' as
+  ostack-agent (the upgrade is not rolled back)`. In both cases the upgrade
+  is kept, never rolled back. A first run (without `--upgrade`) never runs
+  doctor: there is no `config.yaml` yet.
 
 What `--upgrade` never touches: `~/.config/ostack-agent/` (`config.yaml`,
 provider token), `~/.config/openstack/clouds.yaml` (neither read nor
 `chmod`), `~/.ssh/` (keys, `known_hosts`, `config`; no `ssh-keygen`), the
 public key copy `/var/lib/ostack-agent/ostack-ro.pub`, the Claude CLI
 `~/.local/bin/claude` (unless `--claude-version X.Y.Z` or `--claude-binary
-PATH` is given; without them the CLI is neither run nor downloaded) and the
-audit log in `~/.local/state/ostack-agent/`.
+PATH` is given; without them the script neither runs nor downloads the CLI,
+only `ostack-agent doctor` at the end checks its version as `ostack-agent`)
+and the audit log in `~/.local/state/ostack-agent/`. `ostack-agent doctor`
+itself is read-only.
 
 ### 2. Reader application credential (operator, human step)
 
