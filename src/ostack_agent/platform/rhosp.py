@@ -3,7 +3,8 @@
 Every node runs ``node-wrapper/ostack-node-wrapper.sh`` as the ssh
 ``ForceCommand``. This module only ever sends protocol v1 requests
 ``tail <service> <N>``, ``grep-req <service> <req-id>`` and
-``check <uptime|df|free>`` and protocol v2 requests ``cp <pacemaker|containers>``;
+``check <uptime|df|free>`` and protocol v2 requests ``cp <pacemaker|containers>``
+and ``version`` (no argument; only by the installation check);
 the ssh argv is built from constants plus
 validated config values, and is always passed to the runner as a list
 (never through a shell).
@@ -97,11 +98,26 @@ SSH_OPTIONS = (
 SSH_TIMEOUT = 60  # seconds per node, whole ssh invocation
 
 # Wrapper requests this module may send (see tail_command / grep_req_command /
-# check_command / cp_command); ssh_argv refuses anything else.
-REMOTE_COMMANDS = frozenset({"tail", "grep-req", "check", "cp"})
+# check_command / cp_command / version_command); ssh_argv refuses anything else.
+REMOTE_COMMANDS = frozenset({"tail", "grep-req", "check", "cp", "version"})
 
 # Requests whose single argument must come from a fixed allowlist.
 _FIXED_ARG_COMMANDS = {"check": NODE_CHECKS, "cp": CP_CHECKS}
+
+# Requests that take no argument at all (exactly one word).
+_NO_ARG_COMMANDS = frozenset({"version"})
+
+# Must stay identical to the line the wrapper's ``version`` case prints and to
+# ``ostack_wrapper_version_output`` in node-wrapper/install-vars.yml (a test
+# parses both and compares).
+WRAPPER_VERSION_LINE = "ostack-node-wrapper 2"
+# Bytes of ``version`` stdout looked at; the rest is ignored.
+MAX_VERSION_BYTES = 4096
+
+# Per node outcome of :meth:`RhospAdapter.wrapper_versions`.
+VERSION_OK = "ok"
+VERSION_MISMATCH = "mismatch"
+VERSION_FAILED = "failed"
 
 CONTROLLER_ROLE = "controller"
 
@@ -200,6 +216,11 @@ def cp_command(check: str) -> str:
     return _remote("cp", check)
 
 
+def version_command() -> str:
+    """Wrapper request ``version`` (no argument)."""
+    return _remote("version")
+
+
 def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[str]:
     """Full ssh argv for one wrapper request on ``node``."""
     if _ARG_RE.fullmatch(node.address or "") is None:
@@ -213,6 +234,8 @@ def ssh_argv(node: Node, ssh_user: Optional[str], remote_command: str) -> List[s
     words = remote_command.split(" ")
     allowed = _FIXED_ARG_COMMANDS.get(words[0])
     if allowed is not None and (len(words) != 2 or words[1] not in allowed):
+        raise ValueError("invalid remote request")
+    if words[0] in _NO_ARG_COMMANDS and len(words) != 1:
         raise ValueError("invalid remote request")
     argv = ["ssh", *SSH_OPTIONS]
     if ssh_user is not None:
@@ -303,6 +326,42 @@ def check_lines(runner: Runner, argv: List[str]) -> Tuple[Optional[List[str]], O
         runner, argv, MAX_CHECK_BYTES, MAX_CHECK_LINES, MAX_CHECK_LINE_LEN
     )
     return lines, error
+
+
+class WrapperVersion(NamedTuple):
+    """``version`` outcome of one node: ``status`` is ``ok``, ``mismatch`` or ``failed``.
+
+    ``error`` is a short redacted message for ``failed`` only; the stdout of
+    the node is never kept.
+    """
+
+    node: str
+    status: str
+    error: Optional[str] = None
+
+
+def _is_wrapper_version(stdout: bytes) -> bool:
+    """True if the first line of (capped) stdout is exactly :data:`WRAPPER_VERSION_LINE`."""
+    first = stdout[:MAX_VERSION_BYTES].split(b"\n", 1)[0]
+    try:
+        text = first.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    # Exact equality: no other character (control, CR, space) is accepted.
+    return text == WRAPPER_VERSION_LINE
+
+
+def version_outcome(runner: Runner, node: str, argv: List[str]) -> WrapperVersion:
+    """Run one ``version`` argv and classify the answer of ``node``."""
+    result, error = _run(runner, argv)
+    if result is None:
+        return WrapperVersion(node, VERSION_FAILED, error or "ssh failed")
+    error = _exit_error(result, "node wrapper version failed")
+    if error is not None:
+        return WrapperVersion(node, VERSION_FAILED, error)
+    if _is_wrapper_version(result.stdout):
+        return WrapperVersion(node, VERSION_OK)
+    return WrapperVersion(node, VERSION_MISMATCH)
 
 
 class _NodeOutcome(NamedTuple):
@@ -503,3 +562,14 @@ class RhospAdapter(PlatformAdapter):
             containers_by_node=tuple(containers),
             errors=tuple(errors),
         )
+
+    def wrapper_versions(self) -> Tuple[WrapperVersion, ...]:
+        """Ask every configured node (config order) for the wrapper ``version``.
+
+        Every argv is built first (an invalid address or ``ssh_user`` raises
+        before anything runs), then one ssh per node, one after the other.
+        """
+        nodes = self._nodes(None)
+        remote = version_command()
+        plans = [(n, ssh_argv(n, self._config.ssh_user, remote)) for n in nodes]
+        return tuple(version_outcome(self._runner, n.name, argv) for n, argv in plans)

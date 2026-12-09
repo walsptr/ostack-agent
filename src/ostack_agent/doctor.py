@@ -1,4 +1,4 @@
-"""``ostack-agent doctor``: local checks of the agent installation (R3-24a/b).
+"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c).
 
 Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 ``FAIL`` with a fixed hint). The checks of this module, in this order:
@@ -12,6 +12,14 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   ``.claude/settings.local.json`` and no ``.claude/settings.json`` other
   than an exact copy of the profile: the same helpers as
   :func:`ostack_agent.launcher.preflight`;
+- ``nodes``: for ``platform: rhosp`` every configured node answers the
+  wrapper request ``version`` over ssh with exactly
+  :data:`ostack_agent.platform.rhosp.WRAPPER_VERSION_LINE`
+  (:meth:`ostack_agent.platform.rhosp.RhospAdapter.wrapper_versions`: the
+  allowlisted ssh argv of the ``ostack`` tool, one node after the other).
+  The hint names at most :data:`MAX_NODE_NAMES` failing nodes from the
+  config; no address, ssh error or wrapper output is shown. Other
+  platforms and a config without nodes are a ``WARN`` without ssh;
 - ``provider-cli``: for the ``claude-code`` provider (the default, also when
   the config is invalid) the Claude CLI installed below the passwd home
   (:func:`ostack_agent.launcher.installed_claude`) answers ``--version``
@@ -35,14 +43,18 @@ A check that raises anything unexpected is a ``FAIL`` with the fixed
 :data:`UNEXPECTED_HINT`, so ``doctor`` never prints a traceback. Hints are
 constants: no path below a home directory, no file content, no secret.
 
-Read-only: no file is written and no socket is opened. The only processes
-are the two fixed argument lists above, started by :func:`run_process`
-(no shell, no stdin, stderr discarded, :data:`RUN_TIMEOUT`, an explicit
-minimal environment, never ``os.environ``); their output is never shown,
-only a validated version number. Every I/O function is injectable
-(:class:`DoctorIO`) so the checks are tested with fakes. Only the
-standard library and the package's config and launcher modules are used;
-no read tool module imports this one.
+Read-only: no file is written and this process opens no socket. The
+local processes are the two fixed argument lists above, started by
+:func:`run_process` (no shell, no stdin, stderr discarded,
+:data:`RUN_TIMEOUT`, an explicit minimal environment, never
+``os.environ``); their output is never shown, only a validated version
+number. The ``nodes`` check runs ssh through the runner of the read tool
+(:func:`ostack_agent.platform.rhosp.run_ssh`, the same environment and
+argv as ``ostack logs``/``ostack node``) and only ever sends ``version``.
+Every I/O function is injectable (:class:`DoctorIO`) so the checks are
+tested with fakes. Only the standard library and the package's config,
+launcher and RHOSP platform modules are used; no read tool module imports
+this one.
 """
 
 import errno
@@ -56,6 +68,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ostack_agent import launcher
 from ostack_agent.config import Config, ConfigError, load_config
+from ostack_agent.platform import rhosp
 
 PASS = "PASS"  # noqa: S105  # nosec B105  # a check state, not a password
 WARN = "WARN"
@@ -136,6 +149,17 @@ PROVIDER_CLI_LOGIN_ODD = (
     "Claude CLI {version}: its login file is a symlink, not a regular file "
     "or cannot be checked; log in again"
 )
+#: Failing node names shown in the ``nodes`` hint (config order).
+MAX_NODE_NAMES = 5
+NODES_NO_CONFIG = "nodes not checked: config.yaml is invalid"
+NODES_OTHER_PLATFORM = "nodes not checked for this platform (only platform: rhosp)"
+NODES_NONE = "no nodes in config.yaml; ostack logs and ostack node need them"
+NODES_BAD_CONFIG = "nodes not checked: a node address or ssh_user in config.yaml is invalid"
+NODES_OK = "all {count} node(s) answer the node wrapper (protocol 2)"
+NODES_BAD = (
+    "{bad} of {total} node(s) do not answer the node wrapper (protocol 2): {names}; "
+    "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
+)
 EXTRAS_OK = "optional extras [tui] and [osc] are installed"
 EXTRAS_MISSING = (
     "optional extra missing: {missing}; install with pip install 'ostack-agent[{names}]'"
@@ -170,6 +194,10 @@ class DoctorIO:
     # (argv, env) -> (returncode, stdout); raises TimeoutError or OSError.
     run_fn: Callable[[List[str], Dict[str, str]], Tuple[int, bytes]] = field(
         default=lambda argv, env: run_process(argv, env)
+    )
+    # The ssh runner of the ``nodes`` check (the RHOSP adapter's runner).
+    ssh_runner: Callable[[List[str]], rhosp.RunResult] = field(
+        default=lambda argv: rhosp.run_ssh(argv)
     )
 
 
@@ -253,6 +281,29 @@ def check_profile(io: DoctorIO, state: _State) -> CheckResult:
     except launcher.LaunchError:
         return CheckResult("profile", FAIL, PROFILE_PROJECT_SETTINGS)
     return CheckResult("profile", PASS, PROFILE_OK)
+
+
+def check_nodes(io: DoctorIO, state: _State) -> CheckResult:
+    name = "nodes"
+    config = state.config
+    if config is None:
+        return CheckResult(name, FAIL, NODES_NO_CONFIG)
+    if config.platform != "rhosp":
+        return CheckResult(name, WARN, NODES_OTHER_PLATFORM)
+    if not config.nodes:
+        return CheckResult(name, WARN, NODES_NONE)
+    adapter = rhosp.RhospAdapter(config, runner=io.ssh_runner)
+    try:
+        answers = adapter.wrapper_versions()
+    except (rhosp.PlatformError, ValueError):
+        return CheckResult(name, FAIL, NODES_BAD_CONFIG)
+    # Only node names from the validated config: never the address, the
+    # ssh error or the wrapper output.
+    bad = [answer.node for answer in answers if answer.status != rhosp.VERSION_OK]
+    if not bad:
+        return CheckResult(name, PASS, NODES_OK.format(count=len(answers)))
+    names = ", ".join(bad[:MAX_NODE_NAMES]) + (", ..." if len(bad) > MAX_NODE_NAMES else "")
+    return CheckResult(name, FAIL, NODES_BAD.format(bad=len(bad), total=len(answers), names=names))
 
 
 def check_overcloudrc(io: DoctorIO, state: _State) -> CheckResult:
@@ -350,6 +401,7 @@ def check_extras(io: DoctorIO, state: _State) -> CheckResult:
 CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
     ("profile", check_profile),
+    ("nodes", check_nodes),
     ("provider-cli", check_provider_cli),
     ("isolation-overcloudrc", check_overcloudrc),
     ("isolation-sudo", check_sudo),

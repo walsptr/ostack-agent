@@ -1,8 +1,9 @@
-"""Tests for ``ostack-agent doctor`` (R3-24a/b): local checks.
+"""Tests for ``ostack-agent doctor`` (R3-24a/b/c): installation checks.
 
 Every check is tested with fake I/O (``DoctorIO``, including a fake process
-runner) and with temporary directories; the CLI tests use a temporary
-``config.yaml``, deploy root, agent home with a fake installed ``claude``
+runner and a fake ssh runner) and with temporary directories; the CLI
+tests use a temporary ``config.yaml`` (RHOSP with two fake nodes), deploy
+root, agent home with a fake installed ``claude``
 and a planted fake ``overcloudrc`` (never the real ``/home/stack``). The
 default runner is replaced by a fake in the CLI tests and only inspected
 with a fake ``subprocess.run``; every other way to start a process or open
@@ -25,8 +26,10 @@ import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import agent_cli, cli, doctor, launcher
-from ostack_agent.config import AgentConfig, Config, ConfigError
+from ostack_agent.config import AgentConfig, Config, ConfigError, Node
 from ostack_agent.doctor import FAIL, PASS, WARN, CheckResult, DoctorIO
+from ostack_agent.platform import rhosp
+from ostack_agent.platform.rhosp import RunResult
 
 runner = CliRunner()
 
@@ -40,6 +43,7 @@ OVERCLOUDRC_TEXT = (
 NAMES = [
     "config",
     "profile",
+    "nodes",
     "provider-cli",
     "isolation-overcloudrc",
     "isolation-sudo",
@@ -93,8 +97,29 @@ def deploy(tmp_path):
     return _make_deploy(tmp_path / "deploy")
 
 
+NODES = (
+    Node(name="controller-0", address="controller-0.example.test", roles=("controller",)),
+    Node(name="compute-0", address="192.0.2.31", roles=("compute",)),
+)
+VERSION_OUT = b"ostack-node-wrapper 2\n"
+
+
+def _fake_ssh(calls=None, answers=None):
+    """A fake ssh runner: every node answers ``version`` (or ``answers[address]``)."""
+
+    def run(argv):
+        if calls is not None:
+            calls.append(argv)
+        answer = (answers or {}).get(argv[-2], RunResult(0, VERSION_OUT, b""))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return run
+
+
 def _cfg(root) -> Config:
-    return Config(deploy_root=str(root))
+    return Config(platform="rhosp", ssh_user="ostack-ro", nodes=NODES, deploy_root=str(root))
 
 
 def _io(root=None, **kw) -> DoctorIO:
@@ -107,6 +132,7 @@ def _io(root=None, **kw) -> DoctorIO:
     kw.setdefault("open_fn", _enoent)
     kw.setdefault("close_fn", _fail_hard)
     kw.setdefault("find_spec", lambda name: object())
+    kw.setdefault("ssh_runner", _fake_ssh())
     return DoctorIO(**kw)
 
 
@@ -203,7 +229,12 @@ def test_unexpected_exception_is_a_fixed_fail(tmp_path, monkeypatch, index):
     assert results[index] == CheckResult(name, FAIL, doctor.UNEXPECTED_HINT)
     assert all(PLANTED_SECRET not in r.hint for r in results)
     for other, result in enumerate(results):
-        if other != index:
+        if other == index:
+            continue
+        if index == 0 and result.name == "nodes":
+            # No loaded config: the nodes check runs nothing and says why.
+            assert result == CheckResult("nodes", FAIL, doctor.NODES_NO_CONFIG)
+        else:
             assert result.state == PASS
 
 
@@ -222,10 +253,14 @@ def test_fake_io_raising_unexpected_errors_never_raises():
         access_fn=boom,
         passwd_home=boom,
         run_fn=boom,
+        ssh_runner=boom,
     )
     results = doctor.run_checks(io)
     assert [r.name for r in results] == NAMES
-    assert all(r.state == FAIL and r.hint == doctor.UNEXPECTED_HINT for r in results)
+    for result in results:
+        # Without a config the nodes check runs nothing and says why.
+        hint = doctor.NODES_NO_CONFIG if result.name == "nodes" else doctor.UNEXPECTED_HINT
+        assert result.state == FAIL and result.hint == hint, result
 
 
 def test_hints_are_ascii_and_have_no_paths():
@@ -756,6 +791,130 @@ def test_children_never_get_the_callers_environment(deploy, monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# nodes (fake ssh runner, never a real ssh)
+# --------------------------------------------------------------------------
+
+SSH_PREFIX = ["ssh", *rhosp.SSH_OPTIONS]
+
+
+def _nodes(config, ssh_runner=None):
+    io = DoctorIO(ssh_runner=ssh_runner or _fail_hard)
+    return doctor.check_nodes(io, doctor._State(config=config))
+
+
+def _rhosp_cfg(nodes=NODES, ssh_user="ostack-ro"):
+    return Config(platform="rhosp", ssh_user=ssh_user, nodes=nodes)
+
+
+def test_nodes_all_answer_is_a_pass_with_only_version_requests():
+    calls = []
+    result = _nodes(_rhosp_cfg(), _fake_ssh(calls))
+    assert result == CheckResult(
+        "nodes", PASS, "all 2 node(s) answer the node wrapper (protocol 2)"
+    )
+    assert calls == [
+        SSH_PREFIX + ["-l", "ostack-ro", "--", "controller-0.example.test", "version"],
+        SSH_PREFIX + ["-l", "ostack-ro", "--", "192.0.2.31", "version"],
+    ]
+    for argv in calls:
+        assert argv == rhosp.ssh_argv(
+            Node(name="n", address=argv[-2]), "ostack-ro", rhosp.version_command()
+        )
+
+
+def test_nodes_without_ssh_user_has_no_login_option():
+    calls = []
+    result = _nodes(_rhosp_cfg(ssh_user=None), _fake_ssh(calls))
+    assert result.state == PASS
+    assert calls == [
+        SSH_PREFIX + ["--", "controller-0.example.test", "version"],
+        SSH_PREFIX + ["--", "192.0.2.31", "version"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        RunResult(255, b"", f"ssh: connect to host 192.0.2.31: {PLANTED_SECRET}".encode()),
+        RunResult(2, b"", PLANTED_SECRET.encode()),
+        RunResult(1, b"", b""),
+        RunResult(0, b"ostack-node-wrapper 1\n", b""),
+        RunResult(0, f"password={PLANTED_SECRET}\n".encode(), b""),
+        subprocess.TimeoutExpired(["ssh"], 60, output=PLANTED_SECRET.encode()),
+        FileNotFoundError(errno.ENOENT, "No such file", "ssh"),
+        OSError(errno.EIO, PLANTED_SECRET),
+    ],
+)
+def test_nodes_failed_or_mismatch_is_a_fail_with_only_the_node_name(answer):
+    calls = []
+    result = _nodes(_rhosp_cfg(), _fake_ssh(calls, {"192.0.2.31": answer}))
+    assert result == CheckResult(
+        "nodes",
+        FAIL,
+        "1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
+        "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh",
+    )
+    assert len(calls) == 2  # every node is asked
+    assert PLANTED_SECRET not in result.hint
+    assert "192.0.2" not in result.hint and "example.test" not in result.hint
+
+
+def test_nodes_hint_names_at_most_five_nodes():
+    nodes = tuple(Node(name=f"compute-{i}", address=f"192.0.2.{40 + i}") for i in range(7))
+    answers = {n.address: RunResult(255, b"", b"") for n in nodes[1:]}
+    result = _nodes(_rhosp_cfg(nodes=nodes), _fake_ssh(None, answers))
+    assert result.state == FAIL
+    assert result.hint == doctor.NODES_BAD.format(
+        bad=6,
+        total=7,
+        names="compute-1, compute-2, compute-3, compute-4, compute-5, ...",
+    )
+    assert "compute-6" not in result.hint and "compute-0" not in result.hint
+
+
+def test_nodes_invalid_config_is_a_fail_without_ssh():
+    assert _nodes(None) == CheckResult("nodes", FAIL, doctor.NODES_NO_CONFIG)
+
+
+def test_nodes_no_nodes_is_a_warn_without_ssh():
+    assert _nodes(_rhosp_cfg(nodes=())) == CheckResult("nodes", WARN, doctor.NODES_NONE)
+
+
+@pytest.mark.parametrize("platform", ["auto", "rhoso", "kolla"])
+def test_nodes_other_platform_is_a_warn_without_ssh(platform):
+    config = Config(platform=platform, nodes=NODES)
+    assert _nodes(config) == CheckResult("nodes", WARN, doctor.NODES_OTHER_PLATFORM)
+    assert "not checked for this platform" in doctor.NODES_OTHER_PLATFORM
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        _rhosp_cfg(nodes=(NODES[0], Node(name="bad", address="-oProxyCommand=x"))),
+        _rhosp_cfg(ssh_user="-oProxyCommand=x"),
+    ],
+)
+def test_nodes_invalid_address_or_user_is_a_fail_before_any_ssh(config):
+    assert _nodes(config) == CheckResult("nodes", FAIL, doctor.NODES_BAD_CONFIG)
+
+
+def test_nodes_unexpected_runner_error_is_the_fixed_fail(deploy):
+    def boom(argv):
+        raise RuntimeError(PLANTED_SECRET)
+
+    results = _by_name(doctor.run_checks(_io(deploy, ssh_runner=boom)))
+    assert results["nodes"] == CheckResult("nodes", FAIL, doctor.UNEXPECTED_HINT)
+
+
+def test_default_ssh_runner_is_the_rhosp_runner_looked_up_at_call_time(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls))
+    argv = rhosp.ssh_argv(NODES[0], None, "version")
+    assert DoctorIO().ssh_runner(argv) == RunResult(0, VERSION_OUT, b"")
+    assert calls == [argv]
+
+
+# --------------------------------------------------------------------------
 # isolation-sudo
 # --------------------------------------------------------------------------
 
@@ -1014,7 +1173,7 @@ def test_cli_not_logged_in_is_a_warn(env):
     (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[2] == (
+    assert result.stdout.splitlines()[3] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
 
@@ -1023,7 +1182,7 @@ def test_cli_passwordless_sudo_fails(env, monkeypatch):
     monkeypatch.setattr(doctor, "run_process", _fake_run(sudo=0))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[4] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
+    assert result.stdout.splitlines()[5] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
 
 
 def test_cli_openai_compat_runs_only_sudo(env, monkeypatch):
@@ -1041,13 +1200,21 @@ def test_cli_openai_compat_runs_only_sudo(env, monkeypatch):
     assert [argv for argv, _env in calls] == [["/usr/bin/sudo", "-n", "true"]]
 
 
+CONFIG_NODES = (
+    "ssh_user: ostack-ro\n"
+    "nodes:\n"
+    "  - name: controller-0\n    address: controller-0.example.test\n    roles: [controller]\n"
+    "  - name: compute-0\n    address: 192.0.2.31\n    roles: [compute]\n"
+)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Temporary home, config and deploy root; no process, no socket."""
     home = tmp_path / "home"
     deploy = _make_deploy(home / "ostack-agent")
     (tmp_path / "config.yaml").write_text(
-        f"platform: rhosp\ndeploy_root: {deploy}\n", encoding="utf-8"
+        f"platform: rhosp\ndeploy_root: {deploy}\n{CONFIG_NODES}", encoding="utf-8"
     )
     _make_agent_home(home)
     monkeypatch.setenv("HOME", str(home))
@@ -1058,6 +1225,7 @@ def env(tmp_path, monkeypatch):
     _fake_extras(monkeypatch, found=True)
     monkeypatch.setattr(launcher, "passwd_home", lambda uid: str(home))
     monkeypatch.setattr(doctor, "run_process", _fake_run())
+    monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh())
     for name in ("launcher_exec", "launcher_run", "launcher_preflight"):
         monkeypatch.setattr(cli, name, _fail_hard)
     for name in ("Popen", "run", "call", "check_call", "check_output", "getoutput"):
@@ -1109,11 +1277,12 @@ def test_cli_all_pass(env):
     assert result.stdout.splitlines() == [
         f"PASS  config  {doctor.CONFIG_OK}",
         f"PASS  profile  {doctor.PROFILE_OK}",
+        "PASS  nodes  all 2 node(s) answer the node wrapper (protocol 2)",
         "PASS  provider-cli  provider CLI: installed (version 2.1.7)",
         f"PASS  isolation-overcloudrc  {doctor.OVERCLOUDRC_OK}",
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
-        "doctor: 6 pass, 0 warn, 0 fail",
+        "doctor: 7 pass, 0 warn, 0 fail",
     ]
 
 
@@ -1121,8 +1290,8 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     _fake_extras(monkeypatch, found=False)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[5].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 5 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[6].startswith("WARN  extras  ")
+    assert result.stdout.splitlines()[-1] == "doctor: 6 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -1131,7 +1300,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 6, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 7, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -1159,7 +1328,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 5 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 6 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -1178,6 +1347,39 @@ def test_cli_profile_failure(env):
     result = _doctor(env)
     assert result.exit_code == 1
     assert f"FAIL  profile  {doctor.PROFILE_LOCAL_SETTINGS}" in result.stdout
+
+
+def test_cli_node_failure_exits_one_without_address_or_stderr(env, monkeypatch):
+    calls = []
+    answers = {"192.0.2.31": RunResult(255, b"", f"no route {PLANTED_SECRET}".encode())}
+    monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls, answers))
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[2] == (
+        "FAIL  nodes  1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
+        "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
+    )
+    assert "192.0.2.31" not in result.stdout and "example.test" not in result.stdout
+    assert [argv[-1] for argv in calls] == ["version", "version"]
+
+
+def test_cli_json_nodes_entry(env):
+    data = json.loads(_doctor(env, ["--json"]).stdout)
+    (entry,) = [c for c in data["checks"] if c["name"] == "nodes"]
+    assert entry == {
+        "name": "nodes",
+        "state": "PASS",
+        "hint": "all 2 node(s) answer the node wrapper (protocol 2)",
+    }
+
+
+def test_cli_without_nodes_is_a_warn_and_runs_no_ssh(env, monkeypatch):
+    cfg = (env / "config.yaml").read_text(encoding="utf-8")
+    (env / "config.yaml").write_text(cfg.split("ssh_user:", 1)[0], encoding="utf-8")
+    monkeypatch.setattr(rhosp, "run_ssh", _fail_hard)
+    result = _doctor(env)
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[2] == f"WARN  nodes  {doctor.NODES_NONE}"
 
 
 USAGE_LINE = "ostack-agent doctor: invalid arguments (see 'ostack-agent doctor --help')\n"
@@ -1265,6 +1467,8 @@ def test_doctor_imports_no_process_socket_or_agent_module():
                 "ostack_agent.config.Config",
                 "ostack_agent.config.ConfigError",
                 "ostack_agent.config.load_config",
+                "ostack_agent.platform",
+                "ostack_agent.platform.rhosp",
             ), name
 
 
@@ -1347,3 +1551,4 @@ def test_agents_md_and_readme_mention_doctor():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "### `ostack-agent doctor`" in readme
     assert "| `ostack-agent doctor [--json]` |" in readme
+    assert "- `nodes`: with `platform: rhosp`" in readme

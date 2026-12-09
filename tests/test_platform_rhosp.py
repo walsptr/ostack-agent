@@ -111,9 +111,11 @@ def test_platform_adapter_is_abstract_with_fetch_logs():
 
 @pytest.mark.parametrize("module", [base, rhosp])
 def test_no_generic_command_method(module):
-    for cls in (PlatformAdapter, RhospAdapter):
+    expected = {"fetch_logs", "node_check", "cp_health"}
+    # RhospAdapter adds only the fixed ``version`` request of every node.
+    for cls, extra in ((PlatformAdapter, set()), (RhospAdapter, {"wrapper_versions"})):
         public = {n for n in dir(cls) if not n.startswith("_")}
-        assert public == {"fetch_logs", "node_check", "cp_health"}
+        assert public == expected | extra
     source = inspect.getsource(module)
     for word in ("shell=True", "os.system", "Popen", "def run_command", "def exec"):
         assert word not in source
@@ -548,7 +550,6 @@ def test_crlf_and_missing_final_newline():
     "remote",
     [
         "cat etc",
-        "version",
         "list-services",
         "check",
         "check cat",
@@ -1406,4 +1407,167 @@ def test_invalid_log_timezone_rejected_before_runner():
     with pytest.raises(PlatformError, match="invalid log_timezone in config") as info:
         a.fetch_logs(SVC, since=HOUR)
     assert "etc" not in str(info.value)
+    assert runner.calls == []
+
+
+# --------------------------------------------------------------------------
+# R3-24c: wrapper ``version`` request and RhospAdapter.wrapper_versions
+# --------------------------------------------------------------------------
+
+INSTALL_VARS = ROOT / "node-wrapper" / "install-vars.yml"
+VERSION_OUT = b"ostack-node-wrapper 2\n"
+
+
+def test_version_command_and_argv():
+    assert rhosp.version_command() == "version"
+    assert "version" in rhosp.REMOTE_COMMANDS
+    argv = ssh_argv(N0, "ostack-ro", rhosp.version_command())
+    expected = ["ssh", *EXPECTED_OPTS, "-l", "ostack-ro", "--", "compute-0.example.test"]
+    assert argv == expected + ["version"]
+    assert ssh_argv(N1, None, "version") == ["ssh", *EXPECTED_OPTS, "--", "192.0.2.21", "version"]
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "version x",
+        "version version",
+        "versionx",
+        "version ",
+        " version",
+        "version 2",
+        "version -v",
+        "Version",
+        "version;id",
+        "version\n",
+    ],
+)
+def test_ssh_argv_rejects_version_with_anything_else(remote):
+    with pytest.raises(ValueError):
+        ssh_argv(N0, "ostack-ro", remote)
+
+
+def _wrapper_version_line():
+    text = WRAPPER.read_text(encoding="utf-8")
+    version = re.search(r"^readonly VERSION=(\d+)$", text, re.MULTILINE)
+    case = re.search(r"^    version\)\n(.*?)^        ;;$", text, re.MULTILINE | re.DOTALL)
+    assert version is not None and case is not None
+    (echo,) = re.findall(r'^        echo "(.*)"$', case.group(1), re.MULTILINE)
+    return echo.replace("$VERSION", version.group(1))
+
+
+def test_wrapper_version_line_identical_to_wrapper_and_install_vars():
+    assert rhosp.WRAPPER_VERSION_LINE == "ostack-node-wrapper 2"
+    assert rhosp.WRAPPER_VERSION_LINE == _wrapper_version_line()
+    vars_text = INSTALL_VARS.read_text(encoding="utf-8")
+    (value,) = re.findall(r"^ostack_wrapper_version_output: (.*)$", vars_text, re.MULTILINE)
+    assert value.strip() == rhosp.WRAPPER_VERSION_LINE
+
+
+def _versions(responses, cfg=CFG):
+    a, runner = adapter(responses, cfg=cfg)
+    return a.wrapper_versions(), runner
+
+
+def test_wrapper_versions_all_ok_in_config_order():
+    result, runner = _versions({N0.address: ok(VERSION_OUT), N1.address: ok(VERSION_OUT)})
+    assert result == (
+        rhosp.WrapperVersion("compute-0", rhosp.VERSION_OK),
+        rhosp.WrapperVersion("compute-1", rhosp.VERSION_OK),
+    )
+    assert runner.calls == [
+        ssh_argv(N0, "ostack-ro", "version"),
+        ssh_argv(N1, "ostack-ro", "version"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b"ostack-node-wrapper 2",
+        b"ostack-node-wrapper 2\n",
+        b"ostack-node-wrapper 2\nextra line\n",
+    ],
+)
+def test_wrapper_versions_ok_first_line(stdout):
+    result, _ = _versions({N0.address: ok(stdout), N1.address: ok(stdout)})
+    assert {r.status for r in result} == {rhosp.VERSION_OK}
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b"",
+        b"\n",
+        b"ostack-node-wrapper 1\n",
+        b"ostack-node-wrapper 3\n",
+        b"ostack-node-wrapper 2 \n",
+        b"ostack-node-wrapper 2\r\n",
+        b" ostack-node-wrapper 2\n",
+        b"ostack-node-wrapper\t2\n",
+        b"ostack-node-wrapper 2\x1b[0m\n",
+        "ostack-node-wrapper 2é\n".encode(),
+        b"\xffostack-node-wrapper 2\n",
+        b"password=" + EVIL.encode() + b"\nostack-node-wrapper 2\n",
+        b"x" * (rhosp.MAX_VERSION_BYTES + 10) + b"\nostack-node-wrapper 2\n",
+        b"ostack-node-wrapper 2" + b"x" * rhosp.MAX_VERSION_BYTES,
+    ],
+)
+def test_wrapper_versions_other_output_is_mismatch_and_not_kept(stdout):
+    result, _ = _versions({N0.address: ok(stdout), N1.address: ok(VERSION_OUT)})
+    assert result[0] == rhosp.WrapperVersion("compute-0", rhosp.VERSION_MISMATCH, None)
+    assert result[1].status == rhosp.VERSION_OK
+    assert EVIL not in repr(result)
+
+
+def test_wrapper_versions_line_at_the_byte_cap_is_ok():
+    stdout = VERSION_OUT + b"y" * rhosp.MAX_VERSION_BYTES
+    result, _ = _versions({N0.address: ok(stdout), N1.address: ok(stdout)})
+    assert {r.status for r in result} == {rhosp.VERSION_OK}
+
+
+@pytest.mark.parametrize(
+    "response, message",
+    [
+        (RunResult(2, b"", b"rejected"), "request rejected by node wrapper"),
+        (RunResult(1, VERSION_OUT, b""), "node wrapper version failed (exit 1)"),
+        (RunResult(126, b"", b""), "node wrapper version failed (exit 126)"),
+        (RunResult(255, b"", b"Permission denied (publickey)."), None),
+        (subprocess.TimeoutExpired(["ssh"], 60), "ssh timed out after 60s"),
+        (FileNotFoundError("ssh"), "ssh client not found"),
+        (PermissionError("ssh"), "ssh could not be started"),
+    ],
+)
+def test_wrapper_versions_failures(response, message):
+    result, runner = _versions({N0.address: response, N1.address: ok(VERSION_OUT)})
+    assert result[0].node == "compute-0"
+    assert result[0].status == rhosp.VERSION_FAILED
+    if message is not None:
+        assert result[0].error == message
+    else:
+        assert result[0].error.startswith("ssh failed")
+    assert result[1] == rhosp.WrapperVersion("compute-1", rhosp.VERSION_OK)
+    assert len(runner.calls) == 2  # one failure does not stop the others
+
+
+def test_wrapper_versions_ssh_error_is_redacted():
+    stderr = b"oops password=" + EVIL.encode()
+    result, _ = _versions({N0.address: RunResult(255, b"", stderr), N1.address: ok(VERSION_OUT)})
+    assert EVIL not in (result[0].error or "")
+
+
+@pytest.mark.parametrize(
+    "cfg, error",
+    [
+        (Config(platform="rhosp", nodes=(N0, Node(name="bad", address="-oProxy=x"))), None),
+        (Config(platform="rhosp", ssh_user="-oProxy", nodes=(N0, N1)), None),
+        (Config(platform="rhosp"), "no nodes configured"),
+    ],
+)
+def test_wrapper_versions_validates_before_running(cfg, error):
+    a, runner = adapter({}, cfg=cfg)
+    with pytest.raises(PlatformError) as info:
+        a.wrapper_versions()
+    if error is not None:
+        assert str(info.value) == error
     assert runner.calls == []
