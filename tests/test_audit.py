@@ -363,6 +363,11 @@ def test_record_tool_signature_has_no_output_parameter():
         ("0", -1, None, None),
         (None, float("nan"), None, None),
         (2, "3", 2, None),
+        (2**31 - 1, 0, 2**31 - 1, 0),
+        (-(2**31), 0, -(2**31), 0),
+        (2**31, 0, None, 0),
+        (-(2**31) - 1, 0, None, 0),
+        (10**40, 0, None, 0),
     ],
 )
 def test_tool_values_are_typed(home, exit_code, duration, want_exit, want_ms):
@@ -370,6 +375,38 @@ def test_tool_values_are_typed(home, exit_code, duration, want_exit, want_ms):
     (rec,) = records(log_path(home))
     assert rec["exit"] == want_exit
     assert rec["duration_ms"] == want_ms
+
+
+def test_huge_exit_code_is_null_not_a_write_error(home):
+    make_log(home).record_tool("s", ["detect"], 2**64, 0)
+    (rec,) = records(log_path(home))
+    assert rec["exit"] is None
+
+
+def test_new_session_id_is_random_hex():
+    ids = {audit.new_session_id() for _ in range(50)}
+    assert len(ids) == 50
+    for sid in ids:
+        assert re.fullmatch(r"[0-9a-f]{16}", sid)
+
+
+def test_audit_session_writes_both_records_with_one_id(home):
+    session = audit.AuditSession(make_log(home), "openai-compat")
+    session.question("m1", "q?")
+    session.tool(["ostack", "detect"], 0, 0.25)
+    q, t = records(log_path(home))
+    assert q["session"] == t["session"] == session.session_id
+    assert q["provider"] == "openai-compat"
+    assert q["model"] == "m1"
+    assert t["argv"] == ["ostack", "detect"]
+    assert t["duration_ms"] == 250
+
+
+def test_audit_session_keeps_a_given_id(home):
+    session = audit.AuditSession(make_log(home), "p", session_id="fixed-id")
+    session.question("m", "q")
+    (rec,) = records(log_path(home))
+    assert rec["session"] == "fixed-id"
 
 
 def test_non_string_values_become_null(home):
@@ -636,6 +673,7 @@ def test_module_imports_only_stdlib_redact_and_token_home():
             "os",
             "pwd",
             "re",
+            "secrets",
             "stat",
             "time",
             "typing",
@@ -691,6 +729,9 @@ READ_TOOL_PATHS = [
     "config.py",
     "cphealth.py",
     "osc.py",
+    "rhoso_pods.py",
+    "rhoso_status.py",
+    "exit_signals.py",
     "api",
     "platform",
 ]
@@ -711,12 +752,13 @@ def test_read_tool_modules_do_not_import_audit():
         assert not re.search(r"\baudit\b", path.read_text(encoding="utf-8")), path
 
 
-def test_no_package_module_uses_the_writer_yet():
-    # Wiring comes in M5.4 item 1b; until then nothing imports the writer.
+def test_only_agent_app_imports_the_writer():
+    # M5.4 item 1b: openai-compat `ask` and line chat; 1c adds the TUI and
+    # the claude-code paths.
     users = [
         path.relative_to(PKG).as_posix()
         for path in PKG.rglob("*.py")
         if path.name != "audit.py"
         and re.search(r"ostack_agent\.audit|from \.? *import audit|\baudit\.", path.read_text())
     ]
-    assert users == []
+    assert users == ["agent_app.py"]

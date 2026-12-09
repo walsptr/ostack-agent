@@ -39,6 +39,10 @@ Every failure is an :class:`AuditError` with one of the fixed ``ERR_*``
 messages (never a path, value or traceback). Standard library plus
 ``redact`` and ``provider_token`` only; no process; must never be imported
 by a read tool module.
+
+:class:`AuditSession` binds one log to one random session id
+(:func:`new_session_id`) and one provider name; the agent application makes one per
+``ask`` process and per line chat (openai-compat, M5.4 item 1b).
 """
 
 import datetime
@@ -47,6 +51,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import stat
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -70,6 +75,11 @@ MAX_LABEL_CHARS = 128
 TRUNCATED = "...[truncated]"
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+
+# ``exit`` is a 32-bit signed value; anything outside is recorded as null.
+EXIT_MIN = -(2**31)
+EXIT_MAX = 2**31 - 1
+SESSION_ID_BYTES = 8
 
 UNSET_LOGINUID = 4294967295
 LOGINUID_PATH = "/proc/self/loginuid"
@@ -239,6 +249,8 @@ def clean_argv(argv: Sequence[object], arg_chars: int = MAX_ARG_CHARS) -> List[s
 
 def _exit_code(value: object) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < EXIT_MIN or value > EXIT_MAX:
         return None
     return value
 
@@ -555,3 +567,29 @@ class AuditLog:
                 fcntl.flock(dir_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
+
+
+def new_session_id() -> str:
+    """A random session id: :data:`SESSION_ID_BYTES` bytes as lowercase hex."""
+    return secrets.token_hex(SESSION_ID_BYTES)
+
+
+class AuditSession:
+    """The audit records of one agent session: one log, one id, one provider.
+
+    The id stays the same for the whole session (``/clear`` and ``/model``
+    do not change it). Both methods raise :class:`AuditError` only.
+    """
+
+    def __init__(self, log: AuditLog, provider: str, session_id: Optional[str] = None) -> None:
+        self.log = log
+        self.provider = provider
+        self.session_id = session_id if session_id is not None else new_session_id()
+
+    def question(self, model: object, question: object) -> None:
+        """Append the ``question`` record of one question sent to the provider."""
+        self.log.record_question(self.session_id, self.provider, model, question)
+
+    def tool(self, argv: object, exit_code: object, duration_s: object) -> None:
+        """Append the ``tool`` record of one finished tool call (never its output)."""
+        self.log.record_tool(self.session_id, argv, exit_code, duration_s)

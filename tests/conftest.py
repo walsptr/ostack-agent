@@ -30,12 +30,26 @@ installed Claude CLI at ``~/.local/bin/claude`` and for the user settings
 when ``HOME`` is unset) returns a directory that does not exist, so no test
 picks up a real installed ``claude`` or reads the real user settings; tests
 pass ``home_dir`` to ``preflight`` when they need a home.
+
+The default audit log of ``ostack-agent ask``/``chat``
+(``agent_app.new_audit_log``) writes under a temporary home of its own, so
+no test ever writes the real ``~/.local/state/ostack-agent``; tests of the
+audit wiring pass ``audit=`` or install their own. That fixture only works
+in-process: a test that runs ``ask``/``chat`` in a child interpreter must give
+the child its own log under a temporary home. As a last line of defence the
+whole session fails when the real ``~/.local/state/ostack-agent`` (looked up
+in the passwd database, read with ``lstat`` only) differs after the run.
 """
+
+import os
+import pwd
+from typing import Dict, Optional, Tuple
 
 import pytest
 
 from ostack_agent import agent_app, cli, launcher, provider_token
 from ostack_agent import detect as platform_detect
+from ostack_agent.audit import AuditLog
 from ostack_agent.detect import Detection
 
 
@@ -95,3 +109,46 @@ def _no_stored_provider_token(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _no_real_launcher_home(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(launcher, "_home_dir", lambda uid: "/nonexistent/ostack-test-passwd-home")
+
+
+@pytest.fixture(autouse=True)
+def _temporary_audit_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    def new_audit_log() -> AuditLog:
+        home = tmp_path_factory.mktemp("audit-home")
+        return AuditLog(home=str(home))
+
+    monkeypatch.setattr(agent_app, "new_audit_log", new_audit_log)
+
+
+def _real_audit_state() -> Optional[Dict[str, Tuple[int, int, int]]]:
+    """``name -> (inode, size, mtime_ns)`` of the real audit directory (lstat only)."""
+    try:
+        home = pwd.getpwuid(os.geteuid()).pw_dir
+    except KeyError:
+        return None
+    directory = os.path.join(home, ".local", "state", "ostack-agent")
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return {}
+    state = {}
+    for name in names:
+        try:
+            st = os.lstat(os.path.join(directory, name))
+        except OSError:
+            continue
+        state[name] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return state
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _real_audit_log_untouched():
+    before = _real_audit_state()
+    yield
+    after = _real_audit_state()
+    if before != after:
+        pytest.fail(
+            "the test run wrote the real ~/.local/state/ostack-agent audit log", pytrace=False
+        )

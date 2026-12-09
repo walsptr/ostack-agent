@@ -7,6 +7,7 @@ All keys below are fake values.
 """
 
 import io
+import json
 import os
 import re
 import subprocess  # noqa: S404 - real-interpreter exit status tests
@@ -660,14 +661,26 @@ def test_silence_ignores_streams_without_a_file_descriptor():
 
 
 # Real interpreter: the exit status after a failed write must be 1, not the
-# 120 that Python uses when the final flush of stdout/stderr fails.
+# 120 that Python uses when the final flush of stdout/stderr fails. The
+# conftest fixtures do not reach the child: its audit log is an explicit
+# AuditLog under the temporary home in argv[2], and the passwd home lookup
+# fails, so no default log can ever reach the real home.
 CHILD_SCRIPT = """
 import functools
 import sys
 
-from ostack_agent import agent_app, launcher
+from ostack_agent import agent_app, launcher, provider_token
 from ostack_agent.agent.provider import Provider, TextDelta
+from ostack_agent.audit import AuditLog
 from ostack_agent.config import load_config
+
+
+def no_real_home():
+    raise KeyError("the child must not use the real home")
+
+
+provider_token.passwd_home = no_real_home
+agent_app.new_audit_log = no_real_home
 
 
 class Stub(Provider):
@@ -678,7 +691,11 @@ class Stub(Provider):
 preflight = functools.partial(
     launcher.agent_preflight, geteuid=lambda: 1001, username=lambda uid: "ostack-agent"
 )
-kw = dict(provider_factory=lambda cfg, env: Stub(), preflight=preflight)
+kw = dict(
+    provider_factory=lambda cfg, env: Stub(),
+    preflight=preflight,
+    audit=AuditLog(home=sys.argv[2]),
+)
 cfg = load_config()
 if sys.argv[1] == "ask":
     code = agent_app.run_ask(cfg, "is the control plane healthy?", **kw)
@@ -695,11 +712,17 @@ def _child_env(env: Dict[str, Any]) -> Dict[str, str]:
     return child
 
 
+def _child_audit_file(env: Dict[str, Any]) -> Path:
+    return env["tmp"] / "child-home" / ".local" / "state" / "ostack-agent" / "audit.jsonl"
+
+
 def _run_child(env: Dict[str, Any], mode: str, stdout: Any, stderr: Any) -> int:
     script = env["tmp"] / "child.py"
     script.write_text(CHILD_SCRIPT, encoding="utf-8")
+    home = env["tmp"] / "child-home"
+    home.mkdir(mode=0o700, exist_ok=True)
     proc = subprocess.run(  # noqa: S603 - fixed argv, test interpreter
-        [sys.executable, str(script), mode],
+        [sys.executable, str(script), mode, str(home)],
         input=b"q1\nq2\n",
         stdout=stdout,
         stderr=stderr,
@@ -748,6 +771,10 @@ def test_real_process_full_device_exits_1(env, mode, stream):
 @pytest.mark.parametrize("mode", ["ask", "chat"])
 def test_real_process_happy_path_exits_0(env, mode):
     assert _run_child(env, mode, subprocess.DEVNULL, subprocess.DEVNULL) == 0
+    # The child wrote its audit records under the temporary home.
+    lines = _child_audit_file(env).read_text(encoding="ascii").splitlines()
+    questions = [json.loads(line)["question"] for line in lines]
+    assert questions == (["is the control plane healthy?"] if mode == "ask" else ["q1", "q2"])
 
 
 def test_prompt_write_failure_is_an_output_failure(env, monkeypatch):

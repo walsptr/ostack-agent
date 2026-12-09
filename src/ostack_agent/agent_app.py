@@ -114,6 +114,17 @@ the one ``claude`` reported (``-`` before the first turn).
 chat (``run_tui_claude_code`` in ``tui/run.py``), which closes the
 session on every exit path.
 
+Audit log (openai-compat ``ask`` and line ``chat``, M5.4 item 1b): one
+:class:`~ostack_agent.audit.AuditSession` per ``ask`` process and per chat
+(one random session id, kept across ``/clear`` and ``/model``) on the
+``audit`` argument or :func:`new_audit_log`. Each question that is sent is
+written as a ``question`` record (provider, active model) before the
+provider is asked; each answered tool call as a ``tool`` record
+(:func:`audit_argv`, exit code, duration), never its output. Fail-closed: a
+question whose record cannot be written is not sent (:data:`AUDIT_QUESTION_FAILED`;
+``ask`` exits 1, chat goes on), a failed ``tool`` record stops the turn
+(:data:`AUDIT_TOOL_FAILED`, ``error``). ``eval`` never writes it.
+
 Exit codes of ``ask``: 0 when the turn is done; 1 when it stopped otherwise
 (``max_steps``, ``timeout``, ``error``) with one fixed stderr line, and for
 preflight, config and provider setup errors; 2 for an invalid question
@@ -201,6 +212,7 @@ from ostack_agent.agent.provider import (
 )
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.transcript import DEFAULT_TITLE, clean_text, render_markdown
+from ostack_agent.audit import AuditError, AuditLog, AuditSession
 from ostack_agent.config import AgentConfig, Config, ConfigError, load_config
 from ostack_agent.exit_signals import SignalInterrupt
 from ostack_agent.export import ExportError, write_export
@@ -308,6 +320,9 @@ SKILLS_UNUSABLE = f"{PROG}: the skills directory cannot be used"
 TURN_NOT_STARTED = f"{PROG}: cannot start the turn ({{name}})"
 TURN_STOPPED = f"{PROG}: turn stopped ({{reason}})"
 INTERRUPTED = f"{PROG}: interrupted"
+# Fail-closed audit (M5.4 item 1b): fixed lines, never a path or error text.
+AUDIT_QUESTION_FAILED = f"{PROG}: audit log unavailable; question not sent"
+AUDIT_TOOL_FAILED = f"{PROG}: audit log unavailable; turn stopped"
 CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
 # The tips line of the line-based chat banner.
 LINE_TIPS = "/help for commands, /exit to leave"
@@ -369,6 +384,12 @@ def load_provider_token() -> Optional[str]:
     return provider_token.load_token()
 
 
+def new_audit_log() -> AuditLog:
+    """The default audit log of ``ask``/``chat`` (looked up at call time;
+    tests/conftest.py replaces it with one under a temporary home)."""
+    return AuditLog()
+
+
 def agent_loop_config() -> Optional[Config]:
     """The config when ``ostack-agent ask``/``chat`` use the agent loop, else None.
 
@@ -407,6 +428,37 @@ def _single_str(arguments: Any, key: str) -> Optional[Any]:
     if not isinstance(arguments, dict) or list(arguments.keys()) != [key]:
         return None
     return arguments[key]
+
+
+def audit_argv(call: ToolCall) -> List[Any]:
+    """The ``argv`` of the audit ``tool`` record of one tool call.
+
+    ``["ostack", *argv]`` for ``ostack`` with arguments exactly
+    ``{"argv": [...]}``, ``[name, value]`` for ``load_skill``/
+    ``read_reference`` with their single string argument, else ``[name]``
+    (invalid arguments or unknown tool: no value). The audit module redacts
+    and caps every element.
+    """
+    if call.name == OSTACK_TOOL_NAME:
+        argv = _single_str(call.arguments, "argv")
+        if isinstance(argv, list):
+            return [OSTACK_TOOL_NAME, *argv]
+    elif call.name in (LOAD_SKILL_TOOL_NAME, READ_REFERENCE_TOOL_NAME):
+        key = "name" if call.name == LOAD_SKILL_TOOL_NAME else "path"
+        value = _single_str(call.arguments, key)
+        if type(value) is str:
+            return [call.name, value]
+    return [call.name]
+
+
+def audit_question(console: "Console", audit: AuditSession, model: Any, question: str) -> bool:
+    """Write the ``question`` record; False (one fixed stderr line) when it fails."""
+    try:
+        audit.question(model, question)
+    except AuditError:
+        console.err(AUDIT_QUESTION_FAILED)
+        return False
+    return True
 
 
 def tool_call_line(call: ToolCall, secrets: Sequence[str] = ()) -> str:
@@ -719,6 +771,7 @@ def _turn(
     messages: Sequence[Message],
     clock: Callable[[], float],
     progress: bool = False,
+    audit: Optional[AuditSession] = None,
 ) -> TurnResult:
     """One turn with the tool lines on stderr (TypeError/ValueError if not started).
 
@@ -726,8 +779,33 @@ def _turn(
     a tool call is printed on stderr as one :func:`progress_line` before
     the first tool call line of that step; the text of the last step (the
     answer) is never printed here.
+
+    With ``audit`` every tool call that gets a :class:`ToolOutput` is
+    written as one ``tool`` record (:func:`audit_argv`, the exit code and
+    the duration; never the output). The duration is measured with the
+    same ``clock`` up to the output, from the later of the call event and
+    the previous event of the turn: the calls of one step run one after
+    the other once the step has streamed, so a call never counts the
+    stream tail or the calls before it. A failed write prints
+    :data:`AUDIT_TOOL_FAILED` and raises in the callback, so the loop stops
+    the turn (``error``) and runs no further tool.
     """
     pending: List[str] = []
+    # Tool calls seen but not answered yet, in order: (id, argv).
+    started: List[Tuple[str, List[Any]]] = []
+    # Clock reading at the end of the last event handled (audit only).
+    last_event = [0.0]
+
+    def record_tool(session: AuditSession, output: ToolOutput) -> None:
+        ids = [call_id for call_id, _argv in started]
+        if output.tool_call_id not in ids:
+            return
+        _call_id, argv = started.pop(ids.index(output.tool_call_id))
+        try:
+            session.tool(argv, output.exit_code, clock() - last_event[0])
+        except AuditError:
+            console.err(AUDIT_TOOL_FAILED)
+            raise
 
     def flush() -> None:
         if pending:
@@ -747,6 +825,12 @@ def _turn(
             # Kept until the step shows whether it calls a tool.
             pending.append(event.text)
         # Otherwise TextDelta is not printed live; the answer is redacted at the end.
+        if audit is not None:
+            if isinstance(event, ToolCall):
+                started.append((event.id, audit_argv(event)))
+            elif isinstance(event, ToolOutput):
+                record_tool(audit, event)
+            last_event[0] = clock()
 
     return run_turn(
         provider,
@@ -798,13 +882,16 @@ def run_ask(
     provider_factory: Optional[ProviderFactory] = None,
     preflight: Optional[AgentPreflightFn] = None,
     clock: Callable[[], float] = time.monotonic,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Answer one question with the agent loop; return the exit code.
 
     ``provider_factory`` defaults to ``OpenAICompatProvider.from_config``,
-    ``preflight`` to :func:`ostack_agent.launcher.agent_preflight` and
-    ``out``/``err`` to stdout/stderr (all looked up at call time, so tests
-    can replace them).
+    ``preflight`` to :func:`ostack_agent.launcher.agent_preflight`,
+    ``out``/``err`` to stdout/stderr and ``audit`` to :func:`new_audit_log`
+    (all looked up at call time, so tests can replace them). The question
+    is written to the audit log (one new session id) before it is sent; when
+    that fails nothing is sent and the exit code is 1.
     """
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
     console = Console(_stdout if out is None else out, write_stderr if err is None else err, ())
@@ -818,6 +905,7 @@ def run_ask(
             console.err(NOT_OPENAI_COMPAT)
             return ERROR_EXIT
         console.secrets = tuple(agent_secrets(agent_cfg, environ))
+        session = AuditSession(audit if audit is not None else new_audit_log(), PROVIDER_NAME)
         code = _ask(
             cfg,
             agent_cfg,
@@ -829,6 +917,7 @@ def run_ask(
             provider_factory,
             preflight,
             clock,
+            session,
         )
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
@@ -849,14 +938,24 @@ def _ask(
     provider_factory: ProviderFactory,
     preflight: AgentPreflightFn,
     clock: Callable[[], float],
+    audit: AuditSession,
 ) -> int:
     ready = setup_agent(cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight)
     if ready is None:
         return ERROR_EXIT
     provider, skills = ready
+    if not audit_question(console, audit, agent_cfg.model, question):
+        return ERROR_EXIT
     try:
         result = _turn(
-            console, provider, skills, agent_cfg, build_messages(question), clock, progress=True
+            console,
+            provider,
+            skills,
+            agent_cfg,
+            build_messages(question),
+            clock,
+            progress=True,
+            audit=audit,
         )
     except (TypeError, ValueError) as exc:
         console.err(TURN_NOT_STARTED.format(name=type(exc).__name__))
@@ -1761,6 +1860,7 @@ def run_chat(
     now: Optional[Clock] = None,
     columns: Optional[Columns] = None,
     spinner_factory: Optional[SpinnerFactory] = None,
+    audit: Optional[AuditLog] = None,
 ) -> int:
     """Line-based chat with the agent loop; return the exit code.
 
@@ -1770,8 +1870,11 @@ def run_chat(
     ``/export`` (default: the current UTC time), ``columns`` the banner width
     (default :func:`stderr_columns`). ``spinner_factory()`` makes the
     spinner of one turn or None (default: :func:`default_line_spinner` with
-    the default stderr writer, none with an injected ``err``). Other
-    defaults as in :func:`run_ask`.
+    the default stderr writer, none with an injected ``err``). ``audit``
+    (default :func:`new_audit_log`) gets one session id for the whole chat
+    (kept across ``/clear`` and ``/model``); a question whose record cannot
+    be written is not sent and the chat goes on. Other defaults as in
+    :func:`run_ask`.
     """
     spinner = _spinner_factory(spinner_factory, err)
     provider_factory, preflight, environ = resolve_defaults(provider_factory, preflight, environ)
@@ -1784,6 +1887,7 @@ def run_chat(
             console.err(NOT_OPENAI_COMPAT)
             return ERROR_EXIT
         console.secrets = tuple(agent_secrets(agent_cfg, environ))
+        session = AuditSession(audit if audit is not None else new_audit_log(), PROVIDER_NAME)
         ready = setup_agent(
             cfg, agent_cfg, allow_user, environ, console, provider_factory, preflight
         )
@@ -1803,6 +1907,7 @@ def run_chat(
             exporter,
             model_provider_for(agent_cfg, environ, provider_factory),
             spinner,
+            session,
         )
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
@@ -1821,9 +1926,13 @@ def _chat_loop(
     exporter: "Exporter",
     model_provider: Optional[ModelProvider] = None,
     spinner: Optional[SpinnerFactory] = None,
+    audit: Optional[AuditSession] = None,
 ) -> int:
     """The line-based openai-compat chat; ``model_provider(name)`` builds the
-    provider for ``/model NAME`` (None: ``/model`` only lists)."""
+    provider for ``/model NAME`` (None: ``/model`` only lists). With
+    ``audit`` each question is recorded (with the active model) before its
+    turn and each tool call during it; a failed question record skips the
+    turn."""
     # None: no conversation yet (the next turn starts with build_messages).
     history: Optional[List[Message]] = None
     # The /model allowlist is fixed for the session: a switch replaces only
@@ -1870,8 +1979,10 @@ def _chat_loop(
             console.err(CONVERSATION_TOO_LONG)
             continue
         try:
+            if audit is not None and not audit_question(console, audit, agent_cfg.model, text):
+                continue
             with turn_spinner(console, spinner):
-                result = _turn(console, provider, skills, agent_cfg, messages, clock)
+                result = _turn(console, provider, skills, agent_cfg, messages, clock, audit=audit)
             answer = _answer(result)
             if answer:
                 console.out(answer)
