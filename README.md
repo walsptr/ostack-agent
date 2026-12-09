@@ -656,8 +656,59 @@ the script was not used, create the same key as `ostack-agent`:
 ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ostack_ro -C ostack-agent-ro
 ```
 
-Install its public key on the nodes (INSTALL.md step 3) and tell ssh to use
-it for the node addresses in `~/.ssh/config` of `ostack-agent`:
+Install its public key on the nodes (INSTALL.md step 3). Then add the host
+keys of the nodes and the ssh settings for them to `ostack-agent`.
+
+#### Trust the node host keys with the script (primary way)
+
+After step 4, run `runtime/write-agent-ssh-trust.sh` as the `stack` user on
+the director (not as root and not as `ostack-agent`):
+
+```bash
+runtime/write-agent-ssh-trust.sh
+# or, with an explicit inventory:
+runtime/write-agent-ssh-trust.sh --inventory ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml
+```
+
+It picks the inventory like `write-agent-config.sh` (`--inventory PATH`,
+absolute, or the only `~/overcloud-deploy/*/tripleo-ansible-inventory.yaml`),
+lists it once with `ansible-inventory --list` (kept in memory only, never
+written to a file) and strips it as you with `runtime/minimize-inventory.py`
+and `runtime/node-host-keys.py targets` to the `Controller` and `Compute*`
+nodes and their `ctlplane_ip`. The host keys are read from the nodes
+themselves, as you, over the `tripleo-admin` channel the inventory already
+trusts, with exactly one ad-hoc Ansible call that may only read one public
+file (no become option, no other module, under a 300 s timeout):
+
+```bash
+ansible -i <inventory> --one-line -m ansible.builtin.slurp \
+  -a 'src=/etc/ssh/ssh_host_ed25519_key.pub' <Controller and Compute hosts>
+```
+
+The keys are never scanned from the network (no trust on first use).
+`runtime/node-host-keys.py keys` turns that output into one
+`<ctlplane_ip> ssh-ed25519 <key>` line per node; a node unreachable or
+failed, missing, or without exactly one valid ed25519 key stops the script
+(exit 1) before anything reaches `ostack-agent`. The lines are piped to
+`python -I -m ostack_agent.ssh_writer preview` run as `ostack-agent`
+(`sudo -n /usr/sbin/runuser`), which shows the keys to add and the managed
+`~/.ssh/config` block (`User ostack-ro`, `IdentityFile
+~/.ssh/id_ed25519_ostack_ro`, `IdentitiesOnly`, `StrictHostKeyChecking`,
+`BatchMode`). A conflict (another key or another `Host`/`Match` entry for a
+node address) stops the script without a prompt: check it by hand, the
+writer never replaces a key. Otherwise the script asks for confirmation on
+the terminal (only `y`/`yes` continues; there is no option to skip it) and
+pipes the same lines to `... ssh_writer write`, which updates
+`~ostack-agent/.ssh/known_hosts` and `~ostack-agent/.ssh/config` (mode 600,
+atomic, a changed file is backed up first). Running it again is safe: keys
+already present and an unchanged block are left as they are. Exit 0 =
+written, 1 = failed, conflict or not confirmed, 2 = usage error (argument
+values are never echoed) or wrong user.
+
+#### Manual steps (reference)
+
+Tell ssh to use the key for the node addresses in `~/.ssh/config` of
+`ostack-agent`:
 
 ```text
 Host 192.0.2.*
