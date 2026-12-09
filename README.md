@@ -261,7 +261,8 @@ What `setup-runtime-user.sh` does:
 Everything inside the home is created by `ostack-agent` itself, and no sudo
 rule or extra group is ever added. The script is safe to run again: existing
 items (user, deploy copy, venv, key, Claude CLI, `clouds.yaml`) are kept, never
-overwritten, so a rerun does not upgrade the deploy copy or the venv. Exit
+overwritten, so a rerun does not upgrade the deploy copy or the venv (see
+[Upgrade](#upgrade-setup-runtime-usersh---upgrade) below). Exit
 codes: `0` ok, `1` stopped for safety or final check failed, `2` usage error
 or not run as root.
 
@@ -275,6 +276,50 @@ TripleO note: on the director the default sudoers rule for `stack` only
 allows `(root)`, so `sudo -u`/`sudo -iu` to `ostack-agent` asks for a
 password. That is why this README uses `sudo runuser` (sudo to root, then
 `runuser` to `ostack-agent`); do not add a sudoers rule for it.
+
+#### Upgrade: `setup-runtime-user.sh --upgrade`
+
+To move an existing installation to a newer checkout of this repository,
+update the checkout and run:
+
+```sh
+sudo runtime/setup-runtime-user.sh --upgrade
+sudo runtime/setup-runtime-user.sh --upgrade --no-extras   # without [osc,tui]
+```
+
+The user `ostack-agent` must already exist; otherwise the script exits 1
+with `run without --upgrade first` and changes nothing (no `useradd`). The
+same sudoers and user checks as a first run apply (uid 0, `wheel`,
+supplementary groups, home). `--upgrade` may be given once and cannot be
+combined with `--claude-binary` or `--claude-version` (exit 2 before any
+change).
+
+What is updated, every step as `ostack-agent` (root only reads the
+checkout):
+
+- Deploy copy `~/ostack-agent`: the same items as a first run are extracted
+  into a new temporary directory of `ostack-agent` in its home, then the
+  current copy is renamed to `~/ostack-agent.previous` and the new one
+  renamed into place (`mv -T`; no file is written over an old one). A
+  symlink at `~/ostack-agent`, or an `~/ostack-agent.previous` left by an
+  earlier upgrade, stops the script (exit 1) without any change. When the
+  extraction fails the temporary directory is removed and the old copy
+  stays as it was.
+- Virtualenv `~/venv`: the package is reinstalled from the new deploy copy
+  even when its version did not change (`pip install --upgrade` of
+  `~/ostack-agent[osc,tui]`, then `pip install --force-reinstall --no-deps`
+  of the package alone; without the extras with `--no-extras`). A missing
+  venv is created as in a first run. The previous deploy copy is removed
+  only after pip succeeds; when pip fails the script exits 1 and keeps it
+  in `~/ostack-agent.previous` (check it, remove it as `ostack-agent`, then
+  rerun `--upgrade`).
+- The final check of the `/home/stack` secrets still runs (`FAIL` → exit 1).
+
+What `--upgrade` never touches: `~/.config/ostack-agent/` (`config.yaml`,
+provider token), `~/.config/openstack/clouds.yaml` (neither read nor
+`chmod`), `~/.ssh/` (keys, `known_hosts`, `config`; no `ssh-keygen`), the
+public key copy `/var/lib/ostack-agent/ostack-ro.pub`, the Claude CLI
+`~/.local/bin/claude` and the audit log in `~/.local/state/ostack-agent/`.
 
 ### 2. Reader application credential (operator, human step)
 

@@ -56,6 +56,28 @@
 #     the stack user; prints FAIL and exits 1 otherwise (it never changes
 #     permissions under /home/stack)
 #
+# --upgrade updates an existing installation to this checkout instead. The
+# user must already exist (else exit 1 "run without --upgrade first", no
+# useradd and nothing changed) and passes the same sudoers and user checks.
+# Only the deploy copy and the venv are updated, as the agent: the
+# DEPLOY_ITEMS are extracted into a new temporary directory of the agent in
+# its home, the current ~/ostack-agent is renamed to the fixed path
+# ~/ostack-agent.previous and the new directory renamed into its place
+# (mv -T, nothing is written over the old files). A symlink at
+# ~/ostack-agent or an existing ~/ostack-agent.previous stops (exit 1)
+# without any change; a failed extraction removes the temporary directory
+# and keeps the old copy. An existing venv gets the package reinstalled from
+# the new copy even when the version is unchanged (pip install --upgrade,
+# then --force-reinstall --no-deps of the package alone), with the [osc,tui]
+# extras unless --no-extras; a missing venv is created as in a first run.
+# The previous copy is removed only after pip succeeds; when pip fails it is
+# kept at ~/ostack-agent.previous (exit 1). The upgrade never touches
+# ~/.config/ostack-agent (config.yaml, provider token), clouds.yaml (neither
+# read nor chmod), ~/.ssh (keys, known_hosts, config; no ssh-keygen),
+# /var/lib/ostack-agent/ostack-ro.pub, ~/.local/bin/claude or the audit log
+# in ~/.local/state/ostack-agent. The final /home/stack check still runs.
+# --upgrade is not accepted with --claude-binary or --claude-version.
+#
 # Everything inside the user's home is created by the user itself (runuser
 # with a clean environment), so root never writes through paths that user
 # controls. The only root writes are useradd, the ownership/mode of the
@@ -63,7 +85,8 @@
 # /var/lib/ostack-agent (never a path given by an argument or environment).
 #
 # Options: -h|--help prints usage; --no-extras skips the [osc,tui] extras
-# (at most once); --claude-binary <path> installs the Claude CLI from that
+# (at most once); --upgrade updates the deploy copy and venv of an existing
+# user (at most once, see above); --claude-binary <path> installs the Claude CLI from that
 # file when it is missing (at most once); --claude-version
 # <stable|latest|X.Y.Z> picks the channel or version of the online install
 # (at most once, default stable, not with --claude-binary). Any other
@@ -79,6 +102,10 @@ umask 077
 readonly AGENT_USER=ostack-agent
 readonly AGENT_HOME=/home/ostack-agent
 readonly DEPLOY_DIR="$AGENT_HOME/ostack-agent"
+# --upgrade: fixed path of the previous deploy copy (kept until pip succeeds)
+# and mktemp template of the new one, both in the agent's home.
+readonly PREV_DEPLOY_DIR="$AGENT_HOME/ostack-agent.previous"
+readonly NEW_DEPLOY_TEMPLATE="$AGENT_HOME/.ostack-agent.new.XXXXXX"
 readonly VENV_DIR="$AGENT_HOME/venv"
 readonly SSH_DIR="$AGENT_HOME/.ssh"
 readonly OS_CONFIG_DIR="$AGENT_HOME/.config/openstack"
@@ -147,11 +174,16 @@ fail() {
 usage() {
     say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH |"
     say "                             --claude-version stable|latest|X.Y.Z] [-h|--help]"
+    say "       setup-runtime-user.sh --upgrade [--no-extras]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
     say "the default ostack_agent_pubkey_file of node-wrapper/install.yml."
     say "  --no-extras  install the package without the [osc,tui] extras"
+    say "  --upgrade    update the deploy copy and the venv of an existing $AGENT_USER"
+    say "               to this checkout (package reinstalled, extras unless"
+    say "               --no-extras); config, clouds.yaml, ssh keys, the public key"
+    say "               copy, the Claude CLI and the audit log are never touched"
     say "  --claude-binary PATH"
     say "               install the Claude CLI offline from this file (absolute"
     say "               path, regular executable file owned by root or the invoking"
@@ -175,11 +207,13 @@ agent_exists() {
     as_agent test -e "$1" || as_agent test -L "$1"
 }
 
-# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), PIP_TARGET,
+# Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), UPGRADE (0 or 1),
+# PIP_TARGET,
 # CLAUDE_SRC (empty unless --claude-binary is given), CLAUDE_VERSION (stable
 # unless --claude-version is given) and CLAUDE_VERSION_GIVEN (0 or 1).
 parse_args() {
     INSTALL_EXTRAS=1
+    UPGRADE=0
     CLAUDE_SRC=
     CLAUDE_VERSION=stable
     CLAUDE_VERSION_GIVEN=0
@@ -193,6 +227,10 @@ parse_args() {
             --no-extras)
                 [ "$INSTALL_EXTRAS" -eq 1 ] || fail 2 "--no-extras given more than once"
                 INSTALL_EXTRAS=0
+                ;;
+            --upgrade)
+                [ "$UPGRADE" -eq 0 ] || fail 2 "--upgrade given more than once"
+                UPGRADE=1
                 ;;
             --claude-binary)
                 [ "$claude_given" -eq 0 ] || fail 2 "--claude-binary given more than once"
@@ -215,11 +253,19 @@ parse_args() {
         esac
         shift
     done
-    readonly INSTALL_EXTRAS CLAUDE_SRC CLAUDE_VERSION CLAUDE_VERSION_GIVEN
+    readonly INSTALL_EXTRAS UPGRADE CLAUDE_SRC CLAUDE_VERSION CLAUDE_VERSION_GIVEN
     if [ "$INSTALL_EXTRAS" -eq 1 ]; then
         readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"
     else
         readonly PIP_TARGET="$DEPLOY_DIR"
+    fi
+}
+
+# --upgrade leaves the Claude CLI alone: refuse the CLI options with it
+# before any host change (no value is echoed).
+check_upgrade() {
+    if [ "$UPGRADE" -eq 1 ] && { [ -n "$CLAUDE_SRC" ] || [ "$CLAUDE_VERSION_GIVEN" -eq 1 ]; }; then
+        fail 2 "--upgrade cannot be used with --claude-binary or --claude-version (see --help)"
     fi
 }
 
@@ -276,6 +322,14 @@ check_claude_binary() {
     readonly CLAUDE_SRC_ID CLAUDE_SRC_SIZE
 }
 
+# --upgrade: pip failed after the old deploy copy was moved aside; name it
+# with the advice to check, remove it and rerun (a rerun stops while it
+# exists). $1 is what failed.
+fail_previous_kept() {
+    fail 1 "previous deploy copy kept in $PREV_DEPLOY_DIR: $1 (check it," \
+        "remove it as $AGENT_USER, then rerun --upgrade)"
+}
+
 # Create the venv and install the deploy copy into it, as the agent user.
 # An existing venv is left alone (upgrades are a separate step).
 setup_venv() {
@@ -287,6 +341,9 @@ setup_venv() {
     if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||
         ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then
         as_agent rm -rf -- "$VENV_DIR"
+        if [ "${HAVE_PREV:-0}" -eq 1 ]; then
+            fail_previous_kept "venv setup or pip install failed; partial venv removed"
+        fi
         if [ "$INSTALL_EXTRAS" -eq 1 ]; then
             fail 1 "venv setup or pip install failed; partial venv removed." \
                 "Rerun with --no-extras to skip the [osc,tui] extras (ostack os can then" \
@@ -300,6 +357,98 @@ setup_venv() {
         say "venv created in $VENV_DIR with ostack-agent installed; extras skipped (--no-extras)"
         say "to add them later, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
     fi
+}
+
+# --upgrade: replace the deploy copy, as the agent. The new copy is extracted
+# into a new directory of the agent (mktemp -d, name checked), then the
+# current copy is renamed to PREV_DEPLOY_DIR and the new one renamed into
+# DEPLOY_DIR (mv -T, no file is written over an old one). Sets HAVE_PREV
+# (1 when a previous copy was moved aside). Nothing is changed when
+# DEPLOY_DIR is a symlink or not a directory or PREV_DEPLOY_DIR exists; a
+# failed extraction removes the temporary directory and keeps the old copy.
+upgrade_deploy_copy() {
+    local tmp
+    HAVE_PREV=0
+    if as_agent test -L "$DEPLOY_DIR"; then
+        fail 1 "$DEPLOY_DIR is a symlink; remove it first; nothing was changed"
+    fi
+    if as_agent test -e "$DEPLOY_DIR"; then
+        as_agent test -d "$DEPLOY_DIR" ||
+            fail 1 "$DEPLOY_DIR is not a directory; remove it first; nothing was changed"
+        HAVE_PREV=1
+    fi
+    if agent_exists "$PREV_DEPLOY_DIR"; then
+        fail 1 "$PREV_DEPLOY_DIR exists (left by an earlier upgrade); check it, remove" \
+            "it as $AGENT_USER and rerun; nothing was changed"
+    fi
+    tmp=$(as_agent mktemp -d -- "$NEW_DEPLOY_TEMPLATE") ||
+        fail 1 "cannot create a temporary directory in $AGENT_HOME; nothing was changed"
+    case "$tmp" in
+        "$AGENT_HOME"/.ostack-agent.new.??????) ;;
+        *) fail 1 "unexpected temporary directory name; deploy copy not changed" ;;
+    esac
+    # Root only reads the repo; the user extracts into its own directory.
+    if ! tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
+        -cf - -- "${DEPLOY_ITEMS[@]}" |
+        as_agent tar -C "$tmp" --no-same-permissions -xf -; then
+        as_agent rm -rf -- "$tmp"
+        fail 1 "extracting the new deploy copy failed; temporary directory removed;" \
+            "the deploy copy is not changed"
+    fi
+    if [ "$HAVE_PREV" -eq 1 ] && ! as_agent mv -T -- "$DEPLOY_DIR" "$PREV_DEPLOY_DIR"; then
+        as_agent rm -rf -- "$tmp"
+        fail 1 "cannot move $DEPLOY_DIR aside; temporary directory removed; deploy copy" \
+            "not changed"
+    fi
+    if ! as_agent mv -T -- "$tmp" "$DEPLOY_DIR"; then
+        as_agent rm -rf -- "$tmp"
+        if [ "$HAVE_PREV" -eq 1 ]; then
+            as_agent mv -T -- "$PREV_DEPLOY_DIR" "$DEPLOY_DIR" ||
+                fail 1 "old deploy copy left in $PREV_DEPLOY_DIR: the new copy could not" \
+                    "be put in place nor the old one restored"
+        fi
+        fail 1 "cannot put the new deploy copy in place; temporary directory removed;" \
+            "deploy copy not changed"
+    fi
+    if [ "$HAVE_PREV" -eq 1 ]; then
+        say "deploy copy $DEPLOY_DIR replaced; previous copy kept in"
+        say "  $PREV_DEPLOY_DIR until pip succeeds"
+    else
+        say "deploy copy created in $DEPLOY_DIR"
+    fi
+}
+
+# --upgrade: reinstall the package from the new deploy copy into an existing
+# venv, as the agent, even when its version is unchanged (dependencies and
+# extras upgraded if needed, then the package alone force-reinstalled). A
+# missing venv is created as in a first run. The previous deploy copy is
+# removed only after pip succeeds; on failure it is kept and named.
+upgrade_venv() {
+    if ! agent_exists "$VENV_DIR"; then
+        setup_venv
+    elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --upgrade "$PIP_TARGET" ||
+        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --force-reinstall --no-deps "$DEPLOY_DIR"; then
+        if [ "$HAVE_PREV" -eq 1 ]; then
+            fail_previous_kept "pip install of the new deploy copy failed and the venv may be partly upgraded"
+        fi
+        fail 1 "pip install of the new deploy copy failed; the venv may be partly" \
+            "upgraded; rerun --upgrade to retry"
+    else
+        if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+            say "venv $VENV_DIR upgraded: ostack-agent reinstalled with the [osc,tui] extras"
+        else
+            say "venv $VENV_DIR upgraded: ostack-agent reinstalled; extras skipped (--no-extras)"
+        fi
+    fi
+    if [ "$HAVE_PREV" -eq 1 ]; then
+        if as_agent rm -rf -- "$PREV_DEPLOY_DIR"; then
+            say "previous deploy copy $PREV_DEPLOY_DIR removed"
+        else
+            say "warning: previous deploy copy $PREV_DEPLOY_DIR left in place"
+        fi
+    fi
+    say "upgrade: config, clouds.yaml, ssh keys, the public key copy, the Claude CLI"
+    say "  and the audit log were not touched"
 }
 
 # Print the agent's public key and publish a root-owned copy in PUB_FILE.
@@ -491,6 +640,7 @@ setup_provider_cli() {
 }
 
 parse_args "$@"
+check_upgrade
 check_claude_version
 check_claude_binary
 
@@ -519,6 +669,9 @@ for f in "${sudoers_files[@]}"; do
     fi
 done
 
+if [ "$UPGRADE" -eq 1 ] && ! id -u -- "$AGENT_USER" >/dev/null 2>&1; then
+    fail 1 "user $AGENT_USER does not exist; run without --upgrade first; nothing was changed"
+fi
 if id -u -- "$AGENT_USER" >/dev/null 2>&1; then
     say "user $AGENT_USER exists; not recreated, not modified"
     [ "$(id -u -- "$AGENT_USER")" -ne 0 ] || fail 1 "$AGENT_USER has uid 0"
@@ -543,52 +696,57 @@ chown "$AGENT_USER": "$AGENT_HOME"
 chmod 0700 "$AGENT_HOME"
 
 # From here on every path inside the home is only touched as the agent user.
-for d in "$SSH_DIR" "$OS_CONFIG_DIR"; do
-    if as_agent test -L "$d"; then
-        fail 1 "$d is a symlink; remove it first"
-    fi
-    as_agent mkdir -p "$d"
-    as_agent chmod 0700 "$d"
-done
-
-if agent_exists "$DEPLOY_DIR"; then
-    say "deploy copy $DEPLOY_DIR exists; skipped (not overwritten)"
+if [ "$UPGRADE" -eq 1 ]; then
+    upgrade_deploy_copy
+    upgrade_venv
 else
-    as_agent mkdir -m 0700 "$DEPLOY_DIR"
-    # Root only reads the repo; the user extracts into its own directory.
-    tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
-        -cf - -- "${DEPLOY_ITEMS[@]}" |
-        as_agent tar -C "$DEPLOY_DIR" --no-same-permissions -xf -
-    say "deploy copy created in $DEPLOY_DIR"
-fi
+    for d in "$SSH_DIR" "$OS_CONFIG_DIR"; do
+        if as_agent test -L "$d"; then
+            fail 1 "$d is a symlink; remove it first"
+        fi
+        as_agent mkdir -p "$d"
+        as_agent chmod 0700 "$d"
+    done
 
-setup_venv
-
-if as_agent test -L "$CLOUDS_FILE"; then
-    fail 1 "$CLOUDS_FILE is a symlink; replace it with a regular file"
-elif as_agent test -e "$CLOUDS_FILE"; then
-    if ! as_agent test -f "$CLOUDS_FILE"; then
-        fail 1 "$CLOUDS_FILE is not a regular file"
+    if agent_exists "$DEPLOY_DIR"; then
+        say "deploy copy $DEPLOY_DIR exists; skipped (not overwritten)"
+    else
+        as_agent mkdir -m 0700 "$DEPLOY_DIR"
+        # Root only reads the repo; the user extracts into its own directory.
+        tar -C "$REPO_DIR" --exclude=__pycache__ --exclude='*.egg-info' \
+            -cf - -- "${DEPLOY_ITEMS[@]}" |
+            as_agent tar -C "$DEPLOY_DIR" --no-same-permissions -xf -
+        say "deploy copy created in $DEPLOY_DIR"
     fi
-    if ! as_agent test -O "$CLOUDS_FILE"; then
-        fail 1 "$CLOUDS_FILE is not owned by $AGENT_USER; fix its ownership manually and rerun"
-    fi
-    as_agent chmod 600 "$CLOUDS_FILE"
-    say "clouds.yaml: owner $AGENT_USER, mode 600 (content not read)"
-else
-    say "clouds.yaml missing: place the reader application credential at"
-    say "  $CLOUDS_FILE"
-    say "  owned by $AGENT_USER, mode 600 (this script never creates it)"
-fi
 
-if agent_exists "$SSH_KEY"; then
-    say "ssh key $SSH_KEY exists; skipped"
-else
-    as_agent ssh-keygen -q -t ed25519 -N '' -C ostack-agent-ro -f "$SSH_KEY"
-    say "ssh key created: $SSH_KEY"
+    setup_venv
+
+    if as_agent test -L "$CLOUDS_FILE"; then
+        fail 1 "$CLOUDS_FILE is a symlink; replace it with a regular file"
+    elif as_agent test -e "$CLOUDS_FILE"; then
+        if ! as_agent test -f "$CLOUDS_FILE"; then
+            fail 1 "$CLOUDS_FILE is not a regular file"
+        fi
+        if ! as_agent test -O "$CLOUDS_FILE"; then
+            fail 1 "$CLOUDS_FILE is not owned by $AGENT_USER; fix its ownership manually and rerun"
+        fi
+        as_agent chmod 600 "$CLOUDS_FILE"
+        say "clouds.yaml: owner $AGENT_USER, mode 600 (content not read)"
+    else
+        say "clouds.yaml missing: place the reader application credential at"
+        say "  $CLOUDS_FILE"
+        say "  owned by $AGENT_USER, mode 600 (this script never creates it)"
+    fi
+
+    if agent_exists "$SSH_KEY"; then
+        say "ssh key $SSH_KEY exists; skipped"
+    else
+        as_agent ssh-keygen -q -t ed25519 -N '' -C ostack-agent-ro -f "$SSH_KEY"
+        say "ssh key created: $SSH_KEY"
+    fi
+    publish_pubkey
+    setup_provider_cli
 fi
-publish_pubkey
-setup_provider_cli
 
 # Final check: the user must not read the stack user's TripleO secrets.
 shopt -s nullglob

@@ -320,7 +320,13 @@ def test_user_existence_checked_before_useradd():
 
 
 def test_existence_checked_before_deploy_venv_and_key():
-    assert _index('if agent_exists "$DEPLOY_DIR"; then') < _index("tar -C")
+    deploy = _index('if agent_exists "$DEPLOY_DIR"; then')
+    tars = [i for i, line in enumerate(CODE) if line.startswith("tar -C ")]
+    assert len(tars) == 1 and deploy < tars[0]
+    # --upgrade: symlink and previous-copy checks come before its extraction.
+    upgrade_tar = _index('if ! tar -C "$REPO_DIR"')
+    assert _index('if as_agent test -L "$DEPLOY_DIR"; then') < upgrade_tar
+    assert _index('if agent_exists "$PREV_DEPLOY_DIR"; then') < upgrade_tar
     assert _index('if agent_exists "$VENV_DIR"; then') < _index('-m venv "$VENV_DIR"')
     assert _index('if agent_exists "$SSH_KEY"; then') < _index("ssh-keygen")
     assert 'as_agent test -e "$1" || as_agent test -L "$1"' in CODE
@@ -332,12 +338,22 @@ def test_failed_venv_setup_removed_and_fails():
         '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then'
     )
     assert CODE[venv + 2] == 'as_agent rm -rf -- "$VENV_DIR"'
-    assert CODE[venv + 3] == 'if [ "$INSTALL_EXTRAS" -eq 1 ]; then'
-    assert CODE[venv + 4].startswith("fail 1 ")
-    assert CODE[venv + 7] == "fi"
-    assert CODE[venv + 8].startswith("fail 1 ")
+    # --upgrade with the old deploy copy moved aside: name it.
+    assert CODE[venv + 3] == 'if [ "${HAVE_PREV:-0}" -eq 1 ]; then'
+    assert CODE[venv + 4].startswith("fail_previous_kept ")
+    assert CODE[venv + 5] == "fi"
+    assert CODE[venv + 6] == 'if [ "$INSTALL_EXTRAS" -eq 1 ]; then'
+    assert CODE[venv + 7].startswith("fail 1 ")
+    assert CODE[venv + 10] == "fi"
+    assert CODE[venv + 11].startswith("fail 1 ")
     assert _lines_with(r"\brm\b") == [
         'as_agent rm -rf -- "$VENV_DIR"',
+        # upgrade_deploy_copy: failed extraction or rename, temporary dir only
+        'as_agent rm -rf -- "$tmp"',
+        'as_agent rm -rf -- "$tmp"',
+        'as_agent rm -rf -- "$tmp"',
+        # upgrade_venv: previous copy, only after pip succeeded
+        'if as_agent rm -rf -- "$PREV_DEPLOY_DIR"; then',
         'rm -f -- "$tmp"',
         # install_claude_online: download, installer and missing CLI failures
         'as_agent rm -f -- "$tmp"',
@@ -383,7 +399,7 @@ def test_user_owned_steps_run_as_agent_with_clean_env():
 # Paths inside the agent's home (variables derived from AGENT_HOME, loop var d).
 _HOME_REF = re.compile(
     r"\$\{?(AGENT_HOME|DEPLOY_DIR|VENV_DIR|SSH_DIR|OS_CONFIG_DIR|CLOUDS_FILE|SSH_KEY|d"
-    r"|LOCAL_DIR|LOCAL_BIN_DIR|CLAUDE_BIN)\b"
+    r"|LOCAL_DIR|LOCAL_BIN_DIR|CLAUDE_BIN|PREV_DEPLOY_DIR|NEW_DEPLOY_TEMPLATE)\b"
 )
 # Root lines allowed to name the home: the home dir itself (in root-owned /home).
 _ROOT_HOME_ALLOWED = {
@@ -396,6 +412,7 @@ _ROOT_HOME_ALLOWED = {
     # case pattern on the agent's mktemp output (no file access by root)
     '"$LOCAL_BIN_DIR"/.claude.??????) ;;',
     '"$LOCAL_DIR"/.claude-install.??????) ;;',
+    '"$AGENT_HOME"/.ostack-agent.new.??????) ;;',
 }
 _AGENT_PREFIX = re.compile(
     r"^(as_agent |agent_exists |say |fail |readonly |for d in |(pub|tmp|out|size)=\$\(as_agent )"
@@ -619,7 +636,13 @@ def test_pip_extras_constant_and_target():
     assert "readonly PIP_EXTRAS='[osc,tui]'" in CODE
     assert 'readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"' in CODE
     assert 'readonly PIP_TARGET="$DEPLOY_DIR"' in CODE
-    assert len(_lines_with(r'pip" install')) == 1
+    assert _lines_with(r'pip" install') == [
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then',
+        # upgrade_venv (--upgrade only)
+        'elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --upgrade "$PIP_TARGET" ||',
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --force-reinstall --no-deps'
+        ' "$DEPLOY_DIR"; then',
+    ]
 
 
 def test_header_documents_extras_and_option():
@@ -1903,7 +1926,8 @@ def test_claude_version_valid_then_root_check(tmp_path, value):
 
 def test_claude_version_checked_after_parse_before_root_and_binary():
     check = CODE.index("check_claude_version")
-    assert CODE.index('parse_args "$@"') + 1 == check
+    assert CODE.index('parse_args "$@"') + 2 == check
+    assert CODE.index('parse_args "$@"') + 1 == CODE.index("check_upgrade")
     assert check < CODE.index("check_claude_binary") < _index('if [ "$(id -u)" -ne 0 ]; then')
     assert (
         "readonly CLAUDE_CHANNEL_RE='^(stable|latest|[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6})$'"

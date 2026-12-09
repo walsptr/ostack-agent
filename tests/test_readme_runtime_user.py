@@ -366,3 +366,53 @@ def test_readme_public_key_copy_matches_script() -> None:
     step5 = _normalized(_subsection("### 5. ssh access to the nodes"))
     assert f"`{constants['PUB_FILE']}` (written in step 1) by default" in step5
     assert "`-e ostack_agent_pubkey_file=<path>` is only needed" in step5
+
+
+def _upgrade() -> str:
+    section = _subsection("### 1. Install")
+    start = section.index("#### Upgrade: `setup-runtime-user.sh --upgrade`")
+    end = section.find("\n#### ", start + 1)
+    return section[start:] if end == -1 else section[start:end]
+
+
+UPGRADE_PHRASES = (
+    "sudo runtime/setup-runtime-user.sh --upgrade",
+    "sudo runtime/setup-runtime-user.sh --upgrade --no-extras",
+    "with `run without --upgrade first` and changes nothing (no `useradd`)",
+    "cannot be combined with `--claude-binary` or `--claude-version` (exit 2 before any change)",
+    "root only reads the checkout",
+    "renamed to `~/ostack-agent.previous` and the new one renamed into place (`mv -T`",
+    "the temporary directory is removed and the old copy stays as it was",
+    "even when its version did not change",
+    "`pip install --force-reinstall --no-deps`",
+    "only after pip succeeds",
+    "The final check of the `/home/stack` secrets still runs",
+    "What `--upgrade` never touches: `~/.config/ostack-agent/`",
+    "`~/.config/openstack/clouds.yaml` (neither read nor `chmod`)",
+    "`~/.ssh/` (keys, `known_hosts`, `config`; no `ssh-keygen`)",
+    "`/var/lib/ostack-agent/ostack-ro.pub`",
+    "`~/.local/bin/claude`",
+    "`~/.local/state/ostack-agent/`",
+)
+
+
+@pytest.mark.parametrize("phrase", UPGRADE_PHRASES)
+def test_step1_documents_upgrade(phrase: str) -> None:
+    assert _normalized(phrase) in _normalized(_upgrade())
+
+
+def test_readme_upgrade_matches_script() -> None:
+    constants = _script_constants()
+    home = constants["AGENT_HOME"]
+    assert constants["PREV_DEPLOY_DIR"] == home + "/ostack-agent.previous"
+    assert constants["DEPLOY_DIR"] == home + "/ostack-agent"
+    assert constants["PUB_FILE"] == "/var/lib/ostack-agent/ostack-ro.pub"
+    script = SCRIPT.read_text(encoding="utf-8")
+    assert "--upgrade)" in script
+    assert "run without --upgrade first" in script
+    assert "--force-reinstall --no-deps" in script
+    assert '--upgrade "$PIP_TARGET"' in script
+    assert 'as_agent mv -T -- "$DEPLOY_DIR" "$PREV_DEPLOY_DIR"' in script
+    assert "(see [Upgrade](#upgrade-setup-runtime-usersh---upgrade) below)" in (
+        _normalized(_subsection("### 1. Install"))
+    )
