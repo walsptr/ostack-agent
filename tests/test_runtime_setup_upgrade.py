@@ -119,7 +119,7 @@ runuser() {
             ;;
         */bin/pip)
             if [ "$FAKE_PIP_RC" = force ]; then
-                [ "$5" != --force-reinstall ]
+                [[ " $* " != *" --force-reinstall "* ]]
                 return
             fi
             return "$FAKE_PIP_RC"

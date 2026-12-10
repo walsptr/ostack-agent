@@ -424,7 +424,6 @@ def test_readme_offline_bundle_section():
         "root",
         "never overwritten or merged",
         "--wheelhouse",
-        "item 3d",
         "scp -r wheelhouse admin@director:ostack-agent-wheelhouse\n",
         "must not exist yet",
     ):

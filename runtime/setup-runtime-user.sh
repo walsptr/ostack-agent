@@ -150,11 +150,34 @@
 # <stable|latest|X.Y.Z> picks the channel or version of the online install
 # (at most once, default stable, not with --claude-binary; with --upgrade
 # only X.Y.Z, see above); with --upgrade --claude-binary replaces the CLI
-# offline (see above). Any other
+# offline (see above); --wheelhouse DIR installs the Python packages from
+# that bundle (at most once, see above). Any other
 # argument is a usage error; no unvalidated argument value is ever echoed.
 #
 # Exit codes: 0 ok, 1 stopped for safety or final check failed, 2 usage error
 # or not run as root.
+#
+# --wheelhouse DIR (first run and --upgrade) installs the Python packages
+# offline from a bundle built by "make wheelhouse" (runtime/build-wheelhouse.sh):
+# every pip command gets "--no-index --find-links <copy>", where <copy> is a
+# new temporary directory of the agent in its home (mktemp -d, fixed template
+# .ostack-agent.wheels.XXXXXX, name checked). Before any host change DIR is
+# validated (else exit 1 "nothing was changed", the path is never echoed):
+# absolute path, not a symlink, a directory owned by root or the sudo caller
+# (SUDO_UID) and not writable by group or others; DIR/SHA256SUMS a regular
+# file (not a symlink, same owner rule, not group/other writable, at most
+# 1 MiB) of 1 to 1000 lines, each exactly "<64 lower-case hex>  <name>.whl"
+# (name [A-Za-z0-9][A-Za-z0-9._+-]*, no "/", no duplicate); every named
+# wheel a regular file (not a symlink) in DIR; wheels of openstacksdk, pyyaml,
+# typer, setuptools and wheel present (name prefix "<name>-", any case). Root
+# only reads DIR: tar streams SHA256SUMS and the named wheels (no other file)
+# to the agent, which extracts them (--no-same-permissions), checks that only
+# regular files arrived and runs "sha256sum -c --strict" on the copy before
+# any pip; a failure removes the copy and stops (exit 1; --upgrade: before the
+# deploy copy is replaced). The copy is always removed by the agent after pip
+# and on every later failure (EXIT trap). A first run that keeps an existing
+# venv runs no pip and stages nothing. Prints "wheelhouse: <N> wheels
+# verified". Without --wheelhouse the pip commands are unchanged.
 #
 # runtime/remove-runtime-user.sh removes the user, its home and
 # /var/lib/ostack-agent again (see its header).
@@ -170,6 +193,8 @@ readonly DEPLOY_DIR="$AGENT_HOME/ostack-agent"
 # and mktemp template of the new one, both in the agent's home.
 readonly PREV_DEPLOY_DIR="$AGENT_HOME/ostack-agent.previous"
 readonly NEW_DEPLOY_TEMPLATE="$AGENT_HOME/.ostack-agent.new.XXXXXX"
+# --wheelhouse: mktemp template of the agent's verified copy of the bundle.
+readonly WHEEL_STAGE_TEMPLATE="$AGENT_HOME/.ostack-agent.wheels.XXXXXX"
 readonly VENV_DIR="$AGENT_HOME/venv"
 readonly SSH_DIR="$AGENT_HOME/.ssh"
 readonly OS_CONFIG_DIR="$AGENT_HOME/.config/openstack"
@@ -221,6 +246,14 @@ readonly GIT_PACKED_REFS_MAX_BYTES=1048576
 # A full SHA-1 commit (lower-case hex) and a HEAD on a local branch.
 readonly GIT_HASH_RE='^[0-9a-f]{40}$'
 readonly GIT_BRANCH_RE='^ref: refs/heads/([A-Za-z0-9._/-]+)$'
+# --wheelhouse: checksum file of the bundle, its size limit (bytes), the most
+# wheels it may name, one valid line and the wheels a usable bundle must hold
+# (name prefixes, any case; the same list as runtime/build-wheelhouse.sh).
+readonly WHEEL_SUMS=SHA256SUMS
+readonly WHEEL_SUMS_MAX_BYTES=1048576
+readonly WHEEL_MAX_COUNT=1000
+readonly WHEEL_LINE_RE='^[0-9a-f]{64}  ([A-Za-z0-9][A-Za-z0-9._+-]*\.whl)$'
+readonly WHEEL_CORE=(openstacksdk pyyaml typer setuptools wheel)
 # Only these repo items are deployed (no dev settings, tests, docs or .git).
 readonly DEPLOY_ITEMS=(
     src
@@ -253,8 +286,10 @@ fail() {
 usage() {
     say "usage: setup-runtime-user.sh [--no-extras] [--claude-binary PATH |"
     say "                             --claude-version stable|latest|X.Y.Z] [-h|--help]"
+    say "                             [--wheelhouse DIR]"
     say "       setup-runtime-user.sh --upgrade [--no-extras] [--claude-version X.Y.Z |"
     say "                             --claude-binary PATH]"
+    say "                             [--wheelhouse DIR]"
     say "Run as root. Creates and hardens the OS user $AGENT_USER (see script header)."
     say "The venv gets ostack-agent with the [osc] and [tui] extras by default."
     say "The agent public key is copied to $PUB_FILE (root:root 0644),"
@@ -284,6 +319,13 @@ usage() {
     say "               Claude CLI with the official installer (default stable;"
     say "               downloaded to a file and run as $AGENT_USER); with --upgrade"
     say "               only X.Y.Z, the version the Claude CLI is upgraded to"
+    say "  --wheelhouse DIR"
+    say "               install the Python packages offline from this bundle (built"
+    say "               by 'make wheelhouse'): every pip gets --no-index --find-links"
+    say "               of a copy made for $AGENT_USER and verified against"
+    say "               DIR/SHA256SUMS (absolute path, a directory owned by root or"
+    say "               the invoking user, not group/other writable; the copy is"
+    say "               always removed)"
     say "  -h, --help   show this help and exit"
 }
 
@@ -321,7 +363,9 @@ cli_fail() {
 }
 
 # Sets INSTALL_EXTRAS (1 by default, 0 with --no-extras), UPGRADE (0 or 1),
-# PIP_TARGET,
+# PIP_TARGET, WHEELHOUSE (empty unless --wheelhouse is given), PIP_HINT
+# (advice added to pip failures with --wheelhouse), PIP_SOURCE (empty; the
+# --no-index --find-links options once the wheelhouse is staged),
 # CLAUDE_SRC (empty unless --claude-binary is given), CLAUDE_VERSION (stable
 # unless --claude-version is given) and CLAUDE_VERSION_GIVEN (0 or 1).
 parse_args() {
@@ -330,7 +374,9 @@ parse_args() {
     CLAUDE_SRC=
     CLAUDE_VERSION=stable
     CLAUDE_VERSION_GIVEN=0
-    local claude_given=0
+    WHEELHOUSE=
+    PIP_SOURCE=()
+    local claude_given=0 wheel_given=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -h | --help)
@@ -359,6 +405,13 @@ parse_args() {
                 CLAUDE_VERSION=$2
                 shift
                 ;;
+            --wheelhouse)
+                [ "$wheel_given" -eq 0 ] || fail 2 "--wheelhouse given more than once"
+                [ "$#" -ge 2 ] && [ -n "$2" ] || fail 2 "--wheelhouse needs a value (see --help)"
+                wheel_given=1
+                WHEELHOUSE=$2
+                shift
+                ;;
             *)
                 # Never echo the value back.
                 fail 2 "unknown argument (see --help)"
@@ -366,7 +419,12 @@ parse_args() {
         esac
         shift
     done
-    readonly INSTALL_EXTRAS UPGRADE CLAUDE_SRC CLAUDE_VERSION CLAUDE_VERSION_GIVEN
+    readonly INSTALL_EXTRAS UPGRADE CLAUDE_SRC CLAUDE_VERSION CLAUDE_VERSION_GIVEN WHEELHOUSE
+    if [ -n "$WHEELHOUSE" ]; then
+        readonly PIP_HINT="; with --wheelhouse, rebuild the bundle with 'make wheelhouse' from this same checkout"
+    else
+        readonly PIP_HINT=
+    fi
     if [ "$INSTALL_EXTRAS" -eq 1 ]; then
         readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"
     else
@@ -436,6 +494,122 @@ check_claude_binary() {
         fi
     fi
     readonly CLAUDE_SRC_ID CLAUDE_SRC_SIZE
+}
+
+# True when the stat "%u:%a" output $1 names an owner root or the sudo caller
+# (SUDO_UID) and a mode without group/other write.
+trusted_owner_mode() {
+    local owner=${1%%:*} mode=${1#*:}
+    { [ "$owner" = 0 ] || { [[ "${SUDO_UID:-}" =~ ^[0-9]+$ ]] && [ "$owner" = "$SUDO_UID" ]; }; } &&
+        [[ "$mode" =~ ^[0-7]{1,4}$ ]] && ! ((8#$mode & 8#022))
+}
+
+# Validate --wheelhouse before any host change (the path and the bundle's
+# content are never echoed): see the header. Sets WHEEL_NAMES to the wheel
+# names of SHA256SUMS (empty without --wheelhouse).
+check_wheelhouse() {
+    local dir=$WHEELHOUSE sums id size content line name core found
+    local -A seen=()
+    WHEEL_NAMES=()
+    if [ -n "$dir" ]; then
+        case "$dir" in
+            /*) ;;
+            *) fail 1 "--wheelhouse must be an absolute path; nothing was changed" ;;
+        esac
+        [ ! -L "$dir" ] ||
+            fail 1 "--wheelhouse is a symlink; give the directory itself; nothing was changed"
+        [ -d "$dir" ] || fail 1 "--wheelhouse is not a directory; nothing was changed"
+        id=$(stat -c %u:%a -- "$dir" 2>/dev/null) ||
+            fail 1 "--wheelhouse cannot be inspected; nothing was changed"
+        trusted_owner_mode "$id" ||
+            fail 1 "--wheelhouse is not owned by root or the invoking user (SUDO_UID) or is" \
+                "writable by group or others; nothing was changed"
+        sums="$dir/$WHEEL_SUMS"
+        if ! { [ ! -L "$sums" ] && [ -f "$sums" ] &&
+            id=$(stat -c %u:%a:%s -- "$sums" 2>/dev/null) &&
+            trusted_owner_mode "${id%:*}" && size=${id##*:} &&
+            [[ "$size" =~ ^[0-9]{1,10}$ ]] && [ "$size" -gt 0 ] &&
+            [ "$size" -le "$WHEEL_SUMS_MAX_BYTES" ]; }; then
+            fail 1 "--wheelhouse has no usable SHA256SUMS (a regular file, not a symlink," \
+                "owned by root or the invoking user, not group/other writable, at most 1 MiB);" \
+                "nothing was changed"
+        fi
+        content=$(head -c "$((WHEEL_SUMS_MAX_BYTES + 1))" -- "$sums" 2>/dev/null | tr '\000' '?'
+            printf x)
+        content=${content%x}
+        if [ -z "$content" ] || [ "${#content}" -gt "$WHEEL_SUMS_MAX_BYTES" ] ||
+            [ "${content: -1}" != $'\n' ]; then
+            fail 1 "--wheelhouse SHA256SUMS is not in the expected format; nothing was changed"
+        fi
+        while IFS= read -r line; do
+            if [[ ! "$line" =~ $WHEEL_LINE_RE ]] || [ -n "${seen[${BASH_REMATCH[1]}]:-}" ] ||
+                [ "${#WHEEL_NAMES[@]}" -ge "$WHEEL_MAX_COUNT" ]; then
+                fail 1 "--wheelhouse SHA256SUMS is not in the expected format (1 to" \
+                    "$WHEEL_MAX_COUNT lines '<sha256>  <name>.whl', no name twice); nothing was changed"
+            fi
+            name=${BASH_REMATCH[1]}
+            seen[$name]=1
+            WHEEL_NAMES+=("$name")
+        done <<<"${content%$'\n'}"
+        for name in "${WHEEL_NAMES[@]}"; do
+            [ ! -L "$dir/$name" ] && [ -f "$dir/$name" ] ||
+                fail 1 "--wheelhouse SHA256SUMS names a wheel that is missing, a symlink or not" \
+                    "a regular file; nothing was changed"
+        done
+        for core in "${WHEEL_CORE[@]}"; do
+            found=0
+            shopt -s nocasematch
+            for name in "${WHEEL_NAMES[@]}"; do
+                if [[ "$name" == "$core"-* ]]; then
+                    found=1
+                    break
+                fi
+            done
+            shopt -u nocasematch
+            [ "$found" -eq 1 ] ||
+                fail 1 "--wheelhouse lacks a required wheel ($core); nothing was changed"
+        done
+    fi
+    readonly WHEEL_NAMES
+}
+
+# --wheelhouse: copy the validated bundle into a new temporary directory of
+# the agent in its home (mktemp -d, name checked) and verify it there before
+# any pip. Root only reads DIR: tar streams SHA256SUMS and the wheels it names
+# (no other file); the agent extracts them, checks that only regular files
+# arrived and runs sha256sum -c --strict on the copy (argv, no shell, output
+# never shown). Sets WHEEL_STAGE (removed by remove_wheel_stage, also from
+# the EXIT trap) and PIP_SOURCE. Any failure removes the copy and stops.
+stage_wheelhouse() {
+    local tmp bad
+    tmp=$(as_agent mktemp -d -- "$WHEEL_STAGE_TEMPLATE") ||
+        fail 1 "cannot create a temporary directory for the wheelhouse in $AGENT_HOME; pip not run"
+    tmp_name_ok "$tmp" "$AGENT_HOME" .ostack-agent.wheels. ||
+        fail 1 "unexpected temporary directory name for the wheelhouse; pip not run"
+    WHEEL_STAGE=$tmp
+    trap remove_wheel_stage EXIT
+    if ! { tar -C "$WHEELHOUSE" -cf - -- "$WHEEL_SUMS" "${WHEEL_NAMES[@]}" 2>/dev/null |
+        as_agent tar -C "$tmp" --no-same-permissions -xf - &&
+        bad=$(as_agent find "$tmp" -mindepth 1 ! -type f -print -quit) && [ -z "$bad" ] &&
+        as_agent env -C "$tmp" sha256sum -c --strict --quiet -- "$WHEEL_SUMS" >/dev/null 2>&1; }; then
+        remove_wheel_stage
+        fail 1 "copying or verifying the wheelhouse (SHA256SUMS) failed; temporary copy" \
+            "removed, pip not run (rebuild the bundle with 'make wheelhouse' and rerun)"
+    fi
+    PIP_SOURCE=(--no-index --find-links "$tmp")
+    say "wheelhouse: ${#WHEEL_NAMES[@]} wheels verified"
+}
+
+# Remove the agent's copy of the wheelhouse (as the agent), once. Called after
+# pip and from the EXIT trap, so the copy never outlives the script.
+remove_wheel_stage() {
+    [ -n "${WHEEL_STAGE:-}" ] || return 0
+    if as_agent rm -rf -- "$WHEEL_STAGE"; then
+        say "wheelhouse: temporary copy removed"
+    else
+        say "warning: temporary wheelhouse copy $WHEEL_STAGE left in place"
+    fi
+    WHEEL_STAGE=
 }
 
 # --upgrade: pip failed after the old deploy copy was moved aside; name it
@@ -531,17 +705,17 @@ setup_venv() {
         return 0
     fi
     if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||
-        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then
+        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}" "$PIP_TARGET"; then
         as_agent rm -rf -- "$VENV_DIR"
         if [ "${HAVE_PREV:-0}" -eq 1 ]; then
-            fail_previous_kept "venv setup or pip install failed; partial venv removed"
+            fail_previous_kept "venv setup or pip install failed; partial venv removed$PIP_HINT"
         fi
         if [ "$INSTALL_EXTRAS" -eq 1 ]; then
-            fail 1 "venv setup or pip install failed; partial venv removed." \
+            fail 1 "venv setup or pip install failed; partial venv removed$PIP_HINT." \
                 "Rerun with --no-extras to skip the [osc,tui] extras (ostack os can then" \
                 "use openstack_cli in config.yaml)"
         fi
-        fail 1 "venv setup or pip install failed; partial venv removed, rerun to retry"
+        fail 1 "venv setup or pip install failed; partial venv removed$PIP_HINT, rerun to retry"
     fi
     if [ "$INSTALL_EXTRAS" -eq 1 ]; then
         say "venv created in $VENV_DIR with ostack-agent and the [osc,tui] extras installed"
@@ -621,13 +795,13 @@ upgrade_deploy_copy() {
 upgrade_venv() {
     if ! agent_exists "$VENV_DIR"; then
         setup_venv
-    elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --upgrade "$PIP_TARGET" ||
-        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --force-reinstall --no-deps "$DEPLOY_DIR"; then
+    elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}" --upgrade "$PIP_TARGET" ||
+        ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}" --force-reinstall --no-deps "$DEPLOY_DIR"; then
         if [ "$HAVE_PREV" -eq 1 ]; then
-            fail_previous_kept "pip install of the new deploy copy failed and the venv may be partly upgraded"
+            fail_previous_kept "pip install of the new deploy copy failed and the venv may be partly upgraded$PIP_HINT"
         fi
         fail 1 "pip install of the new deploy copy failed; the venv may be partly" \
-            "upgraded; rerun --upgrade to retry"
+            "upgraded$PIP_HINT; rerun --upgrade to retry"
     else
         if [ "$INSTALL_EXTRAS" -eq 1 ]; then
             say "venv $VENV_DIR upgraded: ostack-agent reinstalled with the [osc,tui] extras"
@@ -945,6 +1119,7 @@ parse_args "$@"
 check_upgrade
 check_claude_version
 check_claude_binary
+check_wheelhouse
 
 if [ "$(id -u)" -ne 0 ]; then
     fail 2 "must be run as root; nothing was changed"
@@ -1001,8 +1176,11 @@ chmod 0700 "$AGENT_HOME"
 
 # From here on every path inside the home is only touched as the agent user.
 if [ "$UPGRADE" -eq 1 ]; then
+    # The bundle is verified before the deploy copy is replaced.
+    [ -z "$WHEELHOUSE" ] || stage_wheelhouse
     upgrade_deploy_copy
     upgrade_venv
+    remove_wheel_stage
     if [ "$CLAUDE_VERSION_GIVEN" -eq 1 ]; then
         upgrade_provider_cli
     elif [ -n "$CLAUDE_SRC" ]; then
@@ -1031,7 +1209,16 @@ else
                 "copy as $AGENT_USER and rerun"
     fi
 
+    # Staged only when pip will run (an existing venv is kept as it is).
+    if [ -n "$WHEELHOUSE" ]; then
+        if agent_exists "$VENV_DIR"; then
+            say "wheelhouse: not used (the existing venv is kept; no pip is run)"
+        else
+            stage_wheelhouse
+        fi
+    fi
     setup_venv
+    remove_wheel_stage
 
     if as_agent test -L "$CLOUDS_FILE"; then
         fail 1 "$CLOUDS_FILE is a symlink; replace it with a regular file"

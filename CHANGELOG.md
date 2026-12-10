@@ -21,6 +21,11 @@ the commit it was built from.
   offline bundle of the dependency wheels (extras `osc` and `tui`, plus
   `setuptools` and `wheel`) for CPython 3.9 on x86_64 RHEL 9, with
   `SHA256SUMS`; never as root, never into an existing directory.
+- `runtime/setup-runtime-user.sh --wheelhouse DIR` (first run and `--upgrade`)
+  installs the Python packages offline from a `make wheelhouse` bundle: the
+  bundle is validated, copied to a temporary directory of `ostack-agent`,
+  verified with `sha256sum -c --strict` and given to every pip as
+  `--no-index --find-links`; the copy is always removed.
 - This changelog.
 
 ## [0.1.0]

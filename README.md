@@ -158,7 +158,8 @@ What `setup-runtime-user.sh` does:
   [`ostack-agent --version`](#ostack-agent---version)).
 - Virtualenv `~/venv` (Python 3.9, RHEL 9 `python3 -m venv`) with the deploy
   copy installed by `pip install .` (by default as `.[osc,tui]`, see below), which provides the commands
-  `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index.
+  `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index,
+  or an offline bundle with `--wheelhouse DIR` (see [Offline bundle](#offline-bundle-make-wheelhouse)).
   The optional extras `[osc]` (python-openstackclient, the `openstack` CLI
   behind the guarded `os` reads) and `[tui]` (prompt_toolkit, full-screen chat) are installed by default in
   the same pip command. Run `sudo runtime/setup-runtime-user.sh --no-extras`
@@ -507,12 +508,38 @@ scp -r wheelhouse admin@director:ostack-agent-wheelhouse
 cd ostack-agent-wheelhouse && sha256sum -c SHA256SUMS
 ```
 
-Installing from the bundle (`setup-runtime-user.sh --wheelhouse DIR`, pip
-`--no-index --find-links`) comes with roadmap item 3d; until then the
-bundle is only built and copied.
+Exit codes of `build-wheelhouse.sh`: `0` bundle written, `1` refused
+(root, existing output) or failed, `2` usage error.
 
-Exit codes: `0` bundle written, `1` refused (root, existing output) or
-failed, `2` usage error.
+Then install from the bundle on the runtime host, without PyPI access,
+with `--wheelhouse` on the first run or on an upgrade (it combines with
+`--no-extras`, `--claude-version` and `--claude-binary`):
+
+```sh
+sudo runtime/setup-runtime-user.sh --wheelhouse /home/stack/ostack-agent-wheelhouse
+sudo runtime/setup-runtime-user.sh --upgrade \
+    --wheelhouse /home/stack/ostack-agent-wheelhouse
+```
+
+The directory must be given as an absolute path, must not be a symlink,
+and must be owned by root or by the user who runs `sudo` and not writable
+by group or others; the same owner and mode rules apply to its
+`SHA256SUMS` (at most 1 MiB, 1 to 1000 lines `<sha256>  <name>.whl`, no
+name twice). Every wheel it names must be a regular file in the directory,
+and wheels of `openstacksdk`, `PyYAML`, `typer`, `setuptools` and `wheel`
+must be among them. Otherwise the script exits 1 before any change, without
+printing the path. `ostack-agent` cannot read the home of `stack`, so root
+only reads the bundle and copies `SHA256SUMS` and the wheels it names (no
+other file) into a new temporary directory of `ostack-agent` in its home;
+`ostack-agent` verifies that copy with `sha256sum -c --strict` before any
+pip, and every pip command then gets `--no-index --find-links` with that
+copy. The script prints `wheelhouse: <N> wheels verified`. The copy is
+always removed, after pip and on any later failure. A first run that keeps
+an existing venv runs no pip and does not use the bundle. A failed copy or
+check stops before pip (an upgrade keeps the old deploy copy); when pip
+fails, rebuild the bundle with `make wheelhouse` from the same checkout as
+the one you run the script from. The Claude CLI is not in the bundle; use
+`--claude-binary` for an offline install.
 
 ### 2. Reader application credential (operator, human step)
 

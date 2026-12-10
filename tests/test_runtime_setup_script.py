@@ -137,8 +137,16 @@ def test_no_write_to_sudoers():
         assert not re.search(r">|\btee\b|\bcp\b|\binstall\b|\bmv\b|\bln\b|\bsed\b", line), line
 
 
+# Lines about Python wheels of --wheelhouse (not the group wheel).
+_PYTHON_WHEEL_LINES = {
+    "readonly WHEEL_CORE=(openstacksdk pyyaml typer setuptools wheel)",
+    'fail 1 "--wheelhouse SHA256SUMS names a wheel that is missing, a symlink or not" \\',
+    'fail 1 "--wheelhouse lacks a required wheel ($core); nothing was changed"',
+}
+
+
 def test_wheel_only_in_read_only_membership_check():
-    lines = _lines_with(r"\bwheel\b")
+    lines = [line for line in _lines_with(r"\bwheel\b") if line not in _PYTHON_WHEEL_LINES]
     assert lines, "existing user must be checked for wheel membership"
     for line in lines:
         assert re.search(r"\[ \"\$g\" != wheel \]|^for g in \$\(id -nG ", line), line
@@ -201,6 +209,9 @@ def test_only_validated_public_key_printed():
     assert _lines_with(r"\bcat\b") == []
     # The agent's .pub is read as the agent; root reads only its own copy.
     assert _lines_with(r"\bhead\b") == [
+        # --wheelhouse: root reads SHA256SUMS of the bundle (size checked).
+        'content=$(head -c "$((WHEEL_SUMS_MAX_BYTES + 1))" -- "$sums" 2>/dev/null'
+        " | tr '\\000' '?'",
         # Build commit: root reads files of the checkout's .git (size checked).
         "head -c \"$2\" -- \"$1\" 2>/dev/null | tr '\\000' '?'",
         'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
@@ -339,7 +350,8 @@ def test_existence_checked_before_deploy_venv_and_key():
 def test_failed_venv_setup_removed_and_fails():
     venv = _index('if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||')
     assert CODE[venv + 1] == (
-        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then'
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}"'
+        ' "$PIP_TARGET"; then'
     )
     assert CODE[venv + 2] == 'as_agent rm -rf -- "$VENV_DIR"'
     # --upgrade with the old deploy copy moved aside: name it.
@@ -351,6 +363,8 @@ def test_failed_venv_setup_removed_and_fails():
     assert CODE[venv + 10] == "fi"
     assert CODE[venv + 11].startswith("fail 1 ")
     assert _lines_with(r"\brm\b") == [
+        # remove_wheel_stage: the agent's copy of --wheelhouse
+        'if as_agent rm -rf -- "$WHEEL_STAGE"; then',
         'as_agent rm -rf -- "$VENV_DIR"',
         # upgrade_deploy_copy: failed extraction, build commit write or
         # rename, temporary dir only
@@ -411,7 +425,8 @@ def test_user_owned_steps_run_as_agent_with_clean_env():
 # Paths inside the agent's home (variables derived from AGENT_HOME, loop var d).
 _HOME_REF = re.compile(
     r"\$\{?(AGENT_HOME|DEPLOY_DIR|VENV_DIR|SSH_DIR|OS_CONFIG_DIR|CLOUDS_FILE|SSH_KEY|d"
-    r"|LOCAL_DIR|LOCAL_BIN_DIR|CLAUDE_BIN|PREV_DEPLOY_DIR|NEW_DEPLOY_TEMPLATE)\b"
+    r"|LOCAL_DIR|LOCAL_BIN_DIR|CLAUDE_BIN|PREV_DEPLOY_DIR|NEW_DEPLOY_TEMPLATE"
+    r"|WHEEL_STAGE|WHEEL_STAGE_TEMPLATE)\b"
 )
 # Root lines allowed to name the home: the home dir itself (in root-owned /home).
 _ROOT_HOME_ALLOWED = {
@@ -421,6 +436,8 @@ _ROOT_HOME_ALLOWED = {
     'if [ -L "$AGENT_HOME" ] || [ ! -d "$AGENT_HOME" ]; then',
     'chown "$AGENT_USER": "$AGENT_HOME"',
     'chmod 0700 "$AGENT_HOME"',
+    # remove_wheel_stage: a string test of the variable only (no file access).
+    '[ -n "${WHEEL_STAGE:-}" ] || return 0',
 }
 # tmp_name_ok only compares strings (the agent's mktemp output), cli_fail
 # only prints: no file access by root. write_build_commit touches the deploy
@@ -651,11 +668,14 @@ def test_pip_extras_constant_and_target():
     assert 'readonly PIP_TARGET="${DEPLOY_DIR}${PIP_EXTRAS}"' in CODE
     assert 'readonly PIP_TARGET="$DEPLOY_DIR"' in CODE
     assert _lines_with(r'pip" install') == [
-        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "$PIP_TARGET"; then',
+        # PIP_SOURCE: empty, or --no-index --find-links <copy> with --wheelhouse.
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}"'
+        ' "$PIP_TARGET"; then',
         # upgrade_venv (--upgrade only)
-        'elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --upgrade "$PIP_TARGET" ||',
-        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input --force-reinstall --no-deps'
-        ' "$DEPLOY_DIR"; then',
+        'elif ! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}"'
+        ' --upgrade "$PIP_TARGET" ||',
+        '! as_agent "$VENV_DIR/bin/pip" install --quiet --no-input "${PIP_SOURCE[@]}"'
+        ' --force-reinstall --no-deps "$DEPLOY_DIR"; then',
     ]
 
 
