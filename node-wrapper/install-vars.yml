@@ -92,6 +92,8 @@ ostack_log_dirs:
   - keystone
   - glance
   - cinder
+  - libvirt
+  - openvswitch
 
 # Step 6: exactly two exact-argv sudoers rules, installed only on hosts of
 # this inventory group (TripleO role name; compute/EDPM never get the file).

@@ -2322,9 +2322,9 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
   compute node logs under `/var/log/containers`:
   `libvirt/virtqemud.log`, `openvswitch/ovn-controller.log` and
   `neutron/ovn-metadata-agent.log` (not verified in a lab yet; the node
-  wrapper installer does not grant read access to `libvirt/` and
-  `openvswitch/` yet, so `libvirt` and `ovn-controller` answer "log not
-  available" until it does). `libvirt` and `ovn-controller` logs have no
+  wrapper installer grants read access to `libvirt/` and `openvswitch/`
+  where they exist, so on a node without them, such as a controller,
+  `libvirt` and `ovn-controller` answer "log not available"). `libvirt` and `ovn-controller` logs have no
   request ids: `--req-id` with one of them exits 1 with "--req-id is not
   supported for this service (its log has no request ids)" before the
   config is read. `ovn-metadata-agent` logs through oslo.log, so

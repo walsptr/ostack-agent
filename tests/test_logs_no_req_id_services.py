@@ -313,14 +313,44 @@ def test_readme_lists_services_and_paths() -> None:
     assert NO_REQ_ID_MESSAGE.replace(" ", "") in section.replace(" ", "")
 
 
-def test_install_doc_notes_missing_acl() -> None:
-    doc = (Path(__file__).resolve().parent.parent / "node-wrapper" / "INSTALL.md").read_text(
-        encoding="utf-8"
-    )
+def test_install_doc_covers_new_acl_dirs() -> None:
+    root = Path(__file__).resolve().parent.parent
+    doc = (root / "node-wrapper" / "INSTALL.md").read_text(encoding="utf-8")
     flat = " ".join(doc.split())
-    assert "does not grant read access to `libvirt/` and `openvswitch/` yet" in flat
+    assert "Step 5 grants read access to `libvirt/` and `openvswitch/`" in flat
     assert "`log not available`" in flat
-    assert "not verified in a lab yet" in flat
+    assert "The three paths are not verified in a lab yet." in flat
+    assert "for d in nova placement neutron keystone glance cinder libvirt openvswitch; do" in doc
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    assert (
+        "wrapper installer grants read access to `libvirt/` and `openvswitch/` where they exist"
+    ) in readme
+    for text in (
+        flat,
+        " ".join((root / "README.md").read_text(encoding="utf-8").split()),
+        " ".join(
+            (root / ".claude" / "skills" / "openstack-rca" / "references" / "rhosp.md")
+            .read_text(encoding="utf-8")
+            .split()
+        ),
+        " ".join((root / "CHANGELOG.md").read_text(encoding="utf-8").split()),
+    ):
+        assert "ACL not installed yet" not in text
+        assert "does not grant read access to `libvirt/`" not in text
+        assert "Until the node wrapper install grants" not in text
+        assert "is not installed yet" not in text
+
+
+def test_rhosp_reference_log_not_available_is_unknown() -> None:
+    ref = (
+        Path(__file__).resolve().parent.parent / ".claude/skills/openstack-rca/references/rhosp.md"
+    )
+    flat = " ".join(ref.read_text(encoding="utf-8").split())
+    assert (
+        "On a node without `libvirt/` or `openvswitch/` (a controller, or a node installed "
+        'before those log ACLs were added) they answer "log not available": that is Unknown, '
+        "not ruled out and not evidence."
+    ) in flat
 
 
 # --------------------------------------------------------------------------

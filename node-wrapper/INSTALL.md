@@ -520,17 +520,20 @@ log rotation) readable too:
 
 ```sh
 setfacl -m u:ostack-ro:x /var/log/containers
-for d in nova placement neutron keystone glance cinder; do
+for d in nova placement neutron keystone glance cinder libvirt openvswitch; do
     setfacl -R -m u:ostack-ro:rX "/var/log/containers/$d"
     setfacl -R -d -m u:ostack-ro:rX "/var/log/containers/$d"
 done
 ```
 
 `x` alone on `/var/log/containers` lets the user reach those directories
-without listing the others. ACL not installed yet (4d): this loop does not
-cover `libvirt/` and `openvswitch/`, which the wrapper already serves for the
-`libvirt` and `ovn-controller` logs (milestone M5.4 item 4d adds them); until
-then those two services answer `log not available`. If logrotate recreates
+without listing the others. `libvirt/` and `openvswitch/` exist only on
+compute nodes (the `libvirt` and `ovn-controller` logs); on a node without
+them `setfacl` fails for that directory, so skip it there (`install.yml` skips
+a missing or symlinked directory and never creates one). The recursive ACL on
+`libvirt/` also covers `libvirt/qemu/*.log` (qemu command lines), but
+`ostack-ro` can only run the ForceCommand wrapper, which serves the fixed path
+`libvirt/virtqemud.log` and nothing else. If logrotate recreates
 files with a mode that has no group read bit, the ACL mask hides the entry;
 check with `getfacl` after the first rotation. If SELinux denies the reads, check
 `ausearch -m avc -ts recent`; do not disable SELinux.
@@ -796,11 +799,11 @@ current file; the current file has priority for the 2000-line limit:
 and `ovn-controller` lines carry no request ids: `grep-req` is served for
 them like for every service, but `ostack logs` refuses `--req-id` for them.
 `ovn-metadata-agent` is a neutron agent logging through oslo.log, so its
-lines carry request ids and `--req-id` works for it. The installer does
-not grant read access to `libvirt/` and `openvswitch/` yet, so until then
-`libvirt` and `ovn-controller` answer `log not available` on most nodes
-(`ovn-metadata-agent` is under `neutron/`, already covered); the three
-paths are not verified in a lab yet.
+lines carry request ids and `--req-id` works for it. Step 5 grants read
+access to `libvirt/` and `openvswitch/` (and `neutron/` for
+`ovn-metadata-agent`); on a node without those directories (a controller)
+`libvirt` and `ovn-controller` answer `log not available`. The three paths
+are not verified in a lab yet.
 
 Exit codes: `0` success (also `grep-req` with no match, empty output), `1`
 log not available, read failure or failed check, `2` request rejected. Error messages go to

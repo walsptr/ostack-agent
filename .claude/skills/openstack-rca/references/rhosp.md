@@ -37,9 +37,9 @@ a pacemaker cluster. The agent reads them only through `ostack`.
 `libvirt` and `ovn-controller` logs have no request ids: read them with
 `--since` (and `--node` = the compute host), never with `--req-id`.
 `ovn-metadata-agent` logs through oslo.log, so `--req-id` works for it.
-Until the node wrapper install grants read access to `libvirt/` and
-`openvswitch/` they can answer "log not available": that is Unknown, not
-ruled out.
+On a node without `libvirt/` or `openvswitch/` (a controller, or a node
+installed before those log ACLs were added) they answer "log not
+available": that is Unknown, not ruled out and not evidence.
 
 Log messages are shown up to 1000 characters; a longer one keeps its head
 and tail around ` ... `, so the end of a long line (scheduler
