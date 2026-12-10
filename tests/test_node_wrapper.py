@@ -32,6 +32,9 @@ SERVICES = [
     "cinder-api",
     "cinder-scheduler",
     "cinder-volume",
+    "libvirt",
+    "ovn-controller",
+    "ovn-metadata-agent",
 ]
 
 REQ_1 = "req-11111111-aaaa-4bbb-8ccc-000000000001"

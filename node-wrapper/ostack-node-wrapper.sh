@@ -55,6 +55,9 @@ readonly SERVICES=(
     cinder-api
     cinder-scheduler
     cinder-volume
+    libvirt
+    ovn-controller
+    ovn-metadata-agent
 )
 
 reject() {
@@ -89,6 +92,13 @@ service_log() {
         cinder-api) echo "$LOG_ROOT/cinder/cinder-api.log" ;;
         cinder-scheduler) echo "$LOG_ROOT/cinder/scheduler.log" ;;
         cinder-volume) echo "$LOG_ROOT/cinder/volume.log" ;;
+        # Compute node logs. libvirt and ovn-controller carry no request ids
+        # (the client refuses --req-id for them; grep-req stays allowed so the
+        # protocol is uniform); ovn-metadata-agent logs via oslo.log.
+        # RHOSP 17.1 runs the modular libvirt daemons: virtqemud, not libvirtd.
+        libvirt) echo "$LOG_ROOT/libvirt/virtqemud.log" ;;
+        ovn-controller) echo "$LOG_ROOT/openvswitch/ovn-controller.log" ;;
+        ovn-metadata-agent) echo "$LOG_ROOT/neutron/ovn-metadata-agent.log" ;;
         *) return 1 ;;
     esac
 }

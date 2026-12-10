@@ -2317,7 +2317,18 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
 
 - `<service>`: one of `nova-api`, `nova-compute`, `nova-conductor`,
   `nova-scheduler`, `placement-api`, `neutron-server`, `keystone`,
-  `glance-api`, `cinder-api`, `cinder-scheduler`, `cinder-volume`.
+  `glance-api`, `cinder-api`, `cinder-scheduler`, `cinder-volume`,
+  `libvirt`, `ovn-controller`, `ovn-metadata-agent`. The last three are
+  compute node logs under `/var/log/containers`:
+  `libvirt/virtqemud.log`, `openvswitch/ovn-controller.log` and
+  `neutron/ovn-metadata-agent.log` (not verified in a lab yet; the node
+  wrapper installer does not grant read access to `libvirt/` and
+  `openvswitch/` yet, so `libvirt` and `ovn-controller` answer "log not
+  available" until it does). `libvirt` and `ovn-controller` logs have no
+  request ids: `--req-id` with one of them exits 1 with "--req-id is not
+  supported for this service (its log has no request ids)" before the
+  config is read. `ovn-metadata-agent` logs through oslo.log, so
+  `--req-id` works for it like for the other services.
 - `--req-id`: exactly `req-<uuid>` (case-insensitive); only lines whose
   oslo.log request context carries that ID, plus their continuation lines.
   The node wrapper searches the current log file and its plain rotation

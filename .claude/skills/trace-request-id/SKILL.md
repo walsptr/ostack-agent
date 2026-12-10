@@ -76,9 +76,10 @@ ostack logs <service> --req-id <req-id> --since <window>
 - `glance-api`: image download or image not found.
 - `keystone`: authentication or authorization (401, 403) errors.
 
-Every log service: `nova-api`, `nova-conductor`, `nova-scheduler`,
-`placement-api`, `nova-compute`, `neutron-server`, `keystone`, `glance-api`,
-`cinder-api`, `cinder-scheduler`, `cinder-volume`.
+Every log service: `nova-api`, `nova-conductor`, `nova-scheduler`, `placement-api`,
+`nova-compute`, `neutron-server`, `keystone`, `glance-api`, `cinder-api`,
+`cinder-scheduler`, `cinder-volume`, `ovn-metadata-agent` (computes; oslo.log, may be traced).
+Only `libvirt` and `ovn-controller` have no request ids: never with `--req-id`, only `--since`.
 
 ## 4. Read the output
 
@@ -116,8 +117,7 @@ the inventory, or another request ID (see below).
 - RHOSO (`platform: rhoso`): never pass `--node` (except `nova-compute`, EDPM
   nodes only); pod name in the node column; `cinder-volume` is not available,
   other EDPM logs are Unknown. See `openstack-rca/references/rhoso.md`.
-- Pacemaker, galera and rabbitmq logs are not available through `ostack`.
-  For cluster problems use the `check-control-plane` skill.
+- No pacemaker, galera or rabbitmq logs: use the `check-control-plane` skill.
 - Request IDs can differ between services: nova calls neutron, cinder and
   glance with their own request IDs. `--req-id` matches any request ID in
   the log line's context, so a downstream line is found only when the

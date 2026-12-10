@@ -133,10 +133,10 @@ ostack logs <service> --since 30m --node <node>
   same problem; list the affected hosts.
 - Full disk (`df`) is a common cause of galera and rabbitmq failures; low
   memory (`free`) or a recent reboot (`uptime`) explain restarts.
-- `logs` services: `nova-api`, `nova-conductor`, `nova-scheduler`,
-  `placement-api`, `neutron-server`, `keystone`, `glance-api`, `cinder-api`,
-  `cinder-scheduler`, `cinder-volume` (and `nova-compute` on computes).
-  Pacemaker and galera/rabbitmq logs are not available through `ostack`.
+- `logs` services: `nova-api`, `nova-conductor`, `nova-scheduler`, `placement-api`,
+  `neutron-server`, `keystone`, `glance-api`, `cinder-api`, `cinder-scheduler`,
+  `cinder-volume`; on computes `nova-compute`, `libvirt`, `ovn-controller`,
+  `ovn-metadata-agent`. No pacemaker or galera/rabbitmq logs through `ostack`.
 
 ## 5. Answer
 

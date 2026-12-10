@@ -34,7 +34,15 @@ the commit it was built from.
   OVS/OVN vlog format (`ovn-controller`, `ovs-vswitchd`) are parsed into the
   normalized `timestamp | node | service | level | message` line (UTC
   timestamp, level, redacted message); oslo.log lines are parsed as before.
-  The node wrapper does not serve these logs yet.
+- `ostack logs` (RHOSP) and the node wrapper serve three more services:
+  `libvirt` (`libvirt/virtqemud.log`), `ovn-controller`
+  (`openvswitch/ovn-controller.log`) and `ovn-metadata-agent`
+  (`neutron/ovn-metadata-agent.log`), all under `/var/log/containers`.
+  Wrapper protocol stays version 2. `libvirt` and `ovn-controller` logs
+  carry no request ids, so `--req-id` with one of them exits 1 with a fixed
+  message before the config is read; `ovn-metadata-agent` logs through
+  oslo.log and supports `--req-id`. Read access for `libvirt/` and `openvswitch/` is not installed yet
+  (until then: `log not available`). RHOSO does not offer these services.
 
 ### Security
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single

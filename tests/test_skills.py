@@ -197,6 +197,8 @@ def validate_ostack_command(line: str) -> Optional[str]:
             return f"unknown option {token!r} for {sub}"
         args.append(token)
         i += 1
+    if sub == "logs" and "--req-id" in rest and set(args) & set(rhosp.NO_REQ_ID_SERVICES):
+        return "--req-id with a log service that has no request ids"
     return _validate_args(sub, args)
 
 
@@ -430,6 +432,10 @@ def test_skills_use_real_cli_values() -> None:
         "ostack logs <service> --since 30m --node <node>",
         "ostack cp-health --node <node>",
         "ostack node <node> df",
+        "ostack logs libvirt --since 1h --node <node>",
+        "ostack logs ovn-controller --since 30m",
+        "ostack logs ovn-metadata-agent --since 2h --json",
+        "ostack logs ovn-metadata-agent --since 1h --req-id <req-id>",
     ],
 )
 def test_validator_accepts(line: str) -> None:
@@ -453,6 +459,8 @@ def test_validator_accepts(line: str) -> None:
         "ostack detect | sh",
         "ostack info server $(id)",
         "ostack node c0 df; reboot",
+        "ostack logs libvirt --req-id <req-id>",
+        "ostack logs ovn-controller --req-id <req-id> --since 1h",
     ],
 )
 def test_validator_rejects(line: str) -> None:
@@ -1086,3 +1094,46 @@ def test_widening_advice_is_detected(text: str) -> None:
 def test_forbidding_sentence_is_not_advice() -> None:
     assert _widening_advice(PERMISSION_RULE) == []
     assert _widening_advice("Report the 403 line. " + PERMISSION_RULE) == []
+
+
+# --------------------------------------------------------------------------
+# M5.4 item 4c: compute logs without request ids
+# --------------------------------------------------------------------------
+
+
+def test_no_req_id_services_are_log_services() -> None:
+    assert rhosp.NO_REQ_ID_SERVICES == ("libvirt", "ovn-controller")
+    assert set(rhosp.NO_REQ_ID_SERVICES) <= set(rhosp.SERVICES)
+    # ovn-metadata-agent logs through oslo.log: request ids, --req-id allowed.
+    assert "ovn-metadata-agent" in rhosp.SERVICES
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        SKILLS_DIR / "check-control-plane" / "SKILL.md",
+        SKILLS_DIR / "trace-request-id" / "SKILL.md",
+        SKILLS_DIR / "openstack-rca" / "references" / "rhosp.md",
+    ],
+    ids=lambda p: p.parent.name + "/" + p.name,
+)
+def test_new_log_services_named_inline(path: Path) -> None:
+    _, _, inline = extract_code(path.read_text(encoding="utf-8"))
+    for service in ("libvirt", "ovn-controller", "ovn-metadata-agent"):
+        assert service in inline, service
+
+
+def test_trace_request_id_says_no_req_id_for_new_services() -> None:
+    text = (SKILLS_DIR / "trace-request-id" / "SKILL.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert "Only `libvirt` and `ovn-controller` have no request ids: never with `--req-id`" in flat
+    assert "`ovn-metadata-agent` (computes; oslo.log, may be traced" in flat
+
+
+@pytest.mark.parametrize("md", _linted_files(), ids=_md_id)
+def test_no_req_id_example_with_new_services(md: Path) -> None:
+    blocks, _, inline = extract_code(md.read_text(encoding="utf-8"))
+    for code in blocks + inline:
+        tokens = code.split()
+        if tokens[:2] == ["ostack", "logs"] and "--req-id" in tokens:
+            assert not set(tokens) & set(rhosp.NO_REQ_ID_SERVICES), code

@@ -668,6 +668,11 @@ def logs(
         help=(
             "Service name; the list differs per platform. RHOSP: "
             + ", ".join(rhosp.SERVICES)
+            + " (no --req-id for "
+            + ", ".join(rhosp.NO_REQ_ID_SERVICES)
+            + ": their logs have no request ids; files under /var/log/containers: "
+            + "libvirt/virtqemud.log, openvswitch/ovn-controller.log,"
+            + " neutron/ovn-metadata-agent.log)"
             + ". RHOSO (platform: rhoso): control plane pods: "
             + ", ".join(LOG_SOURCES)
             + "; EDPM nodes (config role edpm, over ssh): "
@@ -711,6 +716,8 @@ def logs(
     try:
         # Validate every argument before any ssh, oc or adapter work.
         valid_req_id = None if req_id is None else validate_req_id(req_id)
+        if valid_req_id is not None and service in rhosp.NO_REQ_ID_SERVICES:
+            raise ValueError(rhosp.NO_REQ_ID_MESSAGE)
         window = parse_since(DEFAULT_SINCE if since is None else since)
         cfg = load_config()
         platform = _resolve_platform(cfg, "logs")

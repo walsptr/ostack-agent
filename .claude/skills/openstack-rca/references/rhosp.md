@@ -30,14 +30,24 @@ a pacemaker cluster. The agent reads them only through `ostack`.
 | `cinder-api` | controllers | volume API requests, attach/detach requests |
 | `cinder-scheduler` | controllers | no valid backend, capacity |
 | `cinder-volume` | controllers | backend driver errors, connection info |
+| `libvirt` | computes | `virtqemud`: qemu start/stop, `qemu unexpectedly closed the monitor` |
+| `ovn-controller` | computes | OVN port binding (`Claiming lport`), southbound DB connection |
+| `ovn-metadata-agent` | computes | instance metadata proxy errors |
+
+`libvirt` and `ovn-controller` logs have no request ids: read them with
+`--since` (and `--node` = the compute host), never with `--req-id`.
+`ovn-metadata-agent` logs through oslo.log, so `--req-id` works for it.
+Until the node wrapper install grants read access to `libvirt/` and
+`openvswitch/` they can answer "log not available": that is Unknown, not
+ruled out.
 
 Log messages are shown up to 1000 characters; a longer one keeps its head
 and tail around ` ... `, so the end of a long line (scheduler
 `required_traits=...`, placement `status: 400`) is still there. Text cut out
 of the middle was not seen: do not conclude it was absent.
 
-Not available through `ostack`: pacemaker, galera, rabbitmq, haproxy, OVN,
-libvirt and system journal logs. Use `ostack cp-health` for the cluster.
+Not available through `ostack`: pacemaker, galera, rabbitmq, haproxy, OVN
+DB, per-instance qemu and system journal logs. Use `ostack cp-health` for the cluster.
 
 ## Pacemaker bundles
 

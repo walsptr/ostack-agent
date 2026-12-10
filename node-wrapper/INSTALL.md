@@ -527,9 +527,12 @@ done
 ```
 
 `x` alone on `/var/log/containers` lets the user reach those directories
-without listing the others. If logrotate recreates files with a mode that has
-no group read bit, the ACL mask hides the entry; check with `getfacl` after
-the first rotation. If SELinux denies the reads, check
+without listing the others. ACL not installed yet (4d): this loop does not
+cover `libvirt/` and `openvswitch/`, which the wrapper already serves for the
+`libvirt` and `ovn-controller` logs (milestone M5.4 item 4d adds them); until
+then those two services answer `log not available`. If logrotate recreates
+files with a mode that has no group read bit, the ACL mask hides the entry;
+check with `getfacl` after the first rotation. If SELinux denies the reads, check
 `ausearch -m avc -ts recent`; do not disable SELinux.
 
 ## 6. Control plane status with two sudoers rules (`cp pacemaker`, `cp containers`)
@@ -784,6 +787,20 @@ current file; the current file has priority for the 2000-line limit:
 | `cinder-api` | `cinder/cinder-api.log` |
 | `cinder-scheduler` | `cinder/scheduler.log` |
 | `cinder-volume` | `cinder/volume.log` |
+| `libvirt` | `libvirt/virtqemud.log` |
+| `ovn-controller` | `openvswitch/ovn-controller.log` |
+| `ovn-metadata-agent` | `neutron/ovn-metadata-agent.log` |
+
+`libvirt`, `ovn-controller` and `ovn-metadata-agent` are compute node logs
+(RHOSP 17.1 runs the modular `virtqemud` daemon, not `libvirtd`). `libvirt`
+and `ovn-controller` lines carry no request ids: `grep-req` is served for
+them like for every service, but `ostack logs` refuses `--req-id` for them.
+`ovn-metadata-agent` is a neutron agent logging through oslo.log, so its
+lines carry request ids and `--req-id` works for it. The installer does
+not grant read access to `libvirt/` and `openvswitch/` yet, so until then
+`libvirt` and `ovn-controller` answer `log not available` on most nodes
+(`ovn-metadata-agent` is under `neutron/`, already covered); the three
+paths are not verified in a lab yet.
 
 Exit codes: `0` success (also `grep-req` with no match, empty output), `1`
 log not available, read failure or failed check, `2` request rejected. Error messages go to

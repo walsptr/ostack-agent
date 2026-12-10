@@ -206,7 +206,13 @@ def test_log_acl_dirs_match_doc_and_wrapper() -> None:
     wrapper = WRAPPER.read_text(encoding="utf-8")
     assert f"readonly LOG_ROOT={v['ostack_log_root']}\n" in wrapper
     wrapper_dirs = set(re.findall(r'echo "\$LOG_ROOT/([a-z]+)/', wrapper))
-    assert set(v["ostack_log_dirs"]) == wrapper_dirs
+    # Directories the wrapper already serves (M5.4 item 4c) whose ACL is not
+    # installed yet. Item 4d must add them to ostack_log_dirs and the step 5
+    # loop and empty this set.
+    pending = {"libvirt", "openvswitch"}
+    assert not pending & set(v["ostack_log_dirs"])
+    assert wrapper_dirs == set(v["ostack_log_dirs"]) | pending
+    assert "ACL not installed yet (4d)" in " ".join(step5.split())
 
 
 def test_sudoers_rules_match_heredoc() -> None:

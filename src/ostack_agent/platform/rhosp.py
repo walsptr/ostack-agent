@@ -66,7 +66,19 @@ SERVICES = (
     "cinder-api",
     "cinder-scheduler",
     "cinder-volume",
+    "libvirt",
+    "ovn-controller",
+    "ovn-metadata-agent",
 )
+
+# Services whose logs carry no oslo request ids (libvirt/virtqemud and the
+# OVN vlog format; ``normalize`` never extracts one from them). ``ostack
+# logs`` refuses ``--req-id`` for them before reading the config; the
+# wrapper still serves ``grep-req`` for them (uniform protocol).
+# ``ovn-metadata-agent`` is not listed: it is a neutron agent logging through
+# oslo.log, so its request ids are extracted and ``--req-id`` works for it.
+NO_REQ_ID_SERVICES = ("libvirt", "ovn-controller")
+NO_REQ_ID_MESSAGE = "--req-id is not supported for this service (its log has no request ids)"
 
 # Must stay identical to the checks in the wrapper's ``check`` case
 # (a test parses the script and compares).
@@ -198,8 +210,14 @@ def tail_command(service: str, lines: int = TAIL_LINES) -> str:
 
 
 def grep_req_command(service: str, req_id: str) -> str:
-    """Wrapper request ``grep-req <service> <req-id>``."""
-    return _remote("grep-req", _service(service), validate_req_id(req_id))
+    """Wrapper request ``grep-req <service> <req-id>``.
+
+    Refused for :data:`NO_REQ_ID_SERVICES` (their logs have no request ids).
+    """
+    name = _service(service)
+    if name in NO_REQ_ID_SERVICES:
+        raise ValueError(NO_REQ_ID_MESSAGE)
+    return _remote("grep-req", name, validate_req_id(req_id))
 
 
 def check_command(check: str) -> str:
