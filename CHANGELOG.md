@@ -58,6 +58,29 @@ the commit it was built from.
   only by time and instance/port UUID. RHOSO is unchanged (EDPM libvirt
   and OVN logs stay Unknown).
 
+### Changed
+- Docs: the RHOSP RCA reference states when a compute log line without a
+  request id is evidence: a `libvirt` line on the same `--node` and time as
+  the `nova-compute` error (within one minute) that carries the instance
+  UUID or the same error text (`libvirtError`, `qemu unexpectedly closed
+  the monitor`, the quoted qemu message); an `ovn-controller` line on the
+  same `--node` between the boot/spawn start time and the `nova-compute`
+  error time (not the one-minute rule: the VIF timeout is logged only after
+  `vif_plugging_timeout`) that carries the port UUID or reports a lost
+  southbound DB connection; any other line is context.
+  `--since` only reaches back from now, so it must reach past the error
+  time; after `... N earlier lines omitted` use `--json` (every record the
+  node returned: at most the last 5000 lines of the current log file) or a
+  narrower `--since`. A missing `Claiming lport` line counts only when the
+  log answered, `--since` covers the boot time, the output is not cut and
+  the oldest record returned is at or before the boot time; otherwise it is
+  Unknown.
+- Docs: the manual log ACL loop of `node-wrapper/INSTALL.md` step 5 skips a
+  missing or symlinked directory (`libvirt/`, `openvswitch/` on a
+  controller) instead of failing, and every recursive `setfacl` uses `-P`
+  (`--physical`) so it never follows a symlink; the EDPM `nova` steps use
+  `-R -P` too.
+
 ### Security
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single
   `dd iflag=nofollow,nonblock` open under `timeout` and decides the size

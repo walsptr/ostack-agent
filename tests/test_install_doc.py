@@ -241,6 +241,10 @@ def test_edpm_acl_only_for_service_log_dirs() -> None:
     targets = {line.split()[-1] for line in setfacl}
     assert targets == {"/var/log/containers"} | {f"/var/log/containers/{d}" for d in dirs}
     assert "for d in" not in _edpm()
+    recursive = [line for line in setfacl if line.startswith("setfacl -R")]
+    assert len(recursive) == 2
+    for line in recursive:
+        assert line.split()[:3] == ["setfacl", "-R", "-P"], line
 
 
 def test_edpm_no_sudoers() -> None:

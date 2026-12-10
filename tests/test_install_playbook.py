@@ -213,6 +213,29 @@ def test_log_acl_dirs_match_doc_and_wrapper() -> None:
     assert "ACL not installed yet" not in " ".join(step5.split())
 
 
+def test_manual_log_acl_loop_is_physical_and_guarded() -> None:
+    step5 = _doc_section("## 5. Grant read access", "## 6. ")
+    block = step5.split("```sh\n", 1)[1].split("```", 1)[0]
+    lines = [line.strip() for line in block.splitlines()]
+    loop = lines[lines.index(next(x for x in lines if x.startswith("for d in "))) :]
+    assert loop[1] == 'p="/var/log/containers/$d"'
+    # The guard comes before any setfacl: a missing directory (libvirt/ and
+    # openvswitch/ on a controller) or a symlink is skipped without error.
+    assert loop[2] == '[ -d "$p" ] && [ ! -L "$p" ] || continue'
+    recursive = [line for line in lines if line.startswith("setfacl -R")]
+    assert len(recursive) == 2
+    for line in recursive:
+        assert line.split()[:3] == ["setfacl", "-R", "-P"], line
+        assert line.endswith(' "$p"'), line
+    assert [line for line in lines if line.startswith("setfacl")] == [
+        "setfacl -m u:ostack-ro:x /var/log/containers"
+    ] + recursive
+    flat = " ".join(step5.split())
+    assert "so skip it there" not in flat
+    assert "The guard line skips a directory that is missing" in flat
+    assert "`-P` (`--physical`) makes the recursive `setfacl` never follow a symlink" in flat
+
+
 def test_sudoers_rules_match_heredoc() -> None:
     v = _vars()
     step6 = _doc_section("## 6. Control plane status", "## 7. ")

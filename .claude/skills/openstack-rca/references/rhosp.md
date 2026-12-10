@@ -87,10 +87,10 @@ the commands listed (read-only).
 | | spawn timed out waiting for network-vif-plugged | `ostack logs nova-compute --since <window> --node <node>` |
 | | port not bound (`binding_vif_type` is `binding_failed` or `unbound`) | `ostack info port <port-id>` |
 | | neutron server or OVN DB slow or failing | `ostack logs neutron-server --since <window>`, `ostack cp-health` (`ovn-dbs-bundle`) |
-| | OVN controller on the compute did not claim the port (no `Claiming lport <port-id>` line) or lost its southbound DB connection | `ostack logs ovn-controller --since <window> --node <node>` |
+| | OVN controller on the compute did not claim the port or lost its southbound DB connection | `ostack logs ovn-controller --since <window> --node <node>` (a missing `Claiming lport <port-id>` line counts only under the conditions in Hints) |
 | | instance boots but gets no metadata (no SSH key, cloud-init fails) | `ostack logs ovn-metadata-agent --since <window> --node <node>` |
 | `Instance failed to spawn`, `libvirtError` or `qemu unexpectedly closed the monitor` (server in ERROR after boot) | spawn error seen by nova-compute (first error and its time) | `ostack logs nova-compute --req-id <req-id> --since <window> --node <node>` |
-| | qemu or libvirt could not start the guest (CPU model, machine type, memory, disk or device) | `ostack logs libvirt --since <window> --node <node>` (window around the nova-compute error time) |
+| | qemu or libvirt could not start the guest (CPU model, machine type, memory, disk or device) | `ostack logs libvirt --since <window> --node <node>` (`--since` reaching back past the nova-compute error time) |
 | | compute node out of memory or disk | `ostack node <node> free`, `ostack node <node> df` |
 | `MessagingTimeout`, `AMQP server ... unreachable` | rabbitmq unhealthy or partitioned | `ostack cp-health` (`rabbitmq-bundle`) |
 | | controller overloaded or disk full | `ostack node <node> free`, `ostack node <node> df` |
@@ -133,9 +133,33 @@ the commands listed (read-only).
   `<node>` is the compute host from `ostack info server <server>`; always
   pass `--node`, without it every node in the inventory is asked.
 - `libvirt` and `ovn-controller` lines have no request id: correlate them
-  only by time (the window around the `nova-compute` error) and the
-  instance UUID or port UUID in the message. A line without a matching
-  UUID and time is context, not evidence of the cause.
+  only by time, `--node` and the message. Any other line is context, not
+  evidence of the cause.
+- A `libvirt` line is evidence when it has the same `--node` and time
+  (within one minute) as the `nova-compute` error and carries the instance
+  UUID or the same error text (`libvirtError`, `qemu unexpectedly closed
+  the monitor` or the qemu message that nova-compute quotes;
+  `virtqemud.log` often names the domain `instance-...`, not the UUID).
+- An `ovn-controller` line is evidence when it is on the same `--node`,
+  between the boot/spawn start time and the `nova-compute` error time, and
+  carries the port UUID (`Claiming lport <port-id>`) or reports a lost
+  southbound DB connection. Not the one-minute rule: nova-compute logs the
+  VIF timeout only `vif_plugging_timeout` (default 300 s) after spawn
+  started, while the port claim happens at boot/spawn time.
+- `--since` only reaches back from now: pick one that reaches past the
+  error (or boot) time, e.g. `--since 3h` for an error 2 hours ago. Text
+  output keeps the newest 39 lines; after a `... N earlier lines omitted`
+  line the error time may be cut off: run it again with `--json` (every
+  record the node returned: at most the last 5000 lines of the current log
+  file) or a narrower `--since` that still covers the error time (fewer
+  lines).
+- No `Claiming lport <port-id>` line is evidence that OVN controller did
+  not claim the port only when the log answered (not `log not available`),
+  `--since` covers the boot/spawn time, the output is not cut (no
+  `earlier lines omitted` line) and the oldest record returned is at or
+  before the boot/spawn time (the node reads only the last 5000 lines of
+  the current log file, so a busy or rotated log may not reach back that
+  far without any marker); otherwise the port claim is Unknown.
 - A compute service `down` together with a `nova-compute` log that stopped
   points to the compute node itself: check `ostack node <node> uptime`.
 - Instance HA: `compute-unfence-trigger-clone` is stopped on controllers by

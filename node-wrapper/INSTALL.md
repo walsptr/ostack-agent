@@ -521,16 +521,22 @@ log rotation) readable too:
 ```sh
 setfacl -m u:ostack-ro:x /var/log/containers
 for d in nova placement neutron keystone glance cinder libvirt openvswitch; do
-    setfacl -R -m u:ostack-ro:rX "/var/log/containers/$d"
-    setfacl -R -d -m u:ostack-ro:rX "/var/log/containers/$d"
+    p="/var/log/containers/$d"
+    [ -d "$p" ] && [ ! -L "$p" ] || continue
+    setfacl -R -P -m u:ostack-ro:rX "$p"
+    setfacl -R -P -d -m u:ostack-ro:rX "$p"
 done
 ```
 
 `x` alone on `/var/log/containers` lets the user reach those directories
 without listing the others. `libvirt/` and `openvswitch/` exist only on
-compute nodes (the `libvirt` and `ovn-controller` logs); on a node without
-them `setfacl` fails for that directory, so skip it there (`install.yml` skips
-a missing or symlinked directory and never creates one). The recursive ACL on
+compute nodes (the `libvirt` and `ovn-controller` logs). The guard line
+skips a directory that is missing (for example `libvirt/` and
+`openvswitch/` on a controller) or is a symlink, so the loop runs without
+errors on every role and never creates a directory, like `install.yml`.
+`-P` (`--physical`) makes the recursive `setfacl` never follow a symlink,
+neither as its argument nor to a directory inside, so it stays under
+`/var/log/containers`. The recursive ACL on
 `libvirt/` also covers `libvirt/qemu/*.log` (qemu command lines), but
 `ostack-ro` can only run the ForceCommand wrapper, which serves the fixed path
 `libvirt/virtqemud.log` and nothing else. If logrotate recreates
@@ -696,8 +702,8 @@ Run them as root on each EDPM compute node.
 
    ```sh
    setfacl -m u:ostack-ro:x /var/log/containers
-   setfacl -R -m u:ostack-ro:rX /var/log/containers/nova
-   setfacl -R -d -m u:ostack-ro:rX /var/log/containers/nova
+   setfacl -R -P -m u:ostack-ro:rX /var/log/containers/nova
+   setfacl -R -P -d -m u:ostack-ro:rX /var/log/containers/nova
    ```
 
 Step 6 does not apply: do not install the sudoers file from step 6 on EDPM

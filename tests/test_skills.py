@@ -735,7 +735,7 @@ RCA_FAILURE_PATTERNS = (
 SPAWN_EVIDENCE = (
     "ostack logs nova-compute --req-id <req-id> --since <window> --node <node>",
     "ostack logs libvirt --since <window> --node <node>",
-    "window around the nova-compute error time",
+    "reaching back past the nova-compute error time",
 )
 RCA_FAILURE_PATTERNS += tuple(
     (pattern, SPAWN_EVIDENCE)
@@ -1202,10 +1202,93 @@ def test_rhosp_reference_compute_log_hints() -> None:
     assert "always pass `--node`" in hints
     assert "`libvirt` and `ovn-controller` lines have no request id" in hints
     assert "correlate them only by time" in hints
-    assert "instance UUID or port UUID in the message" in hints
+    assert "carries the instance UUID or the same error text" in hints
+    assert "carries the port UUID (`Claiming lport <port-id>`)" in hints
     assert "context, not evidence of the cause" in hints
     flat = " ".join(text.split())
     assert 'answer "log not available": that is Unknown, not ruled out and not evidence' in flat
+
+
+# --------------------------------------------------------------------------
+# M5.4 item 4f: evidence rules for the compute logs without request ids
+# --------------------------------------------------------------------------
+
+
+def _rhosp_hints() -> str:
+    text = RCA_REFERENCE.read_text(encoding="utf-8")
+    return " ".join(text.split("## Hints", 1)[1].split())
+
+
+def _rhosp_hint_bullet(hints_raw: str, start: str) -> str:
+    """Return the Hints bullet starting with ``start``, flattened."""
+    rest = hints_raw.split("\n- " + start, 1)[1]
+    return " ".join((start + rest.split("\n- ", 1)[0]).split())
+
+
+def _rhosp_hints_raw() -> str:
+    return RCA_REFERENCE.read_text(encoding="utf-8").split("## Hints", 1)[1]
+
+
+def test_rhosp_libvirt_line_is_evidence_by_uuid_or_error_text() -> None:
+    hints = _rhosp_hints()
+    assert "correlate them only by time, `--node` and the message" in hints
+    assert "Any other line is context, not evidence of the cause." in hints
+    rule = _rhosp_hint_bullet(_rhosp_hints_raw(), "A `libvirt` line is evidence")
+    assert (
+        "has the same `--node` and time (within one minute) as the `nova-compute` error "
+        "and carries the instance UUID or the same error text (`libvirtError`, `qemu "
+        "unexpectedly closed the monitor` or the qemu message that nova-compute quotes"
+    ) in rule
+    assert "ovn-controller" not in rule
+
+
+def test_rhosp_ovn_controller_window_is_boot_to_error() -> None:
+    rule = _rhosp_hint_bullet(_rhosp_hints_raw(), "An `ovn-controller` line is evidence")
+    assert "within one minute" not in rule
+    assert (
+        "on the same `--node`, between the boot/spawn start time and the `nova-compute` "
+        "error time, and carries the port UUID (`Claiming lport <port-id>`) or reports a "
+        "lost southbound DB connection"
+    ) in rule
+    assert "Not the one-minute rule" in rule
+    assert "`vif_plugging_timeout` (default 300 s)" in rule
+    # The one-minute rule must not cover ovn-controller anywhere in Hints.
+    for bullet in _rhosp_hints_raw().split("\n- "):
+        flat = " ".join(bullet.split())
+        if "within one minute" in flat:
+            assert "ovn-controller" not in flat, flat
+
+
+def test_rhosp_since_window_reaches_past_error_time() -> None:
+    flat = " ".join(RCA_REFERENCE.read_text(encoding="utf-8").split())
+    assert "window around" not in flat
+    hints = _rhosp_hints()
+    assert "`--since` only reaches back from now" in hints
+    assert "reaches past the error (or boot) time" in hints
+    assert "`... N earlier lines omitted`" in hints
+    assert (
+        "run it again with `--json` (every record the node returned: at most the last 5000 "
+        "lines of the current log file)"
+    ) in hints
+    assert "(every record)" not in hints
+    assert "a narrower `--since` that still covers the error time" in hints
+
+
+def test_rhosp_missing_claiming_lport_needs_four_conditions() -> None:
+    rule = _rhosp_hint_bullet(_rhosp_hints_raw(), "No `Claiming lport <port-id>` line is evidence")
+    assert "only when the log answered (not `log not available`)" in rule
+    assert "`--since` covers the boot/spawn time" in rule
+    assert "the output is not cut (no `earlier lines omitted` line)" in rule
+    assert "the oldest record returned is at or before the boot/spawn time" in rule
+    assert "the node reads only the last 5000 lines of the current log file" in rule
+    assert "otherwise the port claim is Unknown" in rule
+    text = RCA_REFERENCE.read_text(encoding="utf-8")
+    section = text.split("## Failure patterns", 1)[1].split("\n## ", 1)[0]
+    rows = [line for line in section.splitlines() if "Claiming lport" in line]
+    assert rows
+    for row in rows:
+        assert "no `Claiming lport" not in row, row
+        assert "counts only under the conditions in Hints" in row, row
 
 
 # Phrases that declare the compute-side libvirt / OVN logs unreadable. True
