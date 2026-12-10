@@ -36,6 +36,12 @@ the commit it was built from.
   `dd iflag=nofollow,nonblock` open under `timeout` and decides the size
   limit from the bytes actually read: a file swapped for a symlink after the
   check is refused and a FIFO never makes the root script hang.
+- `runtime/setup-runtime-user.sh --wheelhouse DIR` refuses a non-canonical
+  path (symlink component, `.`, `..`, `//`, trailing `/`) and a bundle whose
+  parent directories are not all owned by root or the invoking user or are
+  writable by group or others (sticky directories such as `/tmp` are
+  allowed), so another user cannot swap the bundle between the checks and
+  the copy.
 
 ## [0.1.0]
 

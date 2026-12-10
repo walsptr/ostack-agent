@@ -166,7 +166,10 @@
 # .ostack-agent.wheels.XXXXXX, name checked). Before any host change DIR is
 # validated (else exit 1 "nothing was changed", the path is never echoed):
 # absolute path, not a symlink, a directory owned by root or the sudo caller
-# (SUDO_UID) and not writable by group or others; DIR/SHA256SUMS a regular
+# (SUDO_UID) and not writable by group or others; canonical ("realpath -e"
+# gives DIR itself: no symlink component, ".", "..", "//" or trailing "/");
+# every parent directory from "/" owned by root or the sudo caller and not
+# writable by group or others unless sticky (such as /tmp); DIR/SHA256SUMS a regular
 # file (not a symlink, same owner rule, not group/other writable, at most
 # 1 MiB) of 1 to 1000 lines, each exactly "<64 lower-case hex>  <name>.whl"
 # (name [A-Za-z0-9][A-Za-z0-9._+-]*, no "/", no duplicate); every named
@@ -506,11 +509,32 @@ trusted_owner_mode() {
         [[ "$mode" =~ ^[0-7]{1,4}$ ]] && ! ((8#$mode & 8#022))
 }
 
+# True when every parent directory of the canonical absolute path $1, from
+# "/" to its direct parent, is owned by root or the sudo caller (SUDO_UID)
+# and either not writable by group or others or sticky (mode 1xxx, such as
+# /tmp): nobody else can then rename or replace a path component between
+# the checks and the copy. stat without -L; a failing stat is a refusal.
+wheelhouse_parents_ok() {
+    local path=$1 id mode
+    while [ "$path" != / ]; do
+        path=${path%/*}
+        [ -n "$path" ] || path=/
+        id=$(stat -c %u:%a -- "$path" 2>/dev/null) || return 1
+        mode=${id#*:}
+        [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+        # Sticky: only the owner rule applies (mode 0 has no write bit).
+        if ((8#$mode & 8#1000)); then
+            id="${id%%:*}:0"
+        fi
+        trusted_owner_mode "$id" || return 1
+    done
+}
+
 # Validate --wheelhouse before any host change (the path and the bundle's
 # content are never echoed): see the header. Sets WHEEL_NAMES to the wheel
 # names of SHA256SUMS (empty without --wheelhouse).
 check_wheelhouse() {
-    local dir=$WHEELHOUSE sums id size content line name core found
+    local dir=$WHEELHOUSE real sums id size content line name core found
     local -A seen=()
     WHEEL_NAMES=()
     if [ -n "$dir" ]; then
@@ -526,6 +550,13 @@ check_wheelhouse() {
         trusted_owner_mode "$id" ||
             fail 1 "--wheelhouse is not owned by root or the invoking user (SUDO_UID) or is" \
                 "writable by group or others; nothing was changed"
+        real=$(realpath -e -- "$dir" 2>/dev/null) && [ "$real" = "$dir" ] ||
+            fail 1 "--wheelhouse is not a canonical path (no symlink component, '.', '..'," \
+                "'//' or trailing '/'); nothing was changed"
+        wheelhouse_parents_ok "$dir" ||
+            fail 1 "a parent directory of --wheelhouse is not owned by root or the invoking user" \
+                "(SUDO_UID) or is writable by group or others (a sticky directory such as /tmp is" \
+                "allowed); nothing was changed"
         sums="$dir/$WHEEL_SUMS"
         if ! { [ ! -L "$sums" ] && [ -f "$sums" ] &&
             id=$(stat -c %u:%a:%s -- "$sums" 2>/dev/null) &&

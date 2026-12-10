@@ -537,7 +537,15 @@ The directory must be given as an absolute path, must not be a symlink,
 and must be owned by root or by the user who runs `sudo` and not writable
 by group or others; the same owner and mode rules apply to its
 `SHA256SUMS` (at most 1 MiB, 1 to 1000 lines `<sha256>  <name>.whl`, no
-name twice). Every wheel it names must be a regular file in the directory,
+name twice). The path must be canonical (`realpath -e` gives the same
+path: no symlink component, `.`, `..`, `//` or trailing `/`), and every
+parent directory from `/` down must be owned by root or by the user who
+runs `sudo` and not writable by group or others; a sticky directory such as
+`/tmp` (mode 1777) is allowed. Otherwise the script stops with "a parent
+directory of --wheelhouse is not owned by root or the invoking user", so
+another user cannot swap the bundle between the checks and the copy (a
+bundle in `/home/stack` is fine; one in a shared group-writable directory
+is not). Every wheel it names must be a regular file in the directory,
 and wheels of `openstacksdk`, `PyYAML`, `typer`, `setuptools` and `wheel`
 must be among them. Otherwise the script exits 1 before any change, without
 printing the path. `ostack-agent` cannot read the home of `stack`, so root

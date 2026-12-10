@@ -14,6 +14,7 @@ import hashlib
 import os
 import shutil
 import subprocess  # nosec B404 - test runs a local script with fixed argv
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -68,10 +69,11 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _bundle(tmp_path, names=CORE_WHEELS + EXTRA_WHEELS, sums=None, mode=0o755):
+def _bundle(tmp_path, names=CORE_WHEELS + EXTRA_WHEELS, sums=None, mode=0o755, base=None):
     """A made-up bundle: one file per name, SHA256SUMS (``sums`` overrides
-    its text) and one file SHA256SUMS does not name."""
-    bundle = tmp_path / "bundle"
+    its text) and one file SHA256SUMS does not name; in ``base`` (default
+    ``tmp_path``)."""
+    bundle = (tmp_path if base is None else base) / "bundle"
     bundle.mkdir()
     lines = []
     for name in names:
@@ -652,6 +654,224 @@ def test_invalid_directory_changes_nothing(tmp_path, kind, message):
     assert arg not in result.stderr + result.stdout
     assert calls == []
     assert _snapshot(home) == before
+
+
+# --------------------------------------------------------------------------
+# 5b. Canonical path and trusted parent directories (item 3f)
+# --------------------------------------------------------------------------
+
+CANONICAL = (
+    "setup-runtime-user: --wheelhouse is not a canonical path (no symlink component, '.',"
+    " '..', '//' or trailing '/'); nothing was changed\n"
+)
+PARENT = (
+    "setup-runtime-user: a parent directory of --wheelhouse is not owned by root or the"
+    " invoking user (SUDO_UID) or is writable by group or others (a sticky directory such"
+    " as /tmp is allowed); nothing was changed\n"
+)
+# The real root-owned sticky /tmp, as a parent of the bundle.
+SYSTEM_TMP = "/tmp"  # noqa: S108  # nosec B108 - sticky-dir acceptance test
+RUN_MODES = (
+    pytest.param(("--upgrade",), "", id="upgrade"),
+    pytest.param((), FIRST_RUN_OVERRIDES, id="first-run"),
+)
+
+
+def _fake_stat(path, answer):
+    """A stat function that runs the shell ``answer`` for ``path`` only."""
+    return (
+        "stat() {\n"
+        f"    if [ \"${{*: -1}}\" = '{path}' ]; then {answer}; fi\n"
+        '    /usr/bin/stat "$@"\n'
+        "}\n"
+    )
+
+
+def _fake_owner(path, uid, mode="755"):
+    """A stat that reports ``uid`` and ``mode`` for ``path`` (only there)."""
+    return _fake_stat(path, f"printf '%s\\n' '{uid}:{mode}'; return 0")
+
+
+def _assert_refused(tmp_path, args, overrides, arg, stderr):
+    home = tmp_path / "home"
+    before = _snapshot(home)
+    result, calls, _ = _run(tmp_path, (*args, "--wheelhouse", arg), overrides=overrides)
+    assert result.returncode == 1
+    assert result.stderr == stderr
+    assert result.stdout == ""
+    assert arg not in result.stderr
+    assert MARK not in result.stderr
+    # No host change: no useradd, runuser, tar, mktemp, chown ... at all.
+    assert calls == []
+    assert _snapshot(home) == before
+
+
+def _parent(tmp_path, mode):
+    parent = tmp_path / MARK
+    parent.mkdir()
+    bundle = _bundle(tmp_path, base=parent)
+    parent.chmod(mode)
+    return parent, bundle
+
+
+@NOT_ROOT
+@pytest.mark.parametrize(("args", "extra"), RUN_MODES)
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o757, 0o2775, 0o770])
+def test_writable_parent_refused(tmp_path, args, extra, mode):
+    _, bundle = _parent(tmp_path, mode)
+    _home(tmp_path, deploy=not extra, venv=not extra)
+    _assert_refused(tmp_path, args, extra, str(bundle), PARENT)
+
+
+@NOT_ROOT
+@pytest.mark.parametrize(("args", "extra"), RUN_MODES)
+def test_parent_owned_by_other_uid_refused(tmp_path, args, extra):
+    parent, bundle = _parent(tmp_path, 0o755)
+    _home(tmp_path, deploy=not extra, venv=not extra)
+    overrides = extra + _fake_owner(str(parent), os.getuid() + 4242)
+    _assert_refused(tmp_path, args, overrides, str(bundle), PARENT)
+
+
+@NOT_ROOT
+def test_sticky_parent_owned_by_other_uid_refused(tmp_path):
+    parent, bundle = _parent(tmp_path, 0o1777)
+    _home(tmp_path)
+    overrides = _fake_owner(str(parent), os.getuid() + 7, "1777")
+    _assert_refused(tmp_path, ("--upgrade",), overrides, str(bundle), PARENT)
+
+
+@NOT_ROOT
+def test_failing_parent_stat_refused(tmp_path):
+    parent, bundle = _parent(tmp_path, 0o755)
+    _home(tmp_path)
+    overrides = _fake_stat(str(parent), "return 1")
+    _assert_refused(tmp_path, ("--upgrade",), overrides, str(bundle), PARENT)
+
+
+@NOT_ROOT
+@pytest.mark.parametrize(("args", "extra"), RUN_MODES)
+@pytest.mark.parametrize("kind", ["symlink-parent", "trailing-slash", "dotdot", "dot", "double"])
+def test_non_canonical_path_refused(tmp_path, args, extra, kind):
+    bundle = _bundle(tmp_path)
+    _home(tmp_path, deploy=not extra, venv=not extra)
+    if kind == "symlink-parent":
+        (tmp_path / MARK).symlink_to(tmp_path)
+        arg = f"{tmp_path}/{MARK}/bundle"
+    elif kind == "trailing-slash":
+        arg = f"{bundle}/"
+    elif kind == "dotdot":
+        (tmp_path / MARK).mkdir()
+        arg = f"{tmp_path}/{MARK}/../bundle"
+    elif kind == "dot":
+        arg = f"{tmp_path}/./bundle"
+    else:
+        arg = f"{tmp_path}//bundle"
+    _assert_refused(tmp_path, args, extra, arg, CANONICAL)
+
+
+@NOT_ROOT
+def test_last_component_symlink_message_unchanged(tmp_path):
+    bundle = _bundle(tmp_path)
+    _home(tmp_path)
+    (tmp_path / MARK).symlink_to(bundle)
+    _assert_refused(
+        tmp_path,
+        ("--upgrade",),
+        "",
+        str(tmp_path / MARK),
+        "setup-runtime-user: --wheelhouse is a symlink; give the directory itself" + NOTHING,
+    )
+
+
+def _assert_accepted(tmp_path, bundle):
+    home = _home(tmp_path)
+    result, calls, _ = _run(tmp_path, ("--upgrade", "--wheelhouse", str(bundle)))
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    agent = _agent(calls, home)
+    stage = _staged(agent, home)
+    deploy = f"{home}/ostack-agent"
+    assert _pip(agent, home) == [
+        [f"{home}/venv/bin/pip", "install", "--quiet", "--no-input", "--no-index",
+         "--find-links", stage, "--upgrade", f"{deploy}[osc,tui]"],
+        [f"{home}/venv/bin/pip", "install", "--quiet", "--no-input", "--no-index",
+         "--find-links", stage, "--force-reinstall", "--no-deps", deploy],
+    ]  # fmt: skip
+    assert _stage_leftovers(home) == []
+    _assert_root_only_home_itself(calls, home)
+
+
+@NOT_ROOT
+@pytest.mark.parametrize("mode", [0o755, 0o700, 0o555, 0o1777, 0o1755])
+def test_trusted_parent_accepted(tmp_path, mode):
+    _, bundle = _parent(tmp_path, mode)
+    _assert_accepted(tmp_path, bundle)
+
+
+@NOT_ROOT
+@pytest.mark.skipif(
+    not os.path.isdir(SYSTEM_TMP)
+    or os.path.islink(SYSTEM_TMP)
+    or os.stat(SYSTEM_TMP).st_uid != 0
+    or (os.stat(SYSTEM_TMP).st_mode & 0o7777) != 0o1777,
+    reason="needs /tmp owned by root with mode 1777",
+)
+def test_root_sticky_tmp_parent_accepted(tmp_path):
+    base = Path(tempfile.mkdtemp(prefix="ostack-wh-", dir=SYSTEM_TMP))
+    try:
+        bundle = _bundle(tmp_path, base=base)
+        _assert_accepted(tmp_path, bundle)
+    finally:
+        shutil.rmtree(base)
+
+
+@NOT_ROOT
+def test_real_script_writable_parent_refused(tmp_path):
+    _, bundle = _parent(tmp_path, 0o777)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _run_real(["--upgrade", "--wheelhouse", str(bundle)], work)
+    assert result.returncode == 1
+    assert result.stderr == PARENT
+    assert result.stdout == ""
+    assert list(work.iterdir()) == []
+
+
+@NOT_ROOT
+def test_real_script_non_canonical_refused(tmp_path):
+    bundle = _bundle(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _run_real(["--wheelhouse", f"{bundle}/"], work)
+    assert result.returncode == 1
+    assert result.stderr == CANONICAL
+    assert list(work.iterdir()) == []
+
+
+def test_parent_check_text_in_script_and_readme():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'real=$(realpath -e -- "$dir" 2>/dev/null) && [ "$real" = "$dir" ] ||\n' in text
+    assert 'id=$(stat -c %u:%a -- "$path" 2>/dev/null) || return 1\n' in text
+    flat_script = " ".join(text.replace('" \\\n', " ").replace('"', " ").split())
+    for message in (CANONICAL, PARENT):
+        body = message[len("setup-runtime-user: ") : -len(NOTHING)]
+        assert " ".join(body.split()) in flat_script, body
+    main = text[text.index("check_wheelhouse() {") :]
+    main = main[: main.index("\n}\n")]
+    assert main.index("realpath -e") < main.index("wheelhouse_parents_ok")
+    assert main.index("wheelhouse_parents_ok") < main.index('sums="$dir/$WHEEL_SUMS"')
+    flat = " ".join(_readme_section().split())
+    for needle in (
+        "`realpath -e`",
+        "no symlink component, `.`, `..`, `//` or trailing `/`",
+        "every parent directory from `/` down must be owned by root or by the user who runs"
+        " `sudo` and not writable by group or others",
+        "a sticky directory such as `/tmp` (mode 1777) is allowed",
+        # The README quotes the start of the script's message.
+        '"a parent directory of --wheelhouse is not owned by root or the invoking user"',
+    ):
+        assert needle in flat, needle
+    assert "a parent directory of --wheelhouse is not owned by root or the invoking user" in PARENT
 
 
 # --------------------------------------------------------------------------
