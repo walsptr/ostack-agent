@@ -1,0 +1,8 @@
+2026-01-15 10:00:05.101+0000: 12345: info : libvirt version: 9.0.0, package: 0.fictional (Example Build)
+2026-01-15 10:00:05.102+0000: 12345: info : hostname: compute-0.example.invalid
+2026-01-15 10:00:07.300+0000: 12350: warning : qemuDomainObjTaint:6101 : Domain id=1 name='instance-00000001' uuid=00000000-0000-4000-8000-0000000000bb is tainted: custom-monitor
+2026-01-15 10:00:07.320+0000: 12350: error : qemuProcessReportLogError:2051 : internal error: qemu unexpectedly closed the monitor
+2026-01-15 11:00:08.000+0100: 12350: Error : virNetSocketReadWire:1791 : End of file while reading data: Input/output error
+2026-01-15 10:00:09.000+0000: 12351: debug : virSecretDefParse:200 : secret value password=FAKE-libvirt-not-a-secret
+2026-01-15 10:00:09.500+0000: 12351: notice : virSomething:1 : level outside the table
+qemu-kvm: -chardev pty,id=charserial0: char device redirected to /dev/pts/0 (label charserial0)

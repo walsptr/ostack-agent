@@ -30,6 +30,11 @@ the commit it was built from.
   `setup-runtime-user.sh` in step 1 (after `--claude-binary` /
   `--claude-version`); only an absolute path is checked there.
 - This changelog.
+- Log lines in the libvirt daemon format (`virtqemud`/`libvirtd`) and the
+  OVS/OVN vlog format (`ovn-controller`, `ovs-vswitchd`) are parsed into the
+  normalized `timestamp | node | service | level | message` line (UTC
+  timestamp, level, redacted message); oslo.log lines are parsed as before.
+  The node wrapper does not serve these logs yet.
 
 ### Security
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single

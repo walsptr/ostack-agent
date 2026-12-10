@@ -1,0 +1,10 @@
+2026-01-15T10:00:01.000Z|00001|vlog|INFO|opened log file /var/log/openvswitch/ovn-controller.log
+2026-01-15T10:00:01.010Z|00002|reconnect|INFO|tcp:ovsdb.example.invalid:6642: connecting...
+2026-01-15T10:00:07.320Z|00042|binding|INFO|Claiming lport 00000000-0000-4000-8000-000000000001 for this chassis.
+2026-01-15T10:00:07.400Z|00043|binding|WARN|Port 00000000-0000-4000-8000-000000000002 has no up column
+2026-01-15T10:00:08.000Z|00044|ovsdb_idl|ERR|transaction error: {"details":"constraint violation","error":"referential integrity violation"}
+2026-01-15T10:00:08.100Z|00045|rconn|DBG|br-int<->unix: entering ACTIVE
+2026-01-15T10:00:08.200Z|00046|fatal_signal|EMER|terminating with signal 15 (Terminated)
+2026-01-15T10:00:09.000Z|00047|main|INFO|ssl private key password=FAKE-ovn-not-a-secret
+2026-01-15T10:00:09.500Z|00048|main|NOTICE|level outside the table
+2026-01-15 10:00:10.000 52 INFO neutron.agent.ovn.metadata.agent [-] oslo line in the same file

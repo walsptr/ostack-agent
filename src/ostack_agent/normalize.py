@@ -4,13 +4,31 @@ Normalized line: ``timestamp | node | service | level | message`` with the
 timestamp as ISO 8601 UTC (``YYYY-MM-DDTHH:MM:SS.mmmZ``) or ``-``.
 
 This module only parses text it is given (pure functions: no I/O, no process
-spawning). Currently it understands the default oslo.log format used by
-RHOSP 17.1 services::
+spawning). It understands three line formats, recognized by the shape of the
+line only and tried in this order (a line matching oslo.log never reaches the
+other parsers):
 
-    2026-01-15 10:00:01.101 7 INFO nova.compute.manager [req-<uuid> user project - - -] msg
+1. oslo.log, the default format of the OpenStack services of RHOSP 17.1
+   (also ``ovn-metadata-agent``)::
 
-Lines that do not match are never dropped: they come back with
-``timestamp=None`` and level ``-`` so no evidence is lost.
+       2026-01-15 10:00:01.101 7 INFO nova.compute.manager [req-<uuid> user project - - -] msg
+
+2. the libvirt daemon log (``virtqemud``/``libvirtd``, ``log_outputs`` file):
+   timestamp with an explicit offset, thread id, level
+   (``debug|info|warning|error``), then ``function:line : text``, all kept
+   in the message::
+
+       2026-01-15 10:00:07.320+0000: 12345: error : qemuProcessReportLogError:2051 : msg
+
+3. the OVS/OVN vlog file format (``ovn-controller``, ``ovs-vswitchd``):
+   timestamp (``Z`` or no zone), sequence number (dropped), module, level
+   (``DBG|INFO|WARN|ERR|EMER``), text; the message is ``<module>: <text>``::
+
+       2026-01-15T10:00:07.320Z|00042|binding|INFO|Claiming lport ...
+
+Only oslo.log lines carry request IDs (their context bracket). Lines that
+do not match are never dropped: they come back with ``timestamp=None`` and
+level ``-`` so no evidence is lost.
 
 Timestamps without a zone are read in the node's ``log_timezone`` (see
 :func:`resolve_timezone`, default UTC) and converted to UTC.
@@ -61,6 +79,35 @@ _OSLO_RE = re.compile(
     r"[ \t]+[0-9]+[ \t]+(?P<level>[A-Za-z]+)(?:[ \t]+(?P<rest>.*))?",
     re.DOTALL,
 )
+
+# libvirt daemon log: ``<date> <time>.<frac><+HHMM>: <thread>: <level> : <rest>``.
+# ``rest`` keeps ``function:line : text``; the `` : `` after the level is required.
+_LIBVIRT_RE = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2}) "
+    r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"\.(?P<frac>[0-9]{1,9})"
+    r"(?P<tz>[+\-][0-9]{2}:?[0-9]{2})"
+    r": [0-9]+: (?P<level>[A-Za-z]+) : (?P<rest>.*)",
+    re.DOTALL,
+)
+_LIBVIRT_LEVELS = {"DEBUG": "DEBUG", "INFO": "INFO", "WARNING": "WARNING", "ERROR": "ERROR"}
+
+# OVS/OVN vlog file format: ``<date>T<time>[.<frac>][Z]|<seq>|<module>|<level>|<text>``.
+_VLOG_RE = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})T"
+    r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>Z)?"
+    r"\|[0-9]+\|(?P<module>[A-Za-z0-9_.\-]+)\|(?P<level>[A-Z]+)\|(?P<text>.*)",
+    re.DOTALL,
+)
+_VLOG_LEVELS = {
+    "DBG": "DEBUG",
+    "INFO": "INFO",
+    "WARN": "WARNING",
+    "ERR": "ERROR",
+    "EMER": "CRITICAL",
+}
 
 # ``logger [context]`` at the start of the rest of an oslo.log line.
 _CTX_RE = re.compile(r"[^\s\[\]]+[ \t]+\[(?P<ctx>[^\[\]\n]*)\]")
@@ -527,20 +574,9 @@ def _unrecognized(raw: str, node: str, service: str) -> LogRecord:
     )
 
 
-def parse_line(
-    line: str, node: str, service: str, tz: Optional[datetime.tzinfo] = None
+def _parse_oslo(
+    raw: str, match: "re.Match[str]", node: str, service: str, tz: datetime.tzinfo
 ) -> LogRecord:
-    """Parse one oslo.log line; unknown lines are kept with level ``-``.
-
-    Timestamps without a zone are read in ``tz`` (default UTC, see
-    :func:`resolve_timezone`); explicit offsets win over ``tz``. Both are
-    converted to UTC. ``request_ids`` come from the context bracket of an
-    oslo.log line, or from anywhere in an unrecognized line.
-    """
-    raw = line.rstrip("\r\n")
-    match = _OSLO_RE.fullmatch(raw)
-    if match is None:
-        return _unrecognized(raw, node, service)
     level = match.group("level").upper()
     level = _LEVEL_ALIASES.get(level, level)
     if level not in LEVELS:
@@ -551,7 +587,7 @@ def parse_line(
             match.group("time"),
             match.group("frac"),
             match.group("tz"),
-            datetime.timezone.utc if tz is None else tz,
+            tz,
         )
     except (ValueError, OverflowError):
         return _unrecognized(raw, node, service)
@@ -565,6 +601,71 @@ def parse_line(
         message=_clean_message(rest),
         request_ids=_request_ids(ctx.group("ctx")) if ctx else (),
     )
+
+
+def _offset_in_range(tz: str) -> bool:
+    """True for an explicit ``+HHMM`` / ``+HH:MM`` offset with HH < 24, MM < 60."""
+    digits = tz[1:].replace(":", "")
+    return int(digits[:2]) < 24 and int(digits[2:]) < 60
+
+
+def _parse_other(
+    raw: str,
+    match: "re.Match[str]",
+    level: Optional[str],
+    message: str,
+    node: str,
+    service: str,
+    tz: datetime.tzinfo,
+) -> LogRecord:
+    """Record of a libvirt or vlog line (no request IDs) or ``_unrecognized``."""
+    zone = match.group("tz")
+    if level is None or (zone and zone != "Z" and not _offset_in_range(zone)):
+        return _unrecognized(raw, node, service)
+    try:
+        timestamp = _parse_timestamp(
+            match.group("date"), match.group("time"), match.group("frac"), zone, tz
+        )
+    except (ValueError, OverflowError):
+        return _unrecognized(raw, node, service)
+    return LogRecord(
+        timestamp=timestamp,
+        node=node,
+        service=service,
+        level=level,
+        message=_clean_message(message),
+        request_ids=(),
+    )
+
+
+def parse_line(
+    line: str, node: str, service: str, tz: Optional[datetime.tzinfo] = None
+) -> LogRecord:
+    """Parse one oslo.log, libvirt or vlog line; unknown lines get level ``-``.
+
+    The format is chosen by the shape of the line only, tried in the order
+    oslo.log, libvirt, vlog; a line matching oslo.log is never handed to
+    another parser. Timestamps without a zone are read in ``tz`` (default
+    UTC, see :func:`resolve_timezone`); explicit offsets win over ``tz``.
+    Both are converted to UTC. ``request_ids`` come from the context
+    bracket of an oslo.log line, or from anywhere in an unrecognized line;
+    libvirt and vlog lines have none.
+    """
+    raw = line.rstrip("\r\n")
+    zone = datetime.timezone.utc if tz is None else tz
+    match = _OSLO_RE.fullmatch(raw)
+    if match is not None:
+        return _parse_oslo(raw, match, node, service, zone)
+    match = _LIBVIRT_RE.fullmatch(raw)
+    if match is not None:
+        level = _LIBVIRT_LEVELS.get(match.group("level").upper())
+        return _parse_other(raw, match, level, match.group("rest"), node, service, zone)
+    match = _VLOG_RE.fullmatch(raw)
+    if match is not None:
+        level = _VLOG_LEVELS.get(match.group("level"))
+        message = f"{match.group('module')}: {match.group('text')}"
+        return _parse_other(raw, match, level, message, node, service, zone)
+    return _unrecognized(raw, node, service)
 
 
 def format_timestamp(stamp: Optional[datetime.datetime]) -> str:
