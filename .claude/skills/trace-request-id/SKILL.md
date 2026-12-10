@@ -79,7 +79,7 @@ ostack logs <service> --req-id <req-id> --since <window>
 Every log service: `nova-api`, `nova-conductor`, `nova-scheduler`, `placement-api`,
 `nova-compute`, `neutron-server`, `keystone`, `glance-api`, `cinder-api`,
 `cinder-scheduler`, `cinder-volume`, `ovn-metadata-agent` (computes; oslo.log, may be traced).
-Only `libvirt` and `ovn-controller` have no request ids: never with `--req-id`, only `--since`.
+Only `libvirt` and `ovn-controller` have no request ids: never with `--req-id`, only `--since` and `--node`.
 
 ## 4. Read the output
 

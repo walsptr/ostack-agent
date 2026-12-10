@@ -721,6 +721,29 @@ RCA_FAILURE_PATTERNS = (
         ),
     ),
     ("Volume attach", ("ostack os volume service list",)),
+    (
+        "vif_plugging_timeout",
+        (
+            "ostack logs ovn-controller --since <window> --node <node>",
+            "Claiming lport",
+            "southbound DB",
+            "ostack logs ovn-metadata-agent --since <window> --node <node>",
+        ),
+    ),
+    ("VirtualInterfaceCreateException", ("ostack logs ovn-controller",)),
+)
+SPAWN_EVIDENCE = (
+    "ostack logs nova-compute --req-id <req-id> --since <window> --node <node>",
+    "ostack logs libvirt --since <window> --node <node>",
+    "window around the nova-compute error time",
+)
+RCA_FAILURE_PATTERNS += tuple(
+    (pattern, SPAWN_EVIDENCE)
+    for pattern in (
+        "Instance failed to spawn",
+        "libvirtError",
+        "qemu unexpectedly closed the monitor",
+    )
 )
 RCA_RHOSO_OS_PATTERNS = (
     (
@@ -1137,3 +1160,83 @@ def test_no_req_id_example_with_new_services(md: Path) -> None:
         tokens = code.split()
         if tokens[:2] == ["ostack", "logs"] and "--req-id" in tokens:
             assert not set(tokens) & set(rhosp.NO_REQ_ID_SERVICES), code
+
+
+# --------------------------------------------------------------------------
+# M5.4 item 4e: RHOSP RCA uses the libvirt / OVN compute logs
+# --------------------------------------------------------------------------
+
+COMPUTE_LOG_SERVICES = ("libvirt", "ovn-controller", "ovn-metadata-agent")
+
+
+def _compute_log_examples(md: Path) -> List[List[str]]:
+    blocks, _, inline = extract_code(md.read_text(encoding="utf-8"))
+    examples = []
+    for code in blocks + inline:
+        tokens = code.split()
+        if tokens[:2] == ["ostack", "logs"] and len(tokens) > 2:
+            if tokens[2] in COMPUTE_LOG_SERVICES:
+                examples.append(tokens)
+    return examples
+
+
+@pytest.mark.parametrize("md", _linted_files(), ids=_md_id)
+def test_compute_log_examples_have_since_and_node(md: Path) -> None:
+    for tokens in _compute_log_examples(md):
+        code = " ".join(tokens)
+        assert "--since" in tokens, code
+        assert "--node" in tokens, code
+        if tokens[2] in rhosp.NO_REQ_ID_SERVICES:
+            assert "--req-id" not in tokens, code
+
+
+def test_rhosp_reference_has_compute_log_examples() -> None:
+    services = {tokens[2] for tokens in _compute_log_examples(RCA_REFERENCE)}
+    assert services == set(COMPUTE_LOG_SERVICES)
+
+
+def test_rhosp_reference_compute_log_hints() -> None:
+    text = RCA_REFERENCE.read_text(encoding="utf-8")
+    hints = " ".join(text.split("## Hints", 1)[1].split())
+    assert "`<node>` is the compute host from `ostack info server <server>`" in hints
+    assert "always pass `--node`" in hints
+    assert "`libvirt` and `ovn-controller` lines have no request id" in hints
+    assert "correlate them only by time" in hints
+    assert "instance UUID or port UUID in the message" in hints
+    assert "context, not evidence of the cause" in hints
+    flat = " ".join(text.split())
+    assert 'answer "log not available": that is Unknown, not ruled out and not evidence' in flat
+
+
+# Phrases that declare the compute-side libvirt / OVN logs unreadable. True
+# for RHOSO (EDPM), wrong for RHOSP since M5.4 item 4c.
+EDPM_UNKNOWN_PHRASES = (
+    "logs other than `nova-compute` (libvirt, OVN controller, metadata agent) are not available",
+    "libvirt and OVN controller logs are Unknown",
+    "the error is in libvirt or OVN controller",
+)
+
+
+def test_rhosp_does_not_call_compute_logs_unknown() -> None:
+    paths = [RCA_REFERENCE] + [d / "SKILL.md" for d in _skill_dirs()]
+    for path in paths:
+        flat = " ".join(path.read_text(encoding="utf-8").split())
+        for phrase in EDPM_UNKNOWN_PHRASES:
+            assert phrase not in flat, (path.name, phrase)
+
+
+def test_rhoso_still_calls_edpm_compute_logs_unknown() -> None:
+    flat = " ".join(RCA_RHOSO_REFERENCE.read_text(encoding="utf-8").split())
+    for phrase in EDPM_UNKNOWN_PHRASES:
+        assert phrase in flat, phrase
+    assert "VIF plugging, volume connection) is Unknown, never ruled out" in flat
+    _, _, inline = extract_code(RCA_RHOSO_REFERENCE.read_text(encoding="utf-8"))
+    for code in inline:
+        tokens = code.split()
+        assert not (tokens[:2] == ["ostack", "logs"] and tokens[2:3] == ["libvirt"]), code
+
+
+def test_trace_request_id_names_node_for_compute_logs() -> None:
+    text = (SKILLS_DIR / "trace-request-id" / "SKILL.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert "never with `--req-id`, only `--since` and `--node`." in flat

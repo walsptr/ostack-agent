@@ -87,6 +87,11 @@ the commands listed (read-only).
 | | spawn timed out waiting for network-vif-plugged | `ostack logs nova-compute --since <window> --node <node>` |
 | | port not bound (`binding_vif_type` is `binding_failed` or `unbound`) | `ostack info port <port-id>` |
 | | neutron server or OVN DB slow or failing | `ostack logs neutron-server --since <window>`, `ostack cp-health` (`ovn-dbs-bundle`) |
+| | OVN controller on the compute did not claim the port (no `Claiming lport <port-id>` line) or lost its southbound DB connection | `ostack logs ovn-controller --since <window> --node <node>` |
+| | instance boots but gets no metadata (no SSH key, cloud-init fails) | `ostack logs ovn-metadata-agent --since <window> --node <node>` |
+| `Instance failed to spawn`, `libvirtError` or `qemu unexpectedly closed the monitor` (server in ERROR after boot) | spawn error seen by nova-compute (first error and its time) | `ostack logs nova-compute --req-id <req-id> --since <window> --node <node>` |
+| | qemu or libvirt could not start the guest (CPU model, machine type, memory, disk or device) | `ostack logs libvirt --since <window> --node <node>` (window around the nova-compute error time) |
+| | compute node out of memory or disk | `ostack node <node> free`, `ostack node <node> df` |
 | `MessagingTimeout`, `AMQP server ... unreachable` | rabbitmq unhealthy or partitioned | `ostack cp-health` (`rabbitmq-bundle`) |
 | | controller overloaded or disk full | `ostack node <node> free`, `ostack node <node> df` |
 | `DBConnectionError`, `OperationalError`, `Lost connection to MySQL server` | galera unhealthy or not synced | `ostack cp-health` (`galera-bundle`) |
@@ -124,6 +129,13 @@ the commands listed (read-only).
   with role `controller`: nova-scheduler, nova-conductor and placement-api
   may handle a request on any of them. An empty result with controllers
   missing from the inventory is Unknown, not ruled out.
+- For `nova-compute`, `libvirt`, `ovn-controller` and `ovn-metadata-agent`,
+  `<node>` is the compute host from `ostack info server <server>`; always
+  pass `--node`, without it every node in the inventory is asked.
+- `libvirt` and `ovn-controller` lines have no request id: correlate them
+  only by time (the window around the `nova-compute` error) and the
+  instance UUID or port UUID in the message. A line without a matching
+  UUID and time is context, not evidence of the cause.
 - A compute service `down` together with a `nova-compute` log that stopped
   points to the compute node itself: check `ostack node <node> uptime`.
 - Instance HA: `compute-unfence-trigger-clone` is stopped on controllers by

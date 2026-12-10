@@ -46,6 +46,17 @@ the commit it was built from.
   `uninstall.yml` removes it; on a node without them (a controller) these
   two services answer `log not available`. RHOSO does not offer these
   services.
+- The RHOSP RCA reference (`openstack-rca/references/rhosp.md`) uses the
+  new compute logs: VIF plugging failures (`vif_plugging_timeout`,
+  `VirtualInterfaceCreateException`) are checked in `ovn-controller`
+  (`Claiming lport`, southbound DB connection) and `ovn-metadata-agent`, and
+  a new boot/spawn failure pattern (`Instance failed to spawn`,
+  `libvirtError`, `qemu unexpectedly closed the monitor`) reads
+  `nova-compute` and then `libvirt` around the error time. Every example
+  passes `--since` and `--node <compute>` and never `--req-id` for
+  `libvirt`/`ovn-controller`; lines without a request id are correlated
+  only by time and instance/port UUID. RHOSO is unchanged (EDPM libvirt
+  and OVN logs stay Unknown).
 
 ### Security
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single
