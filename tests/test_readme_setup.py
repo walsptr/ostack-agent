@@ -77,6 +77,9 @@ FACADE_CALLS: Dict[str, List[Tuple[str, str]]] = {
     "block_storage.get_quota_set": [("volumev3", f"/v3/{P}/os-quota-sets/{P}")],
     "image.get_image": [("image", f"/v2/images/{U}")],
     "identity.get_project": [("identity", f"/v3/projects/{P}")],
+    "identity.get_application_credential": [
+        ("identity", f"/v3/users/{U}/application_credentials/{U}")
+    ],
     # Version discovery of the versioned endpoints (see docs/DECISIONS.md).
     "discovery.compute": [("compute", "/v2.1"), ("compute", "/v2.1/")],
     "discovery.volumev3": [("volumev3", "/v3"), ("volumev3", "/v3/")],
@@ -101,6 +104,8 @@ DENIED_PATHS: List[Tuple[str, str]] = [
     ("identity", "/v3/users"),
     ("identity", f"/v3/users/{U}"),
     ("identity", f"/v3/users/{U}/application_credentials"),
+    ("identity", f"/v3/users/{U}/application_credentials/{U}/access_rules"),
+    ("identity", f"/v3/users/{U}/access_rules"),
     ("identity", f"/v3/users/{U}/credentials/OS-EC2"),
     ("identity", "/v3/credentials"),
     ("identity", f"/v3/credentials/{U}"),

@@ -25,5 +25,6 @@
   {"service": "image", "method": "GET", "path": "/v2/images/*"},
   {"service": "identity", "method": "GET", "path": "/v3"},
   {"service": "identity", "method": "GET", "path": "/v3/"},
-  {"service": "identity", "method": "GET", "path": "/v3/projects/*"}
+  {"service": "identity", "method": "GET", "path": "/v3/projects/*"},
+  {"service": "identity", "method": "GET", "path": "/v3/users/*/application_credentials/*"}
 ]

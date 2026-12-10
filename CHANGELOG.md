@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack info credential [--json]`: id, name, `expires_at` (ISO8601 UTC,
+  `never` or `unknown`) and `expires_in` (`3d 4h`, `expired`, ...) of the
+  application credential the configured `cloud` uses, read with one
+  `GET /v3/users/{user_id}/application_credentials/{id}` from the IDs in the
+  connection's token; `--json` adds `expires_in_seconds`. Takes no ID; the
+  secret, roles, access rules and other fields are never shown.
+  `access-rules.example.yaml` gains `identity GET
+  /v3/users/*/application_credentials/*` for it; credentials created with
+  the older rules must be rotated to use it where Keystone enforces them.
 - `ostack-agent --version` shows the build commit
   (`ostack-agent X.Y.Z (commit <hash>)`) when the git-ignored package-data
   file `BUILD_COMMIT` holds a valid hash; without it the output is unchanged.

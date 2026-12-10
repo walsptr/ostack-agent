@@ -304,6 +304,7 @@ def test_every_info_resource_is_implemented() -> None:
         "volume",
         "flavor",
         "quota",
+        "credential",
     )
 
 

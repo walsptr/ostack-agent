@@ -514,12 +514,73 @@ class FakeIdentity(_FakeSingleGet):
         "get_user",
         "credentials",
         "application_credentials",
+        "create_application_credential",
+        "delete_application_credential",
+        "find_application_credential",
         "projects",
         "find_project",
     )
 
+    def __init__(self, items: List[Dict[str, Any]], app_credentials: List[Dict[str, Any]]) -> None:
+        super().__init__(items)
+        self._app_credentials = app_credentials
+        self.requested_user_ids: List[str] = []
+
     def get_project(self, project: str) -> Dict[str, Any]:
         return self._get("get_project", project)
+
+    def get_application_credential(self, user: str, application_credential: str) -> Dict[str, Any]:
+        self.calls.append("get_application_credential")
+        self.requested_user_ids.append(user)
+        self.requested_ids.append(application_credential)
+        if self.get_error is not None:
+            raise self.get_error
+        for item in self._app_credentials:
+            if item["id"] == application_credential and item["user_id"] == user:
+                return copy.deepcopy(item)
+        raise sdk_exc.NotFoundException(
+            "No ApplicationCredential found for " + application_credential
+        )
+
+
+# User and application credential of the (fake) token; see FakeAccess.
+TOKEN_USER_ID = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"  # noqa: S105  # fictional ID
+TOKEN_APP_CREDENTIAL_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"  # noqa: S105  # fictional ID
+
+
+class FakeAccess:
+    """Mimics a keystoneauth ``AccessInfoV3`` (only the attributes read)."""
+
+    def __init__(
+        self, user_id: Any = TOKEN_USER_ID, application_credential_id: Any = TOKEN_APP_CREDENTIAL_ID
+    ) -> None:
+        self.user_id = user_id
+        self.application_credential_id = application_credential_id
+
+
+class FakeAuth:
+    """Mimics a keystoneauth identity plugin: ``get_access(session)``."""
+
+    def __init__(self) -> None:
+        self.access: Any = FakeAccess()
+        self.error: Optional[Exception] = None
+        self.calls: List[str] = []
+
+    def get_access(self, session: Any) -> Any:
+        self.calls.append("get_access")
+        if self.error is not None:
+            raise self.error
+        return self.access
+
+
+class FakeSession:
+    """Mimics a keystoneauth session; only ``auth`` is read by the facade."""
+
+    def __init__(self) -> None:
+        self.auth: Any = FakeAuth()
+
+    def request(self, *a: Any, **k: Any) -> Any:
+        raise AssertionError("raw session requests must never be reachable")
 
 
 class FakeConnection:
@@ -539,8 +600,10 @@ class FakeConnection:
         )
         self.block_storage = FakeBlockStorage(load_fixture("volumes_list.json"))
         self.image = FakeImage(load_fixture("images_list.json"))
-        self.identity = FakeIdentity(load_fixture("projects_list.json"))
-        self.session = object()
+        self.identity = FakeIdentity(
+            load_fixture("projects_list.json"), load_fixture("application_credentials.json")
+        )
+        self.session = FakeSession()
         # Project the (fake) token is scoped to.
         self.current_project_id: Any = "0123456789abcdef0123456789abcdef"
 

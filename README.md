@@ -598,7 +598,8 @@ of the cloud owner section) and verified it in a lab. The GET-only rules in
 [`access-rules.example.yaml`](access-rules.example.yaml) then limit the
 credential, on those services, to the exact `GET` paths that `ostack` uses
 (servers, instance actions, hypervisors, compute services, quotas, network
-agents, ports, volumes, one image and one project by ID); requests with another method or path are refused
+agents, ports, volumes, one image and one project by ID, and the
+credential's own expiry); requests with another method or path are refused
 by those services only. The file is plain JSON (valid YAML too), because
 `openstack application credential create --access-rules` reads JSON. Each
 rule's `service` must equal the `service_type` that keystonemiddleware uses
@@ -610,7 +611,12 @@ when Glance sets `service_type` too. The `identity` rules (`GET
 /v3/projects/*` plus the `/v3` version document, project names) are not
 lab-verified: whether Keystone applies access rules to its own API depends on
 the release. If either lookup is refused, the server detail view shows the
-image ID and `project_name: -`; nothing else breaks. Keystone
+image ID and `project_name: -`; nothing else breaks. The `identity` rule
+`GET /v3/users/*/application_credentials/*` (one application credential by
+ID, for `ostack info credential`) has the same caveat; a credential created
+before this rule was added does not have it (access rules cannot be changed),
+so on a cloud that enforces them `ostack info credential` fails until the
+credential is rotated. Keystone
 `[access_rules_config]` must also accept the rules.
 
 Manual reference command for path (a) (the script does the same with
@@ -1860,6 +1866,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
 | `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
+| `ostack info credential` | id, name and expiry (`expires_at`, `expires_in`) of the application credential the configured `cloud` uses; takes no ID |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
@@ -2269,6 +2276,45 @@ Only `instances`, `cores`, `ram`, `server_groups`, `server_group_members`,
 `snapshots`, `backups` and `backup_gigabytes` are printed; other quota fields
 (`injected_file*`, `metadata_items`, `fixed_ips`, `per_volume_gigabytes`,
 per-volume-type `gigabytes_<type>`) never are.
+
+### `ostack info credential`
+
+When does the reader credential expire? Shows the application credential the
+configured `cloud` authenticates with: the user ID and the application
+credential ID are taken from the connection's own token (never from an
+argument), then one `GET /v3/users/{user_id}/application_credentials/{id}`
+reads it. Keystone lets the owner read its own application credential, so the
+reader credential is enough; a policy refusal is reported as the usual 403
+line. The command takes no ID (passing one exits 1 without echoing it).
+With access rules (path (a) of the setup) the credential needs the `identity`
+rule `GET /v3/users/*/application_credentials/*` from
+[`access-rules.example.yaml`](access-rules.example.yaml).
+
+Only `id`, `name`, `expires_at` and `expires_in` are printed; `secret`,
+`roles`, `access_rules`, `description`, `project_id` and `user_id` never are.
+`expires_at` is ISO8601 UTC (`never` when the credential has no expiry,
+`unknown` when Keystone's value cannot be parsed; the raw value is not
+shown). `expires_in` is the time left (`3d 4h`, `5h 10m`, `42m`, `30s`),
+`expired` once it is past, `-` for `never`/`unknown`. `--json` prints one
+object with the same keys plus `expires_in_seconds` (an integer, negative
+once expired, `null` for `never`/`unknown`).
+
+```console
+$ ostack info credential
+id: a1b2c3d4e5f60718293a4b5c6d7e8f90
+name: ostack-agent-reader
+expires_at: 2027-01-15T08:30:00Z
+expires_in: 3d 4h
+
+$ ostack info credential --json
+{"id": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "name": "ostack-agent-reader", "expires_at": "2027-01-15T08:30:00Z", "expires_in": "3d 4h", "expires_in_seconds": 274200}
+```
+
+Exit 1 with one stderr line when the `cloud` does not use an application
+credential (`the current cloud credential is not an application credential`,
+no second API call), when it is not found (`application credential not
+found`), on a 403, or on another API error (redacted, at most 200
+characters).
 
 ### `ostack events server`
 

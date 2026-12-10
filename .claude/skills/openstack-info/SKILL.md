@@ -53,6 +53,7 @@ summarizing their output. This agent is strictly read-only.
 | Volumes, one volume (status, attachments) | `ostack info volume` / `ostack info volume <id>` |
 | Flavors, one flavor with extra specs (traits, aggregates, resources, hw:) | `ostack info flavor` / `ostack info flavor <id>` |
 | Quota and usage (current or given project) | `ostack info quota` / `ostack info quota <project-id>` |
+| When does the current application credential expire? | `ostack info credential` (no ID; `expires_in: expired` = renew it) |
 | What happened to a server, and request IDs | `ostack events server <id>` |
 
 `<id>` is an ID or a name for `server`, `volume`, `port`, `flavor`, `events server`

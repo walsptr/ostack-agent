@@ -29,6 +29,7 @@ from typer.core import TyperCommand
 from ostack_agent import __version__, launcher, osc
 from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
+from ostack_agent.api import credentials as credential_fields
 from ostack_agent.api import events as event_fields
 from ostack_agent.api import flavors as flavor_fields
 from ostack_agent.api import hypervisors as hypervisor_fields
@@ -91,6 +92,7 @@ INFO_RESOURCES = (
     "volume",
     "flavor",
     "quota",
+    "credential",
 )
 MAX_ID_LEN = 255
 # Characters that could change the request path or query when the ID ends up
@@ -100,6 +102,9 @@ _ID_FORBIDDEN_CHARS = frozenset("/\\?#%")
 # Dependency injection point: Config -> zero-argument connection factory.
 # Tests replace it with a fixture-backed fake; nothing else should.
 connection_factory: Callable[[Config], Callable[[], Any]] = default_connection_factory
+
+# Clock for `ostack info credential` (aware UTC datetime). Tests replace it.
+credential_now_fn: Callable[[], datetime.datetime] = credential_fields.utc_now
 
 
 def _default_launcher_exec(path: str, argv: List[str], env: Dict[str, str]) -> None:
@@ -528,6 +533,34 @@ def _info_quota(project_id: Optional[str], json_out: bool) -> None:
         _emit("\n".join(lines))
 
 
+NOT_APP_CREDENTIAL_MESSAGE = "the current cloud credential is not an application credential"
+
+
+def _current_credential_ids(cloud: ReadOnlyCloud) -> Tuple[str, str]:
+    user_id, credential_id = cloud.current_application_credential()
+    if not credential_id:
+        _fail(NOT_APP_CREDENTIAL_MESSAGE)
+    if not user_id:
+        _fail("current user ID is not available from the connection")
+    try:
+        return validate_id(user_id), validate_id(credential_id)
+    except ValueError:
+        _fail("current credential IDs from the connection are not valid IDs")
+
+
+def _info_credential(resource_id: Optional[str], json_out: bool) -> None:
+    if resource_id is not None:
+        _fail("info credential takes no ID; it shows the credential of the configured cloud")
+    cloud = _open_cloud()
+    user_id, credential_id = _current_credential_ids(cloud)
+    record = cloud.identity.get_application_credential(user_id, credential_id)
+    view = credential_fields.credential_view(record, credential_now_fn)
+    if json_out:
+        _emit(render_json({key: view[key] for key in credential_fields.JSON_FIELDS}))
+    else:
+        _show_record(view, credential_fields.FIELDS, json_out=False)
+
+
 _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "server": _info_server,
     "hypervisor": _info_hypervisor,
@@ -537,6 +570,7 @@ _INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
     "volume": _info_volume,
     "flavor": _info_flavor,
     "quota": _info_quota,
+    "credential": _info_credential,
 }
 
 
@@ -617,13 +651,15 @@ def _detect_json(found: platform_detect.Detection) -> Dict[str, Any]:
 
 @app.command()
 def info(
-    resource: str = typer.Argument(..., help="Resource type, e.g. server, hypervisor, port."),
+    resource: str = typer.Argument(..., help="Resource type: " + ", ".join(INFO_RESOURCES) + "."),
     resource_id: Optional[str] = typer.Argument(
         None,
         metavar="[ID]",
         help=(
             "Resource ID. For quota: a project ID (default: current project); "
-            "the project is not verified, an unknown ID shows default quotas."
+            "the project is not verified, an unknown ID shows default quotas. "
+            "credential takes no ID: it shows id, name and expiry of the "
+            "application credential the configured cloud uses."
         ),
     ),
     json_out: bool = JsonOpt,

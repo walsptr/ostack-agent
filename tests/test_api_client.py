@@ -121,6 +121,7 @@ def test_no_generic_passthrough_public_surface() -> None:
         "image",
         "identity",
         "current_project_id",
+        "current_application_credential",
     }
 
 
@@ -841,6 +842,9 @@ IDENTITY_DENIED = [
     "get_user",
     "credentials",
     "application_credentials",
+    "create_application_credential",
+    "delete_application_credential",
+    "find_application_credential",
     "projects",
     "find_project",
     "session",
@@ -868,7 +872,10 @@ def test_identity_non_allowlisted_attributes_rejected(name: str) -> None:
 
 def test_image_and_identity_public_surface() -> None:
     assert {n for n in dir(ReadOnlyImage) if not n.startswith("_")} == {"get_image"}
-    assert {n for n in dir(ReadOnlyIdentity) if not n.startswith("_")} == {"get_project"}
+    assert {n for n in dir(ReadOnlyIdentity) if not n.startswith("_")} == {
+        "get_project",
+        "get_application_credential",
+    }
     assert ReadOnlyImage.__slots__ == ("_proxy",)
     assert ReadOnlyIdentity.__slots__ == ("_proxy",)
 

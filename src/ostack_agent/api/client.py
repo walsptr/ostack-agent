@@ -9,7 +9,7 @@ touch the network or ``clouds.yaml``.
 
 import contextlib
 import warnings
-from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Tuple
 
 from keystoneauth1 import exceptions as ksa_exc
 from openstack import exceptions as sdk_exc
@@ -394,7 +394,8 @@ class ReadOnlyImage:
 
 
 class ReadOnlyIdentity:
-    """Allowlisted read method of the identity (Keystone) proxy: one project by ID."""
+    """Allowlisted read methods of the identity (Keystone) proxy: one project
+    by ID and one application credential of a user by ID."""
 
     __slots__ = ("_proxy",)
 
@@ -416,6 +417,42 @@ class ReadOnlyIdentity:
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 
+    def get_application_credential(self, user_id: str, credential_id: str) -> Dict[str, Any]:
+        """Show one application credential
+        (``GET /v3/users/{user_id}/application_credentials/{id}``);
+        raises :class:`NotFound`."""
+        try:
+            return to_dict(self._proxy.get_application_credential(user_id, credential_id))
+        except sdk_exc.NotFoundException:
+            raise NotFound("application credential not found") from None
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+
+
+def _id_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _application_credential_id(access: Any) -> Any:
+    """Application credential ID of a keystoneauth ``AccessInfoV3``.
+
+    Newer keystoneauth has ``application_credential_id``; older releases only
+    keep the raw token body (``_data["token"]["application_credential"]``).
+    """
+    try:
+        found = getattr(access, "application_credential_id", None)
+    except (KeyError, TypeError):
+        found = None
+    if found is not None:
+        return found
+    data = getattr(access, "_data", None)
+    token = data.get("token") if isinstance(data, Mapping) else None
+    credential = token.get("application_credential") if isinstance(token, Mapping) else None
+    return credential.get("id") if isinstance(credential, Mapping) else None
+
 
 class ReadOnlyCloud:
     """Read-only entry point exposing the ``compute``, ``network``,
@@ -424,7 +461,8 @@ class ReadOnlyCloud:
     One connection is opened lazily on first use and shared by all facades.
     The factory and the connection live in name-mangled slots, so the usual
     names (``_conn``, ``connection``, ``session``, ...) hit the deny path;
-    only ID strings (:meth:`current_project_id`) leave the facade.
+    only ID strings (:meth:`current_project_id`,
+    :meth:`current_application_credential`) leave the facade.
     """
 
     __slots__ = (
@@ -474,6 +512,27 @@ class ReadOnlyCloud:
             return None
         text = str(project_id).strip()
         return text or None
+
+    def current_application_credential(self) -> Tuple[Optional[str], Optional[str]]:
+        """``(user_id, application_credential_id)`` from the connection's token.
+
+        The application credential ID is ``None`` when the token was not
+        issued for an application credential. Only the two ID strings are
+        returned; the connection, session, auth plugin and token never leave
+        the facade. No API call is made besides the token request itself.
+        """
+        try:
+            session = self.__connect().session
+            auth = getattr(session, "auth", None)
+            get_access = getattr(auth, "get_access", None)
+            if not callable(get_access):
+                return None, None
+            access = get_access(session)
+            user_id = _id_text(getattr(access, "user_id", None))
+            credential_id = _id_text(_application_credential_id(access))
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return user_id, credential_id
 
     @property
     def compute(self) -> ReadOnlyCompute:
