@@ -1,4 +1,4 @@
-STATUS: IN PROGRESS
+STATUS: DONE
 TARGET: M5.4
 
 ## Ringkasan
@@ -653,7 +653,7 @@ Follow-up M5.4 item 5a (reviewer LOW/Info): (LOW) `ostack info credential a/b` m
 Follow-up M5.4 item 5b (reviewer LOW/Info): (LOW) `_format_remaining` salinan `api/credentials.format_remaining` — pindahkan ke modul helper murni tanpa impor API bila format bersama bertambah. (Info) tipe kembalian `_parse_expiry` bisa `Optional[Union[int, str]]`. (Info) `OSError` saat start memakai hint `CLOUD_AUTH_NOT_STARTED`; karena `cloud-auth` baru saja lulus, hint bisa menyebut tool berubah di antara dua cek. Follow-up LOW 5a tetap terbuka (5c opsional).
 
 ## Next task
--
+- (tidak ada — M5.4 selesai dan terverifikasi, `STATUS: DONE`. Follow-up LOW/Info 5a/5b tetap opsional; milestone berikutnya M6 menunggu manusia menaikkan `TARGET`.)
 
 ## Selesai
 2026-12-11 | M5.4 item 5b: cek `doctor` `credential-expiry` (anak tetap `ostack info credential --json` hanya setelah `cloud-auth` PASS; ≤ 0 FAIL, < 24 jam WARN, ≥ 24 jam PASS; never/unknown/tidak terbaca WARN; parsing ketat, tanpa kebocoran), test, README/AGENTS/CHANGELOG/DECISIONS
@@ -1166,3 +1166,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-11 | M5.4: item 5a — `ostack info credential` (masa berlaku application credential reader) | sukses tanpa putaran perbaikan kode (run sebelumnya terputus; coder melengkapi aturan access-rules + 2 test; tester terhenti karena /tmp penuh oleh sisa pytest, dibersihkan; `make check` ulang: 16593 test (9 skip), ruff/bandit bersih; reviewer APPROVE dengan 3 LOW + 2 Info jadi follow-up) | M5.4: item 5a — ostack info credential
 2026-12-11 | planner: next task = M5.4 item 5b (cek `doctor` `credential-expiry`: anak `<venv bin>/ostack info credential --json` hanya setelah `cloud-auth` PASS, `expires_in_seconds` ≤ 0 FAIL, < 24 jam WARN, never/unknown/tidak terbaca WARN); follow-up LOW 5a ditunda ke 5c opsional | 5a dicocokkan dengan kode (`_info_credential`, `api/credentials.py` `JSON_FIELDS` dengan `expires_in_seconds`) | -
 2026-12-11 | M5.4: item 5b — cek `doctor` `credential-expiry` | sukses tanpa putaran perbaikan (tester PASS, 16673 test (9 skip), ruff/bandit bersih; reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up) | M5.4: item 5b — doctor check credential-expiry
+2026-12-11 | planner: verifikasi M5.4 terhadap ROADMAP (item 1 audit log + `ostack-agent audit`, 2 `--upgrade`/`remove-runtime-user.sh` + README, 3 `--version`/CHANGELOG/`make wheelhouse`/`--wheelhouse`, 4 log libvirt/ovn-controller/ovn-metadata-agent/neutron-server + ACL + redaksi + reference, 5 doctor `credential-expiry`) cocok dengan kode dan test; tidak ada perbaikan yang harus didahulukan | M5.4 selesai → STATUS: DONE (TARGET M5.4) | -
