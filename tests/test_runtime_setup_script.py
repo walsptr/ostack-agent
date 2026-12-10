@@ -212,14 +212,17 @@ def test_only_validated_public_key_printed():
         # --wheelhouse: root reads SHA256SUMS of the bundle (size checked).
         'content=$(head -c "$((WHEEL_SUMS_MAX_BYTES + 1))" -- "$sums" 2>/dev/null'
         " | tr '\\000' '?'",
-        # Build commit: root reads files of the checkout's .git (size checked).
-        "head -c \"$2\" -- \"$1\" 2>/dev/null | tr '\\000' '?'",
         'pub=$(as_agent head -c 1024 -- "$SSH_KEY.pub")',
         'current=$(head -c 2048 -- "$PUB_FILE" && printf x) ||',
         "2>/dev/null </dev/null | head -c 256) &&",
         '[ "$(as_agent head -c 2 -- "$tmp")" = \'#!\' ]; }; then',
         # Size cap of the doctor output (a pipe, no file is opened).
         "/usr/bin/tr -cd '\\011\\012\\040-\\176' | /usr/bin/head -c \"$DOCTOR_MAX_BYTES\"",
+    ]
+    # Build commit: root reads files of the checkout's .git with one
+    # O_NOFOLLOW|O_NONBLOCK dd open (size checked from the bytes read).
+    assert _lines_with(r"\bdd\b") == [
+        'data=$(/usr/bin/timeout -k 1 5 /usr/bin/dd if="$1" iflag=nofollow,nonblock,fullblock \\'
     ]
     assert 'if [[ ! "$pub" =~ $PUBKEY_RE ]]; then' in CODE
     assert _index('if [[ ! "$pub" =~ $PUBKEY_RE ]]') < _index('say "$pub"')

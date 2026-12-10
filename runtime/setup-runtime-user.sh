@@ -68,12 +68,14 @@
 # the way, first line a 40-hex hash) or, when that file is missing, the exact
 # line "<hash> refs/heads/<name>" of .git/packed-refs (regular file, at most
 # 1 MiB). Anything else (SHA-256 repos, other refs, missing, invalid or too
-# large files) is "unknown", never an error. A known commit is written as
-# the agent (one line, 40 hex) to src/ostack_agent/BUILD_COMMIT of the new
-# deploy copy before pip (--upgrade: in the temporary directory before the
-# swap; first run: right after the extraction), after checking that path
-# does not exist; "ostack-agent --version" then shows it. Prints "build
-# commit: <first 12 hex>" or "build commit: unknown (no usable git
+# large files) is "unknown", never an error. Each file is opened once,
+# without following a symlink and without blocking (a FIFO never hangs the
+# script), and its size is judged from the bytes read. A known commit is
+# written as the agent (one line, 40 hex) to src/ostack_agent/BUILD_COMMIT
+# of the new deploy copy before pip (--upgrade: in the temporary directory
+# before the swap; first run: right after the extraction), after checking
+# that path does not exist; "ostack-agent --version" then shows it. Prints
+# "build commit: <first 12 hex>" or "build commit: unknown (no usable git
 # metadata); --version shows the package version only". An existing deploy
 # copy skipped by a first run is not touched. A failed write stops (exit 1;
 # --upgrade removes the temporary directory and keeps the old copy).
@@ -622,13 +624,20 @@ fail_previous_kept() {
 
 # Print at most $2 bytes of the file $1 below $REPO_DIR/.git, read by root
 # (NUL bytes shown as "?"). Returns 1 without output when $1 is a symlink,
-# not a regular file or larger than $2 bytes.
+# not a regular file or larger than $2 bytes. The [ -L/-f ] test is only a
+# fast rejection: the file is opened once by dd with O_NOFOLLOW|O_NONBLOCK
+# (a symlink swapped in after the test is refused, a FIFO never blocks the
+# open nor the read, a directory fails the read), under timeout, and the
+# size limit is decided from the bytes actually read (at most $2 + 1).
+# LC_ALL=C (exported above) makes ${#data} a byte count.
 read_git_file() {
-    local size
+    local data
     [ ! -L "$1" ] && [ -f "$1" ] || return 1
-    size=$(stat -c %s -- "$1" 2>/dev/null) || return 1
-    [[ "$size" =~ ^[0-9]{1,10}$ ]] && [ "$size" -le "$2" ] || return 1
-    head -c "$2" -- "$1" 2>/dev/null | tr '\000' '?'
+    data=$(/usr/bin/timeout -k 1 5 /usr/bin/dd if="$1" iflag=nofollow,nonblock,fullblock \
+        bs=$(($2 + 1)) count=1 status=none 2>/dev/null | tr '\000' '?' && printf x) || return 1
+    data=${data%x}
+    [ "${#data}" -le "$2" ] || return 1
+    printf '%s' "$data"
 }
 
 # True when no directory from $REPO_DIR/.git/refs down to the loose ref file

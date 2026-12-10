@@ -31,6 +31,12 @@ the commit it was built from.
   `--claude-version`); only an absolute path is checked there.
 - This changelog.
 
+### Security
+- `runtime/setup-runtime-user.sh` reads each `.git` file with a single
+  `dd iflag=nofollow,nonblock` open under `timeout` and decides the size
+  limit from the bytes actually read: a file swapped for a symlink after the
+  check is refused and a FIFO never makes the root script hang.
+
 ## [0.1.0]
 
 First version, used in RHOSP 17.1 lab tests. Strictly read-only throughout.

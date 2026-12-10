@@ -612,10 +612,15 @@ Opsi `--wheelhouse DIR` di `install.sh` M5.4 (item 3d-b) selesai: `runtime/insta
 
 Follow-up M5.4 item 3d-b (reviewer Info): exit 2 dari `setup-runtime-user.sh` diteruskan sebagai exit 2 `install.sh` ("usage error or wrong user") — perilaku lama, cukup dicatat. Berikutnya: M5.4 item 3e (LOW `read_git_file` baca satu langkah `O_NOFOLLOW`), lalu follow-up LOW 3d-a, item 4 dan 5.
 
+Pembacaan metadata git M5.4 (item 3e) selesai: `read_git_file` di `runtime/setup-runtime-user.sh` kini membuka file sekali lewat `/usr/bin/timeout -k 1 5 /usr/bin/dd iflag=nofollow,nonblock,fullblock bs=$(($2+1)) count=1`; ukuran diputuskan dari byte yang benar-benar dibaca (sentinel `x` menjaga newline akhir, `LC_ALL=C`), NUL tetap jadi `?`, cek `stat` lama dihapus, pra-cek `[ ! -L ] && [ -f ]` tetap sebagai penolakan cepat. Symlink yang ditukar setelah pra-cek, FIFO (tanpa penulis/penulis diam), direktori dan file lebih dari batas (HEAD 257 B, packed-refs 1 MiB+1) → unknown; script selesai < 10 detik dengan FIFO. Asumsi hardlink (`fs.protected_hardlinks=1`) dicatat di DECISIONS; CHANGELOG bagian Security. 16188 test (9 skip).
+
+Follow-up M5.4 item 3e (reviewer LOW/Info): (LOW) `O_NOFOLLOW` hanya melindungi komponen terakhir — penukaran `.git` atau direktori `refs/heads/...` dengan symlink setelah dicek tetap diikuti root (dampak sangat kecil: hanya baris 40-hex, 12 karakter tampil; race lama) — baca sebagai operator (`SUDO_UID` via `setpriv`/`runuser`) atau catat sebagai batas di DECISIONS. (Info) test FIFO tanpa penulis belum memeriksa `rc`; (Info) perilaku FIFO dengan data sebagian lalu diam (EAGAIN → unknown) layak satu baris di DECISIONS. Berikutnya: follow-up LOW 3d-a, lalu item 4 dan 5.
+
 ## Next task
--
+(kosong — diisi planner pada iterasi berikutnya)
 
 ## Selesai
+2026-12-10 | M5.4 item 3e: `read_git_file` membuka file `.git` sekali dengan `timeout` + `dd iflag=nofollow,nonblock,fullblock` (symlink setelah pra-cek, FIFO, direktori, lebih dari batas → unknown; ukuran dari byte yang dibaca; 27 test baru), DECISIONS/CHANGELOG
 2026-12-10 | M5.4 item 3d-b: `runtime/install.sh --wheelhouse DIR` diteruskan ke `setup-runtime-user.sh` (urutan argv tetap, usage error tanpa gema, path absolut wajib, validasi bundle tidak diduplikasi), README/CHANGELOG/DECISIONS (diuji)
 2026-12-10 | M5.4 item 3d-a: `setup-runtime-user.sh --wheelhouse DIR` — validasi bundle sebelum perubahan host, salinan milik agent via `tar` + `sha256sum -c --strict`, pip `--no-index --find-links` di setup/upgrade, salinan selalu dihapus (trap EXIT), README/CHANGELOG/DECISIONS (90 test baru)
 2026-12-10 | M5.4 item 3c: `make wheelhouse` / `runtime/build-wheelhouse.sh` — bundle wheel offline CPython 3.9 x86_64 (satu `pip download` argv tetap, `--only-binary=:all:`, tag manylinux, extras osc/tui + setuptools/wheel), output tidak pernah ditimpa/digabung, `SHA256SUMS`, tolak root (37 test), README/CHANGELOG/DECISIONS
@@ -1102,3 +1107,5 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-10 | M5.4: item 3c — `make wheelhouse` membangun bundle offline | sukses tanpa putaran perbaikan (tester PASS + build nyata 58 wheel, reviewer APPROVE dengan 2 LOW + 3 Info; kedua LOW diperbaiki langsung, sisanya follow-up), 16050 test (9 skip), ruff/bandit/shellcheck bersih; berikutnya 3d | M5.4: item 3c — make wheelhouse builds an offline bundle
 2026-12-10 | M5.4: item 3d-a — `setup-runtime-user.sh --wheelhouse DIR` | sukses tanpa putaran perbaikan (melanjutkan kerja iterasi yang terputus; tester PASS, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 16146 test (3 skip), ruff/bandit/shellcheck bersih | M5.4: item 3d-a — setup-runtime-user.sh --wheelhouse DIR
 2026-12-10 | M5.4: item 3d-b — `install.sh --wheelhouse DIR` diteruskan ke langkah 1 | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 Info jadi follow-up), 16164 test (9 skip), ruff/bandit/shellcheck bersih | M5.4: item 3d-b — install.sh --wheelhouse DIR passed on to setup-runtime-user.sh
+2026-12-10 | planner: next task = M5.4 item 3e (LOW `read_git_file`) | 3a–3d-b dicocokkan dengan kode | -
+2026-12-10 | M5.4: item 3e — `read_git_file` satu open tanpa ikut symlink dan tanpa menggantung pada FIFO | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 1 LOW + 2 Info jadi follow-up), 16188 test (9 skip), ruff/bandit/shellcheck bersih | M5.4: item 3e — read_git_file opens .git files once, no symlink follow, no FIFO hang

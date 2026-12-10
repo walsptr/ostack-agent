@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404 - test runs a local script with fixed argv
+import time
 from pathlib import Path
 
 import pytest
@@ -387,6 +388,190 @@ def test_loose_ref_directory_is_unknown(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# 1b. read_git_file: one O_NOFOLLOW|O_NONBLOCK open, size from bytes read
+# --------------------------------------------------------------------------
+
+PRECHECK = '[ ! -L "$1" ] && [ -f "$1" ] || return 1'
+
+
+def _probe_run(tmp_path, body, args, bypass=False, timeout=30):
+    """Run ``body`` after the script's definitions (git faked). With
+    ``bypass`` the fast [ -L/-f ] rejection of read_git_file is removed, as
+    if the file had been swapped after it passed (deterministic race)."""
+    defs = SCRIPT.read_text(encoding="utf-8").split(PARSE_LINE, 1)[0]
+    if bypass:
+        assert defs.count(PRECHECK) == 1
+        defs = defs.replace(PRECHECK, ":")
+    probe = tmp_path / "probe-read.sh"
+    probe.write_text(defs + GIT_FAKE + body, encoding="utf-8")
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, str(probe), *args],
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+        cwd=str(tmp_path),
+    )
+
+
+# set -e is on: the status is kept with || (never a probe exit).
+READ = 'rc=0\nread_git_file "$1" "$2" || rc=$?\nprintf "<rc=%s>" "$rc"\n'
+
+
+def _read(tmp_path, path, limit, bypass=False):
+    result = _probe_run(tmp_path, READ, [str(path), str(limit)], bypass=bypass)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    out, _, rc = result.stdout.rpartition(b"<rc=")
+    return out, int(rc[:-1])
+
+
+def _resolve_bypassed(tmp_path, repo):
+    body = 'REPO_DIR=$1\nresolve_build_commit\nprintf "%s" "$BUILD_COMMIT"\n'
+    result = _probe_run(tmp_path, body, [str(repo)], bypass=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    return result.stdout.decode("ascii")
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_read_git_file_reads_regular_file(tmp_path, bypass):
+    path = tmp_path / "f"
+    path.write_bytes(HASH.encode() + b"\n\n")
+    assert _read(tmp_path, path, 256, bypass) == (HASH.encode() + b"\n\n", 0)
+    path.write_bytes(b"a\0b\n")
+    assert _read(tmp_path, path, 256, bypass) == (b"a?b\n", 0)
+    path.write_bytes(b"")
+    assert _read(tmp_path, path, 256, bypass) == (b"", 0)
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize("limit", [256, 1048576])
+def test_read_git_file_limit_from_bytes_read(tmp_path, bypass, limit):
+    path = tmp_path / "f"
+    exact = (HASH + "\n").encode().ljust(limit - 1, b"#") + b"\n"
+    assert len(exact) == limit
+    path.write_bytes(exact)
+    assert _read(tmp_path, path, limit, bypass) == (exact, 0)
+    path.write_bytes(exact + b"\n")
+    assert _read(tmp_path, path, limit, bypass) == (b"", 1)
+    # Trailing newlines count as bytes read (no command substitution loss).
+    path.write_bytes(b"\n" * (limit + 1))
+    assert _read(tmp_path, path, limit, bypass) == (b"", 1)
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_read_git_file_refuses_symlink(tmp_path, bypass):
+    target = tmp_path / "target"
+    target.write_text(HASH + "\n", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    assert _read(tmp_path, link, 256, bypass) == (b"", 1)
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_read_git_file_refuses_directory(tmp_path, bypass):
+    path = tmp_path / "d"
+    path.mkdir()
+    assert _read(tmp_path, path, 256, bypass) == (b"", 1)
+
+
+def test_read_git_file_fifo_never_blocks(tmp_path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    # No writer: the open and the read return at once (empty).
+    for bypass in (False, True):
+        out, rc = _read(tmp_path, fifo, 256, bypass)
+        assert out == b""
+    # A writer that never writes: the non-blocking read fails at once.
+    fd = os.open(str(fifo), os.O_RDWR | os.O_NONBLOCK)
+    try:
+        assert _read(tmp_path, fifo, 256, True) == (b"", 1)
+        assert _read(tmp_path, fifo, 256, False) == (b"", 1)
+    finally:
+        os.close(fd)
+
+
+REL = {"HEAD": "HEAD", "ref": "refs/heads/main", "packed-refs": "packed-refs"}
+
+
+def _fifo_repo(tmp_path, where, name="repo"):
+    repo = _git(tmp_path, head="ref: refs/heads/main\n", name=name)
+    git = repo / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    if where == "HEAD":
+        (git / "HEAD").unlink()
+    os.mkfifo(git / REL[where])
+    return repo
+
+
+@pytest.mark.parametrize("where", ["HEAD", "ref", "packed-refs"])
+def test_fifo_in_git_metadata_is_unknown_and_quick(tmp_path, where):
+    assert _resolve(tmp_path, _fifo_repo(tmp_path, where)) == ""
+    assert _resolve_bypassed(tmp_path, _fifo_repo(tmp_path, where, name="r2")) == ""
+
+
+@pytest.mark.parametrize("where", ["HEAD", "ref", "packed-refs"])
+def test_swapped_to_symlink_after_precheck_is_unknown(tmp_path, where):
+    """The [ -L/-f ] test passed, then the file became a symlink to a file
+    holding a valid hash: the O_NOFOLLOW open refuses it."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text(
+        HASH + "\n" if where != "packed-refs" else _packed(f"{HASH} refs/heads/main"),
+        encoding="utf-8",
+    )
+    repo = _git(tmp_path, head="ref: refs/heads/main\n")
+    git = repo / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    rel = REL[where]
+    if where == "HEAD":
+        (git / "HEAD").unlink()
+    (git / rel).symlink_to(elsewhere)
+    assert _resolve_bypassed(tmp_path, repo) == ""
+    # Control: the same tree with regular files resolves through the bypass.
+    (git / rel).unlink()
+    (git / rel).write_bytes(elsewhere.read_bytes())
+    assert _resolve_bypassed(tmp_path, repo) == HASH
+
+
+@pytest.mark.parametrize("where", ["HEAD", "ref", "packed-refs"])
+def test_directory_in_git_metadata_is_unknown(tmp_path, where):
+    repo = _git(tmp_path, head="ref: refs/heads/main\n")
+    git = repo / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    rel = REL[where]
+    if where == "HEAD":
+        (git / "HEAD").unlink()
+    (git / rel).mkdir()
+    assert _resolve(tmp_path, repo) == ""
+    assert _resolve_bypassed(tmp_path, repo) == ""
+
+
+def test_read_git_file_one_open_by_dd_only():
+    body = _function("read_git_file")
+    joined = "\n".join(body)
+    assert PRECHECK in body
+    assert (
+        'data=$(/usr/bin/timeout -k 1 5 /usr/bin/dd if="$1" iflag=nofollow,nonblock,fullblock \\'
+        in body
+    )
+    assert (
+        "bs=$(($2 + 1)) count=1 status=none 2>/dev/null | tr '\\000' '?' && printf x) || return 1"
+        in body
+    )
+    assert '[ "${#data}" -le "$2" ] || return 1' in body
+    assert "export LC_ALL=C" in CODE
+    # The file is named only in the pre-check and the dd open.
+    assert [x for x in body if '"$1"' in x] == [PRECHECK, body[2]]
+    for word in ("git ", "cat ", "head ", "stat ", "python", "eval", "sh -c", "bash", "<"):
+        assert word not in joined.replace("2>/dev/null", ""), word
+    # Commands of the function: the [ tests, timeout + dd, tr, printf.
+    logical = joined.replace("\\\n", " ")
+    used = set(re.findall(r"(?:^|\$\(|\| |&& |\|\| )\s*([^\s(=]+)", logical, re.M))
+    assert used <= {"local", "[", "/usr/bin/timeout", "tr", "printf", "return", "data"}, used
+
+
+# --------------------------------------------------------------------------
 # 2. static checks of the script
 # --------------------------------------------------------------------------
 
@@ -599,6 +784,28 @@ def test_upgrade_without_git_metadata_deploys_no_build_commit(tmp_path):
     assert not (home / "ostack-agent" / "src" / "ostack_agent" / "BUILD_COMMIT").exists()
     assert _tee(_agent(calls, home)) == []
     assert STALE not in result.stdout
+
+
+@NOT_ROOT
+@pytest.mark.parametrize("where", ["HEAD", "ref", "packed-refs"])
+def test_upgrade_with_fifo_in_git_metadata_finishes_unknown(tmp_path, where):
+    home = _home(tmp_path)
+
+    def fifo(repo):
+        git = repo / ".git"
+        (git / "refs" / "heads").mkdir(parents=True)
+        if where != "HEAD":
+            (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        os.mkfifo(git / REL[where])
+
+    start = time.monotonic()
+    result, calls, _ = _run(tmp_path, prepare=fifo, overrides=GIT_FAKE)
+    assert time.monotonic() - start < 10
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert UNKNOWN_LINE + "\n" in result.stdout
+    assert not (home / "ostack-agent" / "src" / "ostack_agent" / "BUILD_COMMIT").exists()
+    assert _tee(_agent(calls, home)) == []
 
 
 @NOT_ROOT
