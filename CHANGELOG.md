@@ -26,6 +26,9 @@ the commit it was built from.
   bundle is validated, copied to a temporary directory of `ostack-agent`,
   verified with `sha256sum -c --strict` and given to every pip as
   `--no-index --find-links`; the copy is always removed.
+- `runtime/install.sh --wheelhouse DIR` passes the bundle on to
+  `setup-runtime-user.sh` in step 1 (after `--claude-binary` /
+  `--claude-version`); only an absolute path is checked there.
 - This changelog.
 
 ## [0.1.0]

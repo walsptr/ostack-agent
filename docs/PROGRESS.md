@@ -608,10 +608,15 @@ Opsi `--wheelhouse DIR` M5.4 (item 3d-a) selesai: `runtime/setup-runtime-user.sh
 
 Follow-up M5.4 item 3d-a (reviewer LOW/Info): (LOW) bila `tmp_name_ok` menolak nama hasil `mktemp`, direktori tertinggal (praktis tidak terjangkau dengan template tetap). (LOW) hanya komponen terakhir path `--wheelhouse` dicek — direktori induk yang writable pihak lain memungkinkan penukaran bundle utuh sebelum `tar`; cek induk atau dokumentasikan syaratnya. (Info) `SHA256SUMS` dibaca dua kali (validasi dan `tar`); opsional agent mencocokkan nama di salinan dengan `WHEEL_NAMES`. (Info) ukuran salinan wheel tidak dibatasi. Berikutnya: M5.4 item 3d-b (`install.sh` meneruskan `--wheelhouse`), lalu 3e (LOW `read_git_file`).
 
+Opsi `--wheelhouse DIR` di `install.sh` M5.4 (item 3d-b) selesai: `runtime/install.sh` menerima `--wheelhouse DIR` dan meneruskannya ke langkah 1 (`setup-runtime-user.sh`) sebagai satu elemen array; urutan argv tetap: opsi claude (`--claude-version`/`--claude-binary`) dulu, lalu `--wheelhouse`. Dua kali/tanpa nilai/kosong → exit 2 `invalid arguments (see --help)` tanpa gema; path tidak absolut (termasuk `./x`, `~/x`) → exit 2 pesan tetap sebelum langkah apa pun. Validasi bundle tidak diduplikasi (tetap `check_wheelhouse`); kegagalan langkah 1 → `install: step 1 (runtime user) failed`, langkah berikut tidak jalan. Bisa digabung dengan semua `--skip-*`. `--help`, header, README (contoh, tabel langkah 1, rujukan dari "Offline bundle"), CHANGELOG, DECISIONS diperbarui dan diuji. 16164 test (9 skip).
+
+Follow-up M5.4 item 3d-b (reviewer Info): exit 2 dari `setup-runtime-user.sh` diteruskan sebagai exit 2 `install.sh` ("usage error or wrong user") — perilaku lama, cukup dicatat. Berikutnya: M5.4 item 3e (LOW `read_git_file` baca satu langkah `O_NOFOLLOW`), lalu follow-up LOW 3d-a, item 4 dan 5.
+
 ## Next task
-(kosong — planner berikutnya memilih M5.4 item 3d-b)
+-
 
 ## Selesai
+2026-12-10 | M5.4 item 3d-b: `runtime/install.sh --wheelhouse DIR` diteruskan ke `setup-runtime-user.sh` (urutan argv tetap, usage error tanpa gema, path absolut wajib, validasi bundle tidak diduplikasi), README/CHANGELOG/DECISIONS (diuji)
 2026-12-10 | M5.4 item 3d-a: `setup-runtime-user.sh --wheelhouse DIR` — validasi bundle sebelum perubahan host, salinan milik agent via `tar` + `sha256sum -c --strict`, pip `--no-index --find-links` di setup/upgrade, salinan selalu dihapus (trap EXIT), README/CHANGELOG/DECISIONS (90 test baru)
 2026-12-10 | M5.4 item 3c: `make wheelhouse` / `runtime/build-wheelhouse.sh` — bundle wheel offline CPython 3.9 x86_64 (satu `pip download` argv tetap, `--only-binary=:all:`, tag manylinux, extras osc/tui + setuptools/wheel), output tidak pernah ditimpa/digabung, `SHA256SUMS`, tolak root (37 test), README/CHANGELOG/DECISIONS
 2026-12-10 | M5.4 item 3b: `setup-runtime-user.sh` menulis `BUILD_COMMIT` ke deploy copy dari metadata `.git` tanpa menjalankan git (file sumber dikecualikan dari tar, ditulis sebagai agent sebelum pip/swap, unknown tidak pernah gagal; 91 test), README/CHANGELOG/DECISIONS
@@ -1096,3 +1101,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-10 | planner: next task = M5.4 item 3c (sisa item 3: 3c/3d/3e) | 3a/3b dicocokkan dengan kode | -
 2026-12-10 | M5.4: item 3c — `make wheelhouse` membangun bundle offline | sukses tanpa putaran perbaikan (tester PASS + build nyata 58 wheel, reviewer APPROVE dengan 2 LOW + 3 Info; kedua LOW diperbaiki langsung, sisanya follow-up), 16050 test (9 skip), ruff/bandit/shellcheck bersih; berikutnya 3d | M5.4: item 3c — make wheelhouse builds an offline bundle
 2026-12-10 | M5.4: item 3d-a — `setup-runtime-user.sh --wheelhouse DIR` | sukses tanpa putaran perbaikan (melanjutkan kerja iterasi yang terputus; tester PASS, reviewer APPROVE dengan 2 LOW + 2 Info jadi follow-up), 16146 test (3 skip), ruff/bandit/shellcheck bersih | M5.4: item 3d-a — setup-runtime-user.sh --wheelhouse DIR
+2026-12-10 | M5.4: item 3d-b — `install.sh --wheelhouse DIR` diteruskan ke langkah 1 | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 Info jadi follow-up), 16164 test (9 skip), ruff/bandit/shellcheck bersih | M5.4: item 3d-b — install.sh --wheelhouse DIR passed on to setup-runtime-user.sh

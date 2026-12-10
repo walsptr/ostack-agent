@@ -449,6 +449,68 @@ def test_claude_binary_is_passed_on(env):
     assert "/opt/claude" not in result.stdout + result.stderr
 
 
+WHEELHOUSE = "/home/stack/ostack-agent-wheelhouse"
+
+
+def test_wheelhouse_is_passed_on(env):
+    result = env.run(SKIP, "--skip-credential", "--skip-config", "--wheelhouse", WHEELHOUSE)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("sudo")[0] == [
+        "-n",
+        "--",
+        str(env.runtime / "setup-runtime-user.sh"),
+        "--wheelhouse",
+        WHEELHOUSE,
+    ]
+    assert env.calls("setup-runtime-user.sh") == [["--wheelhouse", WHEELHOUSE]]
+    assert env.children() == ["setup-runtime-user.sh", "doctor"]
+    assert WHEELHOUSE not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "claude", [["--claude-version", "1.2.3"], ["--claude-binary", "/opt/claude/claude"]]
+)
+@pytest.mark.parametrize("wheelhouse_first", [False, True])
+def test_wheelhouse_after_claude_option(env, claude, wheelhouse_first):
+    wheel = ["--wheelhouse", WHEELHOUSE]
+    args = [*wheel, *claude] if wheelhouse_first else [*claude, *wheel]
+    result = env.run(SKIP, *args)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("setup-runtime-user.sh") == [[*claude, *wheel]]
+
+
+@pytest.mark.parametrize(
+    "skips",
+    [
+        [SKIP],
+        [SKIP, "--skip-credential"],
+        [SKIP, "--skip-config"],
+        [SKIP, "--skip-credential", "--skip-config"],
+    ],
+)
+def test_wheelhouse_with_every_skip(env, skips):
+    result = env.run(*skips, "--wheelhouse", WHEELHOUSE)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("setup-runtime-user.sh") == [["--wheelhouse", WHEELHOUSE]]
+
+
+def test_wheelhouse_with_node_steps(env):
+    result = env.run(*NODES, "--wheelhouse", WHEELHOUSE, input=YES)
+    assert result.returncode == 0, result.stderr
+    assert env.calls("setup-runtime-user.sh") == [["--wheelhouse", WHEELHOUSE]]
+
+
+@pytest.mark.parametrize(("rc", "expected"), [(1, 1), (2, 2), (3, 1)])
+def test_wheelhouse_setup_failure_stops(env, rc, expected):
+    env.set("setup-runtime-user.sh_rc", str(rc))
+    result = env.run(SKIP, "--wheelhouse", WHEELHOUSE)
+    assert result.returncode == expected
+    assert env.children() == ["setup-runtime-user.sh"]
+    assert result.stderr == "install: step 1 (runtime user) failed\n"
+    assert "== step 2: node inventory (skipped)" not in result.stdout
+    assert "== step 7" not in result.stdout
+
+
 def test_option_order_does_not_matter(env):
     result = env.run(SKIP, "--expires-in-days", "3", "--force", "--dedicated-user", "p1")
     assert result.returncode == 0, result.stderr
@@ -1047,11 +1109,17 @@ USAGE_CASES = [
     ["--inventory", "/" + SECRET, "--inventory", "/" + SECRET],
     ["--claude-binary", "/" + SECRET, "--claude-binary", "/" + SECRET],
     ["--claude-version", SECRET, "--claude-version", SECRET],
+    ["--wheelhouse", "/" + SECRET, "--wheelhouse", "/" + SECRET],
+    ["--wheelhouse", "/" + SECRET, "--wheelhouse", "/other"],
+    ["--wheelhouse", ""],
+    ["--skip-nodes", "--wheelhouse", ""],
     ["--dedicated-user"],
     ["--expires-in-days"],
     ["--inventory"],
     ["--claude-binary"],
     ["--claude-version"],
+    ["--wheelhouse"],
+    ["--skip-nodes", "--wheelhouse"],
     ["--skip-credential", "--dedicated-user", SECRET],
     ["--dedicated-user", SECRET, "--skip-credential"],
     ["--skip-credential", "--expires-in-days", SECRET],
@@ -1086,6 +1154,15 @@ def test_relative_inventory(env):
     assert env.log() == []
 
 
+@pytest.mark.parametrize("value", [SECRET, "./" + SECRET, "~/" + SECRET])
+def test_relative_wheelhouse(env, value):
+    result = env.run(SKIP, "--wheelhouse", value)
+    assert result.returncode == 2
+    assert result.stderr == 'install: --wheelhouse needs an absolute path, e.g. "$PWD/<dir>"\n'
+    assert result.stdout == ""
+    assert env.log() == []
+
+
 @pytest.mark.parametrize("flag", ["-h", "--help"])
 def test_help(env, flag):
     result = env.run(flag)
@@ -1095,6 +1172,7 @@ def test_help(env, flag):
     assert "--skip-config" in result.stdout
     assert "--skip-nodes" in result.stdout
     assert "--agent-addr IPV4" in result.stdout
+    assert "--wheelhouse DIR: passed to setup-runtime-user.sh" in result.stdout
     assert "--yes" not in result.stdout
     assert env.log() == []
 
@@ -1271,6 +1349,19 @@ def test_readme_documents_install_sh():
     assert "still run by hand" not in text
     assert "not automated yet" not in text
     assert "--yes" not in text
+
+
+def test_header_documents_wheelhouse():
+    assert "--wheelhouse DIR: passed to setup-runtime-user.sh" in " ".join(
+        line.lstrip("#").strip() for line in RAW.splitlines()[:40]
+    )
+
+
+def test_readme_documents_wheelhouse_for_install_sh():
+    start = README.index("#### One command: `runtime/install.sh`")
+    text = " ".join(README[start : README.index("\n#### ", start + 1)].split())
+    assert "runtime/install.sh --skip-nodes --wheelhouse" in text
+    assert "`--wheelhouse` passed on" in text
 
 
 def test_readme_install_table_lists_node_steps():

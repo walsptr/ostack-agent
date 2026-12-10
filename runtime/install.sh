@@ -12,7 +12,10 @@
 #
 # Steps (each prints a header "== step N: NAME ==", or "(skipped)"):
 #   1 runtime user: "sudo -n -- <dir>/setup-runtime-user.sh" (with
-#     --claude-binary or --claude-version when given)
+#     --claude-binary or --claude-version when given, then --wheelhouse DIR
+#     when given). --wheelhouse DIR: passed to setup-runtime-user.sh, which
+#     checks the bundle itself; this script only requires an absolute path.
+#     Step 1 is never skipped, so --wheelhouse goes with every --skip-*.
 #   2 node inventory: the inventory (--inventory, or else the only
 #     <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml) is
 #     read once with "ansible-inventory -i INV --graph" as the operator (never
@@ -107,6 +110,7 @@ usage() {
     say "                  [--skip-credential | [--dedicated-user PROJECT]"
     say "                  [--expires-in-days N]] [--skip-config | [--force]]"
     say "                  [--inventory PATH] [--claude-binary PATH | --claude-version V]"
+    say "                  [--wheelhouse DIR]"
     say "                  | -h | --help"
     say "Run as the stack user on the director, after 'source ~/overcloudrc'. Runs in"
     say "order: 1 setup-runtime-user.sh (with sudo), 2 node inventory"
@@ -126,6 +130,8 @@ usage() {
     say "  both scripts of step 5 (default: the only $INVENTORY_GLOB_HINT)."
     say "--force: passed to write-agent-config.sh."
     say "--claude-binary PATH, --claude-version V: passed to setup-runtime-user.sh."
+    say "--wheelhouse DIR: passed to setup-runtime-user.sh (absolute path of an offline"
+    say "  bundle from 'make wheelhouse'; that script checks it)."
     say "Steps 2 and 3 each ask y/N on stdin; the confirmations of step 5 stay with its"
     say "scripts. There is no option to skip them."
     say "Exit codes: 0 done, 1 a step failed, 2 usage error or wrong user."
@@ -146,12 +152,14 @@ seen_days=0
 seen_inventory=0
 seen_claude_binary=0
 seen_claude_version=0
+seen_wheelhouse=0
 DEDICATED=""
 DAYS=""
 INVENTORY=""
 AGENT_ADDR=""
 CLAUDE_BINARY=""
 CLAUDE_VERSION=""
+WHEELHOUSE=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h | --help)
@@ -214,6 +222,12 @@ while [ "$#" -gt 0 ]; do
             CLAUDE_VERSION=$2
             shift 2
             ;;
+        --wheelhouse)
+            { [ "$seen_wheelhouse" -eq 0 ] && [ "$#" -ge 2 ] && [ -n "$2" ]; } || usage_error
+            seen_wheelhouse=1
+            WHEELHOUSE=$2
+            shift 2
+            ;;
         *)
             usage_error
             ;;
@@ -247,8 +261,13 @@ if [ "$seen_inventory" -ne 0 ] && [[ "$INVENTORY" != /* ]]; then
     # shellcheck disable=SC2016
     fail 2 '--inventory needs an absolute path, e.g. "$PWD/<file>"'
 fi
+# Only the form is checked here; setup-runtime-user.sh checks the bundle.
+if [ "$seen_wheelhouse" -ne 0 ] && [[ "$WHEELHOUSE" != /* ]]; then
+    # shellcheck disable=SC2016
+    fail 2 '--wheelhouse needs an absolute path, e.g. "$PWD/<dir>"'
+fi
 readonly SKIP_CREDENTIAL SKIP_CONFIG SKIP_NODES FORCE DEDICATED DAYS INVENTORY AGENT_ADDR
-readonly CLAUDE_BINARY CLAUDE_VERSION
+readonly CLAUDE_BINARY CLAUDE_VERSION WHEELHOUSE
 
 if [ "$EUID" -eq 0 ]; then
     fail 2 "must not be run as root; run it as the $OPERATOR_USER user"
@@ -425,6 +444,10 @@ if [ "$seen_claude_binary" -ne 0 ]; then
 fi
 if [ "$seen_claude_version" -ne 0 ]; then
     setup_args+=(--claude-version "$CLAUDE_VERSION")
+fi
+# Fixed order: the claude option first, then --wheelhouse.
+if [ "$seen_wheelhouse" -ne 0 ]; then
+    setup_args+=(--wheelhouse "$WHEELHOUSE")
 fi
 rc=0
 "$SUDO" -n -- "$SETUP_SCRIPT" "${setup_args[@]}" </dev/null || rc=$?

@@ -62,11 +62,13 @@ runtime/install.sh --skip-nodes --skip-credential --skip-config
 runtime/install.sh --agent-addr 192.0.2.10 --dedicated-user <project> --expires-in-days 7 \
     --inventory "$PWD/tripleo-ansible-inventory.yaml" --force \
     --claude-version stable          # or --claude-binary /absolute/path/to/claude
+# offline Python packages (bundle of `make wheelhouse`, see Offline bundle):
+runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
 ```
 
 | install.sh step | what runs | README step |
 | --- | --- | --- |
-| 1 runtime user | `sudo -n -- runtime/setup-runtime-user.sh` (`--claude-binary`/`--claude-version` passed on) | 1 |
+| 1 runtime user | `sudo -n -- runtime/setup-runtime-user.sh` (`--claude-binary`/`--claude-version` passed on, then `--wheelhouse` passed on) | 1 |
 | 2 node inventory | `ansible-inventory -i <inventory> --graph`: hosts of `Controller` and every `Compute*` group, then a y/N answer | 5 |
 | 3 node wrapper | `ansible-playbook -i <inventory> node-wrapper/install.yml` per group: `--check --diff`, a y/N answer, the real run, then a second run that must report `changed=0` | 5 |
 | 4 reader credential | `runtime/create-reader-credential.sh` (`--dedicated-user`, `--expires-in-days` passed on) | 2 |
@@ -122,6 +124,13 @@ runtime/install.sh --agent-addr 192.0.2.10 --dedicated-user <project> --expires-
   example on a rerun, as `create-reader-credential.sh` stops when the
   credential already exists; it cannot be combined with `--dedicated-user`
   or `--expires-in-days`.
+- `--wheelhouse DIR` is passed to `setup-runtime-user.sh` in step 1 (after
+  `--claude-binary`/`--claude-version`), which installs the Python packages
+  from that offline bundle (see [Offline bundle](#offline-bundle-make-wheelhouse)).
+  `install.sh` only requires an absolute path (else exit 2 before any
+  step); `setup-runtime-user.sh` checks the bundle, and a refused bundle
+  stops the run at step 1. Step 1 is never skipped, so `--wheelhouse`
+  combines with every `--skip-*` option.
 - `--skip-config` skips step 5 (`config.yaml` and the node host keys); it
   cannot be combined with `--force`. `--inventory` (an absolute path to a
   readable regular file owned by `stack`) is used by steps 2-3 and 5, so
@@ -520,6 +529,9 @@ sudo runtime/setup-runtime-user.sh --wheelhouse /home/stack/ostack-agent-wheelho
 sudo runtime/setup-runtime-user.sh --upgrade \
     --wheelhouse /home/stack/ostack-agent-wheelhouse
 ```
+
+`runtime/install.sh --wheelhouse DIR` passes the option on to step 1 the
+same way (see [One command](#one-command-runtimeinstallsh)).
 
 The directory must be given as an absolute path, must not be a symlink,
 and must be owned by root or by the user who runs `sudo` and not writable
