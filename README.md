@@ -3817,5 +3817,11 @@ and `redact_obj(obj)` for parsed JSON/YAML (returns a redacted copy).
   key blocks, Keystone fernet tokens and Ceph keyring keys are redacted.
 - An unquoted `key = value` at the start of a line is redacted to the end of
   the line.
+- qemu/libvirt secret forms: `data=`/`iv=` of a qemu `secret` object
+  (`-object secret,id=...,data=***,keyid=masterKey0,...`, its JSON form and
+  QMP `object-add`), the `key=` of a qemu RBD drive string
+  (`rbd:pool/vol:id=openstack:key=***:mon_host=...`) and the password of an
+  `iscsi://user%***@host/...` URL. `data=` outside a secret object, `id`,
+  `keyid`, `format` and the master key `file` path stay visible.
 
 Hostnames and IPs are kept because they are needed for RCA.

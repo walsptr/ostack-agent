@@ -11,7 +11,7 @@ module import.
 
 import re
 import unicodedata
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 REDACTED = "***"
 
@@ -163,6 +163,131 @@ _FERNET_RE = re.compile(r"\bgAAAAA[A-Za-z0-9_\-]{40,}={0,2}")
 #     i.e. 40 base64 chars: ``AQ`` + 36 chars + ``==``.
 _CEPH_KEY_RE = re.compile(r"(?<![A-Za-z0-9+/])AQ[A-Za-z0-9+/]{36}==")
 
+# 11. qemu/libvirt secret forms (libvirt logs print the qemu command line and,
+#     at debug level, the QMP traffic). Values are masked by span (see
+#     _fill_spans), so redact_text and mask_text share one span finder each.
+#     Names whose values are hidden inside a qemu ``secret`` object: ``data``
+#     (the secret, plain or encrypted with the master key) and ``iv`` (no
+#     diagnostic value; hidden fail-closed). ``id``/``keyid``/``format``/
+#     ``file`` stay visible.
+_SECRET_PARAMS = ("data=", "iv=")
+# 11a. CLI form: ``-object secret,id=x,data=v,...`` (also ``--object`` of
+#      qemu-img and HMP ``object_add``). The option argument is one
+#      non-blank token; whether it is a secret object is decided on the
+#      parsed params (first param ``secret`` or ``qom-type=secret``). It
+#      may follow a quote too (HMP ``object_add`` inside a QMP JSON string,
+#      ``"command-line":"object_add secret,..."``); a value ends at the first
+#      quote. The lookbehind is one character wide: linear.
+_QEMU_OBJECT_RE = re.compile(r"(?<![^\s\"'])(?:--?object|object_add)[ \t]+(?P<p>\S+)")
+# 11b. JSON form: a flat (no nested braces) object on one line holding
+#      ``"qom-type":"secret"`` (qemu ``-object '{...}'`` and QMP
+#      ``object-add`` arguments). ``[^{}\n]`` cannot cross a brace, so every
+#      start fails at the next brace: linear.
+_JSON_OBJECT_RE = re.compile(r"\{[^{}\n]*\}")
+_QOM_SECRET_RE = re.compile(r'"qom-type"[ \t]*:[ \t]*"secret"')
+_JSON_SECRET_VALUE_RE = re.compile(r'"(?:data|iv)"[ \t]*:[ \t]*"(?P<v>(?:[^"\\\n]|\\.)*)"')
+# 11c. qemu RBD drive string ``rbd:pool/vol:id=u:key=v:mon_host=...``: one
+#      token of non-blank characters without quotes or a single comma
+#      (``\x`` escapes and qemu's ``,,`` are part of it). The alternatives
+#      start with distinct characters, so matching is linear.
+_RBD_RE = re.compile(r"(?<![A-Za-z0-9_])rbd:(?P<p>(?:\\.|,,|[^\\\s,'\"])*)")
+
+
+def _comma_params(token: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of each comma-separated param; ``,,`` is a literal comma (qemu)."""
+    spans = []
+    start = i = 0
+    while i < len(token):
+        if token[i] == ",":
+            if token.startswith(",,", i):
+                i += 2
+                continue
+            spans.append((start, i))
+            start = i + 1
+        i += 1
+    spans.append((start, len(token)))
+    return spans
+
+
+def _find_or(text: str, sub: str, start: int, end: int) -> int:
+    """Index of ``sub`` in ``text[start:end]``, or ``end`` when absent."""
+    index = text.find(sub, start, end)
+    return end if index < 0 else index
+
+
+def _qemu_object_spans(token: str) -> List[Tuple[int, int]]:
+    """Spans of the ``data``/``iv`` values of a CLI qemu ``secret`` object."""
+    offset = 1 if token[:1] in ("'", '"') else 0
+    params = [(offset + s, offset + e) for s, e in _comma_params(token[offset:])]
+    names = [token[s:e] for s, e in params]
+    if names[0] != "secret" and "qom-type=secret" not in names:
+        return []
+    spans = []
+    for (start, end), param in zip(params, names):
+        for name in _SECRET_PARAMS:
+            if param.startswith(name):
+                vstart = start + len(name)
+                vend = min(_find_or(token, q, vstart, end) for q in "'\"")
+                if vend > vstart:
+                    spans.append((vstart, vend))
+    return spans
+
+
+def _json_secret_spans(obj: str) -> List[Tuple[int, int]]:
+    """Spans of the ``"data"``/``"iv"`` string values of a qemu secret JSON object."""
+    if not _QOM_SECRET_RE.search(obj):
+        return []
+    return [m.span("v") for m in _JSON_SECRET_VALUE_RE.finditer(obj) if m.end("v") > m.start("v")]
+
+
+def _rbd_key_spans(token: str) -> List[Tuple[int, int]]:
+    """Spans of ``key=`` values in a qemu RBD string (``:`` separates, ``\\`` escapes)."""
+    spans = []
+    start = i = 0
+    while i <= len(token):
+        if i == len(token) or token[i] == ":":
+            if token.startswith("key=", start) and i > start + 4:
+                spans.append((start + 4, i))
+            start = i + 1
+        elif token[i] == "\\":
+            i += 1
+        i += 1
+    return spans
+
+
+def _fill_spans(
+    match: "re.Match[str]",
+    group: Union[int, str],
+    spans: List[Tuple[int, int]],
+    fill: Callable[[str], str],
+) -> str:
+    """The whole match with each span (relative to ``group``) replaced by ``fill(span)``."""
+    whole = match.group(0)
+    base = match.start(group) - match.start()
+    out = []
+    pos = 0
+    for start, end in spans:
+        out.append(whole[pos : base + start])
+        out.append(fill(whole[base + start : base + end]))
+        pos = base + end
+    out.append(whole[pos:])
+    return "".join(out)
+
+
+def _redacted(_value: str) -> str:
+    return REDACTED
+
+
+def _qemu_secrets(text: str, fill: Callable[[str], str]) -> str:
+    """Apply the qemu/libvirt secret patterns (11a-11c) with ``fill``."""
+    text = _QEMU_OBJECT_RE.sub(
+        lambda m: _fill_spans(m, "p", _qemu_object_spans(m.group("p")), fill), text
+    )
+    text = _JSON_OBJECT_RE.sub(
+        lambda m: _fill_spans(m, 0, _json_secret_spans(m.group(0)), fill), text
+    )
+    return _RBD_RE.sub(lambda m: _fill_spans(m, "p", _rbd_key_spans(m.group("p")), fill), text)
+
 
 def _mask_value(value: str) -> str:
     """Replace a value with REDACTED, keeping surrounding quotes."""
@@ -187,22 +312,43 @@ def _sub_yaml_block(match: "re.Match[str]") -> str:
     return match.group("ind") + match.group("k") + ": " + REDACTED + "\n"
 
 
-def _mask_userinfo(segment: str) -> str:
+def _userinfo_sep(userinfo: str, iscsi: bool) -> str:
+    """Separator before the password in ``userinfo``, or "" when there is none.
+
+    ``user:pass``; for ``iscsi://`` URLs also qemu's ``user%pass`` form, split
+    at whichever of ``%`` or ``:`` comes first (libiscsi splits at the first
+    ``%``, so ``u%pw:x`` hides ``pw:x``).
+    """
+    colon = userinfo.find(":")
+    if iscsi:
+        pct = userinfo.find("%")
+        if pct >= 0 and (colon < 0 or pct < colon):
+            return "%"
+    return ":" if colon >= 0 else ""
+
+
+def _is_iscsi(match: "re.Match[str]") -> bool:
+    return match.group("scheme").lower().endswith("iscsi://")
+
+
+def _mask_userinfo(segment: str, iscsi: bool = False) -> str:
     """``user:pass@host`` -> ``user:***@host``; ``user@host`` unchanged."""
     userinfo, _, rest = segment.rpartition("@")
-    if ":" not in userinfo:
+    sep = _userinfo_sep(userinfo, iscsi)
+    if not sep:
         return segment
-    user = userinfo.split(":", 1)[0]
-    return user + ":" + REDACTED + "@" + rest
+    user = userinfo.split(sep, 1)[0]
+    return user + sep + REDACTED + "@" + rest
 
 
 def _sub_url(match: "re.Match[str]") -> str:
+    iscsi = _is_iscsi(match)
     out = []
     buf: Optional[str] = None
     for piece in match.group("auth").split(","):
         buf = piece if buf is None else buf + "," + piece
         if "@" in buf:
-            out.append(_mask_userinfo(buf))
+            out.append(_mask_userinfo(buf, iscsi))
             buf = None
     if buf is not None:
         out.append(buf)
@@ -217,6 +363,7 @@ def redact_text(text: str) -> str:
     if not text:
         return text
     text = _PEM_RE.sub(REDACTED, text)
+    text = _qemu_secrets(text, _redacted)
     text = _YAML_BLOCK_RE.sub(_sub_yaml_block, text)
     text = _TABLE_RE.sub(_sub_table, text)
     text = _LINE_RE.sub(_sub_pre_value, text)
@@ -268,21 +415,23 @@ def _star_yaml_block(match: "re.Match[str]") -> str:
     return _star_span(match, match.end("k"), match.end())
 
 
-def _star_userinfo(segment: str) -> str:
+def _star_userinfo(segment: str, iscsi: bool = False) -> str:
     userinfo, _, rest = segment.rpartition("@")
-    if ":" not in userinfo:
+    sep = _userinfo_sep(userinfo, iscsi)
+    if not sep:
         return segment
-    user, _, password = userinfo.partition(":")
-    return user + ":" + _stars(password) + "@" + rest
+    user, _, password = userinfo.partition(sep)
+    return user + sep + _stars(password) + "@" + rest
 
 
 def _star_url(match: "re.Match[str]") -> str:
+    iscsi = _is_iscsi(match)
     out = []
     buf: Optional[str] = None
     for piece in match.group("auth").split(","):
         buf = piece if buf is None else buf + "," + piece
         if "@" in buf:
-            out.append(_star_userinfo(buf))
+            out.append(_star_userinfo(buf, iscsi))
             buf = None
     if buf is not None:
         out.append(buf)
@@ -301,6 +450,7 @@ def mask_text(text: str) -> str:
     if not text:
         return text
     text = _PEM_RE.sub(_star_whole, text)
+    text = _qemu_secrets(text, _stars)
     text = _YAML_BLOCK_RE.sub(_star_yaml_block, text)
     text = _TABLE_RE.sub(_star_group, text)
     text = _LINE_RE.sub(_star_group, text)

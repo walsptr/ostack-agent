@@ -602,6 +602,10 @@ MASK_SAMPLES = [
     "key = AQ" + "B" * 36 + "== end",
     "| password | value |",
     "plain text without secrets a*b",
+    "-object secret,id=s0,data=RkFLRQ==,keyid=masterKey0,iv=SVY=,format=base64 x",
+    '{"execute":"object-add","arguments":{"qom-type":"secret","id":"s0","data":"RkFLRQ=="}}',
+    "file=rbd:vms/d:id=openstack:key=FAKE-k:mon_host=192.0.2.1\\:6789,format=raw",
+    "iscsi://chap%FAKE-pw@198.51.100.5/iqn.2010-10.org.openstack:v/0",
 ]
 
 

@@ -47,6 +47,14 @@ the commit it was built from.
   writable by group or others (sticky directories such as `/tmp` are
   allowed), so another user cannot swap the bundle between the checks and
   the copy.
+- Redaction (every `ostack` output, including normalized log lines) now
+  hides qemu/libvirt secret forms: `data=`/`iv=` inside a qemu `secret`
+  object on the command line (`-object secret,...`, `--object`,
+  `object_add`) and in its JSON form (`-object '{"qom-type":"secret",...}'`,
+  QMP `object-add`), the `key=` of a qemu RBD drive string
+  (`rbd:pool/vol:...:key=...`) whatever its shape, and the password of an
+  `iscsi://user%password@host` URL. `data=` outside a secret object, `id`,
+  `keyid`, `format` and the master key `file` path stay visible.
 
 ## [0.1.0]
 
