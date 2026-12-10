@@ -44,6 +44,7 @@ NAMES = [
     "config",
     "clouds",
     "cloud-auth",
+    "credential-expiry",
     "profile",
     "nodes",
     "provider-cli",
@@ -54,6 +55,17 @@ NAMES = [
 AGENT_HOME = "agent-home"
 VENV_BIN = "venv-bin"
 QUOTA_ARGS = ["info", "quota"]
+CREDENTIAL_ARGS = ["info", "credential", "--json"]
+#: ``ostack info credential --json`` of a credential with 30 days left (fake).
+CREDENTIAL_OUT = json.dumps(
+    {
+        "id": "0f1e2d3c4b5a",
+        "name": "planted-user",
+        "expires_at": "2099-01-31T00:00:00Z",
+        "expires_in": "30d 0h",
+        "expires_in_seconds": 30 * 86400,
+    }
+).encode()
 CLAUDE_VERSION_OUT = b"2.1.7 (Claude Code)\n"
 CLOUD = "overcloud-reader"
 PLANTED_APP_SECRET = "planted-fake-app-cred-secret-9876543210"  # noqa: S105 - fake value
@@ -130,9 +142,17 @@ def _make_deploy(root: Path) -> Path:
     return root
 
 
-def _fake_run(calls=None, sudo=1, claude=(0, CLAUDE_VERSION_OUT), auth=(0, b""), timeouts=None):
+def _fake_run(
+    calls=None,
+    sudo=1,
+    claude=(0, CLAUDE_VERSION_OUT),
+    auth=(0, b""),
+    timeouts=None,
+    cred=(0, CREDENTIAL_OUT),
+):
     """A fake runner: ``sudo -n true`` exits ``sudo``; ``claude --version`` gives
-    ``claude``; ``ostack info quota`` gives ``auth`` (or raises it)."""
+    ``claude``; ``ostack info quota`` gives ``auth`` and ``ostack info credential
+    --json`` gives ``cred`` (or raises them)."""
 
     def run(argv, env, timeout=None):
         if calls is not None:
@@ -145,6 +165,10 @@ def _fake_run(calls=None, sudo=1, claude=(0, CLAUDE_VERSION_OUT), auth=(0, b""),
             if isinstance(auth, BaseException):
                 raise auth
             return auth
+        if argv[1:] == CREDENTIAL_ARGS:
+            if isinstance(cred, BaseException):
+                raise cred
+            return cred
         return claude
 
     return run
@@ -308,6 +332,9 @@ def test_unexpected_exception_is_a_fixed_fail(tmp_path, monkeypatch, index):
         elif index in (0, 1) and result.name == "cloud-auth":
             # No config or no clouds state: no process is started.
             assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
+        elif index in (0, 1, 2) and result.name == "credential-expiry":
+            # cloud-auth did not pass: no process is started.
+            assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
         else:
             assert result.state == PASS
 
@@ -340,6 +367,9 @@ def test_fake_io_raising_unexpected_errors_never_raises():
         # Without a config the nodes, clouds and cloud-auth checks run nothing.
         if result.name == "cloud-auth":
             assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
+            continue
+        if result.name == "credential-expiry":
+            assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
             continue
         hint = {
             "nodes": doctor.NODES_NO_CONFIG,
@@ -465,7 +495,7 @@ class _Recorder:
 def test_clouds_is_after_config_and_before_profile():
     names = [name for name, _check in doctor.CHECKS]
     assert names.index("clouds") == names.index("config") + 1
-    assert names.index("clouds") + 2 == names.index("profile")
+    assert names.index("clouds") + 3 == names.index("profile")
 
 
 def test_clouds_pass_shows_only_the_cloud_name(agent_home_clouds):
@@ -1265,11 +1295,20 @@ def test_children_never_get_the_callers_environment(deploy, monkeypatch):
     io = dataclasses.replace(_io(deploy, run_fn=_fake_run(calls)), getenv=DoctorIO().getenv)
     results = doctor.run_checks(io)
     assert all(r.state == PASS for r in results), results
-    assert [argv[1:] for argv, _env in calls] == [QUOTA_ARGS, ["--version"], ["-n", "true"]]
+    assert [argv[1:] for argv, _env in calls] == [
+        QUOTA_ARGS,
+        CREDENTIAL_ARGS,
+        ["--version"],
+        ["-n", "true"],
+    ]
     home = str(deploy.parent / AGENT_HOME)
     tool = str(deploy.parent / VENV_BIN / "ostack")
     assert calls.pop(0) == (
         [tool, *QUOTA_ARGS],
+        {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home},
+    )
+    assert calls.pop(0) == (
+        [tool, *CREDENTIAL_ARGS],
         {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home},
     )
     claude_env = {
@@ -1320,7 +1359,8 @@ def _auth(bin_path, state=None, **kw):
 def test_cloud_auth_is_right_after_clouds():
     names = [name for name, _check in doctor.CHECKS]
     assert names.index("cloud-auth") == names.index("clouds") + 1
-    assert names[names.index("cloud-auth") + 1] == "profile"
+    assert names[names.index("cloud-auth") + 1] == "credential-expiry"
+    assert names[names.index("cloud-auth") + 2] == "profile"
 
 
 def test_cloud_auth_pass_runs_the_fixed_argv_env_and_timeout(venv_bin):
@@ -1525,13 +1565,13 @@ def test_cloud_auth_argv_is_built_in_one_place_only():
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
     assert strings.count("quota") == 1  # only CLOUD_AUTH_ARGS
-    assert strings.count("info") == 1
-    users = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and node.id == "CLOUD_AUTH_ARGS"
-    ]
-    assert len(users) == 2  # the definition and check_cloud_auth
+    assert strings.count("credential") == 1  # only CREDENTIAL_EXPIRY_ARGS
+    assert strings.count("info") == 2  # CLOUD_AUTH_ARGS and CREDENTIAL_EXPIRY_ARGS
+    for constant in ("CLOUD_AUTH_ARGS", "CREDENTIAL_EXPIRY_ARGS"):
+        users = [
+            node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == constant
+        ]
+        assert len(users) == 2, constant  # the definition and its one check
 
 
 def test_run_process_accepts_a_timeout(monkeypatch):
@@ -1545,6 +1585,293 @@ def test_run_process_accepts_a_timeout(monkeypatch):
     doctor.run_process(["/x/ostack", "info", "quota"], {}, timeout=doctor.CLOUD_AUTH_TIMEOUT)
     doctor.run_process(["/usr/bin/sudo", "-n", "true"], {})
     assert seen == [30, doctor.RUN_TIMEOUT]
+
+
+# --------------------------------------------------------------------------
+# credential-expiry (fake runner, never a real ostack process)
+# --------------------------------------------------------------------------
+
+LEAKMARK = "LEAKMARK-planted-credential-name"
+LEAK_SECRET = "planted-fake-cred-secret-abcdef0123"  # noqa: S105 - fake value
+
+
+def _cred_out(seconds, expires_at="2099-01-31T00:00:00Z", **extra):
+    """Fake ``ostack info credential --json`` (planted id/name/expires_at)."""
+    data = {
+        "id": f"{LEAKMARK}-id",
+        "name": f"{LEAKMARK} password={LEAK_SECRET}",
+        "expires_at": expires_at,
+        "expires_in": "planted",
+        "expires_in_seconds": seconds,
+    }
+    data.update(extra)
+    return json.dumps(data).encode()
+
+
+def _cred(bin_path, cloud_auth=PASS, **kw):
+    """``check_credential_expiry`` alone; no ssh, no config loading."""
+    kw.setdefault("passwd_home", lambda: "/agent-home")
+    kw.setdefault("venv_bin", lambda: str(bin_path))
+    kw.setdefault("getenv", lambda name: None)
+    kw.setdefault("run_fn", _fake_run())
+    kw.setdefault("ssh_runner", _fail_hard)
+    kw.setdefault("load_config", _fail_hard)
+    state = doctor._State(config=Config(platform="rhosp", cloud=CLOUD), cloud_auth=cloud_auth)
+    return doctor.check_credential_expiry(DoctorIO(**kw), state)
+
+
+def _assert_no_cred_leak(results):
+    for text in (*doctor.render_text(results), doctor.render_json(results)):
+        assert LEAKMARK not in text
+        assert LEAK_SECRET not in text
+        assert "2099" not in text and "planted" not in text
+
+
+def test_credential_expiry_is_right_after_cloud_auth():
+    names = [name for name, _check in doctor.CHECKS]
+    assert names.index("credential-expiry") == names.index("cloud-auth") + 1
+    assert [n for n in names if n != "credential-expiry"] == [
+        n for n in NAMES if n != "credential-expiry"
+    ]
+
+
+def test_credential_expiry_runs_the_fixed_argv_env_and_timeout(venv_bin):
+    calls, timeouts = [], []
+    result = _cred(venv_bin, run_fn=_fake_run(calls, timeouts=timeouts))
+    assert result == CheckResult("credential-expiry", PASS, "reader credential expires in 30d 0h")
+    assert calls == [
+        (
+            [str(venv_bin / "ostack"), "info", "credential", "--json"],
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/agent-home"},
+        )
+    ]
+    assert timeouts == [doctor.CLOUD_AUTH_TIMEOUT]
+    assert doctor.CREDENTIAL_EXPIRY_ARGS == ("info", "credential", "--json")
+    assert doctor.CREDENTIAL_WARN_SECONDS == 86400
+
+
+@pytest.mark.parametrize("value", ["/etc/ostack-agent/config.yaml", None, "", "config.yaml"])
+def test_credential_expiry_env_is_the_cloud_auth_env(venv_bin, value):
+    auth_calls, cred_calls = [], []
+    _auth(venv_bin, getenv=lambda name: value, run_fn=_fake_run(auth_calls))
+    _cred(venv_bin, getenv=lambda name: value, run_fn=_fake_run(cred_calls))
+    assert cred_calls[0][1] == auth_calls[0][1]
+    assert ("OSTACK_CONFIG" in cred_calls[0][1]) == (value == "/etc/ostack-agent/config.yaml")
+
+
+@pytest.mark.parametrize("cloud_auth", [WARN, FAIL, None, "BOGUS"])
+def test_credential_expiry_without_cloud_auth_pass_runs_nothing(cloud_auth):
+    io = DoctorIO(
+        passwd_home=_fail_hard,
+        venv_bin=_fail_hard,
+        getenv=_fail_hard,
+        run_fn=_fail_hard,
+        stat_fn=_fail_hard,
+        access_fn=_fail_hard,
+        ssh_runner=_fail_hard,
+        load_config=_fail_hard,
+    )
+    state = doctor._State(cloud_auth=cloud_auth)
+    result = doctor.check_credential_expiry(io, state)
+    assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
+    assert result.hint == "not checked: cloud authentication did not pass"
+
+
+@pytest.mark.parametrize("auth", [(1, b""), TimeoutError("slow"), OSError(errno.EIO, "io")])
+def test_credential_expiry_after_failed_cloud_auth_in_run_checks(deploy, auth):
+    calls = []
+    results = _by_name(doctor.run_checks(_io(deploy, run_fn=_fake_run(calls, auth=auth))))
+    assert results["cloud-auth"].state == FAIL
+    assert results["credential-expiry"] == CheckResult(
+        "credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED
+    )
+    assert all(argv[1:] != CREDENTIAL_ARGS for argv, _env in calls)
+
+
+def test_check_cloud_auth_records_its_state(venv_bin):
+    state = _auth_state()
+    doctor.check_cloud_auth(
+        DoctorIO(
+            passwd_home=lambda: "/agent-home",
+            venv_bin=lambda: str(venv_bin),
+            getenv=lambda name: None,
+            run_fn=_fake_run(auth=(1, b"")),
+        ),
+        state,
+    )
+    assert state.cloud_auth == FAIL
+
+
+@pytest.mark.parametrize("home", ["", "relative/home", None])
+def test_credential_expiry_unusable_home_runs_nothing(venv_bin, home):
+    result = _cred(venv_bin, passwd_home=lambda: home, run_fn=_fail_hard)
+    assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
+
+
+def test_credential_expiry_missing_tool_runs_nothing(venv_bin):
+    (venv_bin / "ostack").unlink()
+    result = _cred(venv_bin, run_fn=_fail_hard)
+    assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
+
+
+@pytest.mark.parametrize(
+    "seconds, state, hint",
+    [
+        (86400, PASS, "reader credential expires in 1d 0h"),
+        (90 * 86400 + 5 * 3600 + 59, PASS, "reader credential expires in 90d 5h"),
+        (
+            86399,
+            WARN,
+            "reader credential expires in 23h 59m; an operator rotates it soon (README step 2)",
+        ),
+        (
+            3 * 60 + 5,
+            WARN,
+            "reader credential expires in 3m; an operator rotates it soon (README step 2)",
+        ),
+        (1, WARN, "reader credential expires in 1s; an operator rotates it soon (README step 2)"),
+        (0, FAIL, doctor.CREDENTIAL_EXPIRED),
+        (-5, FAIL, doctor.CREDENTIAL_EXPIRED),
+        (-(10**12), FAIL, doctor.CREDENTIAL_EXPIRED),
+    ],
+)
+def test_credential_expiry_thresholds(venv_bin, seconds, state, hint):
+    result = _cred(venv_bin, run_fn=_fake_run(cred=(0, _cred_out(seconds))))
+    assert result == CheckResult("credential-expiry", state, hint)
+    _assert_no_cred_leak([result])
+
+
+def test_credential_expiry_expired_hint_text():
+    assert doctor.CREDENTIAL_EXPIRED == (
+        "reader credential has expired; an operator rotates it (README step 2)"
+    )
+
+
+@pytest.mark.parametrize(
+    "marker, hint", [("never", doctor.CREDENTIAL_NEVER), ("unknown", doctor.CREDENTIAL_UNKNOWN)]
+)
+def test_credential_expiry_never_and_unknown_are_a_warn(venv_bin, marker, hint):
+    result = _cred(venv_bin, run_fn=_fake_run(cred=(0, _cred_out(None, expires_at=marker))))
+    assert result == CheckResult("credential-expiry", WARN, hint)
+    assert "never expires" in doctor.CREDENTIAL_NEVER
+
+
+@pytest.mark.parametrize("code", [1, 2, 127, -9, 255])
+def test_credential_expiry_nonzero_exit_is_a_warn(venv_bin, code):
+    result = _cred(venv_bin, run_fn=_fake_run(cred=(code, _cred_out(30 * 86400))))
+    assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_UNREADABLE)
+    assert "ostack info credential" in result.hint
+    _assert_no_cred_leak([result])
+
+
+@pytest.mark.parametrize(
+    "exc, hint",
+    [
+        (TimeoutError("slow"), doctor.CREDENTIAL_TIMED_OUT.format(seconds=30)),
+        (FileNotFoundError(errno.ENOENT, "gone"), doctor.CLOUD_AUTH_NOT_STARTED),
+        (PermissionError(errno.EACCES, "denied"), doctor.CLOUD_AUTH_NOT_STARTED),
+        (OSError(errno.EIO, "io"), doctor.CLOUD_AUTH_NOT_STARTED),
+    ],
+)
+def test_credential_expiry_runner_errors_are_a_warn(venv_bin, exc, hint):
+    result = _cred(venv_bin, run_fn=_fake_run(cred=exc))
+    assert result == CheckResult("credential-expiry", WARN, hint)
+
+
+BAD_CRED_OUTPUTS = [
+    b"",
+    b"not json",
+    b"id   name\n" + LEAKMARK.encode(),
+    b"[]",
+    json.dumps([{"expires_in_seconds": 86400 * 30}]).encode(),
+    b"null",
+    b"42",
+    b'"text"',
+    json.dumps({"id": LEAKMARK}).encode(),
+    _cred_out(True),
+    _cred_out(False),
+    _cred_out("86400"),
+    _cred_out(86400.0),
+    _cred_out(1e30),
+    _cred_out([86400]),
+    _cred_out({"s": 1}),
+    _cred_out(None, expires_at="2099-01-31T00:00:00Z"),
+    _cred_out(None, expires_at="Never"),
+    _cred_out(None, expires_at=None),
+    _cred_out(None, expires_at=["never"]),
+    json.dumps({"expires_at": "never"}).encode(),
+    b"\xff\xfe" + _cred_out(86400 * 30),
+    _cred_out(86400 * 30).replace(b"planted", b"\xc3\x28"),
+    b"NaN",
+    b"[" * 5000,
+    (b'{"name": "' + b"x" * 5000 + b'", "expires_in_seconds": 2592000}')[: doctor.MAX_STDOUT_BYTES],
+    _cred_out(86400 * 30)[:-1],
+]
+
+
+@pytest.mark.parametrize("out", BAD_CRED_OUTPUTS)
+def test_credential_expiry_bad_output_is_a_fixed_warn(venv_bin, out):
+    result = _cred(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_UNREADABLE)
+    _assert_no_cred_leak([result])
+
+
+def test_credential_expiry_ignores_other_fields(venv_bin):
+    out = _cred_out(2 * 86400 + 3600, secret=LEAK_SECRET, roles=[LEAKMARK])
+    result = _cred(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert result == CheckResult("credential-expiry", PASS, "reader credential expires in 2d 1h")
+    _assert_no_cred_leak([result])
+
+
+@pytest.mark.parametrize(
+    "seconds, text",
+    [
+        (1, "1s"),
+        (59, "59s"),
+        (60, "1m"),
+        (3599, "59m"),
+        (3600, "1h 0m"),
+        (3 * 3600 + 10 * 60 + 7, "3h 10m"),
+        (86400, "1d 0h"),
+        (3 * 86400 + 4 * 3600 + 59 * 60, "3d 4h"),
+    ],
+)
+def test_format_remaining_matches_the_read_tool(seconds, text):
+    from ostack_agent.api import credentials
+
+    assert doctor._format_remaining(seconds) == text
+    assert credentials.format_remaining(seconds) == text
+
+
+def test_cli_credential_expiry_fail_exits_one(env, monkeypatch):
+    monkeypatch.setattr(doctor, "run_process", _fake_run(cred=(0, _cred_out(-5))))
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert result.stdout.splitlines()[3] == f"FAIL  credential-expiry  {doctor.CREDENTIAL_EXPIRED}"
+    data = json.loads(_doctor(env, ["--json"]).stdout)
+    (entry,) = [c for c in data["checks"] if c["name"] == "credential-expiry"]
+    assert entry == {
+        "name": "credential-expiry",
+        "state": "FAIL",
+        "hint": doctor.CREDENTIAL_EXPIRED,
+    }
+    for text in (result.stdout, _doctor(env, ["--json"]).stdout):
+        assert LEAKMARK not in text and LEAK_SECRET not in text
+
+
+@pytest.mark.parametrize(
+    "cred",
+    [(0, _cred_out(3600)), (0, _cred_out(None, expires_at="never")), (1, b""), TimeoutError("x")],
+)
+def test_cli_credential_expiry_warn_exits_zero(env, monkeypatch, cred):
+    monkeypatch.setattr(doctor, "run_process", _fake_run(cred=cred))
+    result = _doctor(env, ["--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    (entry,) = [c for c in data["checks"] if c["name"] == "credential-expiry"]
+    assert entry["state"] == "WARN"
+    assert data["summary"] == {"pass": 9, "warn": 1, "fail": 0}
+    assert LEAKMARK not in result.stdout and LEAK_SECRET not in result.stdout
 
 
 # --------------------------------------------------------------------------
@@ -1930,7 +2257,7 @@ def test_cli_not_logged_in_is_a_warn(env):
     (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[5] == (
+    assert result.stdout.splitlines()[6] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
 
@@ -1939,7 +2266,7 @@ def test_cli_passwordless_sudo_fails(env, monkeypatch):
     monkeypatch.setattr(doctor, "run_process", _fake_run(sudo=0))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[7] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
+    assert result.stdout.splitlines()[8] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
 
 
 def test_cli_openai_compat_runs_no_claude(env, monkeypatch):
@@ -1957,6 +2284,7 @@ def test_cli_openai_compat_runs_no_claude(env, monkeypatch):
     tool = str(env / VENV_BIN / "ostack")
     assert [argv for argv, _env in calls] == [
         [tool, *QUOTA_ARGS],
+        [tool, *CREDENTIAL_ARGS],
         ["/usr/bin/sudo", "-n", "true"],
     ]
 
@@ -2043,13 +2371,14 @@ def test_cli_all_pass(env):
         f"PASS  config  {doctor.CONFIG_OK}",
         f"PASS  clouds  clouds.yaml is private to this user and has the entry '{CLOUD}'",
         f"PASS  cloud-auth  authenticated and read quotas with cloud '{CLOUD}'",
+        "PASS  credential-expiry  reader credential expires in 30d 0h",
         f"PASS  profile  {doctor.PROFILE_OK}",
         "PASS  nodes  all 2 node(s) answer the node wrapper (protocol 2)",
         "PASS  provider-cli  provider CLI: installed (version 2.1.7)",
         f"PASS  isolation-overcloudrc  {doctor.OVERCLOUDRC_OK}",
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
-        "doctor: 9 pass, 0 warn, 0 fail",
+        "doctor: 10 pass, 0 warn, 0 fail",
     ]
 
 
@@ -2057,8 +2386,8 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     _fake_extras(monkeypatch, found=False)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[8].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 8 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[9].startswith("WARN  extras  ")
+    assert result.stdout.splitlines()[-1] == "doctor: 9 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -2067,7 +2396,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 9, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 10, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -2095,7 +2424,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 8 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 9 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -2123,7 +2452,7 @@ def test_cli_node_failure_exits_one_without_address_or_stderr(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls, answers))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[4] == (
+    assert result.stdout.splitlines()[5] == (
         "FAIL  nodes  1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
         "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
     )
@@ -2147,7 +2476,7 @@ def test_cli_without_nodes_is_a_warn_and_runs_no_ssh(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fail_hard)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[4] == f"WARN  nodes  {doctor.NODES_NONE}"
+    assert result.stdout.splitlines()[5] == f"WARN  nodes  {doctor.NODES_NONE}"
 
 
 def test_cli_clouds_missing_fails(env):
@@ -2451,4 +2780,6 @@ def test_agents_md_and_readme_mention_doctor():
     assert "| `ostack-agent doctor [--json]` |" in readme
     assert "- `nodes`: with `platform: rhosp`" in readme
     assert "- `cloud-auth`:" in readme
+    assert "- `credential-expiry`:" in readme
+    assert "ostack info credential --json" in agents
     assert "ostack info quota" in agents

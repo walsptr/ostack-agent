@@ -1168,7 +1168,7 @@ ssh tripleo-admin@<node>
 
 `ostack-agent doctor` (see [below](#ostack-agent-doctor)) repeats the
 `overcloudrc` check without reading the file and also checks
-`config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), that the reader credential authenticates (`ostack info quota`), the runtime profile, that every node answers the wrapper
+`config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), that the reader credential authenticates (`ostack info quota`) and how long it stays valid (`ostack info credential --json`), the runtime profile, that every node answers the wrapper
 `version` over ssh and the optional extras; it must show no `FAIL` line.
 
 Finally an admin (not `ostack-agent`) runs:
@@ -1877,7 +1877,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry through `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
 | `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
 | `ostack-agent --version` | package version, plus `(commit <hash>)` when the build wrote `src/ostack_agent/BUILD_COMMIT`; no process, no network, no write |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
@@ -3394,13 +3394,14 @@ $ ostack-agent doctor
 PASS  config  config.yaml is valid
 PASS  clouds  clouds.yaml is private to this user and has the entry 'overcloud-reader'
 PASS  cloud-auth  authenticated and read quotas with cloud 'overcloud-reader'
+PASS  credential-expiry  reader credential expires in 87d 3h
 PASS  profile  deploy root, skills and runtime profile match this version
 PASS  nodes  all 3 node(s) answer the node wrapper (protocol 2)
 PASS  provider-cli  provider CLI: installed (version 2.1.7)
 PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack user
 PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
-doctor: 8 pass, 1 warn, 0 fail
+doctor: 9 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
@@ -3447,6 +3448,25 @@ The checks, always in this order:
   is a `WARN` ("not tried") and starts nothing. A `config.yaml` that
   `doctor` found only in its current directory is not seen by the child
   (it runs in `/`): use `OSTACK_CONFIG` or `~/.config/ostack-agent/`.
+- `credential-expiry`: how long the reader credential stays valid. Only
+  after `cloud-auth` is `PASS` (otherwise a `WARN` "not checked: cloud
+  authentication did not pass" without a process), the same `ostack` tool
+  runs as a child process with exactly `ostack info credential --json`,
+  with the same environment and 30 second limit as `cloud-auth`. Only
+  `expires_in_seconds` (and, when it is `null`, `expires_at` = `never` or
+  `unknown`) is read from its output; the id, name and date are never
+  shown, only the remaining time (`3d 4h`, `5h 10m`, `42m`, `30s`)
+  computed by the tool with its own clock. At least 24 hours left is
+  `PASS` ("reader credential expires in ..."); less is `WARN` (an
+  operator rotates it soon, step 2 above); 0 or less is `FAIL` (expired:
+  an operator rotates it). A credential that never expires is a `WARN`
+  (create an expiring one, step 2). A non-zero exit (not an application
+  credential, a policy refusal, or a credential created with the older
+  `access-rules.example.yaml` without the `GET
+  /v3/users/*/application_credentials/*` rule: rotate it), a timeout, a
+  tool that cannot be started, an `unknown` expiry or any other output is
+  a `WARN` with a fixed hint: authentication already works. A credential
+  that has really expired usually makes `cloud-auth` fail first.
 - `profile`: the deploy root (`deploy_root` from `config.yaml`, else
   `~/ostack-agent`) and its `.claude/skills` exist; the runtime profile
   `runtime/claude-settings.json` is a regular file (not a symlink) equal to
@@ -3506,13 +3526,14 @@ The checks, always in this order:
 `doctor` is read-only: it writes no file and opens no network connection
 itself. Network access happens only in child processes: the
 `ssh ... version` of the `nodes` check (through the `ssh` client like
-`ostack node`) and the `ostack info quota` of the `cloud-auth` check (the
+`ostack node`), the `ostack info quota` of the `cloud-auth` check and the
+`ostack info credential --json` of the `credential-expiry` check (the
 read tool connects to Keystone and the quota APIs of the cloud; `doctor`
 imports no OpenStack library). Besides those it starts only two fixed
 commands, `/usr/bin/sudo -n true` and
-`<passwd home>/.local/bin/claude --version`. These three commands run
+`<passwd home>/.local/bin/claude --version`. These four commands run
 without a shell or input, with error output discarded, a timeout (10
-seconds, 30 for `ostack info quota`) and stdout capped at 4 KiB, each
+seconds, 30 for the two `ostack` commands) and stdout capped at 4 KiB, each
 with a minimal environment of its own
 (`PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, plus `DISABLE_AUTOUPDATER=1` for
 `sudo` and `claude`, `HOME` for `claude` and `ostack`, and an absolute

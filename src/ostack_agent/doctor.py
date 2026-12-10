@@ -1,4 +1,4 @@
-"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c/d/e).
+"""``ostack-agent doctor``: checks of the agent installation (R3-24a/b/c/d/e, M5.4 5b).
 
 Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 ``FAIL`` with a fixed hint). The checks of this module, in this order:
@@ -29,6 +29,22 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   output is never shown nor parsed. Skipped (``WARN``, no process) unless
   the config is valid, sets ``cloud`` and the ``clouds`` check is
   ``PASS`` or ``WARN``;
+- ``credential-expiry``: how long the reader credential stays valid: the
+  same read tool, environment and timeout as ``cloud-auth`` with the fixed
+  argv ``<venv bin>/ostack info credential --json``
+  (:data:`CREDENTIAL_EXPIRY_ARGS`). Its stdout is parsed strictly
+  (:func:`_parse_expiry`: UTF-8, one JSON object; ``expires_in_seconds`` an
+  ``int`` that is not a ``bool``, or ``null`` with ``expires_at`` exactly
+  ``never`` or ``unknown``); no other field is read and nothing of the
+  output (id, name, raw ``expires_at``) is ever shown, only the remaining
+  time formatted here from the integer (:func:`_format_remaining`). At least
+  :data:`CREDENTIAL_WARN_SECONDS` left is a ``PASS``, less a ``WARN``,
+  ``<= 0`` a ``FAIL``; ``never``, ``unknown``, a non-zero exit, a timeout, a
+  start error and any other output are a ``WARN`` with a fixed hint (authentication already
+  works). The remaining time is computed by the child with its clock (one
+  source of truth), never again here. A really expired credential usually
+  makes ``cloud-auth`` fail first, so the ``FAIL`` here catches a race.
+  Skipped (``WARN``, no process) unless ``cloud-auth`` is ``PASS``;
 - ``profile``: the deploy root (from the config, else
   :data:`ostack_agent.launcher.DEFAULT_DEPLOY_ROOT`) with its skills
   directory, the runtime profile (not a symlink, a regular file, sha256 =
@@ -68,12 +84,13 @@ A check that raises anything unexpected is a ``FAIL`` with the fixed
 constants: no path below a home directory, no file content, no secret.
 
 Read-only: no file is written and this process opens no socket. The
-local processes are the three fixed argument lists above, started by
+local processes are the four fixed argument lists above, started by
 :func:`run_process` (no shell, no stdin, stderr discarded,
 :data:`RUN_TIMEOUT` or :data:`CLOUD_AUTH_TIMEOUT`, an explicit minimal
 environment, never ``os.environ``); their output is never shown, only a
-validated version number. The network access to the cloud of
-``cloud-auth`` happens only in its child process (the read tool), never
+validated version number or remaining time. The network access to the
+cloud of ``cloud-auth`` and ``credential-expiry`` happens only in their
+child processes (the read tool), never
 in this process: no OpenStack library is imported here. The ``nodes``
 check runs ssh through the runner of the read tool
 (:func:`ostack_agent.platform.rhosp.run_ssh`, the same environment and
@@ -143,6 +160,11 @@ OSTACK_TOOL = "ostack"
 CLOUD_AUTH_ARGS: Tuple[str, ...] = ("info", "quota")
 #: Seconds before the ``cloud-auth`` child process is killed.
 CLOUD_AUTH_TIMEOUT = 30
+#: The only arguments of the ``credential-expiry`` read tool child: the
+#: expiry of the application credential the configured cloud uses.
+CREDENTIAL_EXPIRY_ARGS: Tuple[str, ...] = ("info", "credential", "--json")
+#: Below this many seconds left the reader credential is a ``WARN``.
+CREDENTIAL_WARN_SECONDS = 86400
 #: The caller's variable passed on to the ``cloud-auth`` child (absolute only).
 CONFIG_ENV_VAR = "OSTACK_CONFIG"
 #: Bytes of child stdout kept before anything is parsed.
@@ -203,6 +225,24 @@ CLOUD_AUTH_TIMED_OUT = (
     "(Keystone unreachable?); run 'ostack info quota' as the agent user to see why"
 )
 CLOUD_AUTH_NOT_STARTED = "the ostack tool could not be started; reinstall ostack-agent"
+CREDENTIAL_SKIPPED = "not checked: cloud authentication did not pass"
+CREDENTIAL_UNREADABLE = (
+    "expiry not readable (not an application credential, policy or missing access rule; "
+    "run 'ostack info credential' as the agent user)"
+)
+CREDENTIAL_TIMED_OUT = (
+    "expiry read timed out after {seconds} seconds; "
+    "run 'ostack info credential' as the agent user to see why"
+)
+CREDENTIAL_EXPIRED = "reader credential has expired; an operator rotates it (README step 2)"
+CREDENTIAL_SOON = (
+    "reader credential expires in {remaining}; an operator rotates it soon (README step 2)"
+)
+CREDENTIAL_OK = "reader credential expires in {remaining}"
+CREDENTIAL_NEVER = "reader credential never expires; create an expiring one (README step 2)"
+CREDENTIAL_UNKNOWN = (
+    "reader credential expiry is unknown; run 'ostack info credential' as the agent user"
+)
 PROFILE_OK = "deploy root, skills and runtime profile match this version"
 PROFILE_NO_ROOT = "deploy root or its .claude/skills directory is missing; check deploy_root"
 PROFILE_BAD = (
@@ -350,6 +390,7 @@ class _State:
 
     config: Optional[Config] = None
     clouds: Optional[str] = None  # the state of the ``clouds`` check
+    cloud_auth: Optional[str] = None  # the state of the ``cloud-auth`` check
 
 
 def check_config(io: DoctorIO, state: _State) -> CheckResult:
@@ -486,6 +527,12 @@ def _ostack_tool(io: DoctorIO) -> Optional[str]:
 
 
 def check_cloud_auth(io: DoctorIO, state: _State) -> CheckResult:
+    result = _cloud_auth_result(io, state)
+    state.cloud_auth = result.state  # read by check_credential_expiry
+    return result
+
+
+def _cloud_auth_result(io: DoctorIO, state: _State) -> CheckResult:
     name = "cloud-auth"
     config = state.config
     if config is None or not config.cloud or state.clouds not in (PASS, WARN):
@@ -511,6 +558,82 @@ def check_cloud_auth(io: DoctorIO, state: _State) -> CheckResult:
     if code == 0:
         return CheckResult(name, PASS, CLOUD_AUTH_OK.format(cloud=cloud))
     return CheckResult(name, FAIL, CLOUD_AUTH_FAILED.format(cloud=cloud))
+
+
+#: The two ``expires_at`` values of ``ostack info credential --json`` that
+#: come with ``expires_in_seconds: null``.
+_NO_SECONDS = ("never", "unknown")
+
+
+def _parse_expiry(out: bytes) -> Optional[Any]:
+    """``expires_in_seconds`` (an ``int``), ``"never"``, ``"unknown"`` or None (invalid).
+
+    Only ``expires_in_seconds`` and ``expires_at`` are read; any other shape
+    (not UTF-8, not one JSON object, a ``bool``/float/string, ``null`` with
+    another ``expires_at``) is invalid.
+    """
+    try:
+        data = json.loads(out.decode("utf-8"))
+    except (ValueError, RecursionError):  # UnicodeDecodeError, JSONDecodeError
+        return None
+    if not isinstance(data, dict):
+        return None
+    seconds = data.get("expires_in_seconds")
+    if seconds is None:
+        if "expires_in_seconds" not in data:
+            return None
+        marker = data.get("expires_at")
+        return marker if marker in _NO_SECONDS else None
+    if isinstance(seconds, bool) or not isinstance(seconds, int):
+        return None
+    return seconds
+
+
+def _format_remaining(seconds: int) -> str:
+    """Short remaining time of a positive count: ``3d 4h``, ``5h 10m``, ``42m``, ``30s``."""
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def check_credential_expiry(io: DoctorIO, state: _State) -> CheckResult:
+    name = "credential-expiry"
+    if state.cloud_auth != PASS:
+        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)  # no process
+    home = io.passwd_home()
+    tool = _ostack_tool(io)
+    if not isinstance(home, str) or not os.path.isabs(home) or tool is None:
+        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)
+    argv = [tool, *CREDENTIAL_EXPIRY_ARGS]
+    env = _cloud_auth_env(os.path.normpath(home), io.getenv(CONFIG_ENV_VAR))
+    try:
+        code, out = io.run_fn(argv, env, timeout=CLOUD_AUTH_TIMEOUT)
+    except TimeoutError:
+        return CheckResult(name, WARN, CREDENTIAL_TIMED_OUT.format(seconds=CLOUD_AUTH_TIMEOUT))
+    except OSError:
+        return CheckResult(name, WARN, CLOUD_AUTH_NOT_STARTED)
+    if code != 0 or not isinstance(out, bytes):
+        return CheckResult(name, WARN, CREDENTIAL_UNREADABLE)
+    expiry = _parse_expiry(out)
+    if expiry is None:
+        return CheckResult(name, WARN, CREDENTIAL_UNREADABLE)
+    if expiry == "never":
+        return CheckResult(name, WARN, CREDENTIAL_NEVER)
+    if expiry == "unknown":
+        return CheckResult(name, WARN, CREDENTIAL_UNKNOWN)
+    if expiry <= 0:
+        return CheckResult(name, FAIL, CREDENTIAL_EXPIRED)
+    remaining = _format_remaining(expiry)
+    if expiry < CREDENTIAL_WARN_SECONDS:
+        return CheckResult(name, WARN, CREDENTIAL_SOON.format(remaining=remaining))
+    return CheckResult(name, PASS, CREDENTIAL_OK.format(remaining=remaining))
 
 
 def _profile_kwargs(io: DoctorIO) -> dict:
@@ -661,6 +784,7 @@ CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
     ("clouds", check_clouds),
     ("cloud-auth", check_cloud_auth),
+    ("credential-expiry", check_credential_expiry),
     ("profile", check_profile),
     ("nodes", check_nodes),
     ("provider-cli", check_provider_cli),

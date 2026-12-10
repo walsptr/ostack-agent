@@ -43,7 +43,7 @@ src/ostack_agent/          Python package, two entry points (below)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
   ssh_writer.py            fourth file writer: `python -I -m ostack_agent.ssh_writer preview|write` (stdin host keys, ~/.ssh/known_hosts + managed ~/.ssh/config block, passwd home, ~/.ssh 0700 no symlink, 0600 atomic, backup of changed files, conflicts refused; not a console script)
   audit.py                 fifth file writer: append-only audit log ~/.local/state/ostack-agent/audit.jsonl (passwd home, dir 0700 O_NOFOLLOW, file 0600 O_APPEND|O_NOFOLLOW, one redacted JSON line per question/tool event, never tool output, operator from loginuid, size rotation x3; used by openai-compat `ask`, line chat and full-screen chat and by claude-code `ask`, line chat and full-screen chat: one session id per process/chat, question recorded before it is sent, fail-closed; read back by `ostack-agent audit` via `read_records` + pure `render_text`/`render_json`)
-  doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, cloud-auth via a child `ostack info quota`, profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `<venv bin>/ostack info quota`/`sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, network only in those children, no socket in-process, no OpenStack import, no write)
+  doctor.py                `ostack-agent doctor`: read-only install checks (config, clouds.yaml, cloud-auth via a child `ostack info quota`, credential-expiry via a child `ostack info credential --json` (only `expires_in_seconds`/`expires_at` parsed, never shown raw), profile, RHOSP nodes wrapper `version` over ssh, provider CLI, overcloudrc/sudo isolation, extras; injected I/O and runners, only fixed `<venv bin>/ostack info quota`/`<venv bin>/ostack info credential --json`/`sudo -n true`/`claude --version` and the rhosp `ssh_argv` `version` request, network only in those children, no socket in-process, no OpenStack import, no write)
   version.py               `ostack-agent --version` line: package version + optional build commit from git-ignored package-data `BUILD_COMMIT` (O_NOFOLLOW, fstat regular, <= 128 bytes, lower-case hex 7-40, 40 shortened to 12; invalid ignored silently; no process, no network, no write, stdlib only)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
@@ -64,11 +64,13 @@ store/remove the provider token pasted by the operator, without reading
 `config.yaml` or running a process, `status` = provider, model and login
 state from `config.yaml` and the token file, no process, no write, never a
 secret or path, `doctor` = installation checks (config, `clouds.yaml`,
-cloud authentication, runtime profile, RHOSP nodes answer the wrapper
-`version` over ssh, Claude CLI version and login, `overcloudrc` and sudo
-isolation, extras; PASS/WARN/FAIL lines or `--json`, exit 1 on FAIL), only
-the fixed `<venv bin>/ostack info quota` (child process with a minimal env,
-the only connection to the cloud, output never shown), `/usr/bin/sudo -n
+cloud authentication, reader credential expiry, runtime profile, RHOSP
+nodes answer the wrapper `version` over ssh, Claude CLI version and login,
+`overcloudrc` and sudo isolation, extras; PASS/WARN/FAIL lines or `--json`,
+exit 1 on FAIL), only the fixed `<venv bin>/ostack info quota` and
+`<venv bin>/ostack info credential --json` (child processes with a minimal
+env, the only connections to the cloud, output never shown; the expiry is
+parsed strictly from `expires_in_seconds`), `/usr/bin/sudo -n
 true` and `claude --version` with a minimal env and the allowlisted
 `ssh <node> version`, no in-process socket, no write, `audit [--since]
 [--limit] [--json]` = read the audit log back (oldest first, one cleaned

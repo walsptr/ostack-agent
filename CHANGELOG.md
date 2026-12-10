@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack-agent doctor` check `credential-expiry` (right after
+  `cloud-auth`, only when it passes): runs `ostack info credential --json`
+  as a child process with the `cloud-auth` environment and timeout and
+  reads only `expires_in_seconds`. `PASS` with at least 24 hours left,
+  `WARN` below that, for a credential that never expires, an unknown
+  expiry or an unreadable one (non-zero exit, timeout, invalid output),
+  `FAIL` once expired. Only the remaining time is shown, never the id,
+  name or date.
 - `ostack info credential [--json]`: id, name, `expires_at` (ISO8601 UTC,
   `never` or `unknown`) and `expires_in` (`3d 4h`, `expired`, ...) of the
   application credential the configured `cloud` uses, read with one
