@@ -442,7 +442,8 @@ def run_inprocess(
 
     A command provided by an OSC plugin (:func:`ostack_agent.osc.plugin_for`)
     first asks ``plugin_available(package)`` (default
-    :func:`plugin_installed`); anything but True raises :class:`OscError`
+    :func:`plugin_installed`); anything but True (an exception of the probe
+    included) raises :class:`OscError`
     with the fixed ``openstack plugin not installed: <package>`` line before
     the shell is built or the lock taken. Core commands never call the probe.
 
@@ -466,7 +467,13 @@ def run_inprocess(
     package = plugin_for(tokens)
     if package is not None:
         probe = plugin_installed if plugin_available is None else plugin_available
-        if probe(package) is not True:
+        try:
+            installed = probe(package) is True
+        except Exception:
+            # Fail closed to the same fixed line; the exception text is
+            # never shown (KeyboardInterrupt/SystemExit still propagate).
+            installed = False
+        if not installed:
             raise OscError(plugin_missing_message(package))
     factory = load_openstack_shell if shell_factory is None else shell_factory
     with _RUN_LOCK:

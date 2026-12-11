@@ -114,7 +114,8 @@ def test_step1_documents_runtime_user(phrase: str) -> None:
 
 
 EXTRAS_PHRASES = (
-    "The optional extras `[osc]` (python-openstackclient, run in-process"
+    "The optional extras `[osc]` (python-openstackclient and its plugins"
+    " osc-placement, python-octaviaclient and python-heatclient, run in-process"
     " behind the read-only HTTP guard for the `os` reads) and `[tui]` (prompt_toolkit,"
     " full-screen chat)"
     " are installed by default",

@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- The `[osc]` extra now also installs the python-openstackclient plugins
+  `osc-placement`, `python-octaviaclient` and `python-heatclient`, so the
+  allowed placement (`resource provider ...`, `trait list`), load balancer
+  (`loadbalancer ...`) and Heat (`stack ...`) reads of `ostack os` run
+  in-process behind the read-only HTTP guard (their clients use the guarded
+  session). The default runtime setup and `make wheelhouse` pick them up
+  through the extra; rebuild an offline bundle to include them. A plugin
+  probe that fails now also gives the fixed `openstack plugin not
+  installed: <package>` line.
 - `ostack os` (in-process path) refuses a placement (`resource provider
   ...`, `trait list`), load balancer (`loadbalancer ...`) or orchestration
   (`stack ...`) command whose python-openstackclient plugin is not

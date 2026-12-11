@@ -28,8 +28,13 @@ tui = [
 ]
 # `openstack` binary (python-openstackclient) for the read-only `ostack os`
 # command; pip picks a release whose Requires-Python matches (3.9 on RHEL 9).
+# The OSC plugins are the packages of osc.PLUGIN_COMMANDS (placement,
+# load balancer, Heat stack reads); a test keeps both lists in sync.
 osc = [
     "python-openstackclient>=6.0",
+    "osc-placement>=3.0",
+    "python-octaviaclient>=2.3",
+    "python-heatclient>=2.3",
 ]
 
 [project.scripts]

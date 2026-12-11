@@ -190,7 +190,8 @@ What `setup-runtime-user.sh` does:
   copy installed by `pip install .` (by default as `.[osc,tui]`, see below), which provides the commands
   `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index,
   or an offline bundle with `--wheelhouse DIR` (see [Offline bundle](#offline-bundle-make-wheelhouse)).
-  The optional extras `[osc]` (python-openstackclient, run in-process
+  The optional extras `[osc]` (python-openstackclient and its plugins
+  osc-placement, python-octaviaclient and python-heatclient, run in-process
   behind the read-only HTTP guard for the `os` reads) and `[tui]` (prompt_toolkit, full-screen chat) are installed by default in
   the same pip command. Run `sudo runtime/setup-runtime-user.sh --no-extras`
   to install the package without them (for example when the package index
@@ -2778,11 +2779,17 @@ allows reading all projects.
 The placement (`resource provider ...`, `trait list`), load balancer
 (`loadbalancer ...`) and orchestration (`stack ...`) commands need their
 python-openstackclient plugin (`osc-placement`, `python-octaviaclient`,
-`python-heatclient`) in the same venv. In-process, a missing plugin is
-detected from the installed package metadata (no plugin is imported) and the
+`python-heatclient`) in the same venv. The `[osc]` extra installs all three
+(and the default runtime setup and the offline bundle use that extra); their
+clients use the same guarded session, so the HTTP guard applies to them too.
+An older install, a venv set up with `--no-extras` plus python-openstackclient
+alone, or a wheelhouse built before the plugins were added may lack them.
+In-process, a missing plugin is detected from the installed package metadata
+(no plugin is imported; an error while reading it counts as missing) and the
 command is refused before anything runs with `openstack plugin not
-installed: <package>` (exit 1); install that package or use another source.
-The `openstack_cli` path does not check this. With a reader credential,
+installed: <package>` (exit 1); install that package (or reinstall with the
+`[osc]` extra) or use another source. The `openstack_cli` path does not
+check this. With a reader credential,
 placement reads are usually refused by policy (403) even with the plugin
 installed.
 
@@ -4124,8 +4131,12 @@ Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota`, 
 install it with the optional extra, into the same venv as `ostack`:
 
 ```
-pip install 'ostack-agent[osc]'    # adds python-openstackclient
+pip install 'ostack-agent[osc]'    # adds python-openstackclient + plugins
 ```
+
+The extra also installs the plugins osc-placement, python-octaviaclient and
+python-heatclient (placement, load balancer and Heat stack reads); pip picks
+releases that support the Python of the venv (3.9 on RHEL 9).
 
 By default (no `openstack_cli`) `ostack os` runs python-openstackclient
 in-process behind the read-only HTTP guard; no `openstack` binary is used.
