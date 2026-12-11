@@ -9,6 +9,16 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Changed
+- Rerunning `runtime/write-agent-config.sh` (and so step 5 of
+  `runtime/install.sh`) with an identical `config.yaml` no longer fails:
+  a new read-only `config_writer check` compares the rendered bytes with
+  the existing file first, and an identical file prints
+  `... config.yaml unchanged; nothing to write` and exits 0 without a
+  preview or a y/N prompt, so the ssh trust and the doctor still run. A
+  file with other content and no `--force` now stops before the preview
+  with a line that asks for `--force`. `config_writer write` with
+  identical bytes reports `unchanged` (exit 0, no backup, not rewritten)
+  instead of "already exists".
 - `ostack-agent doctor` `provider-cli` now counts the token stored by
   `ostack-agent login` as a login: a stored token is `PASS` ("logged in
   with 'ostack-agent login'") even without `~/.claude/.credentials.json`,

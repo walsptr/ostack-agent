@@ -5,8 +5,9 @@ Run as the agent user, never as a console script::
     venv/bin/python -I -m ostack_agent.config_writer preview --cloud NAME [--log-timezone TZ]
     venv/bin/python -I -m ostack_agent.config_writer write --cloud NAME [--log-timezone TZ] \
         [--force]
+    venv/bin/python -I -m ostack_agent.config_writer check --cloud NAME [--log-timezone TZ]
 
-Both read the JSON printed by the Ansible inventory command with ``--list``
+All three read the JSON printed by the Ansible inventory command with ``--list``
 from stdin (at most :data:`MAX_INPUT_BYTES`, checked before parsing) and
 render it with :mod:`ostack_agent.tripleo_inventory`. ``preview`` prints the
 text on stdout and opens no file for writing. ``write`` stores exactly the
@@ -16,7 +17,15 @@ argument), the directory follows the rules of
 :mod:`ostack_agent.provider_token` (0700, owned by the user, not a symlink),
 the file is mode 0600 and replaced atomically.
 
-An existing ``config.yaml`` is never replaced without ``--force``. With
+``check`` renders the same bytes and compares them with the existing
+``config.yaml`` (same directory and file rules, read only): it prints exactly
+one word on stdout, ``absent`` (no file or no directory), ``unchanged``
+(identical bytes) or ``differs``, and never creates a directory or a file.
+
+An existing ``config.yaml`` with exactly the bytes to write is left alone
+(``write`` reports ``unchanged``: no backup, not rewritten, also with
+``--force``). Any other existing ``config.yaml`` is never replaced without
+``--force``. With
 ``--force`` its content is first copied to a new
 ``config.yaml.bak.<UTC YYYYmmddTHHMMSSZ>`` (``O_CREAT | O_EXCL |
 O_NOFOLLOW``, mode 0600); when that fails the target is left untouched. A
@@ -35,7 +44,7 @@ import os
 import stat
 import sys
 from datetime import datetime, timezone
-from typing import IO, Callable, Dict, List, NamedTuple, Optional
+from typing import IO, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from ostack_agent import provider_token
 from ostack_agent.provider_token import TokenError
@@ -50,7 +59,7 @@ MAX_INT_DIGITS = 32
 FILE_MODE = 0o600
 
 USAGE = (
-    "usage: python -I -m ostack_agent.config_writer preview|write "
+    "usage: python -I -m ostack_agent.config_writer preview|write|check "
     "--cloud NAME [--log-timezone TZ] [--force (write only)]"
 )
 ERR_USAGE = f"config writer: invalid arguments; {USAGE}"
@@ -74,6 +83,7 @@ ERR_TARGET = (
     "this user; nothing written"
 )
 ERR_BACKUP = f"config writer: cannot back up {DISPLAY_PATH}; it is unchanged"
+ERR_READ = f"config writer: cannot read {DISPLAY_PATH}"
 ERR_OUTPUT = "config writer: cannot write to stdout"
 ERR_UNEXPECTED = "config writer: unexpected error"
 
@@ -88,6 +98,11 @@ _READ_FLAGS = (
     os.O_RDONLY | _NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
 )
 _BACKUP_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC
+
+COMMANDS = ("preview", "write", "check")
+CHECK_ABSENT = "absent"
+CHECK_UNCHANGED = "unchanged"
+CHECK_DIFFERS = "differs"
 
 
 class WriterError(Exception):
@@ -107,7 +122,7 @@ def _utc_now() -> datetime:
 
 def parse_args(argv: List[str]) -> Optional[_Args]:
     """The parsed arguments, or None for any usage error."""
-    if not argv or argv[0] not in ("preview", "write"):
+    if not argv or argv[0] not in COMMANDS:
         return None
     command = argv[0]
     rest = argv[1:]
@@ -192,13 +207,13 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _target_stat(dir_fd: int) -> Optional[os.stat_result]:
+def _target_stat(dir_fd: int, error: str = ERR_WRITE) -> Optional[os.stat_result]:
     try:
         return os.stat(CONFIG_FILE, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
     except OSError:
-        raise WriterError(ERR_WRITE) from None
+        raise WriterError(error) from None
 
 
 def _safe_target(st: os.stat_result) -> bool:
@@ -230,6 +245,64 @@ def _read_old(dir_fd: int) -> bytes:
     if size > MAX_OLD_BYTES:
         raise WriterError(ERR_BACKUP)
     return b"".join(chunks)
+
+
+def _same_content(dir_fd: int, data: bytes, error: str) -> bool:
+    """True when the existing ``config.yaml`` holds exactly ``data``.
+
+    Opened ``O_NOFOLLOW``; a file that is not a regular file of this user is
+    :data:`ERR_TARGET`. A size other than ``len(data)`` is a difference
+    without reading; any read failure raises ``error``.
+    """
+    try:
+        fd = os.open(CONFIG_FILE, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        raise WriterError(error) from None
+    try:
+        st = os.fstat(fd)
+        if not _safe_target(st):
+            raise WriterError(ERR_TARGET)
+        if st.st_size != len(data):
+            return False
+        chunks = []
+        size = 0
+        while size <= len(data):
+            chunk = os.read(fd, len(data) + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        raise WriterError(error) from None
+    finally:
+        _close(fd)
+    return b"".join(chunks) == data
+
+
+def check_config(data: bytes, *, home: Optional[str] = None) -> str:
+    """Compare ``data`` with ``~/.config/ostack-agent/config.yaml`` (read only).
+
+    Returns :data:`CHECK_ABSENT`, :data:`CHECK_UNCHANGED` or
+    :data:`CHECK_DIFFERS`; never creates a directory or a file. Raises
+    :class:`WriterError` for an unsafe directory or target, or a read error.
+    """
+    try:
+        dir_fd = provider_token.open_app_dir(home, create=False)
+    except TokenError as exc:
+        raise WriterError(_TOKEN_ERRORS.get(str(exc), ERR_READ)) from None
+    if dir_fd is None:
+        return CHECK_ABSENT
+    try:
+        st = _target_stat(dir_fd, ERR_READ)
+        if st is None:
+            return CHECK_ABSENT
+        if not _safe_target(st):
+            raise WriterError(ERR_TARGET)
+        if _same_content(dir_fd, data, ERR_READ):
+            return CHECK_UNCHANGED
+        return CHECK_DIFFERS
+    finally:
+        _close(dir_fd)
 
 
 def _backup(dir_fd: int, now: datetime) -> str:
@@ -266,11 +339,13 @@ def write_config(
     force: bool = False,
     home: Optional[str] = None,
     now: Optional[Callable[[], datetime]] = None,
-) -> Optional[str]:
+) -> Tuple[bool, Optional[str]]:
     """Store ``data`` as ``~/.config/ostack-agent/config.yaml`` (mode 0600).
 
-    Returns the backup file name when an existing file was replaced (only
-    with ``force``), else None. Raises :class:`WriterError`.
+    Returns ``(written, backup)``: ``written`` is False when the existing
+    file already holds exactly ``data`` (nothing written, no backup);
+    ``backup`` is the backup file name when an existing file was replaced
+    (only with ``force``), else None. Raises :class:`WriterError`.
     """
     try:
         dir_fd = provider_token.open_app_dir(home, create=True)
@@ -284,6 +359,8 @@ def write_config(
         if st is not None:
             if not _safe_target(st):
                 raise WriterError(ERR_TARGET)
+            if _same_content(dir_fd, data, ERR_BACKUP if force else ERR_EXISTS):
+                return False, None
             if not force:
                 raise WriterError(ERR_EXISTS)
             backup = _backup(dir_fd, (now or _utc_now)())
@@ -291,7 +368,7 @@ def write_config(
             provider_token.write_atomic(dir_fd, CONFIG_FILE, data)
         except TokenError:
             raise WriterError(ERR_WRITE) from None
-        return backup
+        return True, backup
     finally:
         _close(dir_fd)
 
@@ -317,9 +394,14 @@ def _run(
         inventory = parse_inventory(read_input(stdin))
         result = build_config(inventory, cloud=args.cloud, log_timezone=args.log_timezone)
         data = render_config(result).encode("utf-8")
-        if args.command == "write":
-            backup = write_config(data, force=args.force, home=home, now=now)
-            lines = [f"config writer: wrote {DISPLAY_PATH} ({len(result.nodes)} nodes)"]
+        if args.command == "check":
+            data = (check_config(data, home=home) + "\n").encode("ascii")
+        elif args.command == "write":
+            written, backup = write_config(data, force=args.force, home=home, now=now)
+            if written:
+                lines = [f"config writer: wrote {DISPLAY_PATH} ({len(result.nodes)} nodes)"]
+            else:
+                lines = [f"config writer: unchanged {DISPLAY_PATH}"]
             if backup is not None:
                 lines.append(
                     f"config writer: the previous file is kept as ~/.config/ostack-agent/{backup}"
@@ -334,8 +416,9 @@ def _run(
     except (OSError, ValueError):
         _line(stderr, ERR_OUTPUT)
         return 1
-    for warning in result.warnings:
-        _line(stderr, f"warning: {warning}")
+    if args.command != "check":  # the preview that follows a check shows them
+        for warning in result.warnings:
+            _line(stderr, f"warning: {warning}")
     return 0
 
 
@@ -348,7 +431,7 @@ def main(
     home: Optional[str] = None,
     now: Optional[Callable[[], datetime]] = None,
 ) -> int:
-    """Run ``preview`` or ``write``; returns the exit code (0, 1 or 2)."""
+    """Run ``preview``, ``write`` or ``check``; returns the exit code (0, 1 or 2)."""
     err = stderr if stderr is not None else sys.stderr
     args = parse_args(list(sys.argv[1:] if argv is None else argv))
     if args is None:

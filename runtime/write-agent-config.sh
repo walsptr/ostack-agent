@@ -42,6 +42,12 @@
 #     use --log-timezone (never a silent UTC). With --log-timezone, ansible
 #     is not run at all
 #   - pipes the minimal JSON to "python -I -m ostack_agent.config_writer
+#     check" run as ostack-agent: "unchanged" (config.yaml already holds
+#     exactly these bytes) prints one line and exits 0 without a preview or a
+#     prompt (no terminal needed); "differs" without --force exits 1 before
+#     the preview; "absent", or "differs" with --force, goes on; any other
+#     answer fails closed
+#   - pipes the minimal JSON to "python -I -m ostack_agent.config_writer
 #     preview" run as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent;
 #     a root-only sudo rule such as the TripleO default for stack is enough)
 #     and shows the config.yaml it would write, with its warnings
@@ -53,13 +59,13 @@
 # Root is only used through "sudo -n /usr/sbin/runuser -u ostack-agent"; the
 # script itself opens no path in the agent's home.
 #
-# Exit codes: 0 written, 1 failed or not confirmed (missing prerequisite,
-# inventory not found or ambiguous, ansible-inventory failed or too large,
-# inventory filter missing, untrusted or failed, node time zone not found,
-# preview or write failed, no
-# terminal, answer other than y/yes), 2 usage error (including an unusable
-# --inventory file) or wrong user (root or ostack-agent). A failing config
-# writer passes its exit code (1 or 2) on.
+# Exit codes: 0 written or unchanged, 1 failed or not confirmed (missing
+# prerequisite, inventory not found or ambiguous, ansible-inventory failed or
+# too large, inventory filter missing, untrusted or failed, node time zone not
+# found, existing config.yaml differs without --force, check, preview or
+# write failed, no terminal, answer other than y/yes), 2 usage error
+# (including an unusable --inventory file) or wrong user (root or
+# ostack-agent). A failing config writer passes its exit code (1 or 2) on.
 set +x
 set -euo pipefail
 umask 077
@@ -150,9 +156,10 @@ usage() {
     say "--log-timezone TZ: time zone of the node logs (e.g. UTC, +07:00, Asia/Jakarta)."
     say "  Without it the zone is read from /etc/localtime of the Controller and"
     say "  Compute nodes (one ad-hoc Ansible stat as you); it must be one zone."
-    say "--force: replace an existing config.yaml (the old file is backed up first)."
+    say "--force: replace an existing config.yaml with other content (the old file is"
+    say "  backed up first). An identical config.yaml is reported unchanged, no prompt."
     say "The confirmation needs a terminal; there is no option to skip it."
-    say "Exit codes: 0 written, 1 failed or not confirmed, 2 usage error or wrong user."
+    say "Exit codes: 0 written or unchanged, 1 failed or not confirmed, 2 usage error or wrong user."
 }
 
 usage_error() {
@@ -548,6 +555,42 @@ run_writer() {
         *) return 1 ;;
     esac
 }
+
+# --- compare with the existing config.yaml (read only, as the agent user) ----------
+# "config_writer check" renders the same bytes as preview/write and prints
+# exactly one word: absent, unchanged or differs. Anything else fails closed.
+# Its stdout is kept in a variable (at most 64 bytes); its stderr (fixed
+# writer lines) passes through.
+set +e
+raw=$(
+    printf '%s' "$INVENTORY_JSON" |
+        as_agent "$AGENT_PYTHON" -I -m ostack_agent.config_writer check "${WRITER_ARGS[@]}" |
+        "$HEAD" -c 64
+    printf '\n%s %s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[2]}"
+)
+set -e
+statuses=${raw##*$'\n'}
+state=${raw%$'\n'*}
+raw=""
+case "$statuses" in
+    "0 0 0") ;;
+    "0 2 0") fail 2 "cannot compare with the existing config.yaml; nothing written" ;;
+    *) fail 1 "cannot compare with the existing config.yaml; nothing written" ;;
+esac
+case "$state" in
+    $'absent\n') ;;
+    $'unchanged\n')
+        say "$CONFIG_DISPLAY unchanged; nothing to write"
+        exit 0
+        ;;
+    $'differs\n')
+        if [ "$FORCE" -eq 0 ]; then
+            fail 1 "$CONFIG_DISPLAY exists with other content; nothing written; rerun with --force to replace it (the old file is backed up first)"
+        fi
+        ;;
+    *) fail 1 "unexpected answer from the config writer check; nothing written" ;;
+esac
+state=""
 
 # --- preview -------------------------------------------------------------------
 rc=0

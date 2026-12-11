@@ -1045,7 +1045,19 @@ their zones differ (per-node zones are not written by this script; edit
 `config.yaml` by hand), or to skip this step: with `--log-timezone` Ansible
 is not run at all.
 
-The script pipes the minimal JSON to the config
+The script first pipes the minimal JSON to `config_writer check`, run as
+`ostack-agent` like the preview below: it renders the same bytes and
+compares them with the existing `config.yaml` (read only, nothing created).
+When the file already holds exactly those bytes (a rerun, e.g. of
+`install.sh`) the script prints `~ostack-agent/.config/ostack-agent/config.yaml
+unchanged; nothing to write` and exits 0 without a preview or a prompt (no
+terminal needed), so `install.sh` goes on to the ssh trust and the doctor.
+When the file exists with other content and `--force` is not given, it stops
+with exit 1 before the preview and asks for `--force`. A missing file, or
+other content with `--force`, goes on as below; any other answer of the
+check fails closed (exit 1).
+
+The script then pipes the minimal JSON to the config
 writer run as `ostack-agent` (`sudo -n /usr/sbin/runuser -u ostack-agent`,
 so the TripleO root sudo rule of `stack` is enough), shows the preview with
 its warnings, and asks for confirmation:
@@ -1065,11 +1077,13 @@ Options:
 - `--log-timezone TZ`: time zone of the node logs (`UTC`, an offset such
   as `+07:00` or an IANA zone such as `Asia/Jakarta`). Without it the zone
   is read from `/etc/localtime` of the nodes as described above.
-- `--force`: replace an existing `config.yaml`; the old file is first kept
-  as a backup (see below). Without it an existing file is never replaced.
+- `--force`: replace an existing `config.yaml` with other content; the old
+  file is first kept as a backup (see below). Without it an existing file
+  with other content is never replaced. An identical file is reported
+  unchanged with or without `--force`.
 - `--help`: usage.
 
-Exit 0 = written, 1 = failed or not confirmed (the exit code 1 or 2 of a
+Exit 0 = written or unchanged, 1 = failed or not confirmed (the exit code 1 or 2 of a
 failing config writer is passed on), 2 = usage error (one fixed line,
 argument values are never echoed) or wrong user.
 
@@ -1087,7 +1101,8 @@ ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml -
       preview --cloud overcloud-reader
 # write ~ostack-agent/.config/ostack-agent/config.yaml
 # (the writer does not read the node zone: add --log-timezone +07:00 for
-# non-UTC nodes; --force to replace a file)
+# non-UTC nodes; --force to replace a file; "check" instead of "write" only
+# prints absent, unchanged or differs and writes nothing)
 ansible-inventory -i ~/overcloud-deploy/<stack>/tripleo-ansible-inventory.yaml --list \
   | /usr/bin/python3 -I -S runtime/minimize-inventory.py \
   | sudo runuser -u ostack-agent -- ~ostack-agent/venv/bin/python -I -m ostack_agent.config_writer \
@@ -1103,8 +1118,10 @@ link-local addresses are refused); no other host variable is read, so
 passwords in the inventory never reach the file. `write` stores exactly the
 `preview` output in `~/.config/ostack-agent/config.yaml` of the agent user
 (home from the passwd database, never `$HOME` or `$OSTACK_CONFIG`; directory
-0700, file 0600, atomic replace). It never replaces an existing file without
-`--force`; with `--force` the old file is first copied to
+0700, file 0600, atomic replace). An existing file with exactly these bytes
+is left alone (`config writer: unchanged ~/.config/ostack-agent/config.yaml`,
+exit 0, no backup, not rewritten). It never replaces an existing file with
+other content without `--force`; with `--force` the old file is first copied to
 `config.yaml.bak.<UTC timestamp>` in the same directory, and nothing is
 changed when that copy fails. A symlinked or foreign-owned `config.yaml` is
 always refused. Input is capped at 8 MiB. Exit 0 = done, 1 = error (one fixed

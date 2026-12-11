@@ -508,8 +508,8 @@ def test_target_of_other_owner_is_refused(monkeypatch, home, force):
     before = _snapshot(home)
     real = cw._target_stat
 
-    def other_owner(dir_fd):
-        st = real(dir_fd)
+    def other_owner(dir_fd, error=cw.ERR_WRITE):
+        st = real(dir_fd, error)
         fields = list(st[:10])
         fields[stat.ST_UID] = os.geteuid() + 1
         return os.stat_result(fields)
@@ -520,6 +520,211 @@ def test_target_of_other_owner_is_refused(monkeypatch, home, force):
     assert code == 1
     assert err == cw.ERR_TARGET + "\n"
     assert _snapshot(home) == before
+
+
+# --------------------------------------------------------------------------
+# 3b. identical content and the read-only check (R4-5a)
+# --------------------------------------------------------------------------
+
+CHECK = ["check", "--cloud", "overcloud"]
+
+
+def _check(home, data=None):
+    return _run(CHECK, _fixture("overcloud.json") if data is None else data, home)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_write_identical_content_is_unchanged_without_backup(home, force):
+    _existing(home, data=_expected())
+    before = _snapshot(home)
+    inode = os.lstat(_target(home)).st_ino
+    argv = ["write", "--cloud", "overcloud"] + (["--force"] if force else [])
+    code, out, err = _run(argv, _fixture("overcloud.json"), home)
+    assert code == 0
+    assert out == b"config writer: unchanged ~/.config/ostack-agent/config.yaml\n"
+    assert err == ""
+    assert _snapshot(home) == before
+    assert os.lstat(_target(home)).st_ino == inode
+    assert _tree(_app(home)) == ["config.yaml"]
+
+
+@pytest.mark.parametrize(
+    "old", [OLD, b"", None], ids=["other", "empty", "same-size-other-bytes"]
+)  # fmt: skip
+def test_write_other_content_without_force_is_still_refused(home, old):
+    if old is None:
+        expected = _expected()
+        old = bytes([expected[0] ^ 1]) + expected[1:]
+        assert len(old) == len(expected) and old != expected
+    _existing(home, data=old)
+    before = _snapshot(home)
+    code, out, err = _run(["write", "--cloud", "overcloud"], _fixture("overcloud.json"), home)
+    assert code == 1
+    assert out == b""
+    assert err == cw.ERR_EXISTS + "\n"
+    assert _snapshot(home) == before
+
+
+def test_write_unreadable_target_without_force_is_refused(monkeypatch, home):
+    _existing(home)
+    before = _snapshot(home)
+    real_open = cw.os.open
+
+    def no_read(path, flags, *args, **kwargs):
+        if path == cw.CONFIG_FILE and not flags & os.O_WRONLY:
+            raise PermissionError("FAKE")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cw.os, "open", no_read)
+    code, _, err = _run(["write", "--cloud", "overcloud"], _fixture("overcloud.json"), home)
+    assert code == 1
+    assert err == cw.ERR_EXISTS + "\n"
+    assert _snapshot(home) == before
+
+
+def test_check_absent_without_directory_creates_nothing(home):
+    code, out, err = _check(home)
+    assert (code, out, err) == (0, b"absent\n", "")
+    assert _tree(home) == []
+
+
+def test_check_absent_with_empty_directory_creates_nothing(home):
+    _app(home).mkdir(parents=True)
+    os.chmod(_app(home), 0o700)
+    before = _tree(home)
+    code, out, err = _check(home)
+    assert (code, out, err) == (0, b"absent\n", "")
+    assert _tree(home) == before
+
+
+def test_check_unchanged(home):
+    _existing(home, data=_expected())
+    before = _snapshot(home)
+    code, out, err = _check(home)
+    assert (code, out, err) == (0, b"unchanged\n", "")
+    assert _snapshot(home) == before
+
+
+@pytest.mark.parametrize("old", [OLD, b"", None], ids=["other", "empty", "same-size"])
+def test_check_differs(home, old):
+    if old is None:
+        expected = _expected()
+        old = bytes([expected[0] ^ 1]) + expected[1:]
+    _existing(home, data=old)
+    before = _snapshot(home)
+    code, out, err = _check(home)
+    assert (code, out, err) == (0, b"differs\n", "")
+    assert _snapshot(home) == before
+
+
+def test_check_uses_the_log_timezone_and_cloud(home):
+    _existing(home, data=_expected(cloud="overcloud-reader", tz="+07:00"))
+    argv = ["check", "--cloud", "overcloud-reader", "--log-timezone", "+07:00"]
+    assert _run(argv, _fixture("overcloud.json"), home)[:2] == (0, b"unchanged\n")
+    assert _check(home)[:2] == (0, b"differs\n")
+
+
+def test_check_prints_no_warnings(home):
+    data = _fixture("custom_controller.json")
+    assert _run(["preview", "--cloud", "overcloud"], data, home)[2] != ""
+    code, out, err = _check(home, data)
+    assert (code, out, err) == (0, b"absent\n", "")
+
+
+def test_check_symlink_target_is_refused(home, tmp_path):
+    _app(home).mkdir(parents=True)
+    os.chmod(_app(home), 0o700)
+    outside = tmp_path / "outside.yaml"
+    outside.write_bytes(_expected())
+    os.symlink(outside, _target(home))
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_TARGET + "\n")
+    assert os.path.islink(_target(home))
+
+
+def test_check_directory_target_is_refused(home):
+    _target(home).mkdir(parents=True)
+    os.chmod(_app(home), 0o700)
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_TARGET + "\n")
+
+
+def test_check_target_of_other_owner_is_refused(monkeypatch, home):
+    _existing(home, data=_expected())
+    real = cw._target_stat
+
+    def other_owner(dir_fd, error=cw.ERR_WRITE):
+        st = real(dir_fd, error)
+        fields = list(st[:10])
+        fields[stat.ST_UID] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(cw, "_target_stat", other_owner)
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_TARGET + "\n")
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+def test_check_unsafe_app_dir_is_refused(home, mode):
+    _app(home).mkdir(parents=True)
+    os.chmod(_app(home), mode)
+    before = _tree(home)
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_DIR + "\n")
+    assert _tree(home) == before
+
+
+def test_check_symlinked_app_dir_is_refused(home, tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (real / "config.yaml").write_bytes(_expected())
+    (Path(home) / ".config").mkdir(mode=0o700)
+    os.symlink(real, _app(home))
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_DIR + "\n")
+
+
+def test_check_read_failure_after_render_is_err_read(monkeypatch, home):
+    _existing(home, data=_expected())
+
+    def broken(fd, n):
+        raise OSError("FAKE-detail")
+
+    monkeypatch.setattr(cw.os, "read", broken)
+    code, out, err = _check(home)
+    assert (code, out, err) == (1, b"", cw.ERR_READ + "\n")
+
+
+def test_check_missing_passwd_home_is_fixed_error(monkeypatch):
+    def no_home():
+        raise KeyError("FAKE-uid")
+
+    monkeypatch.setattr(provider_token, "passwd_home", no_home)
+    code, out, err = _check(None)
+    assert (code, out, err) == (1, b"", cw.ERR_HOME + "\n")
+
+
+def test_check_never_opens_for_writing(monkeypatch, home):
+    _existing(home, data=OLD)
+    real_open = cw.os.open
+
+    def read_only(path, flags, *args, **kwargs):
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT), path
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cw.os, "open", read_only)
+    monkeypatch.setattr(provider_token.os, "open", read_only)
+    monkeypatch.setattr(provider_token.os, "mkdir", None)
+    monkeypatch.setattr(cw, "write_config", None)
+    assert _check(home)[:2] == (0, b"differs\n")
+
+
+def test_check_leak_fixture_never_reaches_output(home):
+    data = _fixture("leak.json")
+    _existing(home, data=b"x\n")
+    code, out, err = _run(CHECK, data, home)
+    assert (code, out) == (0, b"differs\n")
+    assert "FAKE-" not in err
 
 
 # --------------------------------------------------------------------------
@@ -574,6 +779,11 @@ SECRET_ARG = "FAKE-arg-0001"  # noqa: S105 - fake value
         ["--cloud", "a", "write"],
         ["write", "-c", "a"],
         ["preview", "--help"],
+        ["check"],
+        ["check", "--cloud", "a", "--force"],
+        ["check", "--force", "--cloud", "a"],
+        ["check", "--cloud", "a", SECRET_ARG],
+        ["Check", "--cloud", "a"],
     ],
 )
 def test_usage_error_is_fixed_and_reads_nothing(home, argv):
@@ -587,7 +797,7 @@ def test_usage_error_is_fixed_and_reads_nothing(home, argv):
 
 @pytest.mark.parametrize("cloud", ["", "-oX", "a b", "x" * 64, SECRET_ARG + "/x"])
 def test_invalid_cloud_is_exit_1_without_echo(home, cloud):
-    for command in ("preview", "write"):
+    for command in ("preview", "write", "check"):
         code, out, err = _run([command, "--cloud", cloud], home=home, stdin=_NoRead())
         assert code == 1
         assert out == b""

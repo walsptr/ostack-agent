@@ -193,14 +193,23 @@ args = sys.argv[1:]
 data = sys.stdin.buffer.read()
 with open(os.path.join(STATE, "log"), "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"cmd": "python", "argv": args, "env": dict(os.environ)}}) + "\\n")
-count = len([n for n in os.listdir(STATE) if n.startswith("stdin.")])
-with open(os.path.join(STATE, "stdin." + str(count)), "wb") as fh:
-    fh.write(data)
 mode = args[3] if len(args) > 3 else ""
+count = len([n for n in os.listdir(STATE) if n.startswith("stdin.")])
+name = "check_stdin" if mode == "check" else "stdin." + str(count)
+with open(os.path.join(STATE, name), "wb") as fh:
+    fh.write(data)
 override = os.path.join(STATE, mode + "_rc")
 if os.path.exists(override):
     with open(override, encoding="utf-8") as fh:
         sys.exit(int(fh.read().strip()))
+if mode == "check":
+    path = os.path.join(STATE, "check_output")
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            sys.stdout.buffer.write(fh.read())
+    else:
+        sys.stdout.write("absent\\n")
+    sys.exit(0)
 if mode == "preview":
     from ostack_agent import config_writer
     sys.exit(config_writer.main(args[3:], stdin=io.BytesIO(data)))
@@ -312,9 +321,17 @@ class Env:
     def calls(self, cmd):
         return [entry["argv"] for entry in self.log() if entry["cmd"] == cmd]
 
-    def writer_calls(self):
+    def all_writer_calls(self):
         """Argv after ``-I -m ostack_agent.config_writer`` of each writer run."""
         return [a[3:] for a in self.calls("python") if a[:3] == WRITER]
+
+    def check_calls(self):
+        """The ``check`` runs of the writer (stdin kept in ``check_stdin``)."""
+        return [a for a in self.all_writer_calls() if a[:1] == ["check"]]
+
+    def writer_calls(self):
+        """The ``preview``/``write`` runs of the writer (stdin in ``stdin.N``)."""
+        return [a for a in self.all_writer_calls() if a[:1] != ["check"]]
 
     def stdins(self):
         names = sorted(
@@ -410,7 +427,7 @@ def test_every_sudo_call_uses_runuser_and_clean_env(env):
     assert result.returncode == 0, result.stderr
     fixed = SUDO_PREFIX + [f"HOME={env.home}", "PATH=/usr/bin:/bin"]
     calls = env.calls("sudo")
-    assert len(calls) == 3
+    assert len(calls) == 4
     for argv in calls:
         assert argv[: len(fixed)] == fixed
         assert "operator-password" not in json.dumps(argv)
@@ -690,7 +707,8 @@ def test_zone_step_order_and_argv(env):
         elif entry["cmd"] in ("ansible-inventory", "ansible"):
             steps.append(entry["cmd"])
     assert steps == [
-        "ansible-inventory", str(FILTER), "hosts", "ansible", "zone", "preview", "write",
+        "ansible-inventory", str(FILTER), "hosts", "ansible", "zone", "check", "preview",
+        "write",
     ]  # fmt: skip
     # The zone line comes before the preview and the prompt.
     assert result.stdout.index(TZ_LINE) < result.stdout.index("platform: rhosp")
@@ -934,7 +952,9 @@ def test_ansible_command_is_fixed_stat_only():
         assert word not in code, word
     # The module list is exactly one stat.
     modules = re.findall(r"-m\s+(\S+)", code)
-    assert modules == ["ansible.builtin.stat", "ostack_agent.config_writer"]
+    assert modules == [
+        "ansible.builtin.stat", "ostack_agent.config_writer", "ostack_agent.config_writer",
+    ]  # fmt: skip
 
 
 # --- no terminal ----------------------------------------------------------------
@@ -1016,6 +1036,131 @@ def test_write_failure_code_passed_on(env, code):
     result = env.run_tty()
     assert result.returncode == code
     assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+
+
+# --- existing config.yaml: check before the preview (R4-5a) ---------------------------
+
+UNCHANGED_LINE = "~ostack-agent/.config/ostack-agent/config.yaml unchanged; nothing to write\n"
+DIFFERS_LINE = (
+    "write-agent-config: ~ostack-agent/.config/ostack-agent/config.yaml exists with other"
+    " content; nothing written; rerun with --force to replace it (the old file is backed up"
+    " first)\n"
+)
+CHECK_FAILED = "write-agent-config: cannot compare with the existing config.yaml; nothing written\n"
+CHECK_ODD = "write-agent-config: unexpected answer from the config writer check; nothing written\n"
+
+
+def test_check_runs_before_preview_with_fixed_argv_and_minimal_input(env):
+    result = env.run_tty("--force")
+    assert result.returncode == 0, result.stderr
+    common = ["--cloud", "overcloud-reader", "--log-timezone", "UTC"]
+    assert env.all_writer_calls() == [
+        ["check", *common],
+        ["preview", *common],
+        ["write", *common, "--force"],
+    ]
+    assert (env.state / "check_stdin").read_bytes() == MINIMAL
+    for entry in env.log():
+        if entry["cmd"] == "sudo" and "check" in entry["argv"]:
+            assert entry["argv"][: len(SUDO_PREFIX)] == SUDO_PREFIX
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_unchanged_config_exits_0_without_preview_or_prompt(env, force):
+    env.set("check_output", "unchanged")
+    before = env.files()
+    result = env.run(*(["--force"] if force else []))  # stdin is not a terminal
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"inventory: {env.inventory}\n" + TZ_LINE + UNCHANGED_LINE
+    assert result.stderr == ""
+    assert "[y/N]" not in result.stderr
+    assert env.writer_calls() == []
+    assert env.check_calls() == [["check", "--cloud", "overcloud-reader", "--log-timezone", "UTC"]]
+    assert env.files() == before
+    _assert_no_leak(env, result)
+
+
+def test_unchanged_config_does_not_read_the_terminal(env):
+    env.set("check_output", "unchanged")
+    result = env.run_tty(answer=b"n\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith(UNCHANGED_LINE)
+    assert PROMPT not in result.stderr
+    assert env.writer_calls() == []
+
+
+def test_differs_without_force_stops_before_preview(env):
+    env.set("check_output", "differs")
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert result.stderr == DIFFERS_LINE
+    assert PROMPT not in result.stderr
+    assert "platform: rhosp" not in result.stdout
+    assert env.writer_calls() == []
+
+
+def test_differs_with_force_previews_confirms_and_writes_with_force(env):
+    env.set("check_output", "differs")
+    result = env.run_tty("--force")
+    assert result.returncode == 0, result.stderr
+    preview, warnings = _preview_text("--log-timezone", "UTC")
+    assert result.stdout.endswith(
+        preview + "config writer: wrote ~/.config/ostack-agent/config.yaml (6 nodes)\n"
+    )
+    assert result.stderr == warnings + PROMPT
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+    assert env.writer_calls()[1][-1] == "--force"
+    assert env.check_calls()[0][-1] != "--force"
+
+
+def test_absent_keeps_preview_prompt_write(env):
+    env.set("check_output", "absent")
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    assert PROMPT in result.stderr
+    assert [c[0] for c in env.writer_calls()] == ["preview", "write"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "unchanged",
+        "unchanged\n\n",
+        " unchanged\n",
+        "UNCHANGED\n",
+        "same\n",
+        "absent\nunchanged\n",
+        "unchanged\r\n",
+        "x" * 200 + "\n",
+        SECRET_ARG + "\n",
+    ],
+    ids=["empty", "no-newline", "two-newlines", "lead-space", "upper", "other-word",
+         "two-words", "crlf", "long", "secret"],
+)  # fmt: skip
+def test_other_check_output_fails_closed(env, output):
+    (env.state / "check_output").write_text(output, encoding="utf-8")
+    result = env.run_tty("--force")
+    assert result.returncode == 1
+    assert result.stderr == CHECK_ODD
+    assert SECRET_ARG not in result.stdout + result.stderr
+    assert env.writer_calls() == []
+
+
+@pytest.mark.parametrize(("code", "expected"), [(1, 1), (2, 2), (3, 1), (120, 1)])
+def test_check_failure_stops_before_preview(env, code, expected):
+    env.set("check_rc", str(code))
+    result = env.run_tty()
+    assert result.returncode == expected
+    assert result.stderr.endswith(CHECK_FAILED)
+    assert PROMPT not in result.stderr
+    assert env.writer_calls() == []
+
+
+def test_readme_documents_the_unchanged_rerun():
+    text = " ".join(README.split())
+    assert "unchanged; nothing to write" in text
+    assert "--force" in text
 
 
 # --- usage errors ------------------------------------------------------------------

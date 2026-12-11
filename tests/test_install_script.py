@@ -171,6 +171,9 @@ FAKE_CHILD = """
 name = os.path.basename(sys.argv[0])
 log({"cmd": name, "argv": sys.argv[1:], "stdin_tty": os.isatty(0),
      "os_auth_url": "OS_AUTH_URL" in os.environ, "cwd": os.getcwd()})
+if flag(name + "_stdout"):
+    with open(os.path.join(STATE, name + "_stdout"), encoding="utf-8") as fh:
+        sys.stdout.write(fh.read())
 sys.exit(int(value(name + "_rc", "0")))
 """
 
@@ -1164,6 +1167,23 @@ def test_valid_agent_addr(env, addr):
     assert result.returncode == 0, result.stderr
     assert all(f"ostack_agent_addr={addr}" in argv for argv in env.calls("ansible-playbook"))
     assert addr not in result.stdout + result.stderr
+
+
+def test_rerun_with_unchanged_config_goes_on_to_ssh_trust_and_doctor(env):
+    """R4-5a: write-agent-config.sh reports an identical config.yaml (exit 0,
+    no prompt) and step 5 goes on to the ssh trust, then step 6 the doctor."""
+    unchanged = "~ostack-agent/.config/ostack-agent/config.yaml unchanged; nothing to write\n"
+    (env.state / "write-agent-config.sh_stdout").write_text(unchanged, encoding="utf-8")
+    result = env.run(SKIP, "--skip-credential")
+    assert result.returncode == 0, result.stderr
+    assert env.children() == [
+        "setup-runtime-user.sh",
+        "write-agent-config.sh",
+        "write-agent-ssh-trust.sh",
+        "doctor",
+    ]
+    assert unchanged in result.stdout
+    assert result.stdout.index(unchanged) < result.stdout.index("== step 6: doctor ==")
 
 
 # --- failures ----------------------------------------------------------------
