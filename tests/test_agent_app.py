@@ -1018,6 +1018,8 @@ def test_agent_app_imports():
         "ostack_agent.agent.transcript",
         # Audit log of openai-compat `ask` and line chat (M5.4 item 1b).
         "ostack_agent.audit",
+        # The credential line of the line chat banner (M5.5 R4-e5b).
+        "ostack_agent.doctor",
         "ostack_agent.config",
         "ostack_agent.exit_signals",
         "ostack_agent.export",

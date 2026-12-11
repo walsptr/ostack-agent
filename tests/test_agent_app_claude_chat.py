@@ -979,17 +979,24 @@ def test_chat_banner_on_stderr_before_ready(env):
     code, out, err = _raw_chat(env, ["/exit"], lambda: 80)
     assert code == 0 and out == []
     status = "platform: rhosp | cloud: - | provider: claude-code | model: m"
-    expected = banner_lines(__version__, status, 80, agent_app.LINE_TIPS)
+    expected = banner_lines(
+        __version__, status, 80, agent_app.LINE_TIPS, agent_app.CREDENTIAL_UNREADABLE
+    )
     assert err == expected + [READY]
 
 
 def test_chat_banner_compact(env):
     code, out, err = _raw_chat(env, [], lambda: 79)
     assert code == 0 and out == []
-    assert err[:3] == [f"ostack-agent {__version__}", err[1], agent_app.LINE_TIPS]
-    assert err[3] == READY
+    assert err[:4] == [
+        f"ostack-agent {__version__}",
+        err[1],
+        agent_app.CREDENTIAL_UNREADABLE[:79],
+        agent_app.LINE_TIPS,
+    ]
+    assert err[4] == READY
     assert not any(art in err for art in ASCII_ART)
-    assert all(len(line) <= 79 for line in err[:3])
+    assert all(len(line) <= 79 for line in err[:4])
 
 
 def test_chat_banner_secrets_and_paths_hidden(env):
@@ -1107,3 +1114,69 @@ def test_spinner_stopped_on_every_claude_turn_end(
     errs = [text for kind, text in probe.log if kind == "err"]
     if expected_err is not None:
         assert expected_err in errs
+
+
+# --------------------------------------------------------------------------
+# banner credential line (M5.5 R4-e5b)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "role, line",
+    [
+        ("admin", "credential: admin (read-only enforced by ostack-agent)"),
+        ("reader", "credential: reader"),
+        ("member", "credential: member"),
+        ("unknown", "credential: unknown"),
+        (None, "credential: unknown (run 'ostack-agent doctor')"),
+        (ValueError("probe broke"), "credential: unknown (run 'ostack-agent doctor')"),
+    ],
+)
+def test_chat_banner_credential_line(env, monkeypatch, role, line):
+    calls: List[Any] = []
+
+    def probe() -> Any:
+        calls.append(())
+        if isinstance(role, BaseException):
+            raise role
+        return role
+
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    code, out, err = _raw_chat(env, [QUESTION, QUESTION, "/exit"], lambda: 120)
+    assert code == 0
+    assert calls == [()]  # once per chat
+    status = "platform: rhosp | cloud: - | provider: claude-code | model: m"
+    expected = banner_lines(__version__, status, 120, agent_app.LINE_TIPS, line)
+    assert err[: len(expected)] == expected
+    assert err[len(expected)] == READY
+    assert err.count(line) == 1
+    assert not any(text.startswith("credential:") for text in out)
+
+
+def test_chat_not_ready_does_not_probe(env, monkeypatch):
+    calls: List[Any] = []
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: calls.append(()) or "admin")
+
+    def refuse(*a: Any, **kw: Any) -> Any:
+        raise launcher.LaunchError("refused")
+
+    stderr: List[str] = []
+    code = agent_app.run_chat_claude_code(
+        load_config(), read_line=Script([]), out=lambda t: None, err=stderr.append,
+        preflight=refuse, popen=PlanPopen(), columns=lambda: 120,
+    )  # fmt: skip
+    assert code == 1 and calls == []
+    assert not any(text.startswith("credential:") for text in stderr)
+
+
+def test_ask_does_not_probe(env, monkeypatch):
+    calls: List[Any] = []
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: calls.append(()) or "admin")
+    out: List[str] = []
+    err: List[str] = []
+    code = agent_app.run_ask_claude_code(
+        load_config(), QUESTION, out=out.append, err=err.append,
+        preflight=_preflight(env), popen=PlanPopen(),
+    )  # fmt: skip
+    assert code == 0 and calls == []
+    assert not any(text.startswith("credential:") for text in out + err)

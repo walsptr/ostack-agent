@@ -32,6 +32,10 @@ when ``HOME`` is unset) returns a directory that does not exist, so no test
 picks up a real installed ``claude`` or reads the real user settings; tests
 pass ``home_dir`` to ``preflight`` when they need a home.
 
+The credential probe of the line chat banner (``agent_app.credential_probe``)
+returns None without a process, so no test ever runs the real ``ostack info
+credential``; tests of the banner line install their own probe.
+
 The default audit log of ``ostack-agent ask``/``chat``
 (``agent_app.new_audit_log``) writes under a temporary home of its own, so
 no test ever writes the real ``~/.local/state/ostack-agent``; tests of the
@@ -107,6 +111,11 @@ def _no_real_token_home(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _no_stored_provider_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_app, "load_provider_token", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_credential_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: None)
 
 
 @pytest.fixture(autouse=True)

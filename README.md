@@ -1737,6 +1737,32 @@ tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
 line is wider than the terminal, and with a non-empty `NO_COLOR` environment
 variable the full-screen chat uses no colors.
 
+**Credential line (line-based chat).** Right after the status line the
+line-based chat banner (both providers) shows the role class of the cloud
+credential, so the operator sees at once which kind of credential the agent
+reads with:
+
+```
+credential: admin (read-only enforced by ostack-agent)
+credential: reader
+credential: member
+credential: unknown
+credential: unknown (run 'ostack-agent doctor')
+```
+
+The class comes from one child process per chat, started before the banner:
+the same `<venv bin>/ostack info credential --json` as the `doctor` check
+`credential-role` (same minimal environment, nothing inherited), with an
+8-second timeout. Only the class is shown, never the credential id, name,
+expiry or raw role names. When the child cannot be started, times out,
+fails or prints anything unexpected, the line is
+`credential: unknown (run 'ostack-agent doctor')` and the chat goes on.
+`admin` does not stop the chat: read-only is enforced by `ostack-agent`
+itself (argv guard and HTTP guard), but use a reader credential when you
+can (step 2). `ask`, `eval`, `status`, `doctor`, `login`, `logout` and
+`audit` never run this child, and `ostack-agent status` stays offline. The
+full-screen chat does not show this line yet.
+
 ### Choosing and setting up a provider
 
 | | `openai-compat` | `claude-code` |

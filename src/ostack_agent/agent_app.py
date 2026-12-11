@@ -39,7 +39,15 @@ before :data:`CHAT_READY` (:func:`chat_banner`: the lines of
 :func:`ostack_agent.tui.banner.banner_lines` with the redacted
 :func:`ostack_agent.tui.view.status_line`, :data:`LINE_TIPS` and the width
 of the stderr terminal, :data:`BANNER_FALLBACK_COLUMNS` when unknown); stdout
-never gets it, ``ask`` and ``eval`` never print it.
+never gets it, ``ask`` and ``eval`` never print it. Right after the status
+line it has one ``credential:`` line (:func:`chat_credential_line`): the role
+class of the cloud credential from ONE call of :data:`credential_probe` per
+chat (default :func:`ostack_agent.doctor.probe_credential_role`: the child
+``<venv bin>/ostack info credential --json`` of ``doctor``, timeout
+:data:`ostack_agent.doctor.BANNER_CREDENTIAL_TIMEOUT`), shown only as the fixed
+:data:`CREDENTIAL_ADMIN` (``admin``), ``credential: <class>`` (``member``,
+``reader``, ``unknown``) or :data:`CREDENTIAL_UNREADABLE` (no answer); the
+chat goes on in every case. No other command runs the probe.
 
 ``chat`` reads one line at a time (prompt ``> `` on stderr only). The
 conversation (``TurnResult.messages`` of the last turn plus the new
@@ -192,7 +200,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 import typer
 
-from ostack_agent import __version__, claude_runner, cli, launcher, provider_token
+from ostack_agent import __version__, claude_runner, cli, doctor, launcher, provider_token
 from ostack_agent.agent.evaluate import (
     MAX_SCENARIO_CHARS,
     NAME_PATTERN,
@@ -346,6 +354,12 @@ CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
 LINE_TIPS = "/help for commands, /exit to leave"
 # The banner width when the width of the stderr terminal is unknown.
 BANNER_FALLBACK_COLUMNS = 80
+# The credential line of the line-based chat banner (M5.5 R4-e5b): the role
+# class from credential_probe; nothing of the probe's child is ever shown.
+CREDENTIAL_ADMIN = "credential: admin (read-only enforced by ostack-agent)"
+CREDENTIAL_CLASS = "credential: {role}"
+CREDENTIAL_UNREADABLE = "credential: unknown (run 'ostack-agent doctor')"
+CREDENTIAL_PLAIN_CLASSES = ("member", "reader", "unknown")
 UNKNOWN_COMMAND = f"{PROG}: unknown command (type /help)"
 # /model: the active model, the allowlist (agent.model + agent.models) and
 # the fixed messages. A refused argument is never echoed.
@@ -390,6 +404,39 @@ ClaudePreflightFn = Callable[[Optional[str], Optional[str]], launcher.Preflight]
 # no test ever starts a real claude; nothing else should replace them.
 claude_preflight: ClaudePreflightFn = launcher.preflight
 claude_popen: Optional[Callable[..., Any]] = None
+
+
+def default_credential_probe() -> Optional[str]:
+    """The role class of the cloud credential (:func:`doctor.probe_credential_role`)."""
+    return doctor.probe_credential_role()
+
+
+# The credential probe of the line chat banner, called once per chat and
+# looked up at call time; tests/conftest.py replaces it with one that runs
+# no process.
+credential_probe: Callable[[], Optional[str]] = default_credential_probe
+
+
+def credential_line(role: Optional[str]) -> str:
+    """The fixed banner line of a role class; anything but a known class is unreadable."""
+    if role == "admin":
+        return CREDENTIAL_ADMIN
+    if isinstance(role, str) and role in CREDENTIAL_PLAIN_CLASSES:
+        return CREDENTIAL_CLASS.format(role=role)
+    return CREDENTIAL_UNREADABLE
+
+
+def chat_credential_line() -> str:
+    """The banner credential line from one call of :data:`credential_probe`.
+
+    A probe that raises (other than ``KeyboardInterrupt``) is unreadable:
+    the chat always goes on.
+    """
+    try:
+        role = credential_probe()
+    except Exception:  # the banner line must never stop the chat
+        role = None
+    return credential_line(role)
 
 
 def load_provider_token() -> Optional[str]:
@@ -1109,13 +1156,15 @@ def chat_banner(
     model: Optional[str],
     secrets: Sequence[str] = (),
     aliases: PathAliases = (),
+    credential: Optional[str] = None,
 ) -> None:
     """Write the launch banner of the line-based chat on stderr (see module doc).
 
     The status is :func:`ostack_agent.tui.view.status_line` (cleaned,
     redacted, ``secrets`` replaced) with the ``aliases`` applied; ``columns``
     (default :func:`stderr_columns`) gives the width, any failure of it the
-    fallback width.
+    fallback width. ``credential`` (a fixed line of :func:`credential_line`)
+    is written right after the status line; None writes no such line.
     """
     # Imported here only: tui.view imports this module, and tui.banner is the
     # one pure banner shared with the full-screen chat.
@@ -1127,7 +1176,7 @@ def chat_banner(
     except Exception:  # a broken width source must never stop the chat
         width = BANNER_FALLBACK_COLUMNS
     status = alias_paths(status_line(cfg.platform, cfg.cloud, provider, model, secrets), aliases)
-    for line in banner_lines(__version__, status, width, LINE_TIPS):
+    for line in banner_lines(__version__, status, width, LINE_TIPS, credential):
         console.err(line)
 
 
@@ -1668,7 +1717,14 @@ def run_chat_claude_code(
             return ERROR_EXIT
         session, aliases = ready
         chat_banner(
-            console, columns, cfg, CLAUDE_CODE_PROVIDER, agent_cfg.model, console.secrets, aliases
+            console,
+            columns,
+            cfg,
+            CLAUDE_CODE_PROVIDER,
+            agent_cfg.model,
+            console.secrets,
+            aliases,
+            chat_credential_line(),
         )
         console.err(CHAT_READY)
         exporter = Exporter(
@@ -2118,7 +2174,15 @@ def run_chat(
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
-        chat_banner(console, columns, cfg, PROVIDER_NAME, agent_cfg.model, console.secrets)
+        chat_banner(
+            console,
+            columns,
+            cfg,
+            PROVIDER_NAME,
+            agent_cfg.model,
+            console.secrets,
+            credential=chat_credential_line(),
+        )
         console.err(CHAT_READY)
         exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
         return _chat_loop(

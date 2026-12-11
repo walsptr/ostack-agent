@@ -6,6 +6,7 @@ real in-process ``ostack`` tool; platform detection is the conftest fake.
 All keys below are fake values.
 """
 
+import ast
 import io
 import json
 import os
@@ -664,7 +665,8 @@ def test_silence_ignores_streams_without_a_file_descriptor():
 # 120 that Python uses when the final flush of stdout/stderr fails. The
 # conftest fixtures do not reach the child: its audit log is an explicit
 # AuditLog under the temporary home in argv[2], and the passwd home lookup
-# fails, so no default log can ever reach the real home.
+# fails, so no default log can ever reach the real home. The banner's
+# credential probe is replaced, so the child never runs the real ostack.
 CHILD_SCRIPT = """
 import functools
 import sys
@@ -681,6 +683,7 @@ def no_real_home():
 
 provider_token.passwd_home = no_real_home
 agent_app.new_audit_log = no_real_home
+agent_app.credential_probe = lambda: None  # never the real ostack child
 
 
 class Stub(Provider):
@@ -844,7 +847,9 @@ def test_chat_banner_on_stderr_once_before_ready(env):
     code, out, err, _r = _chat(cfg, ["/exit"], Factory(_answers()), columns=lambda: 120)
     assert code == 0 and out == []
     status = "platform: rhosp | cloud: - | provider: openai-compat | model: example-model"
-    expected = banner_lines(__version__, status, 120, agent_app.LINE_TIPS)
+    expected = banner_lines(
+        __version__, status, 120, agent_app.LINE_TIPS, agent_app.CREDENTIAL_UNREADABLE
+    )
     assert _banner(err) == expected
     assert err.count(agent_app.CHAT_READY) == 1
     assert err.count(f"ostack-agent {__version__}") == 1
@@ -856,7 +861,7 @@ def test_chat_banner_compact_and_width_fallback(env):
     cfg = _config(env)
     _c, _o, err, _r = _chat(cfg, [], Factory(_answers()), columns=lambda: 40)
     banner = _banner(err)
-    assert len(banner) == 3 and all(len(line) <= 40 for line in banner)
+    assert len(banner) == 4 and all(len(line) <= 40 for line in banner)
     assert not any(art in err for art in ASCII_ART)
 
     def broken() -> int:
@@ -1228,3 +1233,149 @@ def test_ask_and_eval_never_make_a_spinner(env, monkeypatch, capsys):
     assert code == 0
     captured = capsys.readouterr()
     assert "\r" not in captured.err
+
+
+# --------------------------------------------------------------------------
+# banner credential line (M5.5 R4-e5b)
+# --------------------------------------------------------------------------
+
+
+class RecordingProbe:
+    """A fake credential probe: records each call, answers ``role`` (or raises it)."""
+
+    def __init__(self, role: Any) -> None:
+        self.role = role
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        if isinstance(self.role, BaseException):
+            raise self.role
+        return self.role
+
+
+@pytest.mark.parametrize(
+    "role, line",
+    [
+        ("admin", "credential: admin (read-only enforced by ostack-agent)"),
+        ("reader", "credential: reader"),
+        ("member", "credential: member"),
+        ("unknown", "credential: unknown"),
+        (None, "credential: unknown (run 'ostack-agent doctor')"),
+        (RuntimeError("probe broke"), "credential: unknown (run 'ostack-agent doctor')"),
+    ],
+)
+def test_chat_banner_has_the_credential_line(env, monkeypatch, role, line):
+    probe = RecordingProbe(role)
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    out: List[str] = []
+    code, _o, err, _r = _chat(
+        _config(env), [Q1, Q2, "/exit"], Factory(_answers("a1", "a2")), columns=lambda: 120,
+        out_list=out,
+    )  # fmt: skip
+    assert code == 0
+    assert probe.calls == 1  # once per chat, not per turn
+    banner = _banner(err)
+    status = banner.index(next(b for b in banner if b.startswith("platform: ")))
+    assert banner[status + 1] == line
+    assert banner[status + 2] == agent_app.LINE_TIPS
+    assert err.count(line) == 1
+    assert out == ["a1", "a2"]  # nothing of the banner on stdout
+
+
+def test_chat_probes_before_the_banner(env, monkeypatch):
+    order: List[str] = []
+
+    def probe() -> str:
+        order.append("probe")
+        return "reader"
+
+    real = agent_app.chat_banner
+
+    def banner(*a: Any, **kw: Any) -> None:
+        order.append("banner")
+        real(*a, **kw)
+
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    monkeypatch.setattr(agent_app, "chat_banner", banner)
+    _chat(_config(env), [], Factory(_answers()), columns=lambda: 120)
+    assert order == ["probe", "banner"]
+
+
+def test_chat_probe_interrupt_ends_the_chat(env, monkeypatch):
+    monkeypatch.setattr(agent_app, "credential_probe", RecordingProbe(KeyboardInterrupt()))
+    code, out, err, _r = _chat(_config(env), [Q1], Factory(_answers("a")), columns=lambda: 120)
+    assert code == agent_app.INTERRUPTED_EXIT and out == []
+    assert agent_app.CHAT_READY not in err
+
+
+def test_chat_not_started_does_not_probe(env, monkeypatch):
+    probe = RecordingProbe("admin")
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    cfg = replace(_config(env), agent=None)
+    code, _o, _e, _r = _chat(cfg, [], Factory(_answers()), columns=lambda: 120)
+    assert code == 1 and probe.calls == 0
+
+
+def test_ask_and_eval_do_not_probe(env, monkeypatch, tmp_path):
+    probe = RecordingProbe("admin")
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    out: List[str] = []
+    err: List[str] = []
+    code = agent_app.run_ask(
+        _config(env), Q1, out=out.append, err=err.append,
+        provider_factory=Factory(_answers("fine")), preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )  # fmt: skip
+    assert code == 0
+    assert not any(line.startswith("credential:") for line in out + err)
+    agent_app.run_eval_command(
+        [], scenario_dir=str(tmp_path / "no-scenarios"), out=out.append, err=err.append,
+        provider_factory=Factory(_answers()), preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+    )  # fmt: skip
+    assert probe.calls == 0
+    assert not any(line.startswith("credential:") for line in out + err)
+
+
+def test_default_credential_probe_is_the_doctor_probe(monkeypatch):
+    from ostack_agent import doctor
+
+    calls: List[Any] = []
+
+    def fake() -> str:
+        calls.append(())
+        return "member"
+
+    monkeypatch.setattr(doctor, "probe_credential_role", fake)
+    assert agent_app.default_credential_probe() == "member"
+    assert calls == [()]
+    # The chat uses the default when nothing replaced it.
+    monkeypatch.setattr(agent_app, "credential_probe", agent_app.default_credential_probe)
+    assert agent_app.chat_credential_line() == "credential: member"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("role", ["Admin", "", "reader ", 1, b"admin", ["admin"], object()])
+def test_credential_line_of_anything_else_is_unreadable(role):
+    assert agent_app.credential_line(role) == agent_app.CREDENTIAL_UNREADABLE
+
+
+def test_credential_line_only_from_chat_functions():
+    """Only the two line chats build the credential line; only it calls the probe."""
+    tree = ast.parse((Path(agent_app.__file__)).read_text(encoding="utf-8"))
+    users: Dict[str, List[str]] = {"chat_credential_line": [], "credential_probe": []}
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef):
+            continue
+        for node in ast.walk(func):
+            if isinstance(node, ast.Name) and node.id in users:
+                users[node.id].append(func.name)
+    assert sorted(users["chat_credential_line"]) == ["run_chat", "run_chat_claude_code"]
+    assert users["credential_probe"] == ["chat_credential_line"]
+    pkg = Path(agent_app.__file__).parent
+    for path in pkg.rglob("*.py"):
+        if path.name == "agent_app.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "credential_probe" not in text and "chat_credential_line" not in text, path

@@ -6,13 +6,13 @@ use it for the line-based chat). It never builds an ANSI escape sequence;
 colors are the business of the full-screen application's style.
 
 A terminal of at least :data:`FULL_COLUMNS` columns gets the
-:data:`ASCII_ART` block, then ``ostack-agent <version>``, the status line
-and the tips line; a narrower one the compact form without the art. Every
-line is cut to the width and holds no control character (line breaks,
+:data:`ASCII_ART` block, then ``ostack-agent <version>``, the status line,
+the optional credential line and the tips line; a narrower one the compact
+form without the art. Every line is cut to the width and holds no control character (line breaks,
 tabs, ESC and any other non-printable character become spaces).
 """
 
-from typing import List
+from typing import List, Optional
 
 PRODUCT = "ostack-agent"
 # The smallest terminal width that gets the ASCII art.
@@ -37,16 +37,22 @@ def clean(text: str) -> str:
     return "".join(ch if ch.isprintable() else " " for ch in text)
 
 
-def banner_lines(version: str, status: str, columns: int, tips: str) -> List[str]:
+def banner_lines(
+    version: str, status: str, columns: int, tips: str, credential: Optional[str] = None
+) -> List[str]:
     """The banner lines for a terminal of ``columns`` columns (see module doc).
 
     ``version``, ``status`` and ``tips`` must be strings (``TypeError``
-    otherwise). ``columns`` that is not a positive int (also a bool) counts
-    as :data:`DEFAULT_COLUMNS`.
+    otherwise). ``credential`` None adds nothing; a string is one more line
+    right after the status line (cleaned and cut like every other line);
+    anything else is a ``TypeError``. ``columns`` that is not a positive int
+    (also a bool) counts as :data:`DEFAULT_COLUMNS`.
     """
     for name, value in (("version", version), ("status", status), ("tips", tips)):
         if not isinstance(value, str):
             raise TypeError(NOT_TEXT.format(name=name))
+    if credential is not None and not isinstance(credential, str):
+        raise TypeError(NOT_TEXT.format(name="credential"))
     if not isinstance(columns, int) or isinstance(columns, bool) or columns <= 0:
         columns = DEFAULT_COLUMNS
     lines: List[str] = []
@@ -54,5 +60,7 @@ def banner_lines(version: str, status: str, columns: int, tips: str) -> List[str
         lines.extend(ASCII_ART)
     lines.append(f"{PRODUCT} {version}")
     lines.append(status)
+    if credential is not None:
+        lines.append(credential)
     lines.append(tips)
     return [clean(line)[:columns] for line in lines]

@@ -110,20 +110,60 @@ CHAT_COLUMNS = 100
 
 
 def strip_banner(err: List[str], tips: str) -> List[str]:
-    """``err`` without the full banner right before the ready line (asserted present once)."""
+    """``err`` without the full banner right before the ready line (asserted present once).
+
+    The banner holds the ``credential:`` line of the chat (conftest's probe
+    answers None: the unreadable line).
+    """
     from ostack_agent import __version__, agent_app
 
     if agent_app.CHAT_READY not in err:
         assert ASCII_ART[0] not in err, err
         return err
     index = err.index(agent_app.CHAT_READY)
-    size = len(ASCII_ART) + 3
+    size = len(ASCII_ART) + 4
     assert index >= size, err
     block = err[index - size : index]
     assert block[: len(ASCII_ART)] == list(ASCII_ART), err
-    assert block[-3] == f"ostack-agent {__version__}", err
-    assert block[-2].startswith("platform: "), err
+    assert block[-4] == f"ostack-agent {__version__}", err
+    assert block[-3].startswith("platform: "), err
+    # The credential line (M5.5 R4-e5b): one fixed line from the probe.
+    assert block[-2].startswith("credential: "), err
     assert block[-1] == tips, err
     rest = err[: index - size] + err[index:]
     assert ASCII_ART[0] not in rest, err
     return rest
+
+
+# --------------------------------------------------------------------------
+# credential line (M5.5 R4-e5b)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("columns", [1, 10, 79, 80, 120, 0, -3, True, None])
+def test_credential_none_is_the_old_banner(columns):
+    old = banner_lines("1.2.3", STATUS, columns, TIPS)
+    assert banner_lines("1.2.3", STATUS, columns, TIPS, None) == old
+    assert banner_lines("1.2.3", STATUS, columns, TIPS, credential=None) == old
+
+
+@pytest.mark.parametrize("columns", [40, 79, 80, 120])
+def test_credential_is_one_line_right_after_the_status(columns):
+    line = "credential: admin (read-only enforced by ostack-agent)"
+    old = banner_lines("1.2.3", STATUS, columns, TIPS)
+    new = banner_lines("1.2.3", STATUS, columns, TIPS, line)
+    assert len(new) == len(old) + 1
+    index = new.index(STATUS[:columns])
+    assert new[index + 1] == line[:columns]
+    assert new[: index + 1] == old[: index + 1] and new[index + 2 :] == old[index + 1 :]
+
+
+def test_credential_is_cleaned_and_cut():
+    lines = banner_lines("1", "s", 10, "t", "cred\x1b[31m\nx" + "y" * 50)
+    assert lines == ["ostack-age", "s", "cred [31m ", "t"]
+
+
+@pytest.mark.parametrize("bad", [b"credential", 1, ["credential"], object(), False])
+def test_credential_must_be_a_string_or_none(bad):
+    with pytest.raises(TypeError, match="banner credential must be a string"):
+        banner_lines("1", STATUS, 80, TIPS, bad)

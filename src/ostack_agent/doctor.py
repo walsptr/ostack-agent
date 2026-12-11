@@ -55,7 +55,10 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   :data:`ROLE_UNREADABLE`. ``reader`` is a ``PASS``; ``admin`` is always a
   ``WARN`` (``read-only enforced by ostack-agent``; access rules, when set,
   cannot be verified from the client), ``member`` and ``unknown`` are a
-  ``WARN``. Skipped (``WARN``, no process) unless ``cloud-auth`` is ``PASS``;
+  ``WARN``. Skipped (``WARN``, no process) unless ``cloud-auth`` is ``PASS``.
+  The line chat banner of ``ostack-agent`` runs the same child once more
+  through :func:`probe_credential_role` (without the ``cloud-auth`` gate,
+  timeout :data:`BANNER_CREDENTIAL_TIMEOUT`) and gets only the role class;
 - ``profile``: the deploy root (from the config, else
   :data:`ostack_agent.launcher.DEFAULT_DEPLOY_ROOT`) with its skills
   directory, the runtime profile (not a symlink, a regular file, sha256 =
@@ -188,6 +191,9 @@ CLOUD_AUTH_TIMEOUT = 30
 CREDENTIAL_EXPIRY_ARGS: Tuple[str, ...] = ("info", "credential", "--json")
 #: Below this many seconds left the reader credential is a ``WARN``.
 CREDENTIAL_WARN_SECONDS = 86400
+# The timeout of the one credential child of the chat banner
+# (probe_credential_role): short, so the chat never waits long for it.
+BANNER_CREDENTIAL_TIMEOUT = 8
 #: The caller's variable passed on to the ``cloud-auth`` child (absolute only).
 CONFIG_ENV_VAR = "OSTACK_CONFIG"
 #: Bytes of child stdout kept before anything is parsed.
@@ -669,17 +675,32 @@ _CHILD_DONE = "done"
 _ROLE_CLASSES = ("admin", "member", "reader", "unknown")
 
 
+def _credential_command(io: DoctorIO) -> Optional[Tuple[List[str], Dict[str, str]]]:
+    """``(argv, env)`` of the credential child, or None (no usable home or tool).
+
+    The one place that builds it: the doctor checks and the chat banner's
+    :func:`probe_credential_role` run exactly the same child.
+    """
+    home = io.passwd_home()
+    if not isinstance(home, str) or not os.path.isabs(home):
+        return None
+    tool = _ostack_tool(io)
+    if tool is None:
+        return None
+    argv = [tool, *CREDENTIAL_EXPIRY_ARGS]
+    env = _cloud_auth_env(os.path.normpath(home), io.getenv(CONFIG_ENV_VAR))
+    return argv, env
+
+
 def _run_credential_child(
     io: DoctorIO, state: _State
 ) -> Tuple[str, Optional[int], Optional[bytes]]:
     if state.cloud_auth != PASS:
         return _CHILD_SKIPPED, None, None  # no process
-    home = io.passwd_home()
-    tool = _ostack_tool(io)
-    if not isinstance(home, str) or not os.path.isabs(home) or tool is None:
+    command = _credential_command(io)
+    if command is None:
         return _CHILD_SKIPPED, None, None
-    argv = [tool, *CREDENTIAL_EXPIRY_ARGS]
-    env = _cloud_auth_env(os.path.normpath(home), io.getenv(CONFIG_ENV_VAR))
+    argv, env = command
     try:
         code, out = io.run_fn(argv, env, timeout=CLOUD_AUTH_TIMEOUT)
     except TimeoutError:
@@ -768,6 +789,40 @@ def check_credential_role(io: DoctorIO, state: _State) -> CheckResult:
     if role == "member":
         return CheckResult(name, WARN, ROLE_MEMBER)
     return CheckResult(name, WARN, ROLE_UNKNOWN)
+
+
+def probe_credential_role(
+    io: Optional[DoctorIO] = None, timeout: float = BANNER_CREDENTIAL_TIMEOUT
+) -> Optional[str]:
+    """The role class of the agent's credential for the chat banner, else None.
+
+    Runs only the child of ``credential-expiry``: ``<venv bin>/ostack info
+    credential --json`` (:data:`CREDENTIAL_EXPIRY_ARGS`) with the same
+    environment (:func:`_cloud_auth_env`, nothing inherited) and ``timeout``
+    seconds (:data:`BANNER_CREDENTIAL_TIMEOUT`); no ``cloud-auth`` gate, so
+    one process at most. The result is exactly ``admin``, ``member``,
+    ``reader`` or ``unknown`` (strict :func:`_parse_role`), or None when the
+    passwd home or the tool is not usable (no process), the child times
+    out, cannot start, exits non-zero or prints anything else. Nothing of the
+    output is returned or shown. Never raises, except ``KeyboardInterrupt``
+    (and other ``BaseException`` that are not an ``Exception``).
+    """
+    try:
+        if io is None:
+            io = DoctorIO()
+        command = _credential_command(io)
+        if command is None:
+            return None
+        argv, env = command
+        code, out = io.run_fn(argv, env, timeout=timeout)
+        if isinstance(code, bool) or code != 0 or not isinstance(out, bytes):
+            return None
+        parsed = _parse_role(out)
+    except Exception:  # timeout, start error, anything else: no role
+        return None
+    if parsed is None:
+        return None
+    return parsed[0]
 
 
 def _profile_kwargs(io: DoctorIO) -> dict:

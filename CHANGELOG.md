@@ -9,6 +9,16 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- The line-based chat banner of `ostack-agent` (`openai-compat` and
+  `claude-code`) shows one `credential:` line right after the status line:
+  `credential: admin (read-only enforced by ostack-agent)`,
+  `credential: reader|member|unknown`, or
+  `credential: unknown (run 'ostack-agent doctor')` when the class cannot be
+  read. The class comes from one child `<venv bin>/ostack info credential
+  --json` per chat (the `doctor` child, same environment, 8-second timeout);
+  nothing of its output is shown and the chat always goes on. `ask`, `eval`,
+  `status`, `doctor`, `login`, `logout` and `audit` do not run it; the
+  full-screen chat does not show the line yet.
 - `ostack info credential` shows `role` (the class of the token's role
   names: `admin`, `member` (also `_member_`), `reader` or `unknown`; a raw
   role name is never shown, no extra API call) and `access_rules` (only the

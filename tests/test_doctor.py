@@ -2937,7 +2937,8 @@ def test_only_agent_cli_imports_doctor():
             continue
         if any("doctor" in name for name in _imports(path)):
             importers.append(rel)
-    assert importers == ["agent_cli.py"]
+    # agent_app: only probe_credential_role, for the line chat banner (R4-e5b).
+    assert sorted(importers) == ["agent_app.py", "agent_cli.py"]
     for rel in READ_TOOL_PATHS:
         path = PKG / rel
         for file in sorted(path.rglob("*.py")) if path.is_dir() else [path]:
@@ -3157,3 +3158,130 @@ def test_doctor_role_classes_match_the_credentials_module():
     from ostack_agent.api import credentials
 
     assert doctor._ROLE_CLASSES == credentials.ROLE_CLASSES
+
+
+# --------------------------------------------------------------------------
+# probe_credential_role: the chat banner's credential child (M5.5 R4-e5b)
+# --------------------------------------------------------------------------
+
+
+def _probe(bin_path, **kw):
+    """``probe_credential_role`` with fake I/O; no ssh, no config loading."""
+    kw.setdefault("passwd_home", lambda: "/agent-home")
+    kw.setdefault("venv_bin", lambda: str(bin_path))
+    kw.setdefault("getenv", lambda name: None)
+    kw.setdefault("run_fn", _fake_run())
+    kw.setdefault("ssh_runner", _fail_hard)
+    kw.setdefault("load_config", _fail_hard)
+    return doctor.probe_credential_role(DoctorIO(**kw))
+
+
+def test_probe_timeout_constant():
+    assert 0 < doctor.BANNER_CREDENTIAL_TIMEOUT <= 10
+
+
+@pytest.mark.parametrize("value", ["/etc/ostack-agent/config.yaml", None, "", "config.yaml"])
+def test_probe_runs_only_the_credential_child(venv_bin, value):
+    calls, timeouts, cred_calls = [], [], []
+    role = _probe(venv_bin, getenv=lambda name: value, run_fn=_fake_run(calls, timeouts=timeouts))
+    assert role == "reader"
+    assert len(calls) == 1  # no cloud-auth gate: one process
+    argv, env = calls[0]
+    assert argv == [str(venv_bin / "ostack"), *doctor.CREDENTIAL_EXPIRY_ARGS]
+    assert argv == [str(venv_bin / "ostack"), "info", "credential", "--json"]
+    assert timeouts == [doctor.BANNER_CREDENTIAL_TIMEOUT]
+    # Exactly the env of the doctor's credential child (nothing inherited).
+    _cred(venv_bin, getenv=lambda name: value, run_fn=_fake_run(cred_calls))
+    assert env == cred_calls[0][1]
+    expected = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/agent-home"}
+    if value == "/etc/ostack-agent/config.yaml":
+        expected["OSTACK_CONFIG"] = value
+    assert env == expected
+
+
+def test_probe_timeout_is_passed(venv_bin):
+    timeouts = []
+    _probe_io = DoctorIO(
+        passwd_home=lambda: "/agent-home",
+        venv_bin=lambda: str(venv_bin),
+        getenv=lambda name: None,
+        run_fn=_fake_run(timeouts=timeouts),
+    )
+    assert doctor.probe_credential_role(_probe_io, timeout=3) == "reader"
+    assert timeouts == [3]
+
+
+@pytest.mark.parametrize("role", ["admin", "member", "reader", "unknown"])
+def test_probe_returns_the_role_class(venv_bin, role):
+    out = _cred_out(100, role=role, roles=[LEAKMARK], secret=LEAK_SECRET)
+    assert _probe(venv_bin, run_fn=_fake_run(cred=(0, out))) == role
+
+
+@pytest.mark.parametrize(
+    "cred",
+    [
+        TimeoutError("slow"),
+        OSError(errno.EIO, "io"),
+        FileNotFoundError(errno.ENOENT, "gone"),
+        RuntimeError("anything"),
+        (1, _cred_out(100)),
+        (-9, _cred_out(100)),
+        (True, _cred_out(100)),
+        (0, None),
+        (0, _cred_out(100).decode()),
+        (0, b""),
+        (0, b"not json " + LEAKMARK.encode()),
+        (0, b"\xff\xfe"),
+        (0, b"[]"),
+        (0, _cred_out(100, role=LEAKMARK)),
+        (0, _cred_out(100, role="Admin")),
+        (0, _cred_out(100, role=None)),
+        (0, json.dumps({"role": "admin"}).encode()),  # access_rules missing
+        (0, json.dumps({"access_rules": 0}).encode()),  # role missing
+        (0, _cred_out(100, access_rules=-1)),
+        (0, _cred_out(100, access_rules=True)),
+    ],
+)
+def test_probe_none_on_any_failure(venv_bin, cred):
+    assert _probe(venv_bin, run_fn=_fake_run(cred=cred)) is None
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"passwd_home": lambda: "relative/home"},
+        {"passwd_home": lambda: None},
+        {"passwd_home": lambda: (_ for _ in ()).throw(KeyError("no user"))},
+        {"venv_bin": lambda: "relative/bin"},
+        {"venv_bin": lambda: "/nonexistent-venv/bin"},
+        {"venv_bin": lambda: (_ for _ in ()).throw(RuntimeError("no venv"))},
+    ],
+)
+def test_probe_none_without_a_usable_home_or_tool_runs_nothing(venv_bin, kw):
+    kw.setdefault("run_fn", _fail_hard)
+    assert _probe(venv_bin, **kw) is None
+
+
+def test_probe_lets_keyboard_interrupt_through(venv_bin):
+    with pytest.raises(KeyboardInterrupt):
+        _probe(venv_bin, run_fn=_fake_run(cred=KeyboardInterrupt()))
+
+
+def test_probe_returns_nothing_of_the_output(venv_bin):
+    out = _cred_out(100, role="admin", roles=[LEAKMARK], secret=LEAK_SECRET)
+    role = _probe(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert role == "admin"
+    assert LEAKMARK not in repr(role) and LEAK_SECRET not in repr(role)
+
+
+def test_probe_default_io_uses_the_default_runner(monkeypatch, tmp_path):
+    """Without ``io`` the probe builds a default DoctorIO (runner faked here)."""
+    bin_path = _make_venv_bin(tmp_path / "venv" / "bin")
+    calls = []
+    monkeypatch.setattr(launcher, "default_venv_bin", lambda: str(bin_path))
+    monkeypatch.setattr(launcher, "passwd_home", lambda uid: "/agent-home")
+    monkeypatch.setattr(
+        doctor, "run_process", lambda argv, env, timeout=None: calls.append(timeout) or (1, b"")
+    )
+    assert doctor.probe_credential_role() is None
+    assert calls == [doctor.BANNER_CREDENTIAL_TIMEOUT]
