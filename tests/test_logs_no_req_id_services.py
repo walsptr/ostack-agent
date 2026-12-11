@@ -35,6 +35,7 @@ LOGS = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "logs"
 LIBVIRT = (LOGS / "libvirt.log").read_bytes()
 OVN = (LOGS / "ovn-controller.log").read_bytes()
 METADATA = (LOGS / "ovn-metadata-agent.log").read_bytes()
+PINCTRL = (LOGS / "ovn-controller-pinctrl.log").read_bytes()
 UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 1, 15, 10, 30, tzinfo=UTC)
 REQ = "req-11111111-aaaa-4bbb-8ccc-000000000001"
@@ -50,6 +51,7 @@ SECRETS = (
     "FAKE-libvirt-not-a-secret",
     "FAKE-ovn-not-a-secret",
     "FAKE-ovnmeta-not-a-secret",
+    "FAKE-pinctrl-not-a-secret",
 )
 EXPECTED_STDERR = f"ostack: {NO_REQ_ID_MESSAGE}\n"
 
@@ -280,6 +282,74 @@ def test_cli_since_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert "opened log file" in wide.stdout
     assert "opened log file" not in narrow.stdout
     assert "Claiming lport" in narrow.stdout
+
+
+def _pinctrl_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> Any:
+    # now 10:30 UTC, --since 1h: cutoff 09:30, so the 09:00 binding line and
+    # the 09:10 DHCPOFFER are outside the window.
+    _config(tmp_path, monkeypatch)
+    fake = _fake(monkeypatch, PINCTRL)
+    argv = ["logs", "ovn-controller", "--since", "1h", "--node", "compute-0", *extra]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert fake.calls[0][-1] == "tail ovn-controller 5000"
+    return result
+
+
+def test_cli_pinctrl_lines_pass_since_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _pinctrl_logs(tmp_path, monkeypatch)
+    lines = [line for line in result.stdout.splitlines() if " | " in line]
+    assert lines == [
+        "2026-01-15T10:00:07.300Z | compute-0 | ovn-controller | INFO | "
+        "pinctrl(ovn_pinctrl0): DHCPOFFER 02:00:00:00:00:01 192.0.2.50",
+        "2026-01-15T10:00:07.320Z | compute-0 | ovn-controller | INFO | "
+        "pinctrl(ovn_pinctrl0): DHCPACK 02:00:00:00:00:01 192.0.2.50",
+        "2026-01-15T10:05:00.000Z | compute-0 | ovn-controller | WARNING | "
+        "pinctrl(ovn_pinctrl0): Dropped 3 log messages in last 60 seconds "
+        "(most recently, 5 seconds ago) due to excessive rate",
+        "2026-01-15T10:06:00.000Z | compute-0 | ovn-controller | INFO | "
+        "reconnect: ssl:ovsdb.example.invalid:6642: connected",
+        "2026-01-15T10:07:00.000Z | compute-0 | ovn-controller | INFO | "
+        "pinctrl(ovn_pinctrl0): ssl private key password=***",
+    ]
+    assert "192.0.2.40" not in result.stdout
+    assert "Claiming lport" not in result.stdout
+    for secret in SECRETS:
+        assert secret not in result.output
+
+
+def test_cli_pinctrl_lines_pass_since_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _pinctrl_logs(tmp_path, monkeypatch, "--json")
+    data = json.loads(result.stdout)
+    stamps = [(r["timestamp"], r["level"], r["message"]) for r in data["records"]]
+    assert stamps[:3] == [
+        (
+            "2026-01-15T10:00:07.300Z",
+            "INFO",
+            "pinctrl(ovn_pinctrl0): DHCPOFFER 02:00:00:00:00:01 192.0.2.50",
+        ),
+        (
+            "2026-01-15T10:00:07.320Z",
+            "INFO",
+            "pinctrl(ovn_pinctrl0): DHCPACK 02:00:00:00:00:01 192.0.2.50",
+        ),
+        (
+            "2026-01-15T10:05:00.000Z",
+            "WARNING",
+            "pinctrl(ovn_pinctrl0): Dropped 3 log messages in last 60 seconds "
+            "(most recently, 5 seconds ago) due to excessive rate",
+        ),
+    ]
+    assert len(data["records"]) == 5
+    for record in data["records"]:
+        assert record["timestamp"] is not None
+        assert record["service"] == "ovn-controller"
+        assert record["node"] == "compute-0"
+        assert record["request_ids"] == []
+    assert "192.0.2.40" not in result.stdout
+    for secret in SECRETS:
+        assert secret not in result.stdout
+    assert "password=***" in result.stdout
 
 
 def test_help_lists_new_services_and_paths() -> None:

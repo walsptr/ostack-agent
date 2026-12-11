@@ -22,9 +22,13 @@ other parsers):
 
 3. the OVS/OVN vlog file format (``ovn-controller``, ``ovs-vswitchd``):
    timestamp (``Z`` or no zone), sequence number (dropped), module, level
-   (``DBG|INFO|WARN|ERR|EMER``), text; the message is ``<module>: <text>``::
+   (``DBG|INFO|WARN|ERR|EMER``), text; the message is ``<module>: <text>``.
+   The module is ``name`` or ``name(thread)`` (one optional thread suffix,
+   as written by threads such as ``pinctrl``); the suffix stays in the
+   message::
 
        2026-01-15T10:00:07.320Z|00042|binding|INFO|Claiming lport ...
+       2026-01-15T10:00:07.320Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK ...
 
 Only oslo.log lines carry request IDs (their context bracket). Lines that
 do not match are never dropped: they come back with ``timestamp=None`` and
@@ -93,12 +97,15 @@ _LIBVIRT_RE = re.compile(
 _LIBVIRT_LEVELS = {"DEBUG": "DEBUG", "INFO": "INFO", "WARNING": "WARNING", "ERROR": "ERROR"}
 
 # OVS/OVN vlog file format: ``<date>T<time>[.<frac>][Z]|<seq>|<module>|<level>|<text>``.
+# ``<module>`` is ``name`` or ``name(thread)``: neither class holds ``(``,
+# ``)`` or ``|``, so the match stays linear.
 _VLOG_RE = re.compile(
     r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})T"
     r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
     r"(?:\.(?P<frac>[0-9]{1,9}))?"
     r"(?P<tz>Z)?"
-    r"\|[0-9]+\|(?P<module>[A-Za-z0-9_.\-]+)\|(?P<level>[A-Z]+)\|(?P<text>.*)",
+    r"\|[0-9]+\|(?P<module>[A-Za-z0-9_.\-]+(?:\([A-Za-z0-9_.\-]+\))?)"
+    r"\|(?P<level>[A-Z]+)\|(?P<text>.*)",
     re.DOTALL,
 )
 _VLOG_LEVELS = {

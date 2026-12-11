@@ -1,6 +1,7 @@
 """libvirt daemon and OVS/OVN vlog formats in ``normalize.parse_line``."""
 
 import datetime
+import re
 import time
 from pathlib import Path
 
@@ -152,6 +153,97 @@ def test_vlog_request_id_in_text_not_collected():
 
 
 # --------------------------------------------------------------------------
+# R4-2: vlog module with a thread suffix (``pinctrl(ovn_pinctrl0)``)
+# --------------------------------------------------------------------------
+
+PINCTRL = (
+    "2026-01-15T10:00:07.320Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK 02:00:00:00:00:01 192.0.2.50"
+)
+
+
+def test_vlog_thread_suffix_basic_line():
+    rec = _p(PINCTRL, service="ovn-controller")
+    assert rec.timestamp == datetime.datetime(2026, 1, 15, 10, 0, 7, 320000, tzinfo=UTC)
+    assert rec.level == "INFO"
+    assert rec.message == "pinctrl(ovn_pinctrl0): DHCPACK 02:00:00:00:00:01 192.0.2.50"
+    assert rec.request_ids == ()
+    assert format_record(rec) == (
+        f"2026-01-15T10:00:07.320Z | {NODE} | ovn-controller | INFO | "
+        "pinctrl(ovn_pinctrl0): DHCPACK 02:00:00:00:00:01 192.0.2.50"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("DBG", "DEBUG"),
+        ("INFO", "INFO"),
+        ("WARN", "WARNING"),
+        ("ERR", "ERROR"),
+        ("EMER", "CRITICAL"),
+    ],
+)
+def test_vlog_thread_suffix_levels(raw, expected):
+    rec = _p(f"2026-01-15T10:00:07.320Z|00001|pinctrl(ovn_pinctrl0)|{raw}|x")
+    assert rec.level == expected
+    assert rec.message == "pinctrl(ovn_pinctrl0): x"
+
+
+def test_vlog_thread_suffix_without_zone_read_in_tz():
+    rec = _p("2026-01-15T10:00:07.320|00001|pinctrl(ovn_pinctrl0)|INFO|x", tz=JAKARTA)
+    assert rec.timestamp == datetime.datetime(2026, 1, 15, 3, 0, 7, 320000, tzinfo=UTC)
+    assert rec.level == "INFO"
+    rec = _p("2026-01-15T10:00:07|00001|pinctrl(ovn_pinctrl0)|INFO|x")
+    assert rec.timestamp == datetime.datetime(2026, 1, 15, 10, 0, 7, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "module", ["a(b)", "ovs-rcu(urcu5)", "x.y(t_1-2.z)", "A9(Z0)", "stopwatch(stopwatch0)"]
+)
+def test_vlog_thread_suffix_character_class(module):
+    rec = _p(f"2026-01-15T10:00:07.320Z|00001|{module}|ERR|text")
+    assert rec.level == "ERROR"
+    assert rec.message == f"{module}: text"
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "pinctrl()",
+        "pinctrl(a)(b)",
+        "pinctrl(a",
+        "pinctrl)a(",
+        "(a)",
+        "pinctrl (a)",
+        "pinctrl(a b)",
+        "pinctrl(a|b)",
+        "pinctrl(a)b",
+        "pinctrl((a))",
+        "pinctrl(a))",
+        "pinctrl(a)\t",
+        "pinctrl(a) ",
+        " pinctrl(a)",
+    ],
+)
+def test_vlog_malformed_thread_suffix_unrecognized(module):
+    line = f"2026-01-15T10:00:07.320Z|14604|{module}|INFO|DHCPACK 02:00:00:00:00:01"
+    _unrecognized(_p(line), line)
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        (VLOG, "binding: Claiming lport 0000 for this chassis."),
+        ("2026-01-15T10:00:01.010Z|00002|reconnect|INFO|connecting...", "reconnect: connecting..."),
+        ("2026-01-15T10:00:01.000Z|00001|vlog|INFO|opened", "vlog: opened"),
+        ("2026-01-15T10:00:09.000Z|00047|main|WARN|m", "main: m"),
+    ],
+)
+def test_vlog_plain_modules_unchanged(line, message):
+    assert _p(line).message == message
+
+
+# --------------------------------------------------------------------------
 # AC3: oslo first; an oslo match never reaches another parser
 # --------------------------------------------------------------------------
 
@@ -271,6 +363,12 @@ _VL = "2026-01-15T10:00:07.320Z|"
         _LV + "1: " + "e" * 100_000,
         "2026-01-15 10:00:07." + "0" * 100_000,
         "2026-01-15T10:00:07." + "0" * 100_000,
+        _VL + "00001|a(" + "a" * 100_000,
+        _VL + "00001|a(" + "a" * 100_000 + "|INFO|x",
+        _VL + "00001|" + "a" * 50_000 + "(" * 50_000,
+        _VL + "00001|" + "a" * 50_000 + "(" * 50_000 + "|INFO|x",
+        _VL + "00001|" + "a(a)" * 25_000 + "|INFO|x",
+        _VL + "00001|" + "(" * 50_000 + ")" * 50_000 + "|INFO|x",
     ],
 )
 def test_pathological_lines_are_fast(line):
@@ -295,6 +393,8 @@ def test_long_message_clipped_and_cleaned():
     [
         f"{_LV}1: debug : virSecretDefParse:200 : password=FAKE-not-a-secret",
         f"{_VL}00001|main|INFO|password=FAKE-not-a-secret",
+        f"{_VL}00001|pinctrl(x)|INFO|password=FAKE-not-a-secret",
+        f"{_VL}00001|pinctrl(ovn_pinctrl0)|DBG|ssl key password=FAKE-not-a-secret",
     ],
 )
 def test_secret_masked_in_message_and_formatted_line(line):
@@ -371,6 +471,43 @@ def test_ovn_controller_fixture_end_to_end():
     assert "FAKE-ovn-not-a-secret" not in joined
     for line in out:
         assert line.count(" | ") >= 4
+
+
+def test_ovn_controller_pinctrl_fixture_end_to_end():
+    lines = _lines("ovn-controller-pinctrl.log")
+    records = [parse_line(line, NODE, "ovn-controller") for line in lines]
+    assert [r.level for r in records] == [
+        "INFO",
+        "INFO",
+        "INFO",
+        "INFO",
+        "WARNING",
+        "INFO",
+        "INFO",
+    ]
+    assert all(r.timestamp is not None for r in records)
+    assert all(r.request_ids == () for r in records)
+    pinctrl = [r for r in records if r.message.startswith("pinctrl(ovn_pinctrl0): ")]
+    assert len(pinctrl) >= 3
+    assert {r.level for r in pinctrl} >= {"INFO", "WARNING"}
+    out = [format_record(r) for r in records]
+    assert out[3] == (
+        f"2026-01-15T10:00:07.320Z | {NODE} | ovn-controller | INFO | "
+        "pinctrl(ovn_pinctrl0): DHCPACK 02:00:00:00:00:01 192.0.2.50"
+    )
+    joined = "\n".join(out)
+    assert "FAKE-pinctrl-not-a-secret" not in joined
+    assert "password=***" in joined
+
+
+def test_ovn_controller_pinctrl_fixture_is_scrubbed():
+    text = (LOGS / "ovn-controller-pinctrl.log").read_text(encoding="utf-8")
+    for addr in re.findall(r"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b", text):
+        assert addr.startswith("192.0.2."), addr
+    for mac in re.findall(r"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b", text):
+        assert mac.lower().startswith("02:00:"), mac
+    for host in re.findall(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", text):
+        assert host.endswith(".example.invalid"), host
 
 
 def test_module_docstring_names_three_formats():

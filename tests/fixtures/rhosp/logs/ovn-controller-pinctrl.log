@@ -1,0 +1,7 @@
+2026-01-15T09:00:00.000Z|14590|binding|INFO|Claiming lport 00000000-0000-4000-8000-000000000001 for this chassis.
+2026-01-15T09:10:00.000Z|14591|pinctrl(ovn_pinctrl0)|INFO|DHCPOFFER 02:00:00:00:00:09 192.0.2.40
+2026-01-15T10:00:07.300Z|14603|pinctrl(ovn_pinctrl0)|INFO|DHCPOFFER 02:00:00:00:00:01 192.0.2.50
+2026-01-15T10:00:07.320Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK 02:00:00:00:00:01 192.0.2.50
+2026-01-15T10:05:00.000Z|14605|pinctrl(ovn_pinctrl0)|WARN|Dropped 3 log messages in last 60 seconds (most recently, 5 seconds ago) due to excessive rate
+2026-01-15T10:06:00.000Z|14606|reconnect|INFO|ssl:ovsdb.example.invalid:6642: connected
+2026-01-15T10:07:00.000Z|14607|pinctrl(ovn_pinctrl0)|INFO|ssl private key password=FAKE-pinctrl-not-a-secret

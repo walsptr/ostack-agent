@@ -175,6 +175,16 @@ the commit it was built from.
   and OVN logs stay Unknown).
 
 ### Fixed
+- `ostack logs ovn-controller` parses vlog lines whose module carries a
+  thread suffix, such as
+  `...Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK ...`: the module is now
+  `name` or `name(thread)` (one optional suffix, same character class,
+  no spaces). Before, these lines had no timestamp or level and `--since`
+  dropped them (or attached them to an unrelated earlier line). The
+  message keeps the whole module (`pinctrl(ovn_pinctrl0): DHCPACK ...`);
+  malformed suffixes (`pinctrl()`, `pinctrl(a)(b)`, `pinctrl(a b)`, ...)
+  stay unrecognized lines; other vlog, oslo.log and libvirt lines are
+  unchanged.
 - `runtime/install.sh` checks that the `C.UTF-8` locale is available before
   step 1 (before any `sudo` or host change) when steps 2-3 or 5 will run:
   `LC_ALL=C.UTF-8 locale charmap` (`locale` from `PATH`, trusted like
