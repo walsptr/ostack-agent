@@ -39,6 +39,7 @@ from ostack_agent.osc import (
 from ostack_agent.osc_inprocess import BAD_REGION_MESSAGE, UNEXPECTED_MESSAGE, run_inprocess
 from ostack_agent.output import MAX_CELL_LEN, MAX_VALUE_LEN
 from ostack_agent.readonly import HTTP_GUARD_REFUSED, OPENSTACK_COMMANDS, ReadOnlyViolation
+from tests.osc_pin import use_clouds_home
 from tests.test_http_guard import NOVA, TOKEN_URL, FakeTransport
 from tests.test_osc_inprocess import SERVERS_JSON, make_base
 from tests.test_osc_inprocess import Recorder as InprocRecorder
@@ -91,7 +92,7 @@ class Fake:
         self.resolves += 1
         return BIN
 
-    def role_check(self, cfg: Any) -> Tuple[str, ...]:
+    def role_check(self, cfg: Any, clouds: Any) -> Tuple[str, ...]:
         self.role_checks += 1
         if isinstance(self.roles, BaseException):
             raise self.roles
@@ -110,6 +111,7 @@ def _setup(
     path = tmp_path / "config.yaml"
     path.write_text(config, encoding="utf-8")
     monkeypatch.setenv("OSTACK_CONFIG", str(path))
+    use_clouds_home(tmp_path, monkeypatch)
     if result is None and stdout is not None:
         raw = stdout if isinstance(stdout, bytes) else json.dumps(stdout).encode("utf-8")
         result = RunResult(0, raw, b"")
@@ -697,6 +699,7 @@ def test_openstack_cli_refused_for_admin_or_unverified(
         f"openstack_cli: {BIN}\n"
     )
     fake = _setup(tmp_path, monkeypatch, [{"ID": SID}], config=config)
+    use_clouds_home(tmp_path, monkeypatch, cloud="lab-reader-LEAKMARK")
     fake.roles = roles
     result = _invoke("server", "list")
     assert result.exit_code == ERROR_EXIT
@@ -726,27 +729,6 @@ def test_default_path_never_checks_role(tmp_path: Path, monkeypatch: pytest.Monk
     fake.roles = ("admin",)
     assert _invoke("server", "list").exit_code == 0
     assert fake.role_checks == 0 and len(fake.inproc_calls) == 1
-
-
-def test_default_role_check_uses_guarded_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: List[Any] = []
-
-    class FakeCloud:
-        def __init__(self, factory: Any) -> None:
-            seen.append(factory)
-
-        def current_role_names(self) -> Tuple[str, ...]:
-            return ("reader",)
-
-    def factory(cfg: Any) -> str:
-        seen.append(cfg)
-        return "guarded-factory"
-
-    monkeypatch.setattr(cli, "default_connection_factory", factory)
-    monkeypatch.setattr(cli, "ReadOnlyCloud", FakeCloud)
-    cfg = cli.Config(cloud="lab-reader")
-    assert cli.default_osc_role_check(cfg) == ("reader",)
-    assert seen == [cfg, "guarded-factory"]
 
 
 def test_help_mentions_admin_refusal() -> None:

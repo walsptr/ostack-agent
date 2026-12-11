@@ -3,8 +3,11 @@
 `run_openstack(role_check=...)` checks the token roles after the argv,
 format and cloud checks and before the binary is resolved or run; a role
 that cannot be verified fails closed. The in-process path never calls it.
+R4-e2d: the role check gets the pinned clouds files, and the subprocess
+path without a role check is refused.
 """
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
@@ -22,10 +25,16 @@ from ostack_agent.osc import (
     run_openstack,
 )
 from ostack_agent.readonly import ReadOnlyViolation
+from tests.osc_pin import use_clouds_home
 
 BIN = "/opt/osc-venv/bin/openstack"
 CLI_CFG = Config(cloud="lab-reader-LEAKMARK", region="region-LEAKMARK", openstack_cli=BIN)
 DEFAULT_CFG = Config(cloud="lab-reader", region="regionOne")
+
+
+@pytest.fixture(autouse=True)
+def _clouds_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return use_clouds_home(tmp_path, monkeypatch, cloud=str(CLI_CFG.cloud))
 
 
 def _never_resolve(cfg: Config) -> str:
@@ -44,9 +53,11 @@ class Roles:
     def __init__(self, outcome: Any) -> None:
         self.outcome = outcome
         self.calls: List[Config] = []
+        self.clouds: List[osc.CloudsFiles] = []
 
-    def __call__(self, cfg: Config) -> Sequence[str]:
+    def __call__(self, cfg: Config, clouds: osc.CloudsFiles) -> Sequence[str]:
         self.calls.append(cfg)
+        self.clouds.append(clouds)
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         return self.outcome
@@ -127,7 +138,7 @@ def test_non_admin_role_runs_subprocess_as_before(names: Sequence[str]) -> None:
 def test_role_checked_before_resolve_and_runner() -> None:
     order: List[str] = []
 
-    def role_check(cfg: Config) -> Sequence[str]:
+    def role_check(cfg: Config, clouds: osc.CloudsFiles) -> Sequence[str]:
         order.append("role")
         return ("reader",)
 
@@ -145,14 +156,17 @@ def test_role_checked_before_resolve_and_runner() -> None:
     assert order == ["role", "resolve", "run"]
 
 
-def test_no_inprocess_runner_also_checks_role() -> None:
+def test_no_inprocess_runner_also_checks_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_clouds_home(tmp_path, monkeypatch, cloud=str(DEFAULT_CFG.cloud))
     # Without an in-process runner the binary path is used even when
     # openstack_cli is not set; the role check applies there too.
     assert _refused(Roles(("admin",)), DEFAULT_CFG) == ADMIN_CLI_REFUSED_MESSAGE
 
 
 def test_inprocess_path_never_calls_role_check() -> None:
-    def role_check(cfg: Config) -> Sequence[str]:
+    def role_check(cfg: Config, clouds: osc.CloudsFiles) -> Sequence[str]:
         pytest.fail("role_check must not run on the in-process path", pytrace=False)
 
     calls: List[Any] = []
@@ -193,15 +207,12 @@ def test_argv_format_cloud_checks_run_before_role_check(
         assert str(info.value) in (FORMAT_OPTION_MESSAGE, NO_CLOUD_MESSAGE)
 
 
-def test_without_role_check_subprocess_path_unchanged() -> None:
-    calls: List[List[str]] = []
-
-    def runner(argv: List[str], env: Dict[str, str]) -> RunResult:
-        calls.append(list(argv))
-        return RunResult(0, b"[]", b"")
-
-    assert run_openstack(CLI_CFG, ["server", "list"], runner=runner, resolve=lambda c: BIN) == []
-    assert len(calls) == 1
+@pytest.mark.parametrize("cfg", [CLI_CFG, DEFAULT_CFG])
+def test_without_role_check_subprocess_path_refused(cfg: Config) -> None:
+    # R4-e2d (follow-up LOW e2c): no role check means no subprocess run.
+    with pytest.raises(OscError) as info:
+        run_openstack(cfg, ["server", "list"], runner=_never_run, resolve=_never_resolve)
+    assert str(info.value) == ROLE_UNVERIFIED_MESSAGE
 
 
 def test_refusal_messages_leak_nothing() -> None:

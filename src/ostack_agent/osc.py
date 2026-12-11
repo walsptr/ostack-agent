@@ -11,7 +11,9 @@
   binary runs as a child process. That path is NOT covered by the HTTP
   guard; the argv guard below protects it, and it is refused for an admin
   credential (``role_check``: an ``admin`` role in the token, or roles that
-  cannot be verified, fail closed).
+  cannot be verified, fail closed). The role check and the child read the
+  same ``clouds.yaml`` (and ``secure.yaml``), pinned once per call by
+  :func:`pin_clouds_files`.
 
 Both paths share the argv guard, the format option and ``cloud`` checks,
 the failure classification and the strict JSON parsing with redaction.
@@ -38,8 +40,9 @@ in the argv are rejected), the child gets an allowlisted environment with
 ``OS_CLOUD`` from the config, and the JSON output is parsed strictly and
 redacted. Every error is one short static or redacted line.
 
-Only the standard library is used (``subprocess`` only inside the default
-runner), all file system calls and both runners are injectable for tests, and
+Only the standard library and PyYAML (to check the pinned clouds files) are
+used (``subprocess`` only inside the default runner), the binary resolution
+file system calls and both runners are injectable for tests, and
 neither the agent application modules, the launcher nor
 ``osc_inprocess`` (which imports this module) are imported
 (tests/test_osc.py checks the imports).
@@ -52,6 +55,8 @@ import re
 import stat
 import sys
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence
+
+import yaml
 
 from ostack_agent.config import Config
 from ostack_agent.normalize import clean_line
@@ -168,6 +173,18 @@ ADMIN_CLI_REFUSED_MESSAGE = (
     "a child process); remove openstack_cli from config.yaml"
 )
 ROLE_UNVERIFIED_MESSAGE = "cannot verify the credential role; openstack_cli refused"
+# Fixed clouds.yaml/secure.yaml search of the subprocess path, first regular
+# file wins: <HOME>/.config/openstack, then /etc/openstack. No cwd, no
+# OS_CLIENT_CONFIG_FILE/XDG_CONFIG_HOME of the parent.
+USER_OPENSTACK_DIR = os.path.join(".config", "openstack")
+SITE_OPENSTACK_DIR = "/etc/openstack"
+CLOUDS_FILE = "clouds.yaml"
+SECURE_FILE = "secure.yaml"
+# Secure file pinned when none exists: an empty file, so openstacksdk merges
+# nothing and never searches further.
+NO_SECURE_FILE = os.devnull
+# Largest pinned clouds.yaml/secure.yaml that is read.
+MAX_CLOUDS_FILE_BYTES = 1024 * 1024
 # Role that refuses the subprocess path (compared lower-case, exactly).
 ADMIN_ROLE = "admin"
 
@@ -200,9 +217,118 @@ Runner = Callable[[List[str], Dict[str, str]], RunResult]
 # In-process runner: (args without "openstack", cloud, region) -> RunResult;
 # osc_inprocess.run_inprocess.
 InprocessRunner = Callable[[List[str], Optional[str], Optional[str]], RunResult]
-# Role check of the subprocess path: config -> role names of the reader
-# cloud's token (cli.osc_role_check, ReadOnlyCloud.current_role_names).
-RoleCheck = Callable[[Config], Sequence[str]]
+
+
+class CloudsFiles(NamedTuple):
+    """The ``clouds.yaml`` and ``secure.yaml`` pinned for the subprocess path."""
+
+    config: str
+    secure: str
+
+
+# Role check of the subprocess path: (config, pinned files) -> role names of
+# the reader cloud's token, loaded from those files only (cli.osc_role_check,
+# ReadOnlyCloud.current_role_names).
+RoleCheck = Callable[[Config, CloudsFiles], Sequence[str]]
+
+
+def _first_regular_file(
+    dirs: Sequence[str], name: str, lstat_fn: Callable[[str], os.stat_result]
+) -> Optional[str]:
+    for directory in dirs:
+        path = os.path.join(directory, name)
+        try:
+            mode = lstat_fn(path).st_mode
+        except FileNotFoundError:
+            continue
+        # A symlink, directory, FIFO ... is refused, never skipped.
+        if not stat.S_ISREG(mode):
+            raise OscError(ROLE_UNVERIFIED_MESSAGE)
+        return path
+    return None
+
+
+def pin_clouds_files(
+    cloud: str,
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    lstat_fn: Callable[[str], os.stat_result] = os.lstat,
+) -> CloudsFiles:
+    """Pin the one ``clouds.yaml`` (and ``secure.yaml``) of the subprocess path.
+
+    Searched in ``<HOME>/.config/openstack`` then ``/etc/openstack`` (``HOME``
+    of ``environ``, the value :func:`child_env` hands to the child); the
+    first existing entry must be a regular file (not a symlink) that loads
+    as a YAML mapping (see :func:`_require_loadable`), and the entry of
+    ``cloud`` must not use a vendor profile (see :func:`_check_cloud_entry`).
+    The cwd,
+    ``OS_CLIENT_CONFIG_FILE``, ``XDG_CONFIG_HOME`` and other ``OS_*`` values
+    of the parent play no part. Without ``secure.yaml`` the secure file is
+    :data:`NO_SECURE_FILE`. Fail closed: :class:`OscError` with
+    :data:`ROLE_UNVERIFIED_MESSAGE` (no path, no detail) when ``HOME`` is
+    missing or not absolute, no ``clouds.yaml`` exists, an entry is not a
+    regular file, cannot be read or is not a YAML mapping, the cloud entry is
+    missing or uses a profile, or a lookup fails.
+    """
+    parent = os.environ if environ is None else environ
+    home = parent.get("HOME")
+    if not isinstance(home, str) or not os.path.isabs(home) or "\x00" in home:
+        raise OscError(ROLE_UNVERIFIED_MESSAGE)
+    dirs = (os.path.join(home, USER_OPENSTACK_DIR), SITE_OPENSTACK_DIR)
+    try:
+        config = _first_regular_file(dirs, CLOUDS_FILE, lstat_fn)
+        secure = _first_regular_file(dirs, SECURE_FILE, lstat_fn)
+    except (OSError, ValueError):
+        raise OscError(ROLE_UNVERIFIED_MESSAGE) from None
+    if config is None:
+        raise OscError(ROLE_UNVERIFIED_MESSAGE)
+    _check_cloud_entry(_require_loadable(config), cloud, required=True)
+    if secure is not None:
+        _check_cloud_entry(_require_loadable(secure), cloud, required=False)
+    return CloudsFiles(config, NO_SECURE_FILE if secure is None else secure)
+
+
+def _check_cloud_entry(data: Dict[Any, Any], cloud: str, *, required: bool) -> None:
+    """Fail closed unless ``clouds.<cloud>`` is a mapping without a vendor
+    profile (``profile`` or legacy ``cloud``): the child merges
+    ``clouds-public.yaml`` profiles (which can change the project scope)
+    from locations the role check does not read. ``required=False``
+    (secure.yaml) also accepts no ``clouds`` section or no entry.
+    """
+    clouds = data.get("clouds")
+    entry = clouds.get(cloud) if isinstance(clouds, dict) else None
+    if entry is None and not required and (clouds is None or isinstance(clouds, dict)):
+        return
+    if not isinstance(entry, dict) or "profile" in entry or "cloud" in entry:
+        raise OscError(ROLE_UNVERIFIED_MESSAGE)
+
+
+def _require_loadable(path: str) -> Dict[Any, Any]:
+    """Fail closed unless ``path`` loads as a YAML mapping.
+
+    openstacksdk silently skips an unreadable or invalid file and goes on to
+    the next location, which the child would search but the role check does
+    not; so a pinned file must be readable (no symlink, regular, at most
+    :data:`MAX_CLOUDS_FILE_BYTES`) and parse to a mapping.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CLOUDS_FILE_BYTES:
+                raise ValueError("not a usable clouds file")
+            raw = os.read(fd, MAX_CLOUDS_FILE_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > MAX_CLOUDS_FILE_BYTES:
+            raise ValueError("clouds file too large")
+        data = yaml.safe_load(raw.decode("utf-8"))
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        raise OscError(ROLE_UNVERIFIED_MESSAGE) from None
+    if not isinstance(data, dict):
+        raise OscError(ROLE_UNVERIFIED_MESSAGE)
+    return data
 
 
 def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
@@ -236,13 +362,20 @@ def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
     return RunResult(proc.returncode, proc.stdout or b"", proc.stderr or b"")
 
 
-def child_env(cfg: Config, environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+def child_env(
+    cfg: Config,
+    environ: Optional[Mapping[str, str]] = None,
+    clouds: Optional[CloudsFiles] = None,
+) -> Dict[str, str]:
     """Environment of the ``openstack`` child, built from an allowlist only.
 
     Nothing else from the parent is inherited, so ``OS_PASSWORD``,
-    ``OS_TOKEN``, ``OS_AUTH_URL``, ``OS_CLIENT_CONFIG_FILE``, another
-    ``OS_CLOUD`` ... never reach the child; the cloud always comes from the
-    config.
+    ``OS_TOKEN``, ``OS_AUTH_URL``, the parent's ``OS_CLIENT_CONFIG_FILE``,
+    another ``OS_CLOUD`` ... never reach the child; the cloud always comes
+    from the config. ``clouds`` (the files of :func:`pin_clouds_files`) is
+    passed as ``OS_CLIENT_CONFIG_FILE``/``OS_CLIENT_SECURE_FILE``: openstacksdk
+    puts those first in its search list, so they win over every other
+    location (``/clouds.yaml`` in the cwd included).
     """
     parent = os.environ if environ is None else environ
     env: Dict[str, str] = {}
@@ -254,6 +387,9 @@ def child_env(cfg: Config, environ: Optional[Mapping[str, str]] = None) -> Dict[
     env["OS_CLOUD"] = cfg.cloud or ""
     if cfg.region:
         env["OS_REGION_NAME"] = cfg.region
+    if clouds is not None:
+        env["OS_CLIENT_CONFIG_FILE"] = clouds.config
+        env["OS_CLIENT_SECURE_FILE"] = clouds.secure
     for name in PROXY_ENV:
         value = parent.get(name)
         if value:
@@ -330,6 +466,7 @@ def run_openstack(
     resolve: Callable[[Config], str] = resolve_openstack,
     inprocess: Optional[InprocessRunner] = None,
     role_check: Optional[RoleCheck] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Any:
     """Run one read-only ``openstack`` command; return its redacted JSON data.
 
@@ -340,11 +477,15 @@ def run_openstack(
     ``inprocess(args, cloud, region)`` runs the command in-process (its
     :class:`ReadOnlyViolation`/:class:`OscError` propagate unchanged; no
     binary is resolved). Otherwise the binary is resolved again (no cache)
-    and ``[<binary>, *args, "-f", "json"]`` is run with :func:`child_env`;
-    when ``role_check`` is given it runs first on that path only (see
-    :func:`check_subprocess_role`), before the binary is resolved. Both
-    results go through the same failure classification and JSON parsing.
-    Failures raise :class:`OscError` with one line.
+    and ``[<binary>, *args, "-f", "json"]`` is run with :func:`child_env`.
+    On that path only, and before the binary is resolved: ``role_check`` is
+    required (without it the path is refused, fail closed), the
+    ``clouds.yaml``/``secure.yaml`` are pinned once by
+    :func:`pin_clouds_files` from ``environ`` (default ``os.environ``), and
+    the role check (see :func:`check_subprocess_role`) and the child both
+    get exactly those files. Both results go through the same failure
+    classification and JSON parsing. Failures raise :class:`OscError` with
+    one line.
     """
     check_openstack_argv(args)
     tokens = list(args)
@@ -357,25 +498,30 @@ def run_openstack(
     if cfg.openstack_cli is None and inprocess is not None:
         result = inprocess(list(tokens), cfg.cloud, cfg.region)
     else:
-        if role_check is not None:
-            check_subprocess_role(cfg, role_check)
-        result = _run_binary(cfg, tokens, runner, resolve)
+        if role_check is None:
+            raise OscError(ROLE_UNVERIFIED_MESSAGE)
+        # One snapshot for the pin and the child, so both see the same HOME.
+        parent = dict(os.environ if environ is None else environ)
+        clouds = pin_clouds_files(cfg.cloud, parent)
+        check_subprocess_role(cfg, role_check, clouds)
+        result = _run_binary(cfg, tokens, runner, resolve, child_env(cfg, parent, clouds))
     return _result_data(result)
 
 
-def check_subprocess_role(cfg: Config, role_check: RoleCheck) -> None:
+def check_subprocess_role(cfg: Config, role_check: RoleCheck, clouds: CloudsFiles) -> None:
     """Refuse the subprocess path for an admin credential; fail closed.
 
     The HTTP guard cannot protect a child process, so the ``openstack``
     binary only runs with a credential whose token has no ``admin`` role
-    (implied roles are in the token). :class:`OscError` with
+    (implied roles are in the token); ``role_check(cfg, clouds)`` reads the
+    cloud from the pinned files only. :class:`OscError` with
     :data:`ADMIN_CLI_REFUSED_MESSAGE` when it has; with
     :data:`ROLE_UNVERIFIED_MESSAGE` when the roles cannot be read (any
     error of ``role_check``, a result that is not a list/tuple of strings,
     or no role at all). Neither message echoes a detail.
     """
     try:
-        roles = role_check(cfg)
+        roles = role_check(cfg, clouds)
         valid = isinstance(roles, (list, tuple)) and all(isinstance(r, str) for r in roles)
         names = {role.strip().lower() for role in roles} if valid else set()
     except Exception:  # fail closed on any role check failure, never echo it
@@ -388,12 +534,16 @@ def check_subprocess_role(cfg: Config, role_check: RoleCheck) -> None:
 
 
 def _run_binary(
-    cfg: Config, tokens: List[str], runner: Runner, resolve: Callable[[Config], str]
+    cfg: Config,
+    tokens: List[str],
+    runner: Runner,
+    resolve: Callable[[Config], str],
+    env: Dict[str, str],
 ) -> RunResult:
     binary = resolve(cfg)
     argv = [binary, *tokens, "-f", "json"]
     try:
-        return runner(argv, child_env(cfg))
+        return runner(argv, env)
     except TimeoutError:
         raise OscError(TIMEOUT_MESSAGE) from None
     except FileNotFoundError:

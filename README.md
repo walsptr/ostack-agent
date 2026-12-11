@@ -2563,6 +2563,27 @@ all) it fails closed with `cannot verify the credential role; openstack_cli
 refused` (exit 1). The default in-process path does not do this check: the
 HTTP guard protects it whatever the role.
 
+The role check and the child read the same `clouds.yaml`: before each
+command one file is picked from a fixed list, the first that exists of
+`$HOME/.config/openstack/clouds.yaml` and `/etc/openstack/clouds.yaml`
+(`secure.yaml` the same way from the same two directories; none is fine).
+The current directory, `OS_CLIENT_CONFIG_FILE`, `XDG_CONFIG_HOME` and other
+`OS_*` variables of the caller are ignored; only those two names in those
+two directories count (no `clouds.yml`/`clouds.json`, no `/etc/xdg/openstack`).
+Each pinned file must be readable and a YAML mapping (at most 1 MiB), because
+openstacksdk would silently skip a broken one and the child would go on to
+another location. The role check loads the cloud
+only from that file, and the child gets it as `OS_CLIENT_CONFIG_FILE` (and
+`OS_CLIENT_SECURE_FILE`), which openstacksdk reads before any other
+location. If `HOME` is not set or not absolute, neither directory has a
+`clouds.yaml`, or the first one found (or the `secure.yaml`) is a symlink,
+not a regular file, unreadable or not a YAML mapping (an empty `secure.yaml`
+included), or the entry of `cloud` is missing or uses a vendor profile
+(`profile:` or the legacy `cloud:` key, in `clouds.yaml` or `secure.yaml`:
+the child would merge a `clouds-public.yaml` profile the role check does not
+read), the command fails closed with `cannot verify the
+credential role; openstack_cli refused` (exit 1) and nothing runs.
+
 ```console
 $ ostack os server list
 ID                                    Name       Status  Networks                 Image   Flavor
@@ -3826,7 +3847,9 @@ in-process behind the read-only HTTP guard; no `openstack` binary is used.
 To run another installation as a child process instead, set the optional
 top-level key (that path is NOT covered by the HTTP guard; only the argv
 guard of `ostack os` applies, so prefer the default; it is refused when the
-token of `cloud` has the `admin` role or its roles cannot be verified, see
+token of `cloud` has the `admin` role or its roles cannot be verified, and
+`cloud` is read only from `$HOME/.config/openstack/clouds.yaml` or else
+`/etc/openstack/clouds.yaml` (a regular file, not a symlink), see
 [`ostack os`](#ostack-os)):
 
 ```yaml

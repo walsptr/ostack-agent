@@ -23,11 +23,18 @@ from ostack_agent.osc import (
     run_openstack,
 )
 from ostack_agent.readonly import OPENSTACK_COMMANDS, ReadOnlyViolation
+from tests.osc_pin import reader_roles, use_clouds_home
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "rhosp" / "osc"
 BIN = "/opt/osc-venv/bin/openstack"
 SID = "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b"
 CFG = Config(cloud="lab-reader", region="regionOne")
+
+
+@pytest.fixture(autouse=True)
+def _clouds_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The subprocess path needs a pinned clouds.yaml (R4-e2d)."""
+    return use_clouds_home(tmp_path, monkeypatch)
 
 
 class Recorder:
@@ -50,7 +57,9 @@ class Recorder:
         return BIN
 
     def run(self, args: List[str], cfg: Config = CFG) -> Any:
-        return run_openstack(cfg, args, runner=self.runner, resolve=self.resolve)
+        return run_openstack(
+            cfg, args, runner=self.runner, resolve=self.resolve, role_check=reader_roles
+        )
 
 
 def _fail(stderr: str, code: int = 1) -> str:
@@ -168,8 +177,8 @@ def test_binary_resolved_again_on_every_call() -> None:
         seen.append(argv[0])
         return RunResult(0, b"{}", b"")
 
-    run_openstack(CFG, ["server", "list"], runner=runner, resolve=resolve)
-    run_openstack(CFG, ["server", "list"], runner=runner, resolve=resolve)
+    run_openstack(CFG, ["server", "list"], runner=runner, resolve=resolve, role_check=reader_roles)
+    run_openstack(CFG, ["server", "list"], runner=runner, resolve=resolve, role_check=reader_roles)
     assert seen == ["/opt/a/bin/openstack", "/opt/b/bin/openstack"]
 
 
@@ -180,7 +189,9 @@ def test_resolve_failure_propagates_without_running() -> None:
         raise OscUnavailable()
 
     with pytest.raises(OscUnavailable):
-        run_openstack(CFG, ["server", "list"], runner=rec.runner, resolve=resolve)
+        run_openstack(
+            CFG, ["server", "list"], runner=rec.runner, resolve=resolve, role_check=reader_roles
+        )
     assert rec.calls == []
 
 
@@ -213,12 +224,13 @@ PLANTED = {
     "OS_REGION_NAME": "otherRegion",
     "PYTHONPATH": "/var/lib/planted",
     "LD_PRELOAD": "/var/lib/planted/evil.so",
-    "HOME": "/home/ostack-reader",
+    "OS_CLIENT_SECURE_FILE": "/var/lib/planted/secure.yaml",
+    "XDG_CONFIG_HOME": "/var/lib/planted",
     "PATH": "/var/lib/planted:/usr/bin",
 }
 
 
-def test_child_env_is_allowlist_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_child_env_is_allowlist_only(monkeypatch: pytest.MonkeyPatch, _clouds_home: Path) -> None:
     for name, value in PLANTED.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("https_proxy", "http://proxy.example.test:3128")
@@ -230,16 +242,19 @@ def test_child_env_is_allowlist_only(monkeypatch: pytest.MonkeyPatch) -> None:
     rec.run(["server", "list"])
     env = rec.calls[0][1]
     assert env == {
-        "HOME": "/home/ostack-reader",
+        "HOME": str(_clouds_home),
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
         "OS_CLOUD": "lab-reader",
         "OS_REGION_NAME": "regionOne",
+        "OS_CLIENT_CONFIG_FILE": str(_clouds_home / ".config" / "openstack" / "clouds.yaml"),
+        "OS_CLIENT_SECURE_FILE": osc.NO_SECURE_FILE,
         "https_proxy": "http://proxy.example.test:3128",
         "NO_PROXY": ".example.test",
     }
-    for name in ("OS_PASSWORD", "OS_TOKEN", "OS_AUTH_URL", "OS_CLIENT_CONFIG_FILE"):
+    for name in ("OS_PASSWORD", "OS_TOKEN", "OS_AUTH_URL", "XDG_CONFIG_HOME"):
         assert name not in env
+    assert "planted" not in repr(env)
 
 
 def test_child_env_without_region_or_home() -> None:
@@ -289,7 +304,7 @@ def test_default_runner_subprocess_arguments(monkeypatch: pytest.MonkeyPatch) ->
         return _Proc(stdout=b'[{"ID": "x"}]')
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    data = run_openstack(CFG, ["server", "list"], resolve=lambda cfg: BIN)
+    data = run_openstack(CFG, ["server", "list"], resolve=lambda cfg: BIN, role_check=reader_roles)
     assert data == [{"ID": "x"}]
     assert seen["argv"] == [BIN, "server", "list", "-f", "json"]
     assert seen["shell"] is False
@@ -298,7 +313,7 @@ def test_default_runner_subprocess_arguments(monkeypatch: pytest.MonkeyPatch) ->
     assert seen["timeout"] == 60 == osc.OSC_TIMEOUT
     assert seen["check"] is False
     assert seen["env"]["OS_CLOUD"] == "lab-reader"
-    assert seen["env"] == child_env(CFG)
+    assert seen["env"] == child_env(CFG, clouds=osc.pin_clouds_files("lab-reader"))
     # Pinned so ./clouds.yaml or ./secure.yaml of the caller's cwd is never read.
     assert seen["cwd"] == "/"
 
@@ -309,7 +324,7 @@ def test_default_runner_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(OscError) as exc:
-        run_openstack(CFG, ["server", "list"], resolve=lambda cfg: BIN)
+        run_openstack(CFG, ["server", "list"], resolve=lambda cfg: BIN, role_check=reader_roles)
     assert str(exc.value) == "openstack timed out after 60s"
 
 
@@ -547,7 +562,14 @@ class Inproc:
 
 
 def _both(cfg: Config, args: List[str], rec: Recorder, inproc: Inproc) -> Any:
-    return run_openstack(cfg, args, runner=rec.runner, resolve=rec.resolve, inprocess=inproc)
+    return run_openstack(
+        cfg,
+        args,
+        runner=rec.runner,
+        resolve=rec.resolve,
+        inprocess=inproc,
+        role_check=reader_roles,
+    )
 
 
 def test_inprocess_used_without_openstack_cli() -> None:

@@ -45,6 +45,7 @@ from ostack_agent.osc import (
 from ostack_agent.osc_inprocess import BAD_REGION_MESSAGE, UNEXPECTED_MESSAGE
 from ostack_agent.readonly import HTTP_GUARD_REFUSED, ReadOnlyViolation
 from tests.fake_cloud import FakeConnection
+from tests.osc_pin import use_clouds_home
 from tests.test_agent_cli import _imported_modules
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -670,7 +671,8 @@ def _osc(
     fake = FakeOsc(result)
     monkeypatch.setattr(cli, "osc_runner", fake.runner)
     monkeypatch.setattr(cli, "osc_resolve", fake.resolve)
-    monkeypatch.setattr(cli, "osc_role_check", lambda cfg: ("reader",))
+    monkeypatch.setattr(cli, "osc_role_check", lambda cfg, clouds: ("reader",))
+    use_clouds_home(config.parent, monkeypatch)
     return fake
 
 
@@ -715,7 +717,7 @@ def test_os_openstack_cli_admin_refused_like_cli(
     roles: Any, message: str, config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = _osc(config, monkeypatch, [{"ID": SHOW_ID}])
-    monkeypatch.setattr(cli, "osc_role_check", lambda cfg: roles)
+    monkeypatch.setattr(cli, "osc_role_check", lambda cfg, clouds: roles)
     argv = ["os", "server", "list"]
     result = run_ostack(argv)
     expected = _cli_os(argv)

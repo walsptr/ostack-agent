@@ -56,6 +56,8 @@ src/ostack_agent/          Python package, two entry points (below)
                            child process (argv list, allowlisted env, cwd /, timeout; NOT behind the HTTP guard),
                            refused first when the reader token has the `admin` role or its roles cannot be read
                            (`role_check` = `cli.osc_role_check` -> `ReadOnlyCloud.current_role_names`, fail closed)
+                           role check and child read ONE pinned clouds.yaml/secure.yaml (`pin_clouds_files`:
+                           `$HOME/.config/openstack` then `/etc/openstack`, regular file; child via `OS_CLIENT_CONFIG_FILE`)
   osc_inprocess.py         default `ostack os` path (no `openstack_cli`): python-openstackclient `OpenStackShell`
                            in-process ([osc] extra), HTTP guard installed right after osc_lib `setup_auth` and
                            verified fail closed before the command (session guarded, `sdk_connection` on the same

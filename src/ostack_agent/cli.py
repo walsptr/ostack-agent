@@ -43,6 +43,7 @@ from ostack_agent.api.client import (
     ApiError,
     ReadOnlyCloud,
     default_connection_factory,
+    pinned_connection_factory,
     require_cloud,
 )
 from ostack_agent.config import Config, ConfigError, load_config
@@ -1454,14 +1455,20 @@ def _node_json(result: CheckResult) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def default_osc_role_check(cfg: Config) -> Tuple[str, ...]:
+def default_osc_role_check(cfg: Config, clouds: osc.CloudsFiles) -> Tuple[str, ...]:
     """Role names of the reader cloud's token, read through the HTTP guard.
 
     Used by ``ostack os`` only on the ``openstack_cli`` subprocess path: the
-    token request goes through the guarded session of
-    :func:`default_connection_factory`; nothing else is requested.
+    cloud is loaded only from the files pinned for the child
+    (:func:`osc.pin_clouds_files`), the token request goes through the
+    guarded session of :func:`pinned_connection_factory`, nothing else is
+    requested, and the connection is closed afterwards.
     """
-    return ReadOnlyCloud(default_connection_factory(cfg)).current_role_names()
+    cloud = ReadOnlyCloud(pinned_connection_factory(cfg, clouds.config, clouds.secure))
+    try:
+        return cloud.current_role_names()
+    finally:
+        cloud.close()
 
 
 # Dependency injection points for `ostack os`: the in-process runner (used

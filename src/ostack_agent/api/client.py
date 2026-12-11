@@ -38,6 +38,7 @@ __all__ = [
     "ReadOnlyViolation",
     "HTTP_GUARD_NOT_INSTALLED",
     "default_connection_factory",
+    "pinned_connection_factory",
     "http_guard_installed",
     "install_http_guard",
     "require_cloud",
@@ -586,6 +587,20 @@ class ReadOnlyCloud:
             raise _api_error(exc) from None
         return tuple(sorted({text for text in map(_id_text, names) if text}))
 
+    def close(self) -> None:
+        """Close the connection when one was opened; no request is made.
+
+        Nothing is opened when there is no connection yet. The facade is not
+        meant to be used afterwards.
+        """
+        connection = self.__conn
+        if connection is None:
+            return
+        object.__setattr__(self, "_ReadOnlyCloud__conn", None)
+        close = getattr(connection, "close", None)
+        if callable(close):
+            close()
+
     @property
     def compute(self) -> ReadOnlyCompute:
         if self._compute is None:
@@ -710,6 +725,18 @@ def http_guard_installed(session: Any) -> bool:
     return getattr(send, _GUARD_MARK_ATTR, None) is _GUARD_MARK
 
 
+def _guarded_connection(cloud_region: Any) -> Any:
+    """Connection of ``cloud_region`` whose session carries the HTTP guard."""
+    import openstack.connection
+
+    session = cloud_region.get_session()
+    install_http_guard(session)
+    connection = openstack.connection.Connection(config=cloud_region)
+    if getattr(connection, "session", None) is not session:
+        raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
+    return connection
+
+
 def default_connection_factory(cfg: Config) -> ConnectionFactory:
     """Return a zero-argument factory opening the real connection lazily.
 
@@ -723,14 +750,34 @@ def default_connection_factory(cfg: Config) -> ConnectionFactory:
 
     def _connect() -> Any:
         import openstack.config
-        import openstack.connection
 
         cloud_region = openstack.config.get_cloud_region(cloud=cfg.cloud, region_name=cfg.region)
-        session = cloud_region.get_session()
-        install_http_guard(session)
-        connection = openstack.connection.Connection(config=cloud_region)
-        if getattr(connection, "session", None) is not session:
-            raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
-        return connection
+        return _guarded_connection(cloud_region)
+
+    return _connect
+
+
+def pinned_connection_factory(cfg: Config, config_file: str, secure_file: str) -> ConnectionFactory:
+    """Like :func:`default_connection_factory`, but the cloud comes from one file.
+
+    openstacksdk loads ``cfg.cloud`` only from ``config_file`` (merged with
+    ``secure_file``), with no vendor profile file and no environment
+    variable (``OS_*``, ``OS_CLIENT_CONFIG_FILE``, ``OS_CLOUD``): the cwd,
+    ``XDG_CONFIG_HOME`` and the default search path play no part. The
+    connection is guarded and fails closed exactly like the default one.
+    """
+    require_cloud(cfg)
+
+    def _connect() -> Any:
+        from openstack.config import loader
+
+        config = loader.OpenStackConfig(
+            config_files=[config_file],
+            secure_files=[secure_file],
+            vendor_files=[],
+            load_envvars=False,
+        )
+        cloud_region = config.get_one(cloud=cfg.cloud, region_name=cfg.region)
+        return _guarded_connection(cloud_region)
 
     return _connect

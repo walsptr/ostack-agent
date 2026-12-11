@@ -129,6 +129,21 @@ the commit it was built from.
   `-R -P` too.
 
 ### Security
+- `ostack os` with `openstack_cli` set: the admin-role check and the child
+  `openstack` process now read the same `clouds.yaml`. One file is pinned per
+  command, the first of `$HOME/.config/openstack/clouds.yaml` and
+  `/etc/openstack/clouds.yaml` (`secure.yaml` likewise, or none); the
+  current directory, `OS_CLIENT_CONFIG_FILE`, `XDG_CONFIG_HOME` and other
+  `OS_*` variables are ignored. The role check loads the cloud only from
+  that file (no environment variables, no vendor file) and closes its
+  connection afterwards; the child gets the same path as
+  `OS_CLIENT_CONFIG_FILE`/`OS_CLIENT_SECURE_FILE`. A missing or relative
+  `HOME`, no `clouds.yaml`, or a symlink, non-regular, unreadable, oversized
+  (over 1 MiB) or non-mapping YAML file (an empty `secure.yaml` too), a
+  missing `cloud` entry, or an entry with a vendor profile (`profile:` or
+  the legacy `cloud:` key, in `clouds.yaml` or `secure.yaml`) fails closed
+  with `cannot verify the credential role; openstack_cli refused`; the
+  subprocess path also refuses to run without a role check.
 - `ostack os` with `openstack_cli` set (the child process path, not covered
   by the HTTP guard) is refused for an admin credential: before the binary
   is resolved or run, the role names of the reader cloud's token are read

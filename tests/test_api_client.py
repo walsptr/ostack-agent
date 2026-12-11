@@ -123,6 +123,7 @@ def test_no_generic_passthrough_public_surface() -> None:
         "current_project_id",
         "current_application_credential",
         "current_role_names",
+        "close",
     }
 
 
