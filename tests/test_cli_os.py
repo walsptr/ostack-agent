@@ -736,3 +736,11 @@ def test_default_path_never_checks_role(tmp_path: Path, monkeypatch: pytest.Monk
 def test_help_mentions_admin_refusal() -> None:
     flat = " ".join(os_commands_help().split())
     assert "refused when the token of the reader cloud has the admin role" in flat
+
+
+def test_help_403_line_is_role_neutral() -> None:
+    # R4-e7a: the credential may hold any role; the 403 note names none.
+    tail = " ".join(os_commands_help().split("Allowed commands (RESOURCE ACTION):", 1)[1].split())
+    assert "A 403 means the cloud policy denies this to the current credential;" in tail
+    assert "it is not retried." in tail
+    assert "reader role" not in " ".join(os_commands_help().split())

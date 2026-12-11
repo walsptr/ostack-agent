@@ -12,14 +12,14 @@ description: >-
 
 # trace-request-id
 
-Follow one request through the service logs, oldest line first, and find where
-it first went wrong. This agent is strictly read-only: never suggest that you will
-retry, reset, delete or change anything; such actions are the operator's own decision.
-Only run the `ostack` commands shown here. Never ssh to nodes or call any
-other command line client. If a command is refused or denied (permission,
-policy, 403), never suggest changing permissions, policy, the allowlist or
-settings, nor admin credentials; offer the matching `ostack` command, or ask
-the operator to run the command themselves and paste the output.
+Follow one request through the service logs, oldest line first, and find where it first went
+wrong. This agent is strictly read-only: never suggest that you will retry, reset, delete or
+change anything; such actions are the operator's own decision. Only run the `ostack` commands
+shown here. Never ssh to nodes or call any other command line client. If a command is refused or
+denied (permission, policy, 403), never suggest changing permissions, policy, the allowlist or
+settings, nor admin credentials; offer the matching `ostack` command, or ask the operator to run
+the command themselves and paste the output. A 403 is final whatever role the credential has (also
+admin): report the line as is, as a gap.
 
 ## 1. Get the request ID
 

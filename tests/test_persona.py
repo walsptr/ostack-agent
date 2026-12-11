@@ -19,7 +19,9 @@ SID = "0b0c0d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"
 OPTION = "--append-system-prompt"
 
 # The only sentences that may name admin credentials: the prohibition.
-CREDENTIAL_RULE = "Never use or ask for admin credentials and never suggest widening permissions."
+CREDENTIAL_RULE = (
+    "Never use or ask for admin or other credentials and never suggest widening permissions."
+)
 # Words that would offer something outside the read-only ostack capabilities.
 FORBIDDEN_WORDS = (
     "code",
@@ -76,11 +78,28 @@ def _pre(claude: str = "/opt/fixture/bin/claude", root: str = "/home/agent/ostac
         "You never change anything in the cloud.",
         "Answer in the language of the operator's question.",
         CREDENTIAL_RULE,
+        "Never offer a change to the cloud as a way around a refusal or a 403.",
+        "If the cloud policy denies a command (403), whatever role is in use,",
         "ask the operator to run the command themselves and paste the output.",
     ],
 )
 def test_persona_key_phrases(phrase: str) -> None:
     assert phrase in _flat(PERSONA)
+
+
+@pytest.mark.parametrize(
+    "text", [PERSONA, CLAUDE_CODE_PROMPT, SYSTEM_PROMPT], ids=["persona", "claude", "openai"]
+)
+def test_prompts_are_role_neutral(text: str) -> None:
+    # R4-e7a: the credential may hold any role; no prompt assumes the reader
+    # role, and each still forbids widening access and suggesting writes.
+    flat = _flat(text)
+    assert "reader" not in flat.lower()
+    assert "never suggest widening permissions" in flat
+    assert "a change to the cloud as a way around" in flat
+    assert "never suggest any action that changes the cloud" not in flat.lower()
+    assert "admin or other credentials" in flat
+    assert "run the command themselves and paste the output" in flat
 
 
 def test_persona_starts_with_identity() -> None:

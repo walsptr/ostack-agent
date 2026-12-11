@@ -118,7 +118,8 @@ the commands listed (read-only).
   ID from `ostack info hypervisor` (Nova microversion 2.53 or later); or
   find it by name with `ostack os resource provider list`.
 - `ostack os` runs only `list` and `show`. A `403: policy denies ...` line
-  is a gap (Unknown), not evidence; never suggest admin credentials.
+  is a gap (Unknown), not evidence, whatever role the credential has (the
+  cloud policy denies it, final); never suggest admin or other credentials.
 - Downstream services may log their own request IDs; an empty
   `--req-id` search there is not proof the request never arrived.
 - nova-api `OPTIONS /` and `GET /` (version discovery) lines can carry a

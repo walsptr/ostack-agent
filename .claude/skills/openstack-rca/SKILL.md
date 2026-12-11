@@ -109,14 +109,13 @@ ostack os server group show <id>
 ostack os volume service list
 ```
 
-Prefer the `info`, `events` and `logs` commands; `ostack os` (only `list` and
-`show`) adds placement, server group, aggregate and volume service status. A
-`403: policy denies ...` line is a gap (Unknown), not evidence. If a command
-is refused or denied (permission, policy, 403), never suggest changing
-permissions, policy, the allowlist or settings, nor admin credentials; offer
-the matching `ostack` command, or ask the operator to run the command
-themselves and paste the output. Mark each hypothesis `confirmed`,
-`ruled out` or `not proven` by the exact deciding line(s):
+Prefer the `info`, `events` and `logs` commands; `ostack os` (only `list` and `show`) adds
+placement, server group, aggregate and volume service status. A `403: policy denies ...` line is a
+gap (Unknown), not evidence. If a command is refused or denied (permission, policy, 403), never
+suggest changing permissions, policy, the allowlist or settings, nor admin credentials; offer the
+matching `ostack` command, or ask the operator to run the command themselves and paste the output.
+A 403 is final whatever role the credential has (also admin): report the line as is, as a gap.
+Mark each hypothesis `confirmed`, `ruled out` or `not proven` by the exact deciding line(s):
 
 - Every claim cites an `ostack` output line, quoted as printed.
 - A hypothesis without a supporting line stays `not proven`, never `confirmed`.

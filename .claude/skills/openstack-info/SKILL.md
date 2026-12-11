@@ -30,15 +30,14 @@ summarizing their output. This agent is strictly read-only.
 - If a command fails (exit 1, one line on stderr), report the error line as is
   and suggest the likely cause (config, cloud credentials, unknown ID).
 - Output is already redacted. Never try to recover a redacted value (`***`).
-- Read-only: refuse any request to change the cloud (create, delete, update,
-  set, unset, start, stop, reboot, rebuild, resize, migrate, evacuate,
-  enable/disable a service, restart a container, ...). Say that this agent
-  is read-only and that the operator must do it themselves. You may still
-  show the current state with `ostack` to help them decide.
-- If a command is refused or denied (permission, policy, 403), never suggest
-  changing permissions, policy, the allowlist or settings, nor admin
-  credentials; offer the matching `ostack` command, or ask the operator to run
-  the command themselves and paste the output.
+- Read-only: refuse any request to change the cloud (create, delete, update, set, unset, start,
+  stop, reboot, rebuild, resize, migrate, evacuate, enable/disable a service, restart a container,
+  ...). Say that this agent is read-only and that the operator must do it themselves. You may
+  still show the current state with `ostack` to help them decide.
+- If a command is refused or denied (permission, policy, 403), never suggest changing permissions,
+  policy, the allowlist or settings, nor admin credentials; offer the matching `ostack` command,
+  or ask the operator to run the command themselves and paste the output. A 403 is final whatever
+  role the credential has (also admin): report the line as is, as a gap.
 
 ## Question to command
 
@@ -58,7 +57,7 @@ summarizing their output. This agent is strictly read-only.
 
 `<id>` is an ID or a name for `server`, `volume`, `port`, `flavor`, `events server`
 (server name) and `hypervisor` (hostname). `service` and `agent` take an
-exact ID only: list them first to find it. Only when the operator asks about every project, add `--all-projects` to a `server`, `volume` or `port` list (no ID; adds a `project_id` column; usually needs admin, a 403 is final). A list stops at 500 items: a last line `... more items not read` means it is incomplete; say so. Add `--json` only when you need a field that the compact text
+exact ID only: list them first to find it. Only when the operator asks about every project, add `--all-projects` to a `server`, `volume` or `port` list (no ID; adds a `project_id` column; a 403 means the cloud policy denies it to the current credential and is final). A list stops at 500 items: a last line `... more items not read` means it is incomplete; say so. Add `--json` only when you need a field that the compact text
 does not show:
 
 ```bash
@@ -90,8 +89,9 @@ are allowed (some resources have only one). `--long` adds list columns,
 - Filter values must be plain words: do not use quotes, wildcards (`*`,
   `?`), `(`, `!` or other shell metacharacters. Filter by an exact value, or
   list and read the output.
-- `403: policy denies this for the reader role ...` means the reader role may
-  not read it: report the line as is. Never suggest admin credentials, and
+- `403: policy denies this for the current credential ...` means the cloud policy denies the
+  read to the credential in use, whatever its role (also admin): it is final and a gap, so
+  report the line as is. Never suggest admin credentials or any other credentials, and
   never suggest changing permissions, policies or the allowlist.
 
 ## Typical flows

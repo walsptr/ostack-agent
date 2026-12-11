@@ -147,7 +147,8 @@ the commands listed (read-only). `<window>` covers the incident time.
   ID from `ostack info hypervisor` (Nova microversion 2.53 or later); or
   find it by name with `ostack os resource provider list`.
 - `ostack os` runs only `list` and `show`. A `403: policy denies ...` line
-  is a gap (Unknown), not evidence; never suggest admin credentials.
+  is a gap (Unknown), not evidence, whatever role the credential has (the
+  cloud policy denies it, final); never suggest admin or other credentials.
 - nova-api `OPTIONS /` and `GET /` lines can carry a stale request ID, as on
   RHOSP; they are never evidence.
 - When the evidence stops at the compute host, search `nova-compute` there

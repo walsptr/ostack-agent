@@ -1633,7 +1633,8 @@ def os_commands_help() -> str:
     lines.extend(
         [
             "",
-            "A 403 means the reader role may not read this; it is not retried.",
+            "A 403 means the cloud policy denies this to the current credential;",
+            "it is not retried.",
         ]
     )
     return "\n".join(lines)

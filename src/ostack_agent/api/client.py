@@ -63,11 +63,9 @@ _MAX_ERROR_LEN = 200
 
 # Fixed text for an HTTP 403: the exception detail (policy rule names, request
 # IDs, tokens) is never shown, and the text does not suggest widening the
-# credential or the policy.
-FORBIDDEN_MESSAGE = (
-    "403: not allowed by policy for this credential (reader role); "
-    "ask an operator with admin rights to run it"
-)
+# credential or the policy. It names no role: a 403 is final for whatever role
+# the current credential holds (same text as ``osc.FORBIDDEN_MESSAGE``).
+FORBIDDEN_MESSAGE = "403: policy denies this for the current credential (final, not retried)"
 
 
 class ApiError(Exception):

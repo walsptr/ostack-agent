@@ -436,12 +436,10 @@ BANNED = ("--os-", "admin credential", "clouds.yaml")
         "HTTP 403 password=FakeStderrPw1",
     ],
 )
-def test_forbidden_is_static_reader_message(stderr: str) -> None:
+def test_forbidden_is_static_role_neutral_message(stderr: str) -> None:
     message = _fail(stderr)
     assert message == FORBIDDEN_MESSAGE
-    assert message == (
-        "403: policy denies this for the reader role — ask an operator with admin to run it"
-    )
+    assert message == "403: policy denies this for the current credential (final, not retried)"
     for banned in BANNED:
         assert banned not in message
     assert "FakeStderrPw1" not in message

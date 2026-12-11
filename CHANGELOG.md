@@ -188,6 +188,16 @@ the commit it was built from.
   300 characters), or `(no Ansible ERROR line)` without echoing anything.
 
 ### Changed
+- The fixed HTTP 403 line of `ostack info`/`ostack events` and `ostack os` is
+  now the same role-neutral text: `403: policy denies this for the current
+  credential (final, not retried)`. It no longer assumes the reader role nor
+  suggests asking an operator with admin, since the credential may hold any
+  role. The `ostack os --help` 403 note, the agent persona, the openai-compat
+  system prompt and the four skills (plus `references/rhosp.md`/`rhoso.md`)
+  say the same: a 403 is final for any role (also admin) and is reported as
+  a gap; they still forbid widening permissions, other credentials and offering
+  a change to the cloud as a way around a refusal or a 403. Detection, exit codes and guards are
+  unchanged.
 - `ostack info port` (without `--all-projects`) now filters explicitly on
   the current project (`project_id=<current project>`), so an admin
   credential no longer lists the ports of every project; when the current

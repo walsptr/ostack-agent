@@ -175,9 +175,10 @@ NOT_FOUND_BINARY_MESSAGE = "openstack CLI could not be found"
 START_FAILED_MESSAGE = "openstack CLI could not be started"
 TOO_LARGE_MESSAGE = "openstack output is too large (over 4 MiB)"
 BAD_JSON_MESSAGE = "openstack output is not valid JSON"
-FORBIDDEN_MESSAGE = (
-    "403: policy denies this for the reader role \u2014 ask an operator with admin to run it"
-)
+# Role-neutral: the credential may hold any role (reader, member or admin), so
+# the text names no role and suggests no wider access; same text as
+# ``api.client.FORBIDDEN_MESSAGE``.
+FORBIDDEN_MESSAGE = "403: policy denies this for the current credential (final, not retried)"
 NOT_FOUND_MESSAGE = "404: not found \u2014 check the name or ID (list the resource first)"
 ADMIN_CLI_REFUSED_MESSAGE = (
     "openstack_cli is refused for an admin credential (the HTTP guard cannot protect "

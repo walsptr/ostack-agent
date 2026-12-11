@@ -2,7 +2,9 @@
 
 import json
 import os
+import re
 import warnings
+from pathlib import Path
 from typing import Any, List
 
 import pytest
@@ -10,7 +12,7 @@ from keystoneauth1 import exceptions as ksa_exc
 from openstack import exceptions as sdk_exc
 from typer.testing import CliRunner
 
-from ostack_agent import cli
+from ostack_agent import cli, osc
 from ostack_agent.api import quotas as qt
 from ostack_agent.api.client import FORBIDDEN_MESSAGE, ApiError, Forbidden, NotFound, _api_error
 from ostack_agent.cli import ERROR_EXIT, app
@@ -94,6 +96,58 @@ def test_message_is_short_single_line() -> None:
     assert FORBIDDEN_MESSAGE.startswith("403: ")
     assert "\n" not in FORBIDDEN_MESSAGE
     assert len(FORBIDDEN_MESSAGE) <= qt.MAX_ERROR_LEN
+
+
+# --- R4-e7a: role-neutral text ---------------------------------------------
+
+BOTH_MESSAGES = [FORBIDDEN_MESSAGE, osc.FORBIDDEN_MESSAGE]
+README = Path(__file__).resolve().parent.parent / "README.md"
+
+
+@pytest.mark.parametrize("message", BOTH_MESSAGES, ids=["api", "osc"])
+def test_message_names_no_role(message: str) -> None:
+    # The credential may hold any role (reader, member or admin).
+    assert not re.search(r"reader|admin", message, re.IGNORECASE)
+    assert message.startswith("403: ")
+    assert "\n" not in message
+    assert len(message) <= qt.MAX_ERROR_LEN
+    assert len(message) <= osc.MAX_ERROR_LEN
+
+
+@pytest.mark.parametrize("message", BOTH_MESSAGES, ids=["api", "osc"])
+def test_message_is_final_and_suggests_no_wider_access(message: str) -> None:
+    lowered = message.lower()
+    assert "final, not retried" in lowered
+    assert "current credential" in lowered
+    for banned in (
+        "ask ",
+        "operator",
+        "grant",
+        "widen",
+        "permission",
+        "role",
+        "another credential",
+        "other credential",
+        "allowlist",
+        "sudo",
+    ):
+        assert banned not in lowered, banned
+
+
+def test_api_and_osc_messages_are_identical() -> None:
+    assert FORBIDDEN_MESSAGE == osc.FORBIDDEN_MESSAGE
+    assert FORBIDDEN_MESSAGE == (
+        "403: policy denies this for the current credential (final, not retried)"
+    )
+
+
+def test_readme_403_examples_match_the_constant() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert f"ostack: {FORBIDDEN_MESSAGE}\n" in text
+    assert f"`{osc.FORBIDDEN_MESSAGE}`" in text
+    for line in text.splitlines():
+        for quoted in re.findall(r"403: (?:policy denies|not allowed by policy)[^`\n]*", line):
+            assert quoted == FORBIDDEN_MESSAGE, quoted
 
 
 # --- CLI --------------------------------------------------------------------

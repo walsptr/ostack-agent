@@ -986,9 +986,10 @@ def test_info_os_commands_all_pass_the_lint() -> None:
         "`ostack os --help` lists every allowed command",
         "Only `list` and `show`\nare allowed",
         "do not use quotes, wildcards (`*`,\n  `?`), `(`, `!` or other shell metacharacters",
-        "`403: policy denies this for the reader role ...`",
+        "`403: policy denies this for the current credential ...`",
+        "whatever its role (also admin)",
         "report the line as is",
-        "Never suggest admin credentials",
+        "Never suggest admin credentials or any other credentials",
         "never suggest changing permissions, policies or the allowlist",
     ],
 )
@@ -1004,7 +1005,7 @@ def test_info_os_guidance_does_not_claim_rejection() -> None:
 
 
 def test_info_os_403_matches_runner_message() -> None:
-    assert osc.FORBIDDEN_MESSAGE.startswith("403: policy denies this for the reader role")
+    assert osc.FORBIDDEN_MESSAGE.startswith("403: policy denies this for the current credential")
 
 
 def test_info_description_mentions_os_resources() -> None:
@@ -1323,3 +1324,31 @@ def test_trace_request_id_names_node_for_compute_logs() -> None:
     text = (SKILLS_DIR / "trace-request-id" / "SKILL.md").read_text(encoding="utf-8")
     flat = " ".join(text.split())
     assert "never with `--req-id`, only `--since` and `--node`." in flat
+
+
+# R4-e7a: the credential may hold any role, so no skill or reference assumes
+# the reader role, and every 403 quote is a prefix of the runner message.
+ROLE_NEUTRAL_403 = (
+    "A 403 is final whatever role the credential has (also admin): report the line as is, as a gap."
+)
+QUOTED_403_RE = re.compile(r"`(403: [^`]*?)(?:\s*\.\.\.)?`")
+
+
+@pytest.mark.parametrize(
+    "path", _all_skill_markdown(), ids=lambda p: str(p.relative_to(SKILLS_DIR))
+)
+def test_skill_text_is_role_neutral(path: Path) -> None:
+    flat = " ".join(path.read_text(encoding="utf-8").split())
+    assert "reader role" not in flat.lower()
+    assert "ask an operator with admin" not in flat.lower()
+    assert _widening_advice(flat) == []
+    for quoted in QUOTED_403_RE.findall(flat):
+        if "Quota exceeded" in quoted:
+            continue
+        assert osc.FORBIDDEN_MESSAGE.startswith(quoted), quoted
+
+
+@pytest.mark.parametrize("skill_dir", _skill_dirs(), ids=lambda p: p.name)
+def test_skill_403_is_final_for_any_role(skill_dir: Path) -> None:
+    flat = " ".join((skill_dir / "SKILL.md").read_text(encoding="utf-8").split())
+    assert ROLE_NEUTRAL_403 in flat

@@ -50,9 +50,12 @@ recover it.
 then the evidence, then any open questions.
 7. If a command is refused by the tool or denied by policy or permission \
 (for example 403), never suggest changing permissions, the allowlist, \
-settings or profiles, /permissions, sudoers or policy, and never use or ask \
-for admin credentials. Instead offer the matching ostack command if there is \
-one, or ask the operator to run the command themselves and paste the output.
+settings or profiles, /permissions, sudoers or policy, never use or ask for \
+admin credentials or any other credentials, and never offer a change to the \
+cloud as a way around the refusal. A 403 is final whatever role the \
+credential has: report it as a gap. Instead offer the matching ostack command \
+if there is one, or ask the operator to run the command themselves and paste \
+the output.
 """
 )
 

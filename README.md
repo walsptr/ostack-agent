@@ -2243,12 +2243,13 @@ exits with code 1:
 
 ```console
 $ ostack info hypervisor
-ostack: 403: not allowed by policy for this credential (reader role); ask an operator with admin rights to run it
+ostack: 403: policy denies this for the current credential (final, not retried)
 ```
 
 Every `ostack info` and `ostack events` command prints this same fixed line
 on an HTTP 403 (the policy name and API detail are never shown; `ostack info
-quota` shows it on the error line of the refused service). Whether a reader
+quota` shows it on the error line of the refused service). The line names no
+role: a 403 is final for whatever role the current credential holds. Whether a reader
 may see these APIs is the cloud owner's choice: a system-scoped reader role
 or a policy override (see the policy note in the setup section).
 
@@ -2840,10 +2841,11 @@ $ ostack os flavor show m1.small --json
 ```
 
 Errors print one line and exit 1. A `403` from the API prints
-`403: policy denies this for the reader role — ask an operator with admin to run it`:
-some reads (for example `hypervisor list`, `host list`, `resource provider
-list` on default policies) need more than the reader role, and the agent
-does not retry them with other credentials. A missing resource prints
+`403: policy denies this for the current credential (final, not retried)` (the same line as
+`ostack info`): some reads (for example `hypervisor list`, `host list`,
+`resource provider list` on default policies) are denied to a reader
+credential, and the agent does not retry them with other credentials, whatever
+role the current credential holds. A missing resource prints
 `404: not found — check the name or ID (list the resource first)`; a
 config without `cloud` prints
 `openstack: set cloud (the reader cloud name) in config.yaml`. Without
