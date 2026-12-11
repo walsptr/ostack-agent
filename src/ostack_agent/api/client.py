@@ -38,6 +38,7 @@ __all__ = [
     "ReadOnlyViolation",
     "HTTP_GUARD_NOT_INSTALLED",
     "default_connection_factory",
+    "http_guard_installed",
     "install_http_guard",
     "require_cloud",
     "to_dict",
@@ -597,7 +598,15 @@ HTTP_GUARD_NOT_INSTALLED = (
 )
 
 
-def install_http_guard(session: Any) -> None:
+# Marker on the guarded ``send`` function: :func:`http_guard_installed`
+# only trusts a ``send`` that carries this exact object.
+_GUARD_MARK_ATTR = "_ostack_http_guard"
+_GUARD_MARK = object()
+
+RefusalCallback = Callable[[ReadOnlyViolation], None]
+
+
+def install_http_guard(session: Any, on_refused: Optional[RefusalCallback] = None) -> None:
     """Put the read-only HTTP guard on a keystoneauth1 ``Session``.
 
     The guard wraps ``send`` of the session's ``requests.Session``: every
@@ -608,6 +617,10 @@ def install_http_guard(session: Any) -> None:
     GET/HEAD and the POST to ``<auth_url>/v3/auth/tokens`` BEFORE the
     transport adapter is reached. The identity endpoint is taken from the
     session's auth plugin (``auth_url``), the URL keystoneauth posts to.
+
+    ``on_refused`` (optional) is called with the refusal before it is
+    raised, so a caller whose library swallows exceptions (python-
+    openstackclient) still learns that a request was refused.
 
     Fail closed: raises :class:`ReadOnlyViolation` (fixed message) when the
     auth plugin has no usable ``auth_url`` or the guard cannot be installed.
@@ -620,17 +633,37 @@ def install_http_guard(session: Any) -> None:
     original_send = transport.send
 
     def guarded_send(request: Any, **kwargs: Any) -> Any:
-        check_http_request(
-            getattr(request, "method", None), getattr(request, "url", None), token_target
-        )
+        try:
+            check_http_request(
+                getattr(request, "method", None), getattr(request, "url", None), token_target
+            )
+        except ReadOnlyViolation as exc:
+            if on_refused is not None:
+                on_refused(exc)
+            raise
         return original_send(request, **kwargs)
 
+    setattr(guarded_send, _GUARD_MARK_ATTR, _GUARD_MARK)
     try:
         transport.send = guarded_send  # type: ignore[method-assign]
     except (AttributeError, TypeError):
         raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED) from None
     if transport.send is not guarded_send:
         raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
+
+
+def http_guard_installed(session: Any) -> bool:
+    """True when ``session`` is a keystoneauth1-style session whose
+    ``requests.Session`` sends through the guard of :func:`install_http_guard`.
+
+    Only the outermost ``send`` counts: a wrapper put around the guard (or
+    a session without a ``requests`` transport) is reported as not guarded.
+    """
+    transport = getattr(session, "session", None)
+    if not isinstance(transport, requests.Session):
+        return False
+    send = getattr(transport, "send", None)
+    return getattr(send, _GUARD_MARK_ATTR, None) is _GUARD_MARK
 
 
 def default_connection_factory(cfg: Config) -> ConnectionFactory:

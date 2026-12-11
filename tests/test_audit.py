@@ -739,6 +739,7 @@ READ_TOOL_PATHS = [
     "config.py",
     "cphealth.py",
     "osc.py",
+    "osc_inprocess.py",
     "rhoso_pods.py",
     "rhoso_status.py",
     "exit_signals.py",
