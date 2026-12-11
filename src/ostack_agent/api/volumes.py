@@ -15,7 +15,7 @@ becomes ``name (id)`` per distinct server; ``project_id`` stays the raw ID and
 the project name goes to the separate ``project_name`` field.
 """
 
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ostack_agent.api.names import cap_items, label
 from ostack_agent.api.servers import pick
@@ -30,6 +30,8 @@ LIST_COLUMNS = (
     "attached_to",
     "host",
 )
+# `ostack info volume --all-projects`: the owning project of every row.
+ALL_PROJECTS_COLUMNS = LIST_COLUMNS + ("project_id",)
 
 DETAIL_FIELDS = LIST_COLUMNS + (
     "availability_zone",
@@ -117,9 +119,12 @@ def _field(record: Mapping[str, Any], name: str) -> Any:
     return value
 
 
-def volume_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """Fields for one row of ``ostack info volume``."""
-    return {name: _field(record, name) for name in LIST_COLUMNS}
+def volume_summary(
+    record: Mapping[str, Any], columns: Sequence[str] = LIST_COLUMNS
+) -> Dict[str, Any]:
+    """Fields for one row of ``ostack info volume`` (``columns``: list or
+    :data:`ALL_PROJECTS_COLUMNS`)."""
+    return {name: _field(record, name) for name in columns}
 
 
 def volume_detail(record: Mapping[str, Any]) -> Dict[str, Any]:

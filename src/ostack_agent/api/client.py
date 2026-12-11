@@ -8,8 +8,20 @@ touch the network or ``clouds.yaml``.
 """
 
 import contextlib
+import itertools
 import warnings
-from typing import Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    NoReturn,
+    Optional,
+    Tuple,
+)
 
 import requests
 from keystoneauth1 import exceptions as ksa_exc
@@ -124,6 +136,19 @@ def to_dict(resource: Any) -> Dict[str, Any]:
     raise ApiError("unexpected API result type")
 
 
+def _bounded_dicts(items: Iterable[Any], max_items: Optional[int]) -> List[Dict[str, Any]]:
+    """Convert at most ``max_items`` items of an SDK list generator to dicts.
+
+    The generator is only advanced ``max_items`` times (``itertools.islice``),
+    so a large list is never pulled completely; ``None`` reads everything.
+    """
+    if max_items is not None:
+        if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1:
+            raise ValueError("max_items must be a positive integer")
+        items = itertools.islice(items, max_items)
+    return [to_dict(item) for item in items]
+
+
 class ReadOnlyCompute:
     """Allowlisted read methods of the compute proxy."""
 
@@ -138,10 +163,18 @@ class ReadOnlyCompute:
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise ReadOnlyViolation("compute: facade is immutable")
 
-    def servers(self) -> List[Dict[str, Any]]:
-        """List servers with details (current project)."""
+    def servers(
+        self, *, all_projects: bool = False, max_items: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List servers with details: the current project, or every project
+        with ``all_projects`` (needs a policy that allows it). At most
+        ``max_items`` records are read from the SDK generator."""
         try:
-            return [to_dict(item) for item in self._proxy.servers(details=True)]
+            if all_projects:
+                items = self._proxy.servers(details=True, all_projects=True)
+            else:
+                items = self._proxy.servers(details=True)
+            return _bounded_dicts(items, max_items)
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 
@@ -292,10 +325,18 @@ class ReadOnlyNetwork:
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 
-    def ports(self) -> List[Dict[str, Any]]:
-        """List ports (current project)."""
+    def ports(
+        self, *, project_id: Optional[str] = None, max_items: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List ports: only those of ``project_id`` when given (a filter on
+        the request), else every port the credential may see. At most
+        ``max_items`` records are read from the SDK generator."""
         try:
-            return [to_dict(item) for item in self._proxy.ports()]
+            if project_id is not None:
+                items = self._proxy.ports(project_id=project_id)
+            else:
+                items = self._proxy.ports()
+            return _bounded_dicts(items, max_items)
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 
@@ -342,10 +383,18 @@ class ReadOnlyBlockStorage:
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise ReadOnlyViolation("block_storage: facade is immutable")
 
-    def volumes(self) -> List[Dict[str, Any]]:
-        """List volumes with details (current project)."""
+    def volumes(
+        self, *, all_projects: bool = False, max_items: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """List volumes with details: the current project, or every project
+        with ``all_projects`` (needs a policy that allows it). At most
+        ``max_items`` records are read from the SDK generator."""
         try:
-            return [to_dict(item) for item in self._proxy.volumes(details=True)]
+            if all_projects:
+                items = self._proxy.volumes(details=True, all_projects=True)
+            else:
+                items = self._proxy.volumes(details=True)
+            return _bounded_dicts(items, max_items)
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
 

@@ -22,6 +22,8 @@ from ostack_agent.api.names import cap_items, clean_name, label
 BOOT_FROM_VOLUME = "(boot from volume)"
 
 LIST_COLUMNS = ("id", "name", "status", "host", "flavor", "created")
+# `ostack info server --all-projects`: the owning project of every row.
+ALL_PROJECTS_COLUMNS = LIST_COLUMNS + ("project_id",)
 
 DETAIL_FIELDS = (
     "id",
@@ -211,9 +213,12 @@ def image_lookup_id(record: Mapping[str, Any]) -> Optional[str]:
     return _id_only(record.get("image"))
 
 
-def server_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """Fields for one row of ``ostack info server``."""
-    return {name: _field(record, name) for name in LIST_COLUMNS}
+def server_summary(
+    record: Mapping[str, Any], columns: Sequence[str] = LIST_COLUMNS
+) -> Dict[str, Any]:
+    """Fields for one row of ``ostack info server`` (``columns``: list or
+    :data:`ALL_PROJECTS_COLUMNS`)."""
+    return {name: _field(record, name) for name in columns}
 
 
 def server_detail(record: Mapping[str, Any]) -> Dict[str, Any]:

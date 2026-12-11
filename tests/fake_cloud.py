@@ -57,6 +57,8 @@ class FakeCompute:
         self.quota: Dict[str, Any] = load_fixture("compute_quota.json")
         self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
+        # Keyword arguments of every servers() call.
+        self.list_kwargs: List[Dict[str, Any]] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
 
@@ -64,8 +66,9 @@ class FakeCompute:
         if self.error is not None:
             raise self.error
 
-    def servers(self, details: bool = True, **_: Any) -> Any:
+    def servers(self, details: bool = True, **kwargs: Any) -> Any:
         self.calls.append("servers")
+        self.list_kwargs.append(dict(kwargs, details=details))
         self._maybe_fail()
         return iter(copy.deepcopy(self._servers))
 
@@ -259,6 +262,8 @@ class FakeNetwork:
         self.quota: Dict[str, Any] = load_fixture("network_quota.json")
         self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
+        # Keyword arguments of every ports() call.
+        self.list_kwargs: List[Dict[str, Any]] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
 
@@ -279,8 +284,9 @@ class FakeNetwork:
                 return copy.deepcopy(item)
         raise sdk_exc.NotFoundException("No Agent found for " + agent)
 
-    def ports(self, **_: Any) -> Any:
+    def ports(self, **kwargs: Any) -> Any:
         self.calls.append("ports")
+        self.list_kwargs.append(dict(kwargs))
         self._maybe_fail()
         return iter(copy.deepcopy(self._ports))
 
@@ -361,6 +367,8 @@ class FakeBlockStorage:
         self.quota: Dict[str, Any] = load_fixture("volume_quota.json")
         self.quota_project_ids: List[str] = []
         self.calls: List[str] = []
+        # Keyword arguments of every volumes() call.
+        self.list_kwargs: List[Dict[str, Any]] = []
         self.write_calls: List[str] = []
         self.error: Optional[Exception] = None
 
@@ -368,8 +376,9 @@ class FakeBlockStorage:
         if self.error is not None:
             raise self.error
 
-    def volumes(self, details: bool = False, **_: Any) -> Any:
+    def volumes(self, details: bool = False, **kwargs: Any) -> Any:
         self.calls.append("volumes")
+        self.list_kwargs.append(dict(kwargs, details=details))
         self._maybe_fail()
         assert details is True
         return iter(copy.deepcopy(self._volumes))

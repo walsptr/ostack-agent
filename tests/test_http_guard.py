@@ -300,6 +300,10 @@ def _get_body(url: str) -> Dict[str, Any]:
         return {"versions": [_version(GLANCE + "/v2/", "v2.9")]}
     if path.endswith("/servers/detail"):
         return {"servers": []}
+    if path.endswith("/v2.0/ports"):
+        return {"ports": []}
+    if path.endswith("/volumes/detail"):
+        return {"volumes": []}
     return {}
 
 
@@ -624,6 +628,29 @@ def _assert_fixed_failure(result: Any, message: str) -> None:
 def test_cli_info_server_read_works(cli_config: None, sdk_transport: FakeTransport) -> None:
     result = runner.invoke(app, ["info", "server"])
     assert result.exit_code == 0, result.output
+    assert sdk_transport.writes() == [("POST", TOKEN_URL)]
+
+
+@pytest.mark.parametrize(
+    ("argv", "path", "query"),
+    [
+        (["info", "server", "--all-projects"], NOVA + "/servers/detail", "all_tenants="),
+        (["info", "volume", "--all-projects"], CINDER + "/volumes/detail", "all_tenants="),
+        (["info", "port", "--all-projects"], NEUTRON + "/v2.0/ports", None),
+        (["info", "port"], NEUTRON + "/v2.0/ports", "project_id=p1"),
+    ],
+)
+def test_cli_info_list_modes_use_the_guarded_session(
+    cli_config: None, sdk_transport: FakeTransport, argv: List[str], path: str, query: Any
+) -> None:
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    reads = [u for m, u in sdk_transport.seen if m == "GET" and u.split("?", 1)[0] == path]
+    assert len(reads) == 1
+    if query is None:
+        assert "?" not in reads[0]
+    else:
+        assert query in reads[0].split("?", 1)[1]
     assert sdk_transport.writes() == [("POST", TOKEN_URL)]
 
 

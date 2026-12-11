@@ -8,7 +8,7 @@ Accepts raw Neutron keys (``binding:host_id``, ``binding:vif_type``,
 the output.
 """
 
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ostack_agent.api.servers import pick
 
@@ -21,6 +21,8 @@ LIST_COLUMNS = (
     "device_id",
     "binding_host_id",
 )
+# `ostack info port --all-projects`: the owning project of every row.
+ALL_PROJECTS_COLUMNS = LIST_COLUMNS + ("project_id",)
 
 DETAIL_FIELDS = LIST_COLUMNS + (
     "mac_address",
@@ -48,6 +50,7 @@ _SOURCES: Dict[str, Tuple[str, ...]] = {
     "binding_vnic_type": ("binding:vnic_type", "binding_vnic_type"),
     "security_group_ids": ("security_groups", "security_group_ids"),
     "updated_at": ("updated_at",),
+    "project_id": ("project_id", "tenant_id"),
 }
 
 
@@ -80,9 +83,12 @@ def _field(record: Mapping[str, Any], name: str) -> Any:
     return value
 
 
-def port_summary(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """Fields for one row of ``ostack info port``."""
-    return {name: _field(record, name) for name in LIST_COLUMNS}
+def port_summary(
+    record: Mapping[str, Any], columns: Sequence[str] = LIST_COLUMNS
+) -> Dict[str, Any]:
+    """Fields for one row of ``ostack info port`` (``columns``: list or
+    :data:`ALL_PROJECTS_COLUMNS`)."""
+    return {name: _field(record, name) for name in columns}
 
 
 def port_detail(record: Mapping[str, Any]) -> Dict[str, Any]:

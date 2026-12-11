@@ -58,7 +58,7 @@ summarizing their output. This agent is strictly read-only.
 
 `<id>` is an ID or a name for `server`, `volume`, `port`, `flavor`, `events server`
 (server name) and `hypervisor` (hostname). `service` and `agent` take an
-exact ID only: list them first to find it. Add `--json` only when you need a field that the compact text
+exact ID only: list them first to find it. Only when the operator asks about every project, add `--all-projects` to a `server`, `volume` or `port` list (no ID; adds a `project_id` column; usually needs admin, a 403 is final). A list stops at 500 items: a last line `... more items not read` means it is incomplete; say so. Add `--json` only when you need a field that the compact text
 does not show:
 
 ```bash

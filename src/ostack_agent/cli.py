@@ -95,6 +95,16 @@ INFO_RESOURCES = (
     "quota",
     "credential",
 )
+# `ostack info` resources whose list accepts --all-projects.
+ALL_PROJECTS_RESOURCES = ("server", "volume", "port")
+ALL_PROJECTS_USAGE = "--all-projects only applies to the server, volume or port list (no ID)"
+# Most records an `ostack info server|volume|port` list reads from the SDK
+# generator; one more is pulled only to know that the list was cut.
+MAX_LIST_FETCH = 500
+LIST_NOT_READ_LINE = (
+    f"... more items not read (limit {MAX_LIST_FETCH}); narrow the query or show one by ID or name"
+)
+MISSING_PROJECT_PORTS = "current project ID is not available; port list refused"
 MAX_ID_LEN = 255
 # Characters that could change the request path or query when the ID ends up
 # in a URL.
@@ -290,16 +300,49 @@ def _show_list(rows: Any, columns: Any, empty: str, json_out: bool) -> None:
     _emit(render_json(rows) if json_out else render_list(rows, columns, empty=empty))
 
 
+def _bounded_rows(
+    records: Sequence[Mapping[str, Any]], summarize: Callable[[Mapping[str, Any]], Dict[str, Any]]
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """At most ``MAX_LIST_FETCH`` summarized rows and whether more were read."""
+    return [summarize(item) for item in records[:MAX_LIST_FETCH]], len(records) > MAX_LIST_FETCH
+
+
+def _show_bounded_list(
+    rows: List[Dict[str, Any]],
+    truncated: bool,
+    columns: Any,
+    empty: str,
+    json_key: str,
+    json_out: bool,
+) -> None:
+    """A list cut at ``MAX_LIST_FETCH``.
+
+    Not cut: unchanged output (JSON array). Cut: the text gets the fixed
+    :data:`LIST_NOT_READ_LINE`; the JSON becomes
+    ``{json_key: [...], "truncated": true, "limit": MAX_LIST_FETCH}``.
+    """
+    if not truncated:
+        _show_list(rows, columns, empty, json_out)
+    elif json_out:
+        _emit(render_json({json_key: rows, "truncated": True, "limit": MAX_LIST_FETCH}))
+    else:
+        _emit(render_list(rows, columns, empty=empty) + "\n" + LIST_NOT_READ_LINE)
+
+
 def _show_record(record: Mapping[str, Any], fields: Any, json_out: bool) -> None:
     _emit(render_json(record) if json_out else render_record(record, fields))
 
 
-def _info_server(server_id: Optional[str], json_out: bool) -> None:
+def _info_server(server_id: Optional[str], json_out: bool, all_projects: bool = False) -> None:
     cloud = _open_cloud()
     compute = cloud.compute
     if server_id is None:
-        rows = [server_fields.server_summary(item) for item in compute.servers()]
-        _show_list(rows, server_fields.LIST_COLUMNS, "(no servers)", json_out)
+        columns = server_fields.ALL_PROJECTS_COLUMNS if all_projects else server_fields.LIST_COLUMNS
+        records = compute.servers(all_projects=all_projects, max_items=MAX_LIST_FETCH + 1)
+        rows, truncated = _bounded_rows(
+            records, lambda item: server_fields.server_summary(item, columns)
+        )
+        _show_bounded_list(rows, truncated, columns, "(no servers)", "servers", json_out)
         return
     found_id = _found_id(compute.find_server(server_id), "server")
     record = compute.get_server(found_id)
@@ -396,23 +439,39 @@ def _info_agent(agent_id: Optional[str], json_out: bool) -> None:
     _show_record(detail, agent_fields.DETAIL_FIELDS, json_out)
 
 
-def _info_port(port_id: Optional[str], json_out: bool) -> None:
-    network = _open_cloud().network
+def _info_port(port_id: Optional[str], json_out: bool, all_projects: bool = False) -> None:
+    cloud = _open_cloud()
+    network = cloud.network
     if port_id is None:
-        rows = [port_fields.port_summary(item) for item in network.ports()]
-        _show_list(rows, port_fields.LIST_COLUMNS, "(no ports)", json_out)
+        if all_projects:
+            columns = port_fields.ALL_PROJECTS_COLUMNS
+            records = network.ports(max_items=MAX_LIST_FETCH + 1)
+        else:
+            # Filter explicitly: an admin credential would otherwise list the
+            # ports of every project without --all-projects.
+            columns = port_fields.LIST_COLUMNS
+            project_id = _current_project_id(cloud, MISSING_PROJECT_PORTS)
+            records = network.ports(project_id=project_id, max_items=MAX_LIST_FETCH + 1)
+        rows, truncated = _bounded_rows(
+            records, lambda item: port_fields.port_summary(item, columns)
+        )
+        _show_bounded_list(rows, truncated, columns, "(no ports)", "ports", json_out)
         return
     found_id = _found_id(network.find_port(port_id), "port")
     detail = port_fields.port_detail(network.get_port(found_id))
     _show_record(detail, port_fields.DETAIL_FIELDS, json_out)
 
 
-def _info_volume(volume_id: Optional[str], json_out: bool) -> None:
+def _info_volume(volume_id: Optional[str], json_out: bool, all_projects: bool = False) -> None:
     cloud = _open_cloud()
     block_storage = cloud.block_storage
     if volume_id is None:
-        rows = [volume_fields.volume_summary(item) for item in block_storage.volumes()]
-        _show_list(rows, volume_fields.LIST_COLUMNS, "(no volumes)", json_out)
+        columns = volume_fields.ALL_PROJECTS_COLUMNS if all_projects else volume_fields.LIST_COLUMNS
+        records = block_storage.volumes(all_projects=all_projects, max_items=MAX_LIST_FETCH + 1)
+        rows, truncated = _bounded_rows(
+            records, lambda item: volume_fields.volume_summary(item, columns)
+        )
+        _show_bounded_list(rows, truncated, columns, "(no volumes)", "volumes", json_out)
         return
     found_id = _found_id(block_storage.find_volume(volume_id), "volume")
     record = block_storage.get_volume(found_id)
@@ -492,16 +551,22 @@ def _info_flavor(flavor_id: Optional[str], json_out: bool) -> None:
     _emit(redact_text("\n".join(lines)))
 
 
-def _quota_project_id(cloud: ReadOnlyCloud, project_id: Optional[str]) -> str:
-    if project_id is not None:
-        return project_id
+def _current_project_id(cloud: ReadOnlyCloud, missing_message: str) -> str:
+    """Validated ID of the project the connection is scoped to; fails with
+    ``missing_message`` (fixed text) when it is not known."""
     current = cloud.current_project_id()
     if not current:
-        _fail("current project ID is not available; pass PROJECT_ID")
+        _fail(missing_message)
     try:
         return validate_id(current)
     except ValueError:
         _fail("current project ID from the connection is not a valid ID")
+
+
+def _quota_project_id(cloud: ReadOnlyCloud, project_id: Optional[str]) -> str:
+    if project_id is not None:
+        return project_id
+    return _current_project_id(cloud, "current project ID is not available; pass PROJECT_ID")
 
 
 def _info_quota(project_id: Optional[str], json_out: bool) -> None:
@@ -562,7 +627,8 @@ def _info_credential(resource_id: Optional[str], json_out: bool) -> None:
         _show_record(view, credential_fields.FIELDS, json_out=False)
 
 
-_INFO_HANDLERS: Dict[str, Callable[[Optional[str], bool], None]] = {
+# Handlers of ALL_PROJECTS_RESOURCES also take the keyword ``all_projects``.
+_INFO_HANDLERS: Dict[str, Callable[..., None]] = {
     "server": _info_server,
     "hypervisor": _info_hypervisor,
     "service": _info_service,
@@ -664,6 +730,18 @@ def info(
         ),
     ),
     json_out: bool = JsonOpt,
+    all_projects: bool = typer.Option(
+        False,
+        "--all-projects",
+        help=(
+            "server, volume and port lists only (no ID): list every project and add a "
+            "project_id column; needs a credential whose policy allows it (a reader "
+            "usually gets 403). Without it the port list is filtered to the current "
+            f"project. Lists read at most {MAX_LIST_FETCH} items; when more exist the "
+            "text ends with '... more items not read (limit N)' and the JSON becomes "
+            '{"<resource>s": [...], "truncated": true, "limit": N}.'
+        ),
+    ),
 ) -> None:
     """Show read-only information about an OpenStack resource."""
     if resource not in INFO_RESOURCES:
@@ -673,11 +751,16 @@ def info(
             validate_id(resource_id)
         except ValueError as exc:
             _fail(str(exc))
+    if all_projects and (resource not in ALL_PROJECTS_RESOURCES or resource_id is not None):
+        _fail(ALL_PROJECTS_USAGE)
     handler = _INFO_HANDLERS.get(resource)
     if handler is None:
         _not_implemented(f"info {resource}")
     try:
-        handler(resource_id, json_out)
+        if resource in ALL_PROJECTS_RESOURCES:
+            handler(resource_id, json_out, all_projects=all_projects)
+        else:
+            handler(resource_id, json_out)
     except (ConfigError, ApiError, ReadOnlyViolation) as exc:
         _fail(str(exc))
 

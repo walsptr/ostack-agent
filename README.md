@@ -827,8 +827,10 @@ Security notes:
 
 **`--role admin --accept-admin-risk --dedicated-user PROJECT` (admin
 credential).** With the default policies of RHOSP 17.1 some reads
-(`ostack info hypervisor`, `service`, `agent`) need `admin` (see the policy
-note below). This mode gives the dedicated Keystone user `ostack-agent` the
+(`ostack info hypervisor`, `service`, `agent`, and the server, volume and
+port lists of every project with the all-projects option, see
+`ostack info server`) need `admin` (see the policy note below). Without that option the lists
+stay on the credential's own project (ports are filtered explicitly). This mode gives the dedicated Keystone user `ostack-agent` the
 `admin` role on `PROJECT` and creates the credential with that role. Know
 what that means before you use it:
 
@@ -1939,12 +1941,12 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | Command | Purpose |
 | --- | --- |
 | `ostack detect` | platform from `config.yaml`, else detected (RHOSP `/etc/rhosp-release`, then RHOSO by one read-only `oc get openstackcontrolplane`) |
-| `ostack info server [id]` | server list, or details of one server by ID or name |
+| `ostack info server [id] [--all-projects]` | server list (current project, or every project with `--all-projects`), or details of one server by ID or name |
 | `ostack info hypervisor [id]` | hypervisor list, or details of one hypervisor by ID or hostname |
 | `ostack info service [id]` | compute service list, or one compute service by exact ID |
 | `ostack info agent [id]` | network agent list, or one network agent by exact ID |
-| `ostack info port [id]` | port list (current project), or details of one port by ID or name |
-| `ostack info volume [id]` | volume list (current project), or details of one volume by ID or name |
+| `ostack info port [id] [--all-projects]` | port list (current project, or every project with `--all-projects`), or details of one port by ID or name |
+| `ostack info volume [id] [--all-projects]` | volume list (current project, or every project with `--all-projects`), or details of one volume by ID or name |
 | `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
 | `ostack info credential` | id, name and expiry (`expires_at`, `expires_in`) of the application credential the configured `cloud` uses; takes no ID |
@@ -2048,6 +2050,42 @@ $ ostack info server web-01 --json
 The list covers the current project. Only the fields shown are printed
 (`adminPass`, metadata and the fault traceback are never included).
 
+**`--all-projects` and the list read limit (`server`, `volume`, `port`).**
+`ostack info server|volume|port --all-projects` lists every project
+(openstacksdk `all_projects=True`, the API's `all_tenants`; for ports
+simply no project filter) and adds a `project_id` column to the text and
+`--json` rows; without the option the columns stay as shown. It needs a
+credential whose policy allows it: a reader credential usually gets the
+fixed 403 line below, an admin credential (see `--role admin` under the
+credential setup) works. Without `--all-projects` the port list is always
+filtered to the current project (`project_id=<current project>`), so an
+admin credential does not silently list the ports of every project (a
+non-admin credential that used to see ports of another project on its own
+networks, such as router interface or DHCP ports, now needs
+`--all-projects` for them); when
+the current project ID is not known the command stops with
+`ostack: current project ID is not available; port list refused` (exit 1,
+no list). The server and volume lists without the option are unchanged
+(the APIs already return the current project only). `--all-projects` with
+an ID, or with any other resource, is refused with
+`ostack: --all-projects only applies to the server, volume or port list (no ID)`
+(exit 1, before any API call). Project names are not resolved per row.
+
+Every server, volume and port list (with or without `--all-projects`) reads
+at most 500 items from the API's list generator. When there are more, the
+text output ends with
+`... more items not read (limit 500); narrow the query or show one by ID or name`
+and `--json` returns an object instead of the plain row array:
+`{"servers": [...500 rows...], "truncated": true, "limit": 500}` (key
+`volumes` / `ports` for the other lists). A list that was not cut keeps the
+plain JSON array.
+
+```console
+$ ostack info server --all-projects
+id                                    name    status  host                   flavor    created               project_id
+8e4ffc9c-ac8b-4ca3-bfea-d098dbdc4515  web-01  ERROR   compute-0.example.com  m1.small  2026-01-15T10:20:11Z  3f1c9a7e5b2d4c6f8a0e1b3d5f7a9c2e
+```
+
 The detail view (`ostack info server <ID>` only, never the list) resolves
 names with allowlisted read calls of the read-only facade (the image and
 identity facades expose only `get_image` and `get_project`).
@@ -2141,7 +2179,8 @@ The service record and `--json` rows also carry `forced_down`.
 Neutron agents (OVS, DHCP, L3, metadata, ...) and ports. Same `cloud`
 requirement and ID rules as `ostack info server`. Listing agents is
 admin-only under the default Neutron policy; ports are listed for the
-current project only.
+current project only (an explicit `project_id` filter), or for every
+project with `--all-projects` (see `ostack info server` above).
 
 Neutron does not refuse the agent list for a caller without the right
 policy: it answers with an empty list (seen with `reader` on RHOSP 17.1).
@@ -2200,8 +2239,9 @@ code 1. Agent `configurations` (bridge mappings, internal paths) and port
 
 ### `ostack info volume`
 
-Cinder volumes of the current project. Same `cloud` requirement and ID rules
-as `ostack info server`. `attached_to` lists the server IDs of the
+Cinder volumes of the current project (every project with `--all-projects`
+and the 500-item read limit, see `ostack info server` above). Same `cloud`
+requirement and ID rules as `ostack info server`. `attached_to` lists the server IDs of the
 attachments; `host` is the backend host (`host@backend#pool`, admin-only
 field, `-` when hidden by policy).
 

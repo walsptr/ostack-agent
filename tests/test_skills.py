@@ -100,7 +100,7 @@ COMMAND_WORDS = frozenset(FORBIDDEN_COMMANDS) | frozenset(
 # Subcommand -> (options taking a value, flag options).
 _OPTIONS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "detect": ((), ("--json",)),
-    "info": ((), ("--json",)),
+    "info": ((), ("--json", "--all-projects")),
     "events server": ((), ("--json",)),
     "logs": (("--req-id", "--since", "--node"), ("--json",)),
     "cp-health": (("--node",), ("--json",)),

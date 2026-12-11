@@ -9,6 +9,22 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack info server|volume|port --all-projects` (flag, off by default):
+  lists every project (openstacksdk `all_projects=True`; ports without a
+  project filter) and adds a `project_id` column to the text and `--json`
+  rows. It needs a credential whose policy allows it (a reader usually gets
+  the fixed 403 line). `--all-projects` with an ID or with another resource
+  is refused with a fixed line (exit 1, no API call, input not echoed).
+  The agent tool `ostack(argv)` accepts the option without an allowlist
+  change; the `openstack-info` skill mentions it.
+- Read limit for the `ostack info server|volume|port` lists (with or without
+  `--all-projects`): at most 500 items are read from the SDK list generator
+  (one more is pulled only to detect the cut). A cut list ends with the
+  fixed text line `... more items not read (limit 500); narrow the query or
+  show one by ID or name`, and `--json` becomes
+  `{"servers"|"volumes"|"ports": [...], "truncated": true, "limit": 500}`;
+  a list that was not cut keeps the plain JSON array.
+
 - `runtime/create-reader-credential.sh --role admin --accept-admin-risk
   --dedicated-user PROJECT`: the dedicated Keystone user `ostack-agent` gets
   role `admin` on `PROJECT` (granted when missing) and the credential is
@@ -121,6 +137,12 @@ the commit it was built from.
   300 characters), or `(no Ansible ERROR line)` without echoing anything.
 
 ### Changed
+- `ostack info port` (without `--all-projects`) now filters explicitly on
+  the current project (`project_id=<current project>`), so an admin
+  credential no longer lists the ports of every project; when the current
+  project ID is not known it stops with
+  `ostack: current project ID is not available; port list refused` (exit 1,
+  no list).
 - Docs: the RHOSP RCA reference states when a compute log line without a
   request id is evidence: a `libvirt` line on the same `--node` and time as
   the `nova-compute` error (within one minute) that carries the instance
