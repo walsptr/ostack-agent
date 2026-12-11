@@ -9,6 +9,18 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack info credential` shows `role` (the class of the token's role
+  names: `admin`, `member` (also `_member_`), `reader` or `unknown`; a raw
+  role name is never shown, no extra API call) and `access_rules` (only the
+  number of rules: `0` without rules, `-`/`null` when Keystone's value is
+  not a list; no path, method or service). `--json` adds both keys after
+  `expires_in_seconds`; the earlier fields are unchanged.
+- `ostack-agent doctor` check `credential-role` (right after
+  `credential-expiry`, from the same single `ostack info credential --json`
+  child): `reader` is `PASS`; `admin` is always a `WARN` ("admin (read-only
+  enforced by ostack-agent)", with or without access rules); `member`,
+  `unknown` and unreadable output are a `WARN`. Skipped without a process
+  unless `cloud-auth` passed; the exit code is unchanged (WARN only).
 - `ostack os ... list` is bounded: a list result over 500 items is cut to
   500 on both paths (in-process and `openstack_cli`); `--json` then prints
   `{"items": [...], "truncated": true, "limit": 500}` (500 or fewer stay a

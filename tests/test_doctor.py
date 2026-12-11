@@ -45,6 +45,7 @@ NAMES = [
     "clouds",
     "cloud-auth",
     "credential-expiry",
+    "credential-role",
     "profile",
     "nodes",
     "provider-cli",
@@ -65,6 +66,8 @@ CREDENTIAL_OUT = json.dumps(
         "expires_at": "2099-01-31T00:00:00Z",
         "expires_in": "30d 0h",
         "expires_in_seconds": 30 * 86400,
+        "role": "reader",
+        "access_rules": 0,
     }
 ).encode()
 CLAUDE_VERSION_OUT = b"2.1.7 (Claude Code)\n"
@@ -339,9 +342,9 @@ def test_unexpected_exception_is_a_fixed_fail(tmp_path, monkeypatch, index):
         elif index in (0, 1) and result.name == "cloud-auth":
             # No config or no clouds state: no process is started.
             assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
-        elif index in (0, 1, 2) and result.name == "credential-expiry":
+        elif index in (0, 1, 2) and result.name in ("credential-expiry", "credential-role"):
             # cloud-auth did not pass: no process is started.
-            assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
+            assert result == CheckResult(result.name, WARN, doctor.CREDENTIAL_SKIPPED)
         else:
             assert result.state == PASS
 
@@ -375,8 +378,8 @@ def test_fake_io_raising_unexpected_errors_never_raises():
         if result.name == "cloud-auth":
             assert result == CheckResult("cloud-auth", WARN, doctor.CLOUD_AUTH_SKIPPED)
             continue
-        if result.name == "credential-expiry":
-            assert result == CheckResult("credential-expiry", WARN, doctor.CREDENTIAL_SKIPPED)
+        if result.name in ("credential-expiry", "credential-role"):
+            assert result == CheckResult(result.name, WARN, doctor.CREDENTIAL_SKIPPED)
             continue
         hint = {
             "nodes": doctor.NODES_NO_CONFIG,
@@ -502,7 +505,7 @@ class _Recorder:
 def test_clouds_is_after_config_and_before_profile():
     names = [name for name, _check in doctor.CHECKS]
     assert names.index("clouds") == names.index("config") + 1
-    assert names.index("clouds") + 3 == names.index("profile")
+    assert names.index("clouds") + 4 == names.index("profile")
 
 
 def test_clouds_pass_shows_only_the_cloud_name(agent_home_clouds):
@@ -1369,7 +1372,8 @@ def test_cloud_auth_is_right_after_clouds():
     names = [name for name, _check in doctor.CHECKS]
     assert names.index("cloud-auth") == names.index("clouds") + 1
     assert names[names.index("cloud-auth") + 1] == "credential-expiry"
-    assert names[names.index("cloud-auth") + 2] == "profile"
+    assert names[names.index("cloud-auth") + 2] == "credential-role"
+    assert names[names.index("cloud-auth") + 3] == "profile"
 
 
 def test_cloud_auth_pass_runs_the_fixed_argv_env_and_timeout(venv_bin):
@@ -1612,6 +1616,8 @@ def _cred_out(seconds, expires_at="2099-01-31T00:00:00Z", **extra):
         "expires_at": expires_at,
         "expires_in": "planted",
         "expires_in_seconds": seconds,
+        "role": "reader",
+        "access_rules": 0,
     }
     data.update(extra)
     return json.dumps(data).encode()
@@ -1879,7 +1885,12 @@ def test_cli_credential_expiry_warn_exits_zero(env, monkeypatch, cred):
     data = json.loads(result.stdout)
     (entry,) = [c for c in data["checks"] if c["name"] == "credential-expiry"]
     assert entry["state"] == "WARN"
-    assert data["summary"] == {"pass": 10, "warn": 1, "fail": 0}
+    # A child that did not answer leaves the role unknown too (one child only).
+    role_warn = isinstance(cred, BaseException) or cred[0] != 0
+    expected = (
+        {"pass": 10, "warn": 2, "fail": 0} if role_warn else {"pass": 11, "warn": 1, "fail": 0}
+    )
+    assert data["summary"] == expected
     assert LEAKMARK not in result.stdout and LEAK_SECRET not in result.stdout
 
 
@@ -2416,7 +2427,7 @@ def test_cli_not_logged_in_is_a_warn(env):
     (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[6] == (
+    assert result.stdout.splitlines()[7] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
 
@@ -2425,7 +2436,7 @@ def test_cli_passwordless_sudo_fails(env, monkeypatch):
     monkeypatch.setattr(doctor, "run_process", _fake_run(sudo=0))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[8] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
+    assert result.stdout.splitlines()[9] == f"FAIL  isolation-sudo  {doctor.SUDO_PASSWORDLESS}"
 
 
 def test_cli_openai_compat_runs_no_claude(env, monkeypatch):
@@ -2532,6 +2543,7 @@ def test_cli_all_pass(env):
         f"PASS  clouds  clouds.yaml is private to this user and has the entry '{CLOUD}'",
         f"PASS  cloud-auth  authenticated and read quotas with cloud '{CLOUD}'",
         "PASS  credential-expiry  reader credential expires in 30d 0h",
+        "PASS  credential-role  credential role: reader",
         f"PASS  profile  {doctor.PROFILE_OK}",
         "PASS  nodes  all 2 node(s) answer the node wrapper (protocol 2)",
         "PASS  provider-cli  provider CLI: installed (version 2.1.7)",
@@ -2539,7 +2551,7 @@ def test_cli_all_pass(env):
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
         f"PASS  locale  {doctor.LOCALE_OK}",
-        "doctor: 11 pass, 0 warn, 0 fail",
+        "doctor: 12 pass, 0 warn, 0 fail",
     ]
 
 
@@ -2547,8 +2559,8 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     _fake_extras(monkeypatch, found=False)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[9].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 10 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[10].startswith("WARN  extras  ")
+    assert result.stdout.splitlines()[-1] == "doctor: 11 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -2557,7 +2569,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 11, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 12, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -2585,7 +2597,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 10 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 11 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -2613,7 +2625,7 @@ def test_cli_node_failure_exits_one_without_address_or_stderr(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fake_ssh(calls, answers))
     result = _doctor(env)
     assert result.exit_code == 1
-    assert result.stdout.splitlines()[5] == (
+    assert result.stdout.splitlines()[6] == (
         "FAIL  nodes  1 of 2 node(s) do not answer the node wrapper (protocol 2): compute-0; "
         "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
     )
@@ -2637,7 +2649,7 @@ def test_cli_without_nodes_is_a_warn_and_runs_no_ssh(env, monkeypatch):
     monkeypatch.setattr(rhosp, "run_ssh", _fail_hard)
     result = _doctor(env)
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[5] == f"WARN  nodes  {doctor.NODES_NONE}"
+    assert result.stdout.splitlines()[6] == f"WARN  nodes  {doctor.NODES_NONE}"
 
 
 def test_cli_clouds_missing_fails(env):
@@ -2948,3 +2960,200 @@ def test_agents_md_and_readme_mention_doctor():
     assert "LC_ALL=C.UTF-8 /usr/bin/locale charmap" in agents
     assert "ostack info credential --json" in agents
     assert "ostack info quota" in agents
+
+
+# --------------------------------------------------------------------------
+# credential-role (R4-e5a; the same fake child as credential-expiry)
+# --------------------------------------------------------------------------
+
+
+def _role(bin_path, cloud_auth=PASS, state=None, **kw):
+    """``check_credential_role`` alone; no ssh, no config loading."""
+    kw.setdefault("passwd_home", lambda: "/agent-home")
+    kw.setdefault("venv_bin", lambda: str(bin_path))
+    kw.setdefault("getenv", lambda name: None)
+    kw.setdefault("run_fn", _fake_run())
+    kw.setdefault("ssh_runner", _fail_hard)
+    kw.setdefault("load_config", _fail_hard)
+    if state is None:
+        state = doctor._State(config=Config(platform="rhosp", cloud=CLOUD), cloud_auth=cloud_auth)
+    return doctor.check_credential_role(DoctorIO(**kw), state)
+
+
+def _cred_calls(calls):
+    return [argv for argv, _env in calls if argv[1:] == CREDENTIAL_ARGS]
+
+
+def test_credential_role_is_right_after_credential_expiry():
+    names = [name for name, _check in doctor.CHECKS]
+    assert names.index("credential-role") == names.index("credential-expiry") + 1
+
+
+def test_run_checks_starts_one_credential_child_for_both_checks(deploy):
+    calls = []
+    results = _by_name(doctor.run_checks(_io(deploy, run_fn=_fake_run(calls))))
+    assert results["credential-expiry"].state == PASS
+    assert results["credential-role"] == CheckResult(
+        "credential-role", PASS, "credential role: reader"
+    )
+    assert len(_cred_calls(calls)) == 1
+
+
+def test_role_and_expiry_share_the_child_in_either_order(venv_bin):
+    calls = []
+    state = doctor._State(config=Config(platform="rhosp", cloud=CLOUD), cloud_auth=PASS)
+    io = DoctorIO(
+        passwd_home=lambda: "/agent-home",
+        venv_bin=lambda: str(venv_bin),
+        getenv=lambda name: None,
+        run_fn=_fake_run(calls),
+    )
+    assert doctor.check_credential_role(io, state).state == PASS
+    assert doctor.check_credential_expiry(io, state).state == PASS
+    assert doctor.check_credential_role(io, state).state == PASS
+    assert len(_cred_calls(calls)) == 1
+
+
+@pytest.mark.parametrize("cred", [TimeoutError("slow"), OSError(errno.EIO, "io"), (1, b"")])
+def test_failed_child_is_not_retried_by_credential_role(deploy, cred):
+    calls = []
+    results = _by_name(doctor.run_checks(_io(deploy, run_fn=_fake_run(calls, cred=cred))))
+    assert results["credential-expiry"].state == WARN
+    assert results["credential-role"] == CheckResult(
+        "credential-role", WARN, doctor.ROLE_UNREADABLE
+    )
+    assert len(_cred_calls(calls)) == 1
+
+
+@pytest.mark.parametrize("cloud_auth", [WARN, FAIL, None, "BOGUS"])
+def test_credential_role_without_cloud_auth_pass_runs_nothing(cloud_auth):
+    io = DoctorIO(
+        passwd_home=_fail_hard,
+        venv_bin=_fail_hard,
+        getenv=_fail_hard,
+        run_fn=_fail_hard,
+        stat_fn=_fail_hard,
+        access_fn=_fail_hard,
+        ssh_runner=_fail_hard,
+        load_config=_fail_hard,
+    )
+    result = doctor.check_credential_role(io, doctor._State(cloud_auth=cloud_auth))
+    assert result == CheckResult("credential-role", WARN, doctor.CREDENTIAL_SKIPPED)
+
+
+@pytest.mark.parametrize("auth", [(1, b""), TimeoutError("slow")])
+def test_credential_role_after_failed_cloud_auth_in_run_checks(deploy, auth):
+    calls = []
+    results = _by_name(doctor.run_checks(_io(deploy, run_fn=_fake_run(calls, auth=auth))))
+    assert results["credential-role"] == CheckResult(
+        "credential-role", WARN, doctor.CREDENTIAL_SKIPPED
+    )
+    assert _cred_calls(calls) == []
+
+
+@pytest.mark.parametrize(
+    "role, rules, state, hint",
+    [
+        ("reader", 0, PASS, "credential role: reader"),
+        ("reader", None, PASS, "credential role: reader"),
+        ("reader", 4, PASS, "credential role: reader"),
+        ("admin", 0, WARN, doctor.ROLE_ADMIN_NO_RULES),
+        ("admin", None, WARN, doctor.ROLE_ADMIN_NO_RULES),
+        ("admin", 1, WARN, doctor.ROLE_ADMIN_RULES),
+        ("admin", 25, WARN, doctor.ROLE_ADMIN_RULES),
+        ("member", 0, WARN, doctor.ROLE_MEMBER),
+        ("member", 3, WARN, doctor.ROLE_MEMBER),
+        ("unknown", 0, WARN, doctor.ROLE_UNKNOWN),
+    ],
+)
+def test_credential_role_verdicts(venv_bin, role, rules, state, hint):
+    out = _cred_out(30 * 86400, role=role, access_rules=rules)
+    result = _role(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert result == CheckResult("credential-role", state, hint)
+    _assert_no_cred_leak([result])
+
+
+def test_credential_role_admin_hints():
+    for hint in (doctor.ROLE_ADMIN_NO_RULES, doctor.ROLE_ADMIN_RULES):
+        assert "admin (read-only enforced by ostack-agent)" in hint
+    assert "without server-side access rules" in doctor.ROLE_ADMIN_NO_RULES
+    assert "cannot be verified" in doctor.ROLE_ADMIN_RULES
+    assert "cannot tell" in doctor.ROLE_UNREADABLE
+    assert "README step 2" in doctor.ROLE_MEMBER
+
+
+BAD_ROLE_OUTPUTS = [
+    b"",
+    b"not json",
+    b"[]",
+    b"null",
+    json.dumps([{"role": "reader", "access_rules": 0}]).encode(),
+    json.dumps({"role": "reader"}).encode(),
+    json.dumps({"access_rules": 0}).encode(),
+    _cred_out(1, role="Reader"),
+    _cred_out(1, role="READER"),
+    _cred_out(1, role=" reader"),
+    _cred_out(1, role=LEAKMARK),
+    _cred_out(1, role=None),
+    _cred_out(1, role=["reader"]),
+    _cred_out(1, role=1),
+    _cred_out(1, access_rules=True),
+    _cred_out(1, access_rules=False),
+    _cred_out(1, access_rules=-1),
+    _cred_out(1, access_rules=1.0),
+    _cred_out(1, access_rules="0"),
+    _cred_out(1, access_rules=[{"path": f"/{LEAKMARK}"}]),
+    _cred_out(1, access_rules={"n": 1}),
+    b"\xff\xfe" + _cred_out(1),
+    b"[" * 5000,
+    _cred_out(1)[:-1],
+]
+
+
+@pytest.mark.parametrize("out", BAD_ROLE_OUTPUTS)
+def test_credential_role_bad_output_is_a_fixed_warn(venv_bin, out):
+    result = _role(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert result == CheckResult("credential-role", WARN, doctor.ROLE_UNREADABLE)
+    _assert_no_cred_leak([result])
+
+
+@pytest.mark.parametrize("code", [1, 2, -9])
+def test_credential_role_nonzero_exit_is_a_warn(venv_bin, code):
+    result = _role(venv_bin, run_fn=_fake_run(cred=(code, _cred_out(1, role="reader"))))
+    assert result == CheckResult("credential-role", WARN, doctor.ROLE_UNREADABLE)
+
+
+@pytest.mark.parametrize(
+    "exc", [TimeoutError("slow"), FileNotFoundError(errno.ENOENT, "gone"), OSError(errno.EIO, "x")]
+)
+def test_credential_role_runner_errors_are_a_warn(venv_bin, exc):
+    result = _role(venv_bin, run_fn=_fake_run(cred=exc))
+    assert result == CheckResult("credential-role", WARN, doctor.ROLE_UNREADABLE)
+
+
+def test_credential_role_ignores_other_fields(venv_bin):
+    out = _cred_out(-5, expires_at="planted", secret=LEAK_SECRET, roles=[LEAKMARK])
+    result = _role(venv_bin, run_fn=_fake_run(cred=(0, out)))
+    assert result == CheckResult("credential-role", PASS, "credential role: reader")
+    _assert_no_cred_leak([result])
+
+
+def test_cli_admin_credential_is_a_warn_and_exits_zero(env, monkeypatch):
+    out = _cred_out(30 * 86400, role="admin", access_rules=0)
+    monkeypatch.setattr(doctor, "run_process", _fake_run(cred=(0, out)))
+    result = _doctor(env)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[4] == f"WARN  credential-role  {doctor.ROLE_ADMIN_NO_RULES}"
+    data = json.loads(_doctor(env, ["--json"]).stdout)
+    (entry,) = [c for c in data["checks"] if c["name"] == "credential-role"]
+    assert entry == {"name": "credential-role", "state": "WARN", "hint": doctor.ROLE_ADMIN_NO_RULES}
+    assert data["summary"] == {"pass": 11, "warn": 1, "fail": 0}
+    for text in (result.stdout, json.dumps(data)):
+        assert LEAKMARK not in text and LEAK_SECRET not in text
+
+
+def test_doctor_role_classes_match_the_credentials_module():
+    """doctor keeps its own copy (no ``api`` import); it must not drift."""
+    from ostack_agent.api import credentials
+
+    assert doctor._ROLE_CLASSES == credentials.ROLE_CLASSES

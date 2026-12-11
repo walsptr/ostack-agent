@@ -45,6 +45,17 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
   source of truth), never again here. A really expired credential usually
   makes ``cloud-auth`` fail first, so the ``FAIL`` here catches a race.
   Skipped (``WARN``, no process) unless ``cloud-auth`` is ``PASS``;
+- ``credential-role``: the role class of the reader credential, from the
+  SAME child run as ``credential-expiry`` (:func:`_credential_child` keeps
+  its exit code and stdout in :class:`_State`: one process for both
+  checks). Only ``role`` (exactly ``admin``, ``member``, ``reader`` or
+  ``unknown``) and ``access_rules`` (an ``int`` that is not a ``bool``,
+  ``>= 0``, or ``null``) are read (:func:`_parse_role`); any other shape, a
+  non-zero exit, a timeout or a start error is a ``WARN`` with the fixed
+  :data:`ROLE_UNREADABLE`. ``reader`` is a ``PASS``; ``admin`` is always a
+  ``WARN`` (``read-only enforced by ostack-agent``; access rules, when set,
+  cannot be verified from the client), ``member`` and ``unknown`` are a
+  ``WARN``. Skipped (``WARN``, no process) unless ``cloud-auth`` is ``PASS``;
 - ``profile``: the deploy root (from the config, else
   :data:`ostack_agent.launcher.DEFAULT_DEPLOY_ROOT`) with its skills
   directory, the runtime profile (not a symlink, a regular file, sha256 =
@@ -93,8 +104,9 @@ local processes are the five fixed argument lists above, started by
 :func:`run_process` (no shell, no stdin, stderr discarded,
 :data:`RUN_TIMEOUT` or :data:`CLOUD_AUTH_TIMEOUT`, an explicit minimal
 environment, never ``os.environ``); their output is never shown, only a
-validated version number or remaining time. The network access to the
-cloud of ``cloud-auth`` and ``credential-expiry`` happens only in their
+validated version number, remaining time or role class. The network access
+to the cloud of ``cloud-auth``, ``credential-expiry`` and ``credential-role``
+happens only in their
 child processes (the read tool), never
 in this process: no OpenStack library is imported here. The ``nodes``
 check runs ssh through the runner of the read tool
@@ -254,6 +266,24 @@ CREDENTIAL_NEVER = "reader credential never expires; create an expiring one (REA
 CREDENTIAL_UNKNOWN = (
     "reader credential expiry is unknown; run 'ostack info credential' as the agent user"
 )
+ROLE_UNREADABLE = "cannot tell the credential role; run 'ostack info credential' as the agent user"
+ROLE_READER = "credential role: reader"
+ROLE_ADMIN_NO_RULES = (
+    "credential role: admin (read-only enforced by ostack-agent), without server-side "
+    "access rules; an operator creates a reader credential (README step 2)"
+)
+ROLE_ADMIN_RULES = (
+    "credential role: admin (read-only enforced by ostack-agent), with access rules whose "
+    "server-side enforcement cannot be verified here; prefer a reader credential (README step 2)"
+)
+ROLE_MEMBER = (
+    "credential role: member (may write through the API); an operator creates a reader "
+    "credential (README step 2)"
+)
+ROLE_UNKNOWN = (
+    "credential role: unknown (no reader, member or admin role in the token); "
+    "an operator creates a reader credential (README step 2)"
+)
 PROFILE_OK = "deploy root, skills and runtime profile match this version"
 PROFILE_NO_ROOT = "deploy root or its .claude/skills directory is missing; check deploy_root"
 PROFILE_BAD = (
@@ -408,6 +438,9 @@ class _State:
     config: Optional[Config] = None
     clouds: Optional[str] = None  # the state of the ``clouds`` check
     cloud_auth: Optional[str] = None  # the state of the ``cloud-auth`` check
+    # The one ``ostack info credential --json`` child of credential-expiry
+    # and credential-role (see _credential_child); None = not run yet.
+    credential_child: Optional[Tuple[str, Optional[int], Optional[bytes]]] = None
 
 
 def check_config(io: DoctorIO, state: _State) -> CheckResult:
@@ -582,6 +615,15 @@ def _cloud_auth_result(io: DoctorIO, state: _State) -> CheckResult:
 _NO_SECONDS = ("never", "unknown")
 
 
+def _json_object(out: bytes) -> Optional[Dict[str, Any]]:
+    """One JSON object of UTF-8 ``out``, else None."""
+    try:
+        data = json.loads(out.decode("utf-8"))
+    except (ValueError, RecursionError):  # UnicodeDecodeError, JSONDecodeError
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _parse_expiry(out: bytes) -> Optional[Any]:
     """``expires_in_seconds`` (an ``int``), ``"never"``, ``"unknown"`` or None (invalid).
 
@@ -589,11 +631,8 @@ def _parse_expiry(out: bytes) -> Optional[Any]:
     (not UTF-8, not one JSON object, a ``bool``/float/string, ``null`` with
     another ``expires_at``) is invalid.
     """
-    try:
-        data = json.loads(out.decode("utf-8"))
-    except (ValueError, RecursionError):  # UnicodeDecodeError, JSONDecodeError
-        return None
-    if not isinstance(data, dict):
+    data = _json_object(out)
+    if data is None:
         return None
     seconds = data.get("expires_in_seconds")
     if seconds is None:
@@ -620,23 +659,57 @@ def _format_remaining(seconds: int) -> str:
     return f"{secs}s"
 
 
-def check_credential_expiry(io: DoctorIO, state: _State) -> CheckResult:
-    name = "credential-expiry"
+#: Outcomes of the one ``ostack info credential --json`` child.
+_CHILD_SKIPPED = "skipped"
+_CHILD_TIMED_OUT = "timed-out"
+_CHILD_NOT_STARTED = "not-started"
+_CHILD_DONE = "done"
+
+#: The values of ``role`` in ``ostack info credential --json``.
+_ROLE_CLASSES = ("admin", "member", "reader", "unknown")
+
+
+def _run_credential_child(
+    io: DoctorIO, state: _State
+) -> Tuple[str, Optional[int], Optional[bytes]]:
     if state.cloud_auth != PASS:
-        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)  # no process
+        return _CHILD_SKIPPED, None, None  # no process
     home = io.passwd_home()
     tool = _ostack_tool(io)
     if not isinstance(home, str) or not os.path.isabs(home) or tool is None:
-        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)
+        return _CHILD_SKIPPED, None, None
     argv = [tool, *CREDENTIAL_EXPIRY_ARGS]
     env = _cloud_auth_env(os.path.normpath(home), io.getenv(CONFIG_ENV_VAR))
     try:
         code, out = io.run_fn(argv, env, timeout=CLOUD_AUTH_TIMEOUT)
     except TimeoutError:
-        return CheckResult(name, WARN, CREDENTIAL_TIMED_OUT.format(seconds=CLOUD_AUTH_TIMEOUT))
+        return _CHILD_TIMED_OUT, None, None
     except OSError:
+        return _CHILD_NOT_STARTED, None, None
+    return _CHILD_DONE, code, out if isinstance(out, bytes) else None
+
+
+def _credential_child(io: DoctorIO, state: _State) -> Tuple[str, Optional[int], Optional[bytes]]:
+    """``(outcome, exit code, stdout)`` of the one credential child, run at most once.
+
+    ``credential-expiry`` and ``credential-role`` share the result kept in
+    ``state``: the second caller never starts a process.
+    """
+    if state.credential_child is None:
+        state.credential_child = _run_credential_child(io, state)
+    return state.credential_child
+
+
+def check_credential_expiry(io: DoctorIO, state: _State) -> CheckResult:
+    name = "credential-expiry"
+    outcome, code, out = _credential_child(io, state)
+    if outcome == _CHILD_SKIPPED:
+        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)
+    if outcome == _CHILD_TIMED_OUT:
+        return CheckResult(name, WARN, CREDENTIAL_TIMED_OUT.format(seconds=CLOUD_AUTH_TIMEOUT))
+    if outcome == _CHILD_NOT_STARTED:
         return CheckResult(name, WARN, CLOUD_AUTH_NOT_STARTED)
-    if code != 0 or not isinstance(out, bytes):
+    if code != 0 or out is None:
         return CheckResult(name, WARN, CREDENTIAL_UNREADABLE)
     expiry = _parse_expiry(out)
     if expiry is None:
@@ -651,6 +724,50 @@ def check_credential_expiry(io: DoctorIO, state: _State) -> CheckResult:
     if expiry < CREDENTIAL_WARN_SECONDS:
         return CheckResult(name, WARN, CREDENTIAL_SOON.format(remaining=remaining))
     return CheckResult(name, PASS, CREDENTIAL_OK.format(remaining=remaining))
+
+
+def _parse_role(out: bytes) -> Optional[Tuple[str, Optional[int]]]:
+    """``(role, access_rules)`` of ``ostack info credential --json``, else None.
+
+    Only ``role`` (exactly one of :data:`_ROLE_CLASSES`) and ``access_rules``
+    (present; an ``int`` that is not a ``bool`` and ``>= 0``, or ``null``)
+    are read; any other shape is invalid.
+    """
+    data = _json_object(out)
+    if data is None or "access_rules" not in data:
+        return None
+    role = data.get("role")
+    if not isinstance(role, str) or role not in _ROLE_CLASSES:
+        return None
+    rules = data["access_rules"]
+    if rules is None:
+        return role, None
+    if isinstance(rules, bool) or not isinstance(rules, int) or rules < 0:
+        return None
+    return role, rules
+
+
+def check_credential_role(io: DoctorIO, state: _State) -> CheckResult:
+    name = "credential-role"
+    outcome, code, out = _credential_child(io, state)
+    if outcome == _CHILD_SKIPPED:
+        return CheckResult(name, WARN, CREDENTIAL_SKIPPED)
+    if outcome != _CHILD_DONE or code != 0 or out is None:
+        return CheckResult(name, WARN, ROLE_UNREADABLE)
+    parsed = _parse_role(out)
+    if parsed is None:
+        return CheckResult(name, WARN, ROLE_UNREADABLE)
+    role, rules = parsed
+    if role == "reader":
+        return CheckResult(name, PASS, ROLE_READER)
+    if role == "admin":
+        # Always a WARN: access rules are enforced (or not) by each service's
+        # keystonemiddleware, which this client cannot verify.
+        hint = ROLE_ADMIN_RULES if rules else ROLE_ADMIN_NO_RULES
+        return CheckResult(name, WARN, hint)
+    if role == "member":
+        return CheckResult(name, WARN, ROLE_MEMBER)
+    return CheckResult(name, WARN, ROLE_UNKNOWN)
 
 
 def _profile_kwargs(io: DoctorIO) -> dict:
@@ -822,6 +939,7 @@ CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("clouds", check_clouds),
     ("cloud-auth", check_cloud_auth),
     ("credential-expiry", check_credential_expiry),
+    ("credential-role", check_credential_role),
     ("profile", check_profile),
     ("nodes", check_nodes),
     ("provider-cli", check_provider_cli),

@@ -620,7 +620,9 @@ def _info_credential(resource_id: Optional[str], json_out: bool) -> None:
     cloud = _open_cloud()
     user_id, credential_id = _current_credential_ids(cloud)
     record = cloud.identity.get_application_credential(user_id, credential_id)
-    view = credential_fields.credential_view(record, credential_now_fn)
+    # Role names of the same token (no extra API call); only their class is shown.
+    role_names = cloud.current_role_names()
+    view = credential_fields.credential_view(record, credential_now_fn, role_names)
     if json_out:
         _emit(render_json({key: view[key] for key in credential_fields.JSON_FIELDS}))
     else:
@@ -725,8 +727,9 @@ def info(
         help=(
             "Resource ID. For quota: a project ID (default: current project); "
             "the project is not verified, an unknown ID shows default quotas. "
-            "credential takes no ID: it shows id, name and expiry of the "
-            "application credential the configured cloud uses."
+            "credential takes no ID: it shows id, name, expiry, role class "
+            "(admin, member, reader or unknown) and the number of access rules "
+            "of the application credential the configured cloud uses."
         ),
     ),
     json_out: bool = JsonOpt,

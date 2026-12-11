@@ -2,8 +2,12 @@
 
 Pure: no I/O, no clock read unless the default ``now_fn`` is used. Only the
 allowlisted fields :data:`FIELDS` (plus ``expires_in_seconds`` in JSON) ever
-leave this module; ``secret``, ``roles``, ``access_rules``, ``description``,
-``project_id`` and ``user_id`` of the Keystone record are dropped.
+leave this module; ``secret``, ``roles``, ``description``, ``project_id`` and
+``user_id`` of the Keystone record are dropped, and of ``access_rules`` only
+the number of rules is kept (never a path, method or service).
+
+``role`` is the class of the token's role names (:func:`role_class`):
+exactly one of :data:`ROLE_CLASSES`; a raw role name is never shown.
 
 ``expires_at`` is normalized to ISO8601 UTC (``YYYY-MM-DDTHH:MM:SSZ``):
 Keystone returns a naive UTC timestamp (``2027-01-15T08:30:00.000000``);
@@ -15,21 +19,43 @@ raw value is never shown.
 import datetime
 import math
 import re
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
 __all__ = [
     "FIELDS",
     "JSON_FIELDS",
     "NEVER",
+    "ROLE_CLASSES",
     "UNKNOWN",
+    "access_rules_count",
     "credential_view",
     "format_remaining",
     "parse_expires_at",
+    "role_class",
     "utc_now",
 ]
 
-FIELDS = ("id", "name", "expires_at", "expires_in")
-JSON_FIELDS = FIELDS + ("expires_in_seconds",)
+#: Text output fields, in order (the first four are unchanged since M5.4).
+FIELDS = ("id", "name", "expires_at", "expires_in", "role", "access_rules")
+#: JSON keys, in order (``expires_in_seconds`` is JSON only).
+JSON_FIELDS = (
+    "id",
+    "name",
+    "expires_at",
+    "expires_in",
+    "expires_in_seconds",
+    "role",
+    "access_rules",
+)
+
+ROLE_ADMIN = "admin"
+ROLE_MEMBER = "member"
+ROLE_READER = "reader"
+ROLE_UNKNOWN = "unknown"
+#: Every value of ``role``.
+ROLE_CLASSES = (ROLE_ADMIN, ROLE_MEMBER, ROLE_READER, ROLE_UNKNOWN)
+#: Role names counted as ``member`` (``_member_`` is the legacy name).
+_MEMBER_NAMES = frozenset(("member", "_member_"))
 
 NEVER = "never"
 UNKNOWN = "unknown"
@@ -127,12 +153,50 @@ def _text(value: Any) -> Optional[str]:
     return text[:_MAX_TEXT_LEN] or None
 
 
-def credential_view(record: Mapping[str, Any], now_fn: NowFn = utc_now) -> Dict[str, Any]:
+def role_class(names: Iterable[Any]) -> str:
+    """The class of a token's role names: one of :data:`ROLE_CLASSES`.
+
+    ``admin`` when ``admin`` is present; else ``member`` when ``member`` or
+    ``_member_`` is; else ``reader`` when ``reader`` is; else ``unknown``
+    (also for no names). Names are compared exactly (case-sensitive, as
+    already stripped by ``ReadOnlyCloud.current_role_names``); values that
+    are not strings are ignored.
+    """
+    found = {name for name in names if isinstance(name, str)}
+    if ROLE_ADMIN in found:
+        return ROLE_ADMIN
+    if found & _MEMBER_NAMES:
+        return ROLE_MEMBER
+    if ROLE_READER in found:
+        return ROLE_READER
+    return ROLE_UNKNOWN
+
+
+def access_rules_count(record: Mapping[str, Any]) -> Optional[int]:
+    """Number of access rules of the record; never their content.
+
+    A list gives its length, a missing key or ``None`` gives ``0`` (no
+    rules); any other type gives ``None`` (shown as ``-``, never guessed).
+    """
+    rules = record.get("access_rules")
+    if rules is None:
+        return 0
+    if isinstance(rules, list):
+        return len(rules)
+    return None
+
+
+def credential_view(
+    record: Mapping[str, Any],
+    now_fn: NowFn = utc_now,
+    role_names: Iterable[Any] = (),
+) -> Dict[str, Any]:
     """Allowlisted fields of one application credential record.
 
     Keys are :data:`JSON_FIELDS` in order; text output shows :data:`FIELDS`.
     ``expires_in_seconds`` is negative once expired and ``None`` for
-    ``never``/``unknown``.
+    ``never``/``unknown``. ``role`` is :func:`role_class` of ``role_names``
+    (the token's role names), ``access_rules`` is :func:`access_rules_count`.
     """
     expires_at, expires_in, seconds = _expiry(record.get("expires_at"), now_fn)
     return {
@@ -141,4 +205,6 @@ def credential_view(record: Mapping[str, Any], now_fn: NowFn = utc_now) -> Dict[
         "expires_at": expires_at,
         "expires_in": expires_in,
         "expires_in_seconds": seconds,
+        "role": role_class(role_names),
+        "access_rules": access_rules_count(record),
     }

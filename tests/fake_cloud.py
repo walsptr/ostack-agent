@@ -561,10 +561,14 @@ class FakeAccess:
     """Mimics a keystoneauth ``AccessInfoV3`` (only the attributes read)."""
 
     def __init__(
-        self, user_id: Any = TOKEN_USER_ID, application_credential_id: Any = TOKEN_APP_CREDENTIAL_ID
+        self,
+        user_id: Any = TOKEN_USER_ID,
+        application_credential_id: Any = TOKEN_APP_CREDENTIAL_ID,
+        role_names: Any = ("reader",),
     ) -> None:
         self.user_id = user_id
         self.application_credential_id = application_credential_id
+        self.role_names = role_names
 
 
 class FakeAuth:

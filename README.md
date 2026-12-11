@@ -1949,7 +1949,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack info volume [id] [--all-projects]` | volume list (current project, or every project with `--all-projects`), or details of one volume by ID or name |
 | `ostack info flavor [id]` | flavor list, or details of one flavor by ID or name with its extra specs (traits, aggregates, resources) |
 | `ostack info quota [project_id]` | compute, network and volume quota (limit, in use, reserved) of the current or given project |
-| `ostack info credential` | id, name and expiry (`expires_at`, `expires_in`) of the application credential the configured `cloud` uses; takes no ID |
+| `ostack info credential` | id, name, expiry (`expires_at`, `expires_in`), role class (`admin`/`member`/`reader`/`unknown`) and number of access rules of the application credential the configured `cloud` uses; takes no ID |
 | `ostack events server <id>` | instance actions of a server (by ID or name) including request_id |
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
@@ -1960,7 +1960,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry through `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras, `C.UTF-8` locale for the install scripts): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true`, `claude --version` and `LC_ALL=C.UTF-8 /usr/bin/locale charmap` are started, no write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry and role class through one `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras, `C.UTF-8` locale for the install scripts): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true`, `claude --version` and `LC_ALL=C.UTF-8 /usr/bin/locale charmap` are started, no write; exit 1 when a check fails |
 | `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
 | `ostack-agent --version` | package version, plus `(commit <hash>)` when the build wrote `src/ostack_agent/BUILD_COMMIT`; no process, no network, no write |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
@@ -2411,14 +2411,23 @@ With access rules (path (a) of the setup) the credential needs the `identity`
 rule `GET /v3/users/*/application_credentials/*` from
 [`access-rules.example.yaml`](access-rules.example.yaml).
 
-Only `id`, `name`, `expires_at` and `expires_in` are printed; `secret`,
-`roles`, `access_rules`, `description`, `project_id` and `user_id` never are.
+Only `id`, `name`, `expires_at`, `expires_in`, `role` and `access_rules` are
+printed; `secret`, `roles`, `description`, `project_id` and `user_id` never
+are. `role` is the class of the token's role names (Keystone includes implied
+roles), taken from the same token without another API call: `admin` when
+`admin` is present, else `member` when `member` or `_member_` is, else
+`reader` when `reader` is, else `unknown` (exact, case-sensitive names; a raw
+role name is never shown). `access_rules` is only the number of access rules
+of the credential (`0` without rules, `-` when Keystone's value is not a
+list); no path, method or service of a rule is ever shown.
 `expires_at` is ISO8601 UTC (`never` when the credential has no expiry,
 `unknown` when Keystone's value cannot be parsed; the raw value is not
 shown). `expires_in` is the time left (`3d 4h`, `5h 10m`, `42m`, `30s`),
 `expired` once it is past, `-` for `never`/`unknown`. `--json` prints one
-object with the same keys plus `expires_in_seconds` (an integer, negative
-once expired, `null` for `never`/`unknown`).
+object with the keys `id`, `name`, `expires_at`, `expires_in`,
+`expires_in_seconds` (an integer, negative once expired, `null` for
+`never`/`unknown`), `role` and `access_rules` (an integer, `null` instead of
+`-`).
 
 ```console
 $ ostack info credential
@@ -2426,9 +2435,11 @@ id: a1b2c3d4e5f60718293a4b5c6d7e8f90
 name: ostack-agent-reader
 expires_at: 2027-01-15T08:30:00Z
 expires_in: 3d 4h
+role: reader
+access_rules: 1
 
 $ ostack info credential --json
-{"id": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "name": "ostack-agent-reader", "expires_at": "2027-01-15T08:30:00Z", "expires_in": "3d 4h", "expires_in_seconds": 274200}
+{"id": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "name": "ostack-agent-reader", "expires_at": "2027-01-15T08:30:00Z", "expires_in": "3d 4h", "expires_in_seconds": 274200, "role": "reader", "access_rules": 1}
 ```
 
 Exit 1 with one stderr line when the `cloud` does not use an application
@@ -3584,6 +3595,7 @@ PASS  config  config.yaml is valid
 PASS  clouds  clouds.yaml is private to this user and has the entry 'overcloud-reader'
 PASS  cloud-auth  authenticated and read quotas with cloud 'overcloud-reader'
 PASS  credential-expiry  reader credential expires in 87d 3h
+PASS  credential-role  credential role: reader
 PASS  profile  deploy root, skills and runtime profile match this version
 PASS  nodes  all 3 node(s) answer the node wrapper (protocol 2)
 PASS  provider-cli  provider CLI: installed (version 2.1.7)
@@ -3591,7 +3603,7 @@ PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack 
 PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
 PASS  locale  C.UTF-8 locale is available (needed by Ansible in the install scripts)
-doctor: 10 pass, 1 warn, 0 fail
+doctor: 11 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
@@ -3657,6 +3669,20 @@ The checks, always in this order:
   tool that cannot be started, an `unknown` expiry or any other output is
   a `WARN` with a fixed hint: authentication already works. A credential
   that has really expired usually makes `cloud-auth` fail first.
+- `credential-role`: the role class of the reader credential, read from the
+  output of the SAME `ostack info credential --json` child as
+  `credential-expiry` (one process for both checks; skipped as a `WARN`
+  without a process unless `cloud-auth` is `PASS`). Only `role` (exactly
+  `admin`, `member`, `reader` or `unknown`) and `access_rules` (a count or
+  `null`) are read. `reader` is `PASS` ("credential role: reader").
+  `admin` is always a `WARN`: "credential role: admin (read-only enforced
+  by ostack-agent)", without server-side access rules, or with access rules
+  whose enforcement cannot be verified from the client (each service
+  enforces them only when its `[keystone_authtoken] service_type` is set).
+  `member` (may write through the API) and `unknown` are a `WARN` too: an
+  operator creates a reader credential (step 2). A child that failed, timed
+  out or printed anything else is a `WARN` "cannot tell the credential
+  role". The read tool still refuses every write, whatever the role.
 - `profile`: the deploy root (`deploy_root` from `config.yaml`, else
   `~/ostack-agent`) and its `.claude/skills` exist; the runtime profile
   `runtime/claude-settings.json` is a regular file (not a symlink) equal to
@@ -3728,7 +3754,8 @@ The checks, always in this order:
 itself. Network access happens only in child processes: the
 `ssh ... version` of the `nodes` check (through the `ssh` client like
 `ostack node`), the `ostack info quota` of the `cloud-auth` check and the
-`ostack info credential --json` of the `credential-expiry` check (the
+`ostack info credential --json` of the `credential-expiry` and
+`credential-role` checks (one child for both; the
 read tool connects to Keystone and the quota APIs of the cloud; `doctor`
 imports no OpenStack library). Besides those it starts only three fixed
 commands, `/usr/bin/sudo -n true`,

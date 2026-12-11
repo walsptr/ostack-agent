@@ -39,8 +39,9 @@ HIDDEN = (
     SECRET,
     "secret",
     "roles",
-    "access_rules",
     "/v2.1/servers",
+    "compute",
+    "GET",
     "description",
     "fictional",
     "project_id",
@@ -202,6 +203,7 @@ def test_credentials_module_is_pure() -> None:
         "typing.Any",
         "typing.Callable",
         "typing.Dict",
+        "typing.Iterable",
         "typing.Mapping",
         "typing.Optional",
         "typing.Tuple",
@@ -370,6 +372,8 @@ def test_credential_text(conn: FakeConnection) -> None:
         "name: ostack-agent-reader",
         "expires_at: 2027-01-15T08:30:00Z",
         "expires_in: 3d 4h",
+        "role: reader",
+        "access_rules: 1",
     ]
     assert result.stderr == ""
     _hidden(result.output)
@@ -389,7 +393,10 @@ def test_credential_json(conn: FakeConnection) -> None:
         "expires_at": "2027-01-15T08:30:00Z",
         "expires_in": "3d 4h",
         "expires_in_seconds": 3 * 86400 + 4 * 3600 + 10 * 60,
+        "role": "reader",
+        "access_rules": 1,
     }
+    assert list(data) == list(cr.JSON_FIELDS)
     _hidden(result.output)
 
 
@@ -489,3 +496,159 @@ def test_credential_token_error(conn: FakeConnection) -> None:
     assert result.exit_code == ERROR_EXIT
     assert "FakeFixtureSecret8" not in result.output
     assert conn.identity.calls == []
+
+
+# --- role class and access rules (R4-e5a) ----------------------------------
+
+LEAKMARK = "LEAKMARK-planted-rule"
+
+
+@pytest.mark.parametrize(
+    "names,expected",
+    [
+        ((), "unknown"),
+        (("admin",), "admin"),
+        (("admin", "member", "reader"), "admin"),
+        (("admin", "reader"), "admin"),
+        (("member",), "member"),
+        (("_member_",), "member"),
+        (("member", "reader"), "member"),
+        (("_member_", "reader"), "member"),
+        (("reader",), "reader"),
+        (("reader", "load-balancer_observer"), "reader"),
+        (("Admin",), "unknown"),
+        (("ADMIN", "Reader", "Member"), "unknown"),
+        ((" admin ",), "unknown"),
+        (("admin2", "readers", "member_"), "unknown"),
+        (("heat_stack_owner", "swiftoperator"), "unknown"),
+        (("password=FakeFixtureSecret8",), "unknown"),
+        ((None, 1, ["admin"]), "unknown"),
+        ([b"admin"], "unknown"),
+        (iter(["reader"]), "reader"),
+    ],
+)
+def test_role_class_table(names: Any, expected: str) -> None:
+    assert cr.role_class(names) == expected
+
+
+def test_role_classes_constant() -> None:
+    assert cr.ROLE_CLASSES == ("admin", "member", "reader", "unknown")
+
+
+@pytest.mark.parametrize(
+    "record,expected",
+    [
+        ({}, 0),
+        ({"access_rules": None}, 0),
+        ({"access_rules": []}, 0),
+        ({"access_rules": [{"path": "/x"}]}, 1),
+        ({"access_rules": [{}, {}, {}]}, 3),
+        ({"access_rules": "rules"}, None),
+        ({"access_rules": {"path": "/x"}}, None),
+        ({"access_rules": ({"path": "/x"},)}, None),
+        ({"access_rules": 2}, None),
+        ({"access_rules": True}, None),
+        ({"access_rules": False}, None),
+    ],
+)
+def test_access_rules_count(record: Any, expected: Any) -> None:
+    assert cr.access_rules_count(record) == expected
+    assert cr.credential_view(record, lambda: NOW)["access_rules"] == expected
+
+
+def test_view_role_from_names_and_default() -> None:
+    assert cr.credential_view({}, lambda: NOW)["role"] == "unknown"
+    assert cr.credential_view({}, lambda: NOW, ("admin", "reader"))["role"] == "admin"
+
+
+def test_view_never_leaks_access_rule_content() -> None:
+    record = {
+        "access_rules": [
+            {"path": f"/{LEAKMARK}/path", "method": "GET", "service": f"{LEAKMARK}-service"},
+            {"id": f"{LEAKMARK}-id", "path": "/v2.1/servers/*", "service": "compute"},
+        ],
+        "roles": [{"name": f"{LEAKMARK}-role"}],
+    }
+    view = cr.credential_view(record, lambda: NOW, (f"{LEAKMARK}-name",))
+    assert view["access_rules"] == 2 and view["role"] == "unknown"
+    assert LEAKMARK not in json.dumps(view)
+
+
+@pytest.mark.parametrize(
+    "names,role",
+    [
+        (("admin", "member", "reader"), "admin"),
+        (("_member_",), "member"),
+        (("reader",), "reader"),
+        ((), "unknown"),
+        (None, "unknown"),
+        ((f"{LEAKMARK}-name",), "unknown"),
+    ],
+)
+def test_credential_cli_role(conn: FakeConnection, names: Any, role: str) -> None:
+    conn.session.auth.access = FakeAccess(role_names=names)
+    text = _invoke(["info", "credential"])
+    assert text.exit_code == 0, text.output
+    assert f"role: {role}" in text.stdout.splitlines()
+    data = json.loads(_invoke(["info", "credential", "--json"]).stdout)
+    assert data["role"] == role
+    for output in (text.output, json.dumps(data)):
+        assert LEAKMARK not in output
+        if role != "admin":
+            assert "admin" not in output
+
+
+@pytest.mark.parametrize(
+    "rules,shown,value",
+    [
+        (None, "0", 0),
+        ([], "0", 0),
+        ([{"path": f"/{LEAKMARK}", "method": "GET", "service": f"{LEAKMARK}-svc"}] * 3, "3", 3),
+        (f"{LEAKMARK}-odd", "-", None),
+        ({"path": f"/{LEAKMARK}"}, "-", None),
+    ],
+)
+def test_credential_cli_access_rules(
+    conn: FakeConnection, rules: Any, shown: str, value: Any
+) -> None:
+    conn.identity._app_credentials[0]["access_rules"] = rules
+    text = _invoke(["info", "credential"])
+    assert f"access_rules: {shown}" in text.stdout.splitlines()
+    data = json.loads(_invoke(["info", "credential", "--json"]).stdout)
+    assert data["access_rules"] == value
+    assert LEAKMARK not in text.output and LEAKMARK not in json.dumps(data)
+
+
+def test_credential_cli_access_rules_missing_key(conn: FakeConnection) -> None:
+    del conn.identity._app_credentials[0]["access_rules"]
+    data = json.loads(_invoke(["info", "credential", "--json"]).stdout)
+    assert data["access_rules"] == 0
+
+
+def test_credential_cli_no_auth_plugin_for_roles_is_unknown(
+    conn: FakeConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ReadOnlyCloud, "current_role_names", lambda self: ())
+    data = json.loads(_invoke(["info", "credential", "--json"]).stdout)
+    assert data["role"] == "unknown"
+
+
+def test_credential_cli_role_read_error_is_the_api_error_path(
+    conn: FakeConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(self: Any) -> Any:
+        raise ApiError("role read failed password=FakeFixtureSecret8")
+
+    monkeypatch.setattr(ReadOnlyCloud, "current_role_names", fail)
+    result = _invoke(["info", "credential"])
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert "FakeFixtureSecret8" not in result.output
+
+
+def test_credential_cli_makes_no_extra_api_call(conn: FakeConnection) -> None:
+    conn.session.auth.access = FakeAccess(role_names=("admin",))
+    assert _invoke(["info", "credential"]).exit_code == 0
+    assert conn.identity.calls == ["get_application_credential"]
+    assert set(conn.session.auth.calls) == {"get_access"}
+    assert conn.identity.write_calls == []
