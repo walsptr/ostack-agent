@@ -39,7 +39,11 @@
 #     operator (never sudo), stdin /dev/null: first "--check --diff" for every
 #     group (output shown, then the PLAY RECAP lines), a y/N answer, the real
 #     run per group, then a second run per group whose PLAY RECAP must show
-#     changed=0 on every host. The ssh check of install.yml is skipped (the
+#     changed=0 on every host. When the check of every group exits 0 and
+#     shows only PLAY RECAP host lines with changed=0 (a rerun), a fixed
+#     "nothing to apply" line is printed instead: no second y/N, no real run
+#     and no second run (no PLAY RECAP or any other line: the y/N as above).
+#     The ssh check of install.yml is skipped (the
 #     agent known_hosts is written in step 5); doctor "nodes" (step 6) runs
 #     the same wrapper "version" request on every node
 #   --skip-nodes skips steps 2 and 3 (then --agent-addr is not allowed)
@@ -132,8 +136,10 @@ usage() {
     say "order: 1 setup-runtime-user.sh (with sudo), 2 node inventory"
     say "(ansible-inventory --graph: Controller and Compute* groups), 3 node wrapper"
     say "(node-wrapper/install.yml per group: --check --diff, then the real run and a"
-    say "second run that must report changed=0), 4 create-reader-credential.sh,"
-    say "5 write-agent-config.sh and write-agent-ssh-trust.sh, 6 ostack-agent doctor"
+    say "second run that must report changed=0; nothing is applied and no second y/N"
+    say "is asked when the check reports changed=0 on every host), 4"
+    say "create-reader-credential.sh, 5 write-agent-config.sh and"
+    say "write-agent-ssh-trust.sh, 6 ostack-agent doctor"
     say "(as $AGENT_USER), 7 prints the next steps."
     say "--agent-addr IPV4: IPv4 address of the agent host, the only source address"
     say "  allowed for the read-only ssh user on the nodes (required for steps 2-3)."
@@ -148,8 +154,9 @@ usage() {
     say "--claude-binary PATH, --claude-version V: passed to setup-runtime-user.sh."
     say "--wheelhouse DIR: passed to setup-runtime-user.sh (absolute path of an offline"
     say "  bundle from 'make wheelhouse'; that script checks it)."
-    say "Steps 2 and 3 each ask y/N on stdin; the confirmations of step 5 stay with its"
-    say "scripts. There is no option to skip them."
+    say "Steps 2 and 3 each ask y/N on stdin (step 3 only when the check reports a"
+    say "change); the confirmations of step 5 stay with its scripts. There is no"
+    say "option to skip them."
     say "Exit codes: 0 done, 1 a step failed, 2 usage error or wrong user."
 }
 
@@ -523,6 +530,33 @@ recap_lines() {
 readonly ANSI_RE=$'^(.*)\e\\[[0-9;]*m(.*)$'
 readonly RECAP_RE='^[^[:space:]]+[[:space:]]+:[[:space:]]+ok=[0-9]+[[:space:]]+changed=([0-9]+)([[:space:]]|$)'
 
+# Succeed only when the playbook output $1 has at least one PLAY RECAP host
+# line (recap_lines) with changed=0 (only zero digits, no arithmetic) on every one, and no other
+# non-blank line after PLAY RECAP (an unknown line never counts as unchanged).
+recap_unchanged() {
+    local line in_recap=0 other=0
+    local -a lines=() recap=()
+    mapfile -t lines < <(printf '%s' "$1")
+    for line in "${lines[@]}"; do
+        while [[ "$line" =~ $ANSI_RE ]]; do
+            line=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+        done
+        if [[ "$line" == "PLAY RECAP"* ]]; then
+            in_recap=1
+        elif [ "$in_recap" -eq 1 ] && [[ "$line" =~ [^[:space:]] ]] \
+            && ! [[ "$line" =~ $RECAP_RE ]]; then
+            other=1
+        fi
+    done
+    [ "$other" -eq 0 ] || return 1
+    mapfile -t recap < <(recap_lines "$1")
+    [ "${#recap[@]}" -gt 0 ] || return 1
+    for line in "${recap[@]}"; do
+        [[ "$line" =~ $RECAP_RE ]] || return 1
+        [[ "${BASH_REMATCH[1]}" =~ ^0+$ ]] || return 1
+    done
+}
+
 # Print captured output $1 as it was, with a final newline.
 show_output() {
     if [ -n "$1" ]; then
@@ -695,12 +729,16 @@ else
     # --- step 3: node wrapper (install.yml per group, as the operator) ----------------
     header 3 "node wrapper"
     summary=()
+    unchanged=1
     for group in "${TARGET_GROUPS[@]}"; do
         say "-- check: $group --"
         captured_playbook "$group" --check --diff
         show_output "$PLAYBOOK_OUT"
         if [ "$PLAYBOOK_RC" -ne 0 ]; then
             step_failed "$PLAYBOOK_RC" 3 "node wrapper"
+        fi
+        if ! recap_unchanged "$PLAYBOOK_OUT"; then
+            unchanged=0
         fi
         mapfile -t recap < <(recap_lines "$PLAYBOOK_OUT")
         if [ "${#recap[@]}" -eq 0 ]; then
@@ -714,38 +752,44 @@ else
     for line in "${summary[@]}"; do
         say "  $line"
     done
-    confirm "Apply node-wrapper/install.yml to these nodes?"
-    for group in "${TARGET_GROUPS[@]}"; do
-        say "-- apply: $group --"
-        rc=0
-        playbook "$group" || rc=$?
-        if [ "$rc" -ne 0 ]; then
-            step_failed "$rc" 3 "node wrapper"
-        fi
-    done
-    for group in "${TARGET_GROUPS[@]}"; do
-        say "-- second run: $group --"
-        captured_playbook "$group"
-        if [ "$PLAYBOOK_RC" -ne 0 ]; then
-            show_output "$PLAYBOOK_OUT"
-            step_failed "$PLAYBOOK_RC" 3 "node wrapper"
-        fi
-        mapfile -t recap < <(recap_lines "$PLAYBOOK_OUT")
-        if [ "${#recap[@]}" -eq 0 ]; then
-            fail 1 "step 3 (node wrapper) not idempotent: no PLAY RECAP in the second run of $group"
-        fi
-        changed=0
-        for line in "${recap[@]}"; do
-            say "  $line"
-            [[ "$line" =~ $RECAP_RE ]]
-            if [ "$((10#${BASH_REMATCH[1]}))" -ne 0 ]; then
-                changed=1
+    if [ "$unchanged" -eq 1 ]; then
+        # Every host of every group already matches: nothing to apply, so no
+        # prompt, no real run and no second run.
+        say "node wrapper: --check reported changed=0 on every host; nothing to apply"
+    else
+        confirm "Apply node-wrapper/install.yml to these nodes?"
+        for group in "${TARGET_GROUPS[@]}"; do
+            say "-- apply: $group --"
+            rc=0
+            playbook "$group" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                step_failed "$rc" 3 "node wrapper"
             fi
         done
-        if [ "$changed" -ne 0 ]; then
-            fail 1 "step 3 (node wrapper) not idempotent: the second run of $group reported changes"
-        fi
-    done
+        for group in "${TARGET_GROUPS[@]}"; do
+            say "-- second run: $group --"
+            captured_playbook "$group"
+            if [ "$PLAYBOOK_RC" -ne 0 ]; then
+                show_output "$PLAYBOOK_OUT"
+                step_failed "$PLAYBOOK_RC" 3 "node wrapper"
+            fi
+            mapfile -t recap < <(recap_lines "$PLAYBOOK_OUT")
+            if [ "${#recap[@]}" -eq 0 ]; then
+                fail 1 "step 3 (node wrapper) not idempotent: no PLAY RECAP in the second run of $group"
+            fi
+            changed=0
+            for line in "${recap[@]}"; do
+                say "  $line"
+                [[ "$line" =~ $RECAP_RE ]]
+                if ! [[ "${BASH_REMATCH[1]}" =~ ^0+$ ]]; then
+                    changed=1
+                fi
+            done
+            if [ "$changed" -ne 0 ]; then
+                fail 1 "step 3 (node wrapper) not idempotent: the second run of $group reported changes"
+            fi
+        done
+    fi
 fi
 
 # --- step 4: reader credential (as the operator) ---------------------------------

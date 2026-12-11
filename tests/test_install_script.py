@@ -152,8 +152,9 @@ print("PLAY [Install ostack-node-wrapper] ***")
 print(phase + "-" + group + "-output")
 if flag("pb_" + phase + "_big"):
     sys.stdout.write("x" * (8 * 1024 * 1024 + 1))
-if not flag("pb_" + phase + "_norecap"):
+if not flag("pb_" + phase + "_norecap") and not flag("pb_" + phase + "_norecap_" + group):
     changed = value("pb_" + phase + "_changed", "0" if phase == "rerun" else "2")
+    changed = value("pb_" + phase + "_changed_" + group, changed)
     esc = "\x1b[0;33m" if flag("pb_color") else ""
     end = "\x1b[0m" if flag("pb_color") else ""
     print("")
@@ -163,6 +164,8 @@ if not flag("pb_" + phase + "_norecap"):
     print(esc + group.lower() + "-node-0" + end + "        : ok=9    " + esc
           + "changed=" + changed + end + "    unreachable=0    failed=0    "
           "skipped=1    rescued=0    ignored=0")
+    if flag("pb_" + phase + "_extra_" + group):
+        print(value("pb_" + phase + "_extra_" + group, ""))
 sys.exit(int(value("pb_" + phase + "_rc", "0")))
 """,
 }
@@ -728,7 +731,7 @@ def test_cancel_at_step_3_no_apply(env, answer):
     assert "== step 4" not in result.stdout
 
 
-@pytest.mark.parametrize("changed", ["1", "12"])
+@pytest.mark.parametrize("changed", ["1", "12", "18446744073709551616"])
 def test_rerun_with_changes_fails(env, changed):
     env.set("pb_rerun_changed", changed)
     result = env.run(*NODES, input=YES)
@@ -770,6 +773,126 @@ def test_colored_recap(env):
     result = env.run(*NODES, input=YES)
     assert result.returncode == 1
     assert "not idempotent" in result.stderr
+
+
+# --- rerun: --check reports changed=0 everywhere (R4-5b) -------------------------
+
+NOTHING_TO_APPLY = "node wrapper: --check reported changed=0 on every host; nothing to apply\n"
+APPLY_PROMPT = "Apply node-wrapper/install.yml to these nodes?"
+CHECKS_ONLY = ["inventory", "check:Controller", "check:Compute", "check:ComputeInstanceHA"]
+
+
+def _unchanged_output(env, changed="0"):
+    out = _node_output(env)
+    out = out[: out.index("check summary (PLAY RECAP):\n")]
+    out = out.replace("changed=2", f"changed={changed}")
+    out += "check summary (PLAY RECAP):\n"
+    for group in TARGET_GROUPS:
+        out += f"  {group}: {LOCAL_RECAP}\n  {group}: {_recap(group, changed)}\n"
+    return out + NOTHING_TO_APPLY
+
+
+@pytest.mark.parametrize("changed", ["0", "00"])
+def test_check_unchanged_everywhere_skips_apply(env, changed):
+    env.set("pb_check_changed", changed)
+    # one answer only: the step 2 prompt; stdin is not read again in step 3
+    result = env.run(*NODES, input="y\n")
+    assert result.returncode == 0, result.stderr
+    assert env.steps() == [
+        "setup-runtime-user.sh",
+        *CHECKS_ONLY,
+        "create-reader-credential.sh",
+        "write-agent-config.sh",
+        "write-agent-ssh-trust.sh",
+        "doctor",
+    ]
+    assert env.calls("ansible-playbook") == [
+        _playbook_argv(env, g, "--check", "--diff") for g in TARGET_GROUPS
+    ]
+    assert result.stdout == (
+        "== step 1: runtime user ==\n"
+        + _unchanged_output(env, changed)
+        + "== step 4: reader credential ==\n"
+        "== step 5: agent config and ssh trust ==\n"
+        "== step 6: doctor ==\n" + DOCTOR_LINE + NEXT_STEPS
+    )
+    assert APPLY_PROMPT not in result.stdout
+    assert "Install the node wrapper on these nodes" in result.stdout
+    assert result.stderr == ""
+
+
+def test_check_unchanged_colored_recap_skips_apply(env):
+    env.set("pb_check_changed", "0")
+    env.set("pb_color")
+    result = env.run(*NODES, input="y\n")
+    assert result.returncode == 0, result.stderr
+    assert NOTHING_TO_APPLY in result.stdout
+    assert all(e["phase"] == "check" for e in env.log() if e["cmd"] == "ansible-playbook")
+
+
+def _assert_old_flow(env, result):
+    assert result.returncode == 0, result.stderr
+    assert env.steps() == ["setup-runtime-user.sh", *NODE_STEPS, *ALL[1:]]
+    assert APPLY_PROMPT in result.stdout
+    assert NOTHING_TO_APPLY not in result.stdout
+
+
+@pytest.mark.parametrize("changed", ["1", "10", "01", "18446744073709551616"])
+@pytest.mark.parametrize("group", TARGET_GROUPS)
+def test_check_with_one_change_keeps_apply_flow(env, group, changed):
+    env.set("pb_check_changed", "0")
+    env.set("pb_check_changed_" + group, changed)
+    _assert_old_flow(env, env.run(*NODES, input=YES))
+
+
+@pytest.mark.parametrize("group", TARGET_GROUPS)
+def test_check_without_recap_in_one_group_keeps_apply_flow(env, group):
+    env.set("pb_check_changed", "0")
+    env.set("pb_check_norecap_" + group)
+    result = env.run(*NODES, input=YES)
+    _assert_old_flow(env, result)
+    assert f"  {group}: no PLAY RECAP line\n" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "compute-node-1             : ok=9    changed=?    unreachable=0",
+        "compute-node-1             : ok=9",
+        "Playbook run took 0 days, 0 hours, 0 minutes, 3 seconds",
+    ],
+)
+def test_check_unknown_recap_line_keeps_apply_flow(env, extra):
+    env.set("pb_check_changed", "0")
+    (env.state / "pb_check_extra_Compute").write_text(extra, encoding="utf-8")
+    _assert_old_flow(env, env.run(*NODES, input=YES))
+
+
+def test_check_unchanged_answer_no_at_step_3_is_not_needed(env):
+    env.set("pb_check_changed", "0")
+    # a second "n" is never read: the run goes on and succeeds
+    result = env.run(*NODES, input="y\nn\n")
+    assert result.returncode == 0, result.stderr
+    assert env.steps()[-1] == "doctor"
+
+
+def test_readme_and_help_document_nothing_to_apply(env):
+    readme = " ".join(README.split())
+    assert " ".join(NOTHING_TO_APPLY.split()) in readme
+    result = env.run("--help")
+    assert "no second y/N" in result.stdout
+
+
+@pytest.mark.parametrize(("rc", "expected"), [(1, 1), (2, 2), (4, 1)])
+def test_check_unchanged_but_failed_stops(env, rc, expected):
+    env.set("pb_check_changed", "0")
+    env.set("pb_check_rc", str(rc))
+    result = env.run(*NODES, input="y\n")
+    assert result.returncode == expected
+    assert result.stderr == "install: step 3 (node wrapper) failed\n"
+    assert env.steps() == ["setup-runtime-user.sh", "inventory", "check:Controller"]
+    assert NOTHING_TO_APPLY not in result.stdout
+    assert "== step 4" not in result.stdout
 
 
 @pytest.mark.parametrize(("phase", "before"), [("check", 1), ("apply", 4), ("rerun", 7)])

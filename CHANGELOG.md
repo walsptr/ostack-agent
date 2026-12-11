@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Changed
+- Rerunning `runtime/install.sh` with the node wrapper already installed
+  no longer asks "Apply node-wrapper/install.yml to these nodes?": when
+  the `--check --diff` run of every group exits 0 and its `PLAY RECAP`
+  shows only host lines with `changed=0`, step 3 prints `node wrapper:
+  --check reported changed=0 on every host; nothing to apply` after the
+  check summary and goes on to step 4 without the real run or the second
+  run. A group without a `PLAY RECAP`, any other line after it, or any
+  host with changes keeps the old y/N, real run and idempotency check.
 - Rerunning `runtime/write-agent-config.sh` (and so step 5 of
   `runtime/install.sh`) with an identical `config.yaml` no longer fails:
   a new read-only `config_writer check` compares the rendered bytes with

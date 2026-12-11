@@ -70,7 +70,7 @@ runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
 | --- | --- | --- |
 | 1 runtime user | `sudo -n -- runtime/setup-runtime-user.sh` (`--claude-binary`/`--claude-version` passed on, then `--wheelhouse` passed on) | 1 |
 | 2 node inventory | `ansible-inventory -i <inventory> --graph`: hosts of `Controller` and every `Compute*` group, then a y/N answer | 5 |
-| 3 node wrapper | `ansible-playbook -i <inventory> node-wrapper/install.yml` per group: `--check --diff`, a y/N answer, the real run, then a second run that must report `changed=0` | 5 |
+| 3 node wrapper | `ansible-playbook -i <inventory> node-wrapper/install.yml` per group: `--check --diff`, a y/N answer, the real run, then a second run that must report `changed=0` (nothing applied and no y/N when the check reports `changed=0` on every host) | 5 |
 | 4 reader credential | `runtime/create-reader-credential.sh` (`--dedicated-user`, `--expires-in-days` passed on) | 2 |
 | 5 agent config and ssh trust | `runtime/write-agent-config.sh` (`--inventory`, `--force`), then `runtime/write-agent-ssh-trust.sh` (`--inventory`) | 4 and 5 |
 | 6 doctor | `ostack-agent doctor` as `ostack-agent` | 6 |
@@ -105,7 +105,14 @@ runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
   every group (output shown, then a summary of the `PLAY RECAP` lines),
   then a y/N answer (nothing is applied without `y`), the real run per
   group and a second run per group whose `PLAY RECAP` must show
-  `changed=0` on every host, else exit 1 (`not idempotent`). The
+  `changed=0` on every host, else exit 1 (`not idempotent`). On a rerun
+  where the check of every group exits 0 and its `PLAY RECAP` shows only
+  host lines with `changed=0` (the wrapper is already installed as it
+  is), the summary is followed by `node wrapper: --check reported
+  changed=0 on every host; nothing to apply`: no second y/N, no real run
+  and no second run, and the install goes on to step 4. A group without a
+  `PLAY RECAP` line, any other line after `PLAY RECAP`, or one host with
+  `changed=` above 0 keeps the y/N and the real run. The
   playbook's own ssh check is skipped with `ostack_skip_ssh_verify`
   because the agent's `known_hosts` is only written in step 5; the doctor
   `nodes` check of step 6 sends the same wrapper `version` request to
@@ -156,7 +163,8 @@ runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
   cannot be combined with `--force`. `--inventory` (an absolute path to a
   readable regular file owned by `stack`) is used by steps 2-3 and 5, so
   it is refused only together with both `--skip-nodes` and `--skip-config`.
-- Steps 2 and 3 each ask y/N on stdin; the y/N confirmations of step 5
+- Steps 2 and 3 each ask y/N on stdin (step 3 only when its check reports
+  a change); the y/N confirmations of step 5
   stay with its two scripts (the terminal is passed on to them);
   `install.sh` has no option to skip any of them. Steps 1 and 4 and every
   Ansible command run with stdin from `/dev/null`.
