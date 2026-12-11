@@ -190,8 +190,8 @@ What `setup-runtime-user.sh` does:
   copy installed by `pip install .` (by default as `.[osc,tui]`, see below), which provides the commands
   `ostack-agent` (the agent application) and `ostack` (the read-only tool). pip needs access to a package index,
   or an offline bundle with `--wheelhouse DIR` (see [Offline bundle](#offline-bundle-make-wheelhouse)).
-  The optional extras `[osc]` (python-openstackclient, the `openstack` CLI
-  behind the guarded `os` reads) and `[tui]` (prompt_toolkit, full-screen chat) are installed by default in
+  The optional extras `[osc]` (python-openstackclient, run in-process
+  behind the read-only HTTP guard for the `os` reads) and `[tui]` (prompt_toolkit, full-screen chat) are installed by default in
   the same pip command. Run `sudo runtime/setup-runtime-user.sh --no-extras`
   to install the package without them (for example when the package index
   has no python-openstackclient; the `os` reads can then use `openstack_cli`
@@ -1892,7 +1892,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack logs <service> [--req-id ID] [--since 1h] [--node N]` | normalized service log search on the configured nodes (RHOSP) or the control plane pods (RHOSO, no `--node`); RHOSO `nova-compute` on the EDPM nodes |
 | `ostack cp-health [--node N]` | control plane health verdict: pacemaker, key bundles, containers per controller (RHOSP); control plane and data plane CR status (RHOSO, no `--node`) |
 | `ostack node <node> <check>` | whitelisted read-only node check via the node wrapper (RHOSP; RHOSO only on config nodes with the role `edpm`) |
-| `ostack os <resource> <list\|show> [args] [--json] [--long]` | one guarded read-only `openstack` CLI command (needs the `[osc]` extra); allowed pairs in `ostack os --help` |
+| `ostack os <resource> <list\|show> [args] [--json] [--long]` | one guarded read-only python-openstackclient command, in-process behind the HTTP guard (needs the `[osc]` extra) or the `openstack_cli` binary; allowed pairs in `ostack os --help` |
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
@@ -2500,9 +2500,16 @@ timeout / not found.
 ### `ostack os`
 
 Runs one read-only `openstack` (python-openstackclient) command with the
-reader cloud from `config.yaml` (`cloud`, optional `region`). It needs the
-`openstack` binary: install the `[osc]` extra (`pip install
-'ostack-agent[osc]'`) or set the optional `openstack_cli` key, see
+reader cloud from `config.yaml` (`cloud`, optional `region`). By default the
+command runs inside the `ostack` process with the `[osc]` extra (`pip install
+'ostack-agent[osc]'`): the read-only HTTP guard is installed on its API
+session before the first request, so only `GET`/`HEAD` and the Keystone
+token request (`POST <auth_url>/v3/auth/tokens`) can reach the cloud; any
+other request is refused before it is sent and the command fails with
+`HTTP request refused by the read-only guard (only GET/HEAD and the Keystone
+token request are allowed)` (exit 1). When the optional `openstack_cli` key
+is set, that binary runs as a child process instead; that path is only
+protected by the argv guard below, not by the HTTP guard. See
 [`openstack_cli` and the `[osc]` extra](#openstack_cli-and-the-osc-extra).
 
 ```
@@ -2528,10 +2535,16 @@ pairs not in the table (`stack show`), every global option (`--os-*`,
 belong to `ostack` and are never passed to `openstack`; `--long` is
 passed through.
 
-The command runs with an allowlisted environment (`OS_CLOUD` from
-`config.yaml`, nothing inherited such as `OS_PASSWORD`), working directory
-`/` (a `clouds.yaml` or `secure.yaml` in the current directory is never
-read), a 60 s timeout and `-f json`. The JSON is redacted. Text output: a
+In-process, the command gets `--os-cloud`/`--os-region-name` from
+`config.yaml` and `-f json`; every `OS_*` environment variable (such as
+`OS_PASSWORD`, `OS_CLOUD`) is hidden while it runs, stdin is empty, each API
+request has a 60 s timeout and the output is captured (bounded) and never
+printed directly. With `openstack_cli`, the child runs with an allowlisted
+environment (`OS_CLOUD` from `config.yaml`, nothing inherited such as
+`OS_PASSWORD`), working directory `/` (a `clouds.yaml` or `secure.yaml` in
+the current directory is never read), a 60 s timeout and `-f json`. On both
+paths the JSON is parsed strictly and redacted, and errors are classified the
+same way. Text output: a
 `show` result as `key: value` lines (all keys, at most 80 lines), a `list`
 result as a table whose columns are the keys of the first item (at most 40
 rows), `(none)` when empty; long values are cut. Any other shape prints
@@ -2554,7 +2567,12 @@ list` on default policies) need more than the reader role, and the agent
 does not retry them with other credentials. A missing resource prints
 `404: not found — check the name or ID (list the resource first)`; a
 config without `cloud` prints
-`openstack: set cloud (the reader cloud name) in config.yaml`.
+`openstack: set cloud (the reader cloud name) in config.yaml`. Without
+python-openstackclient (and without `openstack_cli`) it prints
+`openstack CLI not available: install the [osc] extra (pip install
+'ostack-agent[osc]') or set openstack_cli in config.yaml`; an unexpected
+client failure prints `openstack client failed unexpectedly`, never a
+traceback.
 
 ### `ostack cp-health`
 
@@ -3784,17 +3802,18 @@ Used by `ostack info server|hypervisor|service|agent|port|volume|flavor|quota`, 
 
 ### `openstack_cli` and the `[osc]` extra
 
-`ostack os` needs the `openstack` CLI (python-openstackclient). It is not
-a core dependency; install it with the optional extra, into the same venv as
-`ostack`:
+`ostack os` needs python-openstackclient. It is not a core dependency;
+install it with the optional extra, into the same venv as `ostack`:
 
 ```
 pip install 'ostack-agent[osc]'    # adds python-openstackclient
 ```
 
-By default the binary is `<venv bin>/openstack`, next to `ostack` (the
-directory of the running Python). It is never looked up on `PATH`. To use
-another installation, set the optional top-level key:
+By default (no `openstack_cli`) `ostack os` runs python-openstackclient
+in-process behind the read-only HTTP guard; no `openstack` binary is used.
+To run another installation as a child process instead, set the optional
+top-level key (that path is NOT covered by the HTTP guard; only the argv
+guard of `ostack os` applies, so prefer the default):
 
 ```yaml
 openstack_cli: /opt/osc-venv/bin/openstack

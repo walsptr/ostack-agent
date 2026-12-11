@@ -386,13 +386,20 @@ def test_module_is_python39_compatible() -> None:
         assert type(node).__name__ != "Match"
 
 
-def test_not_wired_into_ostack_os() -> None:
-    assert "osc_inprocess" not in (PKG / "cli.py").read_text(encoding="utf-8")
-    assert "osc_inprocess" not in (PKG / "osc.py").read_text(encoding="utf-8")
+def test_wired_into_ostack_os() -> None:
+    # R4-e2b: `ostack os` gets this runner through cli.osc_inprocess_runner;
+    # osc.py never imports this module (it imports osc).
+    tree = ast.parse((PKG / "osc.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all("osc_inprocess" not in a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert "osc_inprocess" not in (node.module or "")
+            assert all(a.name != "osc_inprocess" for a in node.names)
     source = (PKG / "cli.py").read_text(encoding="utf-8")
-    assert "osc_runner: osc.Runner = osc.run_subprocess" in source
-    assert "osc.run_openstack(cfg, args, runner=osc_runner, resolve=osc_resolve)" in source
-    assert hasattr(cli, "osc_runner")
+    assert "osc_inprocess_runner: osc.InprocessRunner = osc_inprocess.run_inprocess" in source
+    assert "inprocess=osc_inprocess_runner" in source
+    assert hasattr(cli, "osc_inprocess_runner")
 
 
 # --------------------------------------------------------------------------
@@ -496,6 +503,97 @@ def test_guard_wrapped_by_someone_else_is_refused() -> None:
     assert str(excinfo.value) == HTTP_GUARD_NOT_INSTALLED
     assert not rec.took_action
     assert transport.writes() == [("POST", TOKEN_URL)]
+
+
+def _with_sdk_connection(base: type, connection: Callable[[Any], Any]) -> type:
+    """``base`` whose client manager gets ``sdk_connection`` like osc_lib's setup_auth."""
+
+    class WithSdk(base):  # type: ignore[misc, valid-type]
+        def prepare_to_run_command(self, cmd: Any) -> None:
+            super().prepare_to_run_command(cmd)
+            self.client_manager.sdk_connection = connection(self.client_manager)
+
+    return WithSdk
+
+
+def test_sdk_connection_on_guarded_session_passes() -> None:
+    transport, rec = FakeTransport(), Recorder()
+    base = _with_sdk_connection(
+        make_base(transport, rec), lambda m: types.SimpleNamespace(session=m.session)
+    )
+    result = run(base)
+    assert result.returncode == 0
+    assert rec.took_action
+
+
+def test_sdk_connection_none_passes() -> None:
+    transport, rec = FakeTransport(), Recorder()
+    result = run(_with_sdk_connection(make_base(transport, rec), lambda m: None))
+    assert result.returncode == 0
+    assert rec.took_action
+
+
+def _guarded_other_session(transport: FakeTransport) -> Any:
+    other = _ks_session(transport)
+    install_http_guard(other)
+    return types.SimpleNamespace(session=other)
+
+
+@pytest.mark.parametrize(
+    "connection",
+    [
+        # Another, unguarded session.
+        lambda transport: lambda m: types.SimpleNamespace(session=_ks_session(transport)),
+        # Another session, even a guarded one: must be the very same object.
+        lambda transport: lambda m: _guarded_other_session(transport),
+        # No session attribute at all.
+        lambda transport: lambda m: object(),
+    ],
+)
+def test_sdk_connection_with_other_session_is_refused(connection: Callable[..., Any]) -> None:
+    transport, rec = FakeTransport(), Recorder()
+    base = _with_sdk_connection(make_base(transport, rec), connection(transport))
+    with pytest.raises(ReadOnlyViolation) as excinfo:
+        run(base)
+    assert str(excinfo.value) == HTTP_GUARD_NOT_INSTALLED
+    assert not rec.took_action
+    assert ("GET", NOVA + "/servers/detail") not in transport.seen
+
+
+def test_real_osc_client_manager_sdk_connection_shares_guarded_session() -> None:
+    """Real osc_lib/openstackclient ClientManager (skipped when not installed).
+
+    setup_auth builds the session and the openstacksdk connection without any
+    request; the guard must be on the session and the connection must use it.
+    """
+    pytest.importorskip("osc_lib.clientmanager")
+    clientmanager = pytest.importorskip("openstackclient.common.clientmanager")
+    from openstack import config as sdk_config
+
+    region = sdk_config.OpenStackConfig(load_yaml_config=False, load_envvars=False).get_one(
+        auth_type="password",
+        auth={
+            "auth_url": AUTH_URL,
+            "username": "reader",
+            "password": "FakeRealOscPw1",  # noqa: S106  # fake value
+            "project_name": "demo",
+            "user_domain_name": "Default",
+            "project_domain_name": "Default",
+        },
+        region_name="regionOne",
+    )
+    manager = clientmanager.ClientManager(cli_options=region, api_version={}, pw_func=None)
+    shell = types.SimpleNamespace(client_manager=manager)
+    state = osc_inprocess._GuardState()
+    state.hook_setup_auth(shell)
+    manager.setup_auth()
+    assert http_guard_installed(manager.session)
+    assert manager.sdk_connection.session is manager.session
+    state.verify(shell)
+    assert state.violation is None
+    manager.sdk_connection = types.SimpleNamespace(session=_ks_session(FakeTransport()))
+    with pytest.raises(ReadOnlyViolation):
+        state.verify(shell)
 
 
 def test_http_guard_installed_helper() -> None:
@@ -876,3 +974,32 @@ def test_refusal_from_earlier_session_reported_to_current_run() -> None:
     assert str(excinfo.value) == HTTP_GUARD_REFUSED
     assert all(m != "DELETE" for m, _u in transport.seen)
     assert osc_inprocess._ACTIVE == []
+
+
+def test_real_allowed_commands_all_require_auth() -> None:
+    """Every allowed pair installed with python-openstackclient needs auth.
+
+    A command with ``auth_required = False`` would skip ``setup_auth``; the
+    runner then refuses it (no guarded session), so none may be in the
+    allowlist. Pairs of plugins that are not installed are not checked.
+    Skipped when python-openstackclient is not installed.
+    """
+    pytest.importorskip("openstackclient.shell")
+    from importlib.metadata import entry_points
+
+    from ostack_agent.readonly import OPENSTACK_COMMANDS
+
+    every = entry_points()
+    # Python 3.9-3.11: a dict of group -> entry points; 3.12+: one flat list.
+    flat = [e for group in every.values() for e in group] if isinstance(every, dict) else every
+    found: Dict[str, List[Any]] = {}
+    for ep in flat:
+        if ep.group.startswith("openstack."):
+            found.setdefault(ep.name, []).append(ep)
+    checked = 0
+    for resource, actions in OPENSTACK_COMMANDS:
+        for action in actions:
+            for ep in found.get(f"{resource} {action}".replace(" ", "_"), []):
+                assert getattr(ep.load(), "auth_required", True) is True, ep.name
+                checked += 1
+    assert checked > 0

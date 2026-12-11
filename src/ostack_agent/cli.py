@@ -26,7 +26,7 @@ from typing import (
 import typer
 from typer.core import TyperCommand
 
-from ostack_agent import __version__, launcher, osc
+from ostack_agent import __version__, launcher, osc, osc_inprocess
 from ostack_agent import detect as platform_detect
 from ostack_agent.api import agents as agent_fields
 from ostack_agent.api import credentials as credential_fields
@@ -1453,10 +1453,12 @@ def _node_json(result: CheckResult) -> Dict[str, Any]:
 # ostack os (guarded read-only openstack CLI)
 # ---------------------------------------------------------------------------
 
-# Dependency injection points for `ostack os`: the runner and the binary
-# resolver handed to osc.run_openstack. Tests replace them (tests/conftest.py
-# installs a runner that fails hard, so no test runs a real openstack);
-# nothing else should.
+# Dependency injection points for `ostack os`: the in-process runner (used
+# when openstack_cli is not set) and the subprocess runner and binary
+# resolver (used when it is) handed to osc.run_openstack. Tests replace them
+# (tests/conftest.py installs ones that fail hard, so no test runs a real
+# openstack); nothing else should.
+osc_inprocess_runner: osc.InprocessRunner = osc_inprocess.run_inprocess
 osc_runner: osc.Runner = osc.run_subprocess
 osc_resolve: Callable[[Config], str] = osc.resolve_openstack
 
@@ -1497,7 +1499,13 @@ def os_commands_help() -> str:
         "--json prints that JSON; otherwise a show result is printed as",
         f"key: value lines (at most {OS_MAX_RECORD_LINES}) and a list result as a table",
         f"(at most {OS_MAX_ROWS} rows). Global options (--os-*, --debug, ...) and",
-        "-f/--format are refused. Needs the [osc] extra or openstack_cli in config.yaml.",
+        "-f/--format are refused.",
+        "",
+        "By default the command runs in-process with the [osc] extra",
+        "(pip install 'ostack-agent[osc]'); the HTTP guard lets only read requests",
+        "(GET/HEAD and the token request) reach the API. With openstack_cli set in",
+        "config.yaml that binary runs as a child process instead (not covered by",
+        "the HTTP guard).",
         "",
         "Allowed commands (RESOURCE ACTION):",
     ]
@@ -1555,7 +1563,9 @@ def os_command(ctx: typer.Context) -> None:
     args = [arg for arg in raw if arg != OS_JSON_FLAG]
     try:
         cfg = load_config()
-        data = osc.run_openstack(cfg, args, runner=osc_runner, resolve=osc_resolve)
+        data = osc.run_openstack(
+            cfg, args, runner=osc_runner, resolve=osc_resolve, inprocess=osc_inprocess_runner
+        )
         text = render_json(data) if json_out else _os_text(data)
     except (ConfigError, ReadOnlyViolation, osc.OscError, ValueError) as exc:
         _fail(str(exc))

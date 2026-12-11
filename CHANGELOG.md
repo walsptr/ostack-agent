@@ -137,7 +137,17 @@ the commit it was built from.
   `<auth_url>/v3/auth/tokens` pass; anything else fails with a fixed
   message and exit 1 and never reaches the network. No connection is made
   when the `auth_url` is missing or invalid or the guard cannot be
-  installed. The `ostack os` subprocess is not covered yet.
+  installed.
+- `ostack os` runs python-openstackclient in-process by default (no
+  `openstack_cli` in `config.yaml`, `[osc]` extra installed), behind the
+  same HTTP guard: it is installed on the client manager's session right
+  after osc_lib `setup_auth` and checked before the command runs (the
+  openstacksdk `sdk_connection` must use that same session), so a write
+  request fails with the fixed guard line and exit 1 and is never sent.
+  Without python-openstackclient the fixed `openstack CLI not available`
+  line is printed. Setting `openstack_cli` keeps the old child-process path
+  (argv guard only, not covered by the HTTP guard). Output, error lines and
+  redaction are the same on both paths; `ostack os --help` describes both.
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single
   `dd iflag=nofollow,nonblock` open under `timeout` and decides the size
   limit from the bytes actually read: a file swapped for a symlink after the

@@ -114,8 +114,9 @@ def test_step1_documents_runtime_user(phrase: str) -> None:
 
 
 EXTRAS_PHRASES = (
-    "The optional extras `[osc]` (python-openstackclient, the `openstack` CLI"
-    " behind the guarded `os` reads) and `[tui]` (prompt_toolkit, full-screen chat)"
+    "The optional extras `[osc]` (python-openstackclient, run in-process"
+    " behind the read-only HTTP guard for the `os` reads) and `[tui]` (prompt_toolkit,"
+    " full-screen chat)"
     " are installed by default",
     "by default as `.[osc,tui]`",
     "sudo runtime/setup-runtime-user.sh --no-extras",

@@ -31,9 +31,17 @@ from ostack_agent.agent.tools import (
     cap_output,
     run_ostack,
 )
+from ostack_agent.api.client import HTTP_GUARD_NOT_INSTALLED
 from ostack_agent.cli import os_commands_help
-from ostack_agent.osc import FORBIDDEN_MESSAGE, NOT_FOUND_MESSAGE, RunResult
-from ostack_agent.readonly import ReadOnlyViolation
+from ostack_agent.osc import (
+    FORBIDDEN_MESSAGE,
+    NOT_FOUND_MESSAGE,
+    OscError,
+    OscUnavailable,
+    RunResult,
+)
+from ostack_agent.osc_inprocess import BAD_REGION_MESSAGE, UNEXPECTED_MESSAGE
+from ostack_agent.readonly import HTTP_GUARD_REFUSED, ReadOnlyViolation
 from tests.fake_cloud import FakeConnection
 from tests.test_agent_cli import _imported_modules
 
@@ -634,7 +642,8 @@ OSC_SECRETS = ("FakeAgentOscPw1", "FakeAgentOscRabbit2", "FakeAgentOscTok3")
 
 
 class FakeOsc:
-    """Recording openstack runner/resolver installed as cli.osc_runner/osc_resolve."""
+    """Recording openstack runner/resolver installed as cli.osc_runner/osc_resolve
+    (subprocess path: the config of ``_osc`` sets ``openstack_cli``)."""
 
     def __init__(self, result: RunResult) -> None:
         self.result = result
@@ -651,7 +660,9 @@ class FakeOsc:
 def _osc(
     config: Path, monkeypatch: pytest.MonkeyPatch, data: Any = None, result: Any = None
 ) -> FakeOsc:
-    config.write_text("platform: rhosp\ncloud: lab-reader\n", encoding="utf-8")
+    config.write_text(
+        f"platform: rhosp\ncloud: lab-reader\nopenstack_cli: {OSC_BIN}\n", encoding="utf-8"
+    )
     if result is None:
         result = RunResult(0, json.dumps(data if data is not None else []).encode("utf-8"), b"")
     fake = FakeOsc(result)
@@ -801,3 +812,104 @@ def test_os_listed_in_tool_spec_prompt_and_agent_help() -> None:
     match = re.search(r"read-only commands \(([^)]*)\)", help_text)
     assert match, help_text
     assert tuple(x.strip() for x in match.group(1).split(",")) == ALLOWED_SUBCOMMANDS
+
+
+# Default path (no openstack_cli): the in-process runner, same lines as the CLI.
+
+
+def _osc_inprocess(config: Path, monkeypatch: pytest.MonkeyPatch, outcome: Any) -> List[Any]:
+    config.write_text("platform: rhosp\ncloud: lab-reader\n", encoding="utf-8")
+    calls: List[Any] = []
+
+    def inprocess(args: List[str], cloud: Any, region: Any) -> RunResult:
+        calls.append((list(args), cloud, region))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(cli, "osc_inprocess_runner", inprocess)
+    return calls
+
+
+def test_os_default_path_runs_inprocess(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"ID": SHOW_ID, "Name": "web-01", "password": OSC_SECRETS[0]}]
+    calls = _osc_inprocess(config, monkeypatch, RunResult(0, json.dumps(rows).encode(), b""))
+    result = run_ostack(["os", "server", "list"])
+    assert result.exit_code == 0, result.output
+    assert calls == [(["server", "list"], "lab-reader", None)]
+    assert "web-01" in result.output and OSC_SECRETS[0] not in result.output
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        ReadOnlyViolation(HTTP_GUARD_REFUSED),
+        ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED),
+        OscUnavailable(),
+        OscError(UNEXPECTED_MESSAGE),
+        OscError(BAD_REGION_MESSAGE),
+        RunResult(1, b"", b"ERROR: Policy doesn't allow os_compute_api:servers:show (HTTP 403)"),
+    ],
+)
+def test_os_default_path_errors_like_cli(
+    outcome: Any, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _osc_inprocess(config, monkeypatch, outcome)
+    argv = ["os", "server", "show", "web-99"]
+    result = run_ostack(argv)
+    expected = _cli_os(argv)
+    assert len(calls) == 2
+    assert result.exit_code == expected.exit_code == 1
+    assert result.output == expected.stderr.strip()
+    assert result.output.startswith("ostack: ")
+    assert len(result.output.splitlines()) == 1
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("argv", GUARD_REFUSED_OS)
+def test_os_default_path_guard_refusal_never_runs(
+    argv: List[str], config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _osc_inprocess(config, monkeypatch, RunResult(0, b"[]", b""))
+    result = run_ostack(argv)
+    assert result.exit_code == 1
+    assert result.output.startswith("ostack: ")
+    assert calls == []
+
+
+@pytest.mark.filterwarnings("ignore:Support for InfluxDB")
+def test_os_default_path_real_inprocess_through_tool(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real run_inprocess (fake shell, fake transport) nested inside the
+    # tool's own stream capture: output and a guard refusal come through.
+    from ostack_agent.osc_inprocess import run_inprocess
+    from tests.test_http_guard import NOVA, TOKEN_URL, FakeTransport
+    from tests.test_osc_inprocess import SERVERS_JSON, Recorder, make_base
+
+    config.write_text("platform: rhosp\ncloud: lab-reader\n", encoding="utf-8")
+    transport = FakeTransport()
+
+    class Shell(make_base(transport, Recorder())):  # type: ignore[misc]
+        def take_action(self, argv: List[str]) -> int:
+            self.client_manager.session.request(NOVA + "/servers/detail", "GET")
+            self.stdout.write(SERVERS_JSON)
+            return 0
+
+    refusing = make_base(transport, Recorder(), requests=(("DELETE", NOVA + "/servers/abc"),))
+    bases = [Shell, refusing]
+    monkeypatch.setattr(
+        cli,
+        "osc_inprocess_runner",
+        lambda args, cloud, region: run_inprocess(
+            args, cloud, region, shell_factory=lambda: bases[0]
+        ),
+    )
+    result = run_ostack(["os", "server", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == json.loads(SERVERS_JSON)
+    bases[0] = refusing
+    result = run_ostack(["os", "server", "list"])
+    assert result == ToolResult(exit_code=1, output=f"ostack: {HTTP_GUARD_REFUSED}")
+    assert ("DELETE", NOVA + "/servers/abc") not in transport.seen
+    assert transport.writes() == [("POST", TOKEN_URL), ("POST", TOKEN_URL)]

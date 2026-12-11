@@ -18,9 +18,12 @@ Security properties:
   returns exit code 2 with a fixed message that never echoes the argv.
 - the read-only guarantees of the commands themselves (``readonly`` guard,
   argument validation, output limits) still apply unchanged. ``os`` runs
-  the ``openstack`` CLI as a child process only through
-  :func:`ostack_agent.osc.run_openstack` (guard first, fixed environment,
-  timeout), exactly like ``ostack os``; the argv checks above apply to it
+  one python-openstackclient command only through
+  :func:`ostack_agent.osc.run_openstack` (argv guard first), exactly like
+  ``ostack os``: by default in-process behind the read-only HTTP guard
+  (:func:`ostack_agent.osc_inprocess.run_inprocess`, no child process), or,
+  when ``openstack_cli`` is set in ``config.yaml``, that binary as a child
+  process (fixed environment, timeout); the argv checks above apply to it
   too.
 - stdin is empty while the command runs; stdout and stderr are captured.
 - the process never exits: ``SystemExit`` (click usage errors, ``typer.Exit``)

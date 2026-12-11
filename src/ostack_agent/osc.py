@@ -1,7 +1,19 @@
-"""Locate and run the ``openstack`` binary (python-openstackclient) read-only.
+"""Run one read-only python-openstackclient command (``ostack os``).
 
-:func:`resolve_openstack` finds the binary; :func:`run_openstack` runs one
-guarded read command with it (``ostack os`` calls it).
+:func:`run_openstack` runs one guarded read command. Two paths, chosen by
+``config.yaml``:
+
+- ``openstack_cli`` not set and an ``inprocess`` runner given (``ostack os``
+  always gives :func:`ostack_agent.osc_inprocess.run_inprocess`): the
+  command runs in-process behind the read-only HTTP guard of the
+  keystoneauth1 Session; no binary is resolved and no child is started;
+- ``openstack_cli`` set (or no ``inprocess`` runner): the ``openstack``
+  binary runs as a child process. That path is NOT covered by the HTTP
+  guard; only the argv guard below protects it.
+
+Both paths share the argv guard, the format option and ``cloud`` checks,
+the failure classification and the strict JSON parsing with redaction.
+:func:`resolve_openstack` finds the binary of the subprocess path.
 
 Resolution, done once per call and never through ``PATH``/``shutil.which``:
 
@@ -17,7 +29,7 @@ binary), and the resolved target is returned. Any failure raises
 :class:`OscUnavailable` with one static line that never contains a path or
 a config value.
 
-Running (:func:`run_openstack`): the argv is checked by
+Running the subprocess path (:func:`run_openstack`): the argv is checked by
 :func:`ostack_agent.readonly.check_openstack_argv` first, the binary is
 resolved again on every call, ``-f json`` is always appended (format options
 in the argv are rejected), the child gets an allowlisted environment with
@@ -25,8 +37,9 @@ in the argv are rejected), the child gets an allowlisted environment with
 redacted. Every error is one short static or redacted line.
 
 Only the standard library is used (``subprocess`` only inside the default
-runner), all file system calls and the runner are injectable for tests, and
-neither the agent application modules nor the launcher are imported
+runner), all file system calls and both runners are injectable for tests, and
+neither the agent application modules, the launcher nor
+``osc_inprocess`` (which imports this module) are imported
 (tests/test_osc.py checks the imports).
 """
 
@@ -175,6 +188,9 @@ class RunResult(NamedTuple):
 
 
 Runner = Callable[[List[str], Dict[str, str]], RunResult]
+# In-process runner: (args without "openstack", cloud, region) -> RunResult;
+# osc_inprocess.run_inprocess.
+InprocessRunner = Callable[[List[str], Optional[str], Optional[str]], RunResult]
 
 
 def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
@@ -300,14 +316,20 @@ def run_openstack(
     *,
     runner: Runner = run_subprocess,
     resolve: Callable[[Config], str] = resolve_openstack,
+    inprocess: Optional[InprocessRunner] = None,
 ) -> Any:
     """Run one read-only ``openstack`` command; return its redacted JSON data.
 
     ``args`` is the argv without ``openstack``. Order: the read-only guard
     (:class:`ostack_agent.readonly.ReadOnlyViolation` propagates), format
-    options rejected, ``cloud`` required, the binary resolved again (no
-    cache), then ``[<binary>, *args, "-f", "json"]`` is run with
-    :func:`child_env`. Failures raise :class:`OscError` with one line.
+    options rejected, ``cloud`` required; nothing runs before these checks.
+    Then, when ``openstack_cli`` is not set and ``inprocess`` is given,
+    ``inprocess(args, cloud, region)`` runs the command in-process (its
+    :class:`ReadOnlyViolation`/:class:`OscError` propagate unchanged; no
+    binary is resolved). Otherwise the binary is resolved again (no cache)
+    and ``[<binary>, *args, "-f", "json"]`` is run with :func:`child_env`.
+    Both results go through the same failure classification and JSON
+    parsing. Failures raise :class:`OscError` with one line.
     """
     check_openstack_argv(args)
     tokens = list(args)
@@ -317,16 +339,30 @@ def run_openstack(
         raise OscError(FORMAT_OPTION_MESSAGE)
     if not cfg.cloud:
         raise OscError(NO_CLOUD_MESSAGE)
+    if cfg.openstack_cli is None and inprocess is not None:
+        result = inprocess(list(tokens), cfg.cloud, cfg.region)
+    else:
+        result = _run_binary(cfg, tokens, runner, resolve)
+    return _result_data(result)
+
+
+def _run_binary(
+    cfg: Config, tokens: List[str], runner: Runner, resolve: Callable[[Config], str]
+) -> RunResult:
     binary = resolve(cfg)
     argv = [binary, *tokens, "-f", "json"]
     try:
-        result = runner(argv, child_env(cfg))
+        return runner(argv, child_env(cfg))
     except TimeoutError:
         raise OscError(TIMEOUT_MESSAGE) from None
     except FileNotFoundError:
         raise OscError(NOT_FOUND_BINARY_MESSAGE) from None
     except (OSError, ValueError):
         raise OscError(START_FAILED_MESSAGE) from None
+
+
+def _result_data(result: RunResult) -> Any:
+    """Redacted JSON data of a run; :class:`OscError` for a failed run."""
     if result.returncode != 0:
         raise OscError(_classify_failure(result.returncode, result.stderr or b""))
     return _parse_output(result.stdout or b"")

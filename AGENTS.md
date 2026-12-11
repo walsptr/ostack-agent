@@ -51,6 +51,13 @@ src/ostack_agent/          Python package, two entry points (below)
                            `check_http_request`: only GET/HEAD + POST to `<auth_url>/v3/auth/tokens`, installed
                            on the keystoneauth1 Session by `api/client.py` `default_connection_factory`, fail closed)
   api/                     OpenStack API reads (openstacksdk / openstack CLI)
+  osc.py                   `ostack os` core: argv guard, format/cloud checks, path choice, shared failure
+                           classification + strict JSON parse + redaction; `openstack_cli` set = that binary as a
+                           child process (argv list, allowlisted env, cwd /, timeout; NOT behind the HTTP guard)
+  osc_inprocess.py         default `ostack os` path (no `openstack_cli`): python-openstackclient `OpenStackShell`
+                           in-process ([osc] extra), HTTP guard installed right after osc_lib `setup_auth` and
+                           verified fail closed before the command (session guarded, `sdk_connection` on the same
+                           session); OS_* env, std streams, logging, locale restored; one run at a time (lock)
   platform/base.py         abstract adapter interface
   platform/rhosp.py        ssh + pcs + /var/log/containers
   platform/rhoso.py        oc + CR status + EDPM ssh
@@ -105,7 +112,9 @@ tool modules must never import `agent_cli`, `agent_app`, `agent/`,
 - `ostack cp-health`
 - `ostack node <node> <whitelisted-check>`
 - `ostack os <resource> <list|show> [args] [--json] [--long]` (guarded
-  `openstack` CLI; pairs from `readonly.OPENSTACK_COMMANDS`, see `ostack os --help`)
+  python-openstackclient, in-process behind the HTTP guard by default, or the
+  `openstack_cli` binary as a child process when set; pairs from
+  `readonly.OPENSTACK_COMMANDS`, see `ostack os --help`)
 
 Normalized log line: `timestamp(ISO8601 UTC) | node | service | level | message`.
 All commands: compact text by default, `--json` optional. Keep output short —

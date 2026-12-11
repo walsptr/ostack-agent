@@ -7,8 +7,10 @@ every API request it makes passes through the HTTP guard of
 POST to ``<auth_url>/v3/auth/tokens`` reach the network). It is the
 in-process counterpart of :func:`ostack_agent.osc.run_openstack`'s
 subprocess runner and returns the same :class:`ostack_agent.osc.RunResult`,
-so ``osc._classify_failure``/``osc._parse_output`` apply unchanged. It is
-not wired into ``ostack os`` yet.
+so ``osc._classify_failure``/``osc._parse_output`` apply unchanged.
+``ostack os`` uses it (through ``osc.run_openstack``, injected as
+``cli.osc_inprocess_runner``) when ``openstack_cli`` is not set in
+``config.yaml``.
 
 The shell class is always subclassed here (the injectable ``shell_factory``
 only returns the base class), and the subclass:
@@ -19,7 +21,9 @@ only returns the base class), and the subclass:
   discovery or API request; the session also gets the per-request timeout
   ``osc.OSC_TIMEOUT``;
 - checks in ``prepare_to_run_command`` (after the original, before the
-  command runs) that the session is guarded.
+  command runs) that the session is guarded and, when the client manager
+  has an openstacksdk ``sdk_connection``, that the connection uses that
+  very session (osc_lib builds it from the same cached session).
 
 Anything that cannot be guarded raises :class:`ReadOnlyViolation` with a
 fixed message and the command is not run (fail closed). Because cliff and
@@ -160,9 +164,21 @@ class _GuardState:
             raise self.fail()
 
     def verify(self, shell: Any) -> None:
-        """Refuse to run the command unless its session is guarded."""
+        """Refuse to run the command unless its session is guarded.
+
+        osc_lib also gives the client manager an openstacksdk
+        ``sdk_connection`` (used by many commands); its session must be the
+        guarded ``client_manager.session`` object itself, else the command
+        could send requests around the guard.
+        """
         try:
-            ok = http_guard_installed(shell.client_manager.session)
+            manager = shell.client_manager
+            session = manager.session
+            ok = http_guard_installed(session)
+            # Absent or None: no openstacksdk connection that could bypass it.
+            connection = getattr(manager, "sdk_connection", None)
+            if ok and connection is not None:
+                ok = connection.session is session
         except Exception:
             ok = False
         if not ok:

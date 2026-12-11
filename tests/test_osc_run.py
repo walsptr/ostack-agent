@@ -524,3 +524,109 @@ def test_static_messages_have_no_banned_hints() -> None:
         assert "\n" not in message
         for banned in BANNED:
             assert banned not in message
+
+
+# --------------------------------------------------------------------------
+# In-process path (R4-e2b): chosen when openstack_cli is not set
+# --------------------------------------------------------------------------
+
+
+class Inproc:
+    """Recording in-process runner."""
+
+    def __init__(self, result: Optional[RunResult] = None, exc: Optional[BaseException] = None):
+        self.result = result or RunResult(0, b"[]", b"")
+        self.exc = exc
+        self.calls: List[Tuple[List[str], Optional[str], Optional[str]]] = []
+
+    def __call__(self, args: List[str], cloud: Optional[str], region: Optional[str]) -> RunResult:
+        self.calls.append((list(args), cloud, region))
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+def _both(cfg: Config, args: List[str], rec: Recorder, inproc: Inproc) -> Any:
+    return run_openstack(cfg, args, runner=rec.runner, resolve=rec.resolve, inprocess=inproc)
+
+
+def test_inprocess_used_without_openstack_cli() -> None:
+    rec, inproc = Recorder(), Inproc(RunResult(0, b'[{"ID": "a"}]', b""))
+    assert _both(CFG, ["server", "list", "--long"], rec, inproc) == [{"ID": "a"}]
+    assert inproc.calls == [(["server", "list", "--long"], "lab-reader", "regionOne")]
+    assert rec.calls == [] and rec.resolves == 0
+
+
+def test_openstack_cli_set_uses_subprocess_not_inprocess() -> None:
+    cfg = Config(cloud="lab-reader", region="regionOne", openstack_cli=BIN)
+    rec, inproc = Recorder(), Inproc()
+    _both(cfg, ["server", "list"], rec, inproc)
+    assert inproc.calls == []
+    assert rec.resolves == 1
+    assert rec.calls[0][0] == [BIN, "server", "list", "-f", "json"]
+
+
+def test_no_inprocess_runner_keeps_subprocess_path() -> None:
+    rec = Recorder()
+    rec.run(["server", "list"])
+    assert rec.resolves == 1 and len(rec.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "args, cfg",
+    [
+        (["server", "delete", SID], CFG),
+        (["--os-cloud", "x", "server", "list"], CFG),
+        (["--debug", "server", "list"], CFG),
+        (["server", "list", "-f", "yaml"], CFG),
+        (["server", "list"], Config()),
+    ],
+)
+def test_checks_run_before_inprocess(args: List[str], cfg: Config) -> None:
+    rec, inproc = Recorder(), Inproc()
+    with pytest.raises((ReadOnlyViolation, OscError)):
+        _both(cfg, args, rec, inproc)
+    assert inproc.calls == [] and rec.calls == [] and rec.resolves == 0
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ReadOnlyViolation("refused"),
+        OscUnavailable(),
+        OscError("openstack client failed unexpectedly"),
+        KeyboardInterrupt(),
+    ],
+)
+def test_inprocess_exceptions_propagate_unchanged(exc: BaseException) -> None:
+    rec, inproc = Recorder(), Inproc(exc=exc)
+    with pytest.raises(type(exc)) as raised:
+        _both(CFG, ["server", "list"], rec, inproc)
+    assert raised.value is exc
+    assert rec.calls == []
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        RunResult(0, b'{"id": "x", "password": "FakeRunPw1"}', b""),
+        RunResult(1, b"", b"HTTP 403 Forbidden"),
+        RunResult(1, b"", b"No server with a name or ID of 'x' exists."),
+        RunResult(3, b"", b"try --os-cloud admin from clouds.yaml"),
+        RunResult(1, b"", b"Unable to connect token=FakeRunTok2"),
+        RunResult(0, b"nope", b""),
+        RunResult(0, b"[" + b'"x",' * (MAX_STDOUT_BYTES // 4) + b'"x"]', b""),
+    ],
+)
+def test_same_result_same_outcome_on_both_paths(result: RunResult) -> None:
+    outcomes = []
+    for cfg in (Config(cloud="lab-reader", openstack_cli=BIN), Config(cloud="lab-reader")):
+        try:
+            outcomes.append(
+                ("ok", _both(cfg, ["server", "show", "x"], Recorder(result), Inproc(result)))
+            )
+        except OscError as exc:
+            outcomes.append(("error", str(exc)))
+    assert outcomes[0] == outcomes[1]
+    dumped = json.dumps(outcomes)
+    assert "FakeRunPw1" not in dumped and "FakeRunTok2" not in dumped

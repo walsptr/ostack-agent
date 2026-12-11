@@ -321,7 +321,17 @@ def _imported_modules(path: Path) -> set:  # type: ignore[type-arg]
 
 
 def test_osc_imports_no_agent_module() -> None:
-    forbidden = ("agent_cli", "agent_app", "agent", "providers", "tui", "export", "launcher")
+    forbidden = (
+        "agent_cli",
+        "agent_app",
+        "agent",
+        "providers",
+        "tui",
+        "export",
+        "launcher",
+        # osc_inprocess imports osc; the reverse would be circular.
+        "osc_inprocess",
+    )
     for name in _imported_modules(PKG / "osc.py"):
         parts = name.lstrip(".").split(".")
         if parts[0] == "ostack_agent":

@@ -11,9 +11,10 @@ The ``ostack chat`` / ``ostack ask`` launch hooks are replaced by ones that
 fail hard, so no test can ever start a real ``claude``; tests that need a
 launch install recording fakes.
 
-The ``ostack os`` runner and binary resolver are replaced by ones that fail
-hard, so no test can ever run a real ``openstack``; tests of ``ostack os``
-install recording fakes.
+The ``ostack os`` runners (in-process python-openstackclient and
+subprocess) and binary resolver are replaced by ones that fail hard, so no
+test can ever run a real ``openstack``; tests of ``ostack os`` install
+recording fakes.
 
 The nesting-guard variables (``OSTACK_AGENT_SESSION``, ``CLAUDECODE``) are
 removed from every test's environment, so the suite behaves the same when it
@@ -88,6 +89,7 @@ def _no_real_openstack(*args, **kwargs):  # type: ignore[no-untyped-def]
 
 @pytest.fixture(autouse=True)
 def _no_openstack_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "osc_inprocess_runner", _no_real_openstack)
     monkeypatch.setattr(cli, "osc_runner", _no_real_openstack)
     monkeypatch.setattr(cli, "osc_resolve", _no_real_openstack)
 
