@@ -113,7 +113,16 @@ runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
   and must be trusted like `sudo`; `node-wrapper/install.yml` (next to the
   `runtime` directory of `install.sh`) must be a regular file, not a
   symlink, and neither it nor its directory may be writable by group or
-  other, else exit 1 before any step.
+  other, else exit 1 before any step. Every `ansible-inventory`,
+  `ansible-playbook` and `ansible` call of `install.sh`,
+  `write-agent-config.sh` and `write-agent-ssh-trust.sh` runs with
+  `LC_ALL=C.UTF-8` (ansible-core 2.14 and later needs a UTF-8 locale; the
+  scripts themselves keep `LC_ALL=C`). When `ansible-inventory` fails,
+  `install.sh` shows the Ansible error as it is; the two writer scripts
+  show only the first `ERROR:` line of its stderr (control characters
+  dropped, cut to 300 characters, anything after `pass`, `secret`,
+  `token`, `transport_url`, `key` or `credential` replaced), never another
+  line.
 - The child scripts are taken only from the directory of `install.sh`
   itself (symlinks of `install.sh` resolved), never from `PATH`; each must
   be a regular executable file (not a symlink), and neither it nor that

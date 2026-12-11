@@ -96,8 +96,13 @@ def value(name, default):
 FAKES = {
     "ansible-inventory": """
 log({"cmd": "ansible-inventory", "argv": sys.argv[1:], "stdin_tty": os.isatty(0),
-     "cwd": os.getcwd()})
-sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
+     "cwd": os.getcwd(), "lc_all": os.environ.get("LC_ALL")})
+if flag("inv_stderr"):
+    with open(os.path.join(STATE, "inv_stderr"), "rb") as fh:
+        sys.stderr.buffer.write(fh.read())
+    sys.stderr.flush()
+else:
+    sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
 if flag("inv_big"):
     out = sys.stdout.buffer
     try:
@@ -112,6 +117,7 @@ sys.exit(int(value("inv_rc", "0")))
 """,
     "ansible": """
 log({"cmd": "ansible", "argv": sys.argv[1:], "stdin_tty": os.isatty(0), "cwd": os.getcwd(),
+     "lc_all": os.environ.get("LC_ALL"),
      "env": {k: v for k, v in os.environ.items() if k.startswith("ANSIBLE_")}})
 sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
 out = sys.stdout.buffer
@@ -1259,11 +1265,165 @@ def test_ansible_inventory_failure_exit_1(env):
     result = env.run_tty()
     assert result.returncode == 1
     assert result.stderr.endswith(
-        "write-agent-config: ansible-inventory --list failed; check the inventory file\n"
+        "write-agent-config: ansible-inventory --list failed (no Ansible ERROR line)\n"
     )
     assert "ansible-stderr-marker" not in result.stderr
     assert env.calls("python") == []
     _assert_no_leak(env, result)
+
+
+LOCALE_ERROR = "ERROR: Ansible requires the locale encoding to be UTF-8; Detected None."
+
+
+def test_every_ansible_call_runs_with_utf8_locale(env):
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    calls = [e for e in env.log() if e["cmd"] in ("ansible-inventory", "ansible")]
+    assert [e["cmd"] for e in calls] == ["ansible-inventory", "ansible"]
+    assert [e["argv"][2] for e in calls] == ["--list", "--one-line"]
+    assert [e["lc_all"] for e in calls] == ["C.UTF-8", "C.UTF-8"]
+
+
+def test_ansible_locale_only_on_ansible_calls():
+    code = "\n".join(_code_lines())
+    assert "export LC_ALL=C" in RAW.splitlines()
+    assert "readonly ANSIBLE_LOCALE=C.UTF-8" in code
+    assert code.count('LC_ALL="$ANSIBLE_LOCALE"') == 2
+    assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list' in code
+    assert 'LC_ALL="$ANSIBLE_LOCALE" ANSIBLE_NOCOLOR=1' in code
+
+
+REAL_ANSIBLE_INVENTORY = shutil.which("ansible-inventory")
+
+
+@pytest.mark.skipif(REAL_ANSIBLE_INVENTORY is None, reason="no real ansible-inventory in PATH")
+@pytest.mark.parametrize("mode", ["--list", "--graph"])
+def test_real_ansible_inventory_runs_with_the_script_locale(tmp_path, mode):
+    """The real ansible-inventory runs with the env of the scripts' calls."""
+    inventory = tmp_path / "inventory.yaml"
+    inventory.write_text(
+        "Controller:\n  hosts:\n    overcloud-controller-0:\n"
+        "      ctlplane_ip: 192.0.2.10\n      ansible_connection: local\n",
+        encoding="utf-8",
+    )
+    # The scripts keep the operator's environment (PATH included) and only set
+    # LC_ALL for the call; Ansible state goes to tmp_path, not the real home.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANSIBLE_", "LC_"))}
+    env.update(
+        LC_ALL="C.UTF-8",
+        ANSIBLE_HOME=str(tmp_path / "ansible-home"),
+        ANSIBLE_LOCAL_TEMP=str(tmp_path / "ansible-tmp"),
+    )
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, fictional inventory
+        [REAL_ANSIBLE_INVENTORY, "-i", str(inventory), mode],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd="/",
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "overcloud-controller-0" in result.stdout
+
+
+def _inventory_fails_with(env, stderr):
+    env.set("inv_rc", "1")
+    (env.state / "inv_stderr").write_bytes(stderr)
+    return env.run_tty()
+
+
+def test_inventory_error_line_shown_and_nothing_else(env):
+    stderr = (
+        b"[WARNING]: LEAKMARK-warning 192.0.2.99\n"
+        + LOCALE_ERROR.encode()
+        + b"\nLEAKMARK-after password=FAKE-secret\nERROR: LEAKMARK-second error\n"
+    )
+    result = _inventory_fails_with(env, stderr)
+    assert result.returncode == 1
+    assert result.stderr == f"write-agent-config: ansible-inventory --list failed: {LOCALE_ERROR}\n"
+    assert "LEAKMARK" not in result.stdout + result.stderr
+    assert "FAKE-" not in result.stdout + result.stderr
+    assert "check the inventory file" not in result.stderr
+    assert env.calls("python") == []
+    _assert_no_leak(env, result)
+
+
+def test_inventory_error_line_first_line_without_newline(env):
+    result = _inventory_fails_with(env, LOCALE_ERROR.encode())
+    assert result.returncode == 1
+    assert result.stderr == f"write-agent-config: ansible-inventory --list failed: {LOCALE_ERROR}\n"
+
+
+def test_inventory_failure_without_error_line_has_no_echo(env):
+    result = _inventory_fails_with(
+        env, b"[WARNING]: LEAKMARK-1\nERROR! LEAKMARK-2\n x ERROR: LEAKMARK-3\n"
+    )
+    assert result.returncode == 1
+    assert (
+        result.stderr
+        == "write-agent-config: ansible-inventory --list failed (no Ansible ERROR line)\n"
+    )
+    assert "LEAKMARK" not in result.stdout + result.stderr
+
+
+def test_inventory_error_line_cleaned_and_cut(env):
+    line = b"ERROR: a\x1b[31mb\x07c\td\xc3\xa9\r" + b"y" * 400 + b"LEAKMARK"
+    result = _inventory_fails_with(env, b"noise\n" + line + b"\n")
+    assert result.returncode == 1
+    prefix = "write-agent-config: ansible-inventory --list failed: "
+    assert result.stderr.startswith(prefix)
+    shown = result.stderr[len(prefix) : -1]
+    assert shown.startswith("ERROR: a[31mbcd??y")
+    assert len(shown) == 300
+    assert shown.isascii() and shown.isprintable()
+    assert "LEAKMARK" not in result.stderr
+    assert result.stderr.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("word", "kept"),
+    [
+        ("password", "pass"),
+        ("Passwd", "Pass"),
+        ("SECRET", "SECRET"),
+        ("token", "token"),
+        ("transport_url", "transport_url"),
+        ("private_key", "private_key"),
+        ("ansible_ssh_pass", "ansible_ssh_pass"),
+        ("ansible_become_pass", "ansible_become_pass"),
+        ("api_key", "api_key"),
+        ("credential", "credential"),
+        ("Application_Credential_Secret", "Application_Credential"),
+    ],
+)
+def test_inventory_error_line_redacted_after_secret_word(env, word, kept):
+    stderr = f"ERROR: bad value for {word}=FAKE-value rabbit://u:FAKE-p@h in line 3\n"
+    result = _inventory_fails_with(env, stderr.encode())
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"write-agent-config: ansible-inventory --list failed: "
+        f"ERROR: bad value for {kept} [REDACTED]\n"
+    )
+    assert "FAKE-" not in result.stderr
+
+
+def test_inventory_error_line_only_from_first_64_kib(env):
+    stderr = b"w" * 70000 + b"\n" + LOCALE_ERROR.encode() + b"\n"
+    result = _inventory_fails_with(env, stderr)
+    assert result.returncode == 1
+    assert (
+        result.stderr
+        == "write-agent-config: ansible-inventory --list failed (no Ansible ERROR line)\n"
+    )
+
+
+def test_large_inventory_stderr_does_not_break_success(env):
+    (env.state / "inv_stderr").write_bytes(b"[WARNING]: LEAKMARK\n" * 100000)
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    assert "LEAKMARK" not in result.stdout + result.stderr
 
 
 def test_ansible_inventory_empty_output_exit_1(env):
@@ -1344,7 +1504,9 @@ def test_no_network_eval_or_shell_c():
     # The only output redirections are to stderr and /dev/null (no file).
     targets = re.findall(r"(?:^|\s)\d*>>?\s*([^\s)]+)", code)
     assert targets
-    assert set(targets) <= {"&2", "/dev/null"}, targets
+    # Besides stderr and /dev/null only descriptor copies (the stderr pipe of
+    # ansible-inventory): never a file.
+    assert set(targets) <= {"&2", "/dev/null", "&1", "&3", "&4"}, targets
 
 
 def test_sudo_only_in_as_agent():

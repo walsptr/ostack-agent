@@ -20,7 +20,10 @@
 #     <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml) is
 #     read once with "ansible-inventory -i INV --graph" as the operator (never
 #     --list or --vars: the inventory variables hold passwords; output at most
-#     1 MiB, kept in a shell variable only). Target groups: Controller and
+#     1 MiB, kept in a shell variable only; its stderr is shown as it is).
+#     ansible-inventory and ansible-playbook run with LC_ALL=C.UTF-8
+#     (Ansible needs a UTF-8 locale; the rest of the script keeps LC_ALL=C).
+#     Target groups: Controller and
 #     every ^Compute[A-Za-z0-9]*$ group with hosts. They are printed per group
 #     and a y/N answer on stdin is asked (only y or yes continues)
 #   3 node wrapper: "ansible-playbook -i INV <dir>/../node-wrapper/install.yml
@@ -85,6 +88,10 @@ readonly CONFIG_SCRIPT="$SCRIPT_DIR/write-agent-config.sh"
 readonly TRUST_SCRIPT="$SCRIPT_DIR/write-agent-ssh-trust.sh"
 readonly PLAYBOOK="${SCRIPT_DIR%/*}/node-wrapper/install.yml"
 readonly HEAD=/usr/bin/head
+# Ansible (ansible-core 2.14 and later) refuses to run unless the locale
+# encoding is UTF-8; the script body keeps LC_ALL=C (byte semantics), only
+# each ansible-inventory/ansible-playbook call gets this locale.
+readonly ANSIBLE_LOCALE=C.UTF-8
 readonly MAX_GRAPH_BYTES=1048576
 readonly MAX_PLAYBOOK_BYTES=8388608
 # shellcheck disable=SC2088 # literal text shown to the operator
@@ -510,7 +517,7 @@ confirm() {
 playbook() {
     local group=$1
     shift
-    "$ANSIBLE_PLAYBOOK" -i "$NODE_INVENTORY" "$PLAYBOOK" \
+    LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_PLAYBOOK" -i "$NODE_INVENTORY" "$PLAYBOOK" \
         -e "ostack_target_group=$group" -e "ostack_agent_addr=$AGENT_ADDR" \
         -e '{"ostack_skip_ssh_verify": true}' "$@" </dev/null
 }
@@ -574,7 +581,7 @@ else
     # after a newline.
     set +e
     raw=$(
-        "$ANSIBLE_INVENTORY" -i "$NODE_INVENTORY" --graph </dev/null |
+        LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$NODE_INVENTORY" --graph </dev/null |
             "$HEAD" -c "$((MAX_GRAPH_BYTES + 1))"
         printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
     )
@@ -586,7 +593,7 @@ else
         fail 1 "the ansible-inventory --graph output is larger than 1 MiB"
     fi
     if [ "$statuses" != "0 0" ] || [ -z "$graph" ]; then
-        fail 1 "ansible-inventory --graph failed; check the inventory file"
+        fail 1 "ansible-inventory --graph failed (see the Ansible error above)"
     fi
 
     # Graph lines: "@all:", then "  |" per level, "--", and "@group:" or a

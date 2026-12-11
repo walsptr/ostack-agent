@@ -116,8 +116,13 @@ def value(name, default):
 FAKES = {
     "ansible-inventory": """
 log({"cmd": "ansible-inventory", "argv": sys.argv[1:], "stdin_tty": os.isatty(0),
-     "cwd": os.getcwd()})
-sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
+     "cwd": os.getcwd(), "lc_all": os.environ.get("LC_ALL")})
+if flag("inv_stderr"):
+    with open(os.path.join(STATE, "inv_stderr"), "rb") as fh:
+        sys.stderr.buffer.write(fh.read())
+    sys.stderr.flush()
+else:
+    sys.stderr.write("[WARNING]: ansible-stderr-marker\\n")
 with open(os.path.join(STATE, "inventory_output"), "rb") as fh:
     sys.stdout.buffer.write(fh.read())
 sys.exit(int(value("inv_rc", "0")))
@@ -126,6 +131,7 @@ sys.exit(int(value("inv_rc", "0")))
 with open("/proc/%d/cmdline" % os.getppid(), "rb") as fh:
     parent = [a.decode() for a in fh.read().split(b"\\0") if a]
 log({"cmd": "ansible", "argv": sys.argv[1:], "stdin_tty": os.isatty(0), "cwd": os.getcwd(),
+     "lc_all": os.environ.get("LC_ALL"),
      "stdin": sys.stdin.read(), "parent": parent,
      "env": {k: v for k, v in os.environ.items() if k.startswith("ANSIBLE_")}})
 sys.stderr.write("[WARNING]: ansible-stderr-marker 192.0.2.99\\n")
@@ -671,9 +677,135 @@ def test_ansible_inventory_failure_exit_1(env):
     env.set("inv_rc", "1")
     result = env.run_tty()
     assert result.returncode == 1
-    assert "ansible-inventory --list failed" in result.stderr
+    assert result.stderr.endswith(
+        "write-agent-ssh-trust: ansible-inventory --list failed (no Ansible ERROR line)\n"
+    )
+    assert "ansible-stderr-marker" not in result.stderr
     assert env.calls("python3") == []
     assert env.calls("ansible") == []
+
+
+LOCALE_ERROR = "ERROR: Ansible requires the locale encoding to be UTF-8; Detected None."
+
+
+def test_every_ansible_call_runs_with_utf8_locale(env):
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    calls = [e for e in env.log() if e["cmd"] in ("ansible-inventory", "ansible")]
+    assert [e["cmd"] for e in calls] == ["ansible-inventory", "ansible"]
+    assert [e["argv"][2] for e in calls] == ["--list", "--one-line"]
+    assert [e["lc_all"] for e in calls] == ["C.UTF-8", "C.UTF-8"]
+
+
+def test_ansible_locale_only_on_ansible_calls():
+    code = "\n".join(_code_lines())
+    assert "export LC_ALL=C" in RAW.splitlines()
+    assert "readonly ANSIBLE_LOCALE=C.UTF-8" in code
+    assert code.count('LC_ALL="$ANSIBLE_LOCALE"') == 2
+    assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list' in code
+    assert 'LC_ALL="$ANSIBLE_LOCALE" ANSIBLE_NOCOLOR=1' in code
+
+
+def _inventory_fails_with(env, stderr):
+    env.set("inv_rc", "1")
+    (env.state / "inv_stderr").write_bytes(stderr)
+    return env.run_tty()
+
+
+def test_inventory_error_line_shown_and_nothing_else(env):
+    stderr = (
+        b"[WARNING]: LEAKMARK-warning 192.0.2.99\n"
+        + LOCALE_ERROR.encode()
+        + b"\nLEAKMARK-after password=FAKE-secret\nERROR: LEAKMARK-second error\n"
+    )
+    result = _inventory_fails_with(env, stderr)
+    assert result.returncode == 1
+    assert (
+        result.stderr == f"write-agent-ssh-trust: ansible-inventory --list failed: {LOCALE_ERROR}\n"
+    )
+    assert "LEAKMARK" not in result.stdout + result.stderr
+    assert "FAKE-" not in result.stdout + result.stderr
+    assert "check the inventory file" not in result.stderr
+    assert env.calls("python3") == []
+    assert env.calls("ansible") == []
+
+
+def test_inventory_error_line_first_line_without_newline(env):
+    result = _inventory_fails_with(env, LOCALE_ERROR.encode())
+    assert result.returncode == 1
+    assert (
+        result.stderr == f"write-agent-ssh-trust: ansible-inventory --list failed: {LOCALE_ERROR}\n"
+    )
+
+
+def test_inventory_failure_without_error_line_has_no_echo(env):
+    result = _inventory_fails_with(
+        env, b"[WARNING]: LEAKMARK-1\nERROR! LEAKMARK-2\n x ERROR: LEAKMARK-3\n"
+    )
+    assert result.returncode == 1
+    assert (
+        result.stderr
+        == "write-agent-ssh-trust: ansible-inventory --list failed (no Ansible ERROR line)\n"
+    )
+    assert "LEAKMARK" not in result.stdout + result.stderr
+
+
+def test_inventory_error_line_cleaned_and_cut(env):
+    line = b"ERROR: a\x1b[31mb\x07c\td\xc3\xa9\r" + b"y" * 400 + b"LEAKMARK"
+    result = _inventory_fails_with(env, b"noise\n" + line + b"\n")
+    assert result.returncode == 1
+    prefix = "write-agent-ssh-trust: ansible-inventory --list failed: "
+    assert result.stderr.startswith(prefix)
+    shown = result.stderr[len(prefix) : -1]
+    assert shown.startswith("ERROR: a[31mbcd??y")
+    assert len(shown) == 300
+    assert shown.isascii() and shown.isprintable()
+    assert "LEAKMARK" not in result.stderr
+    assert result.stderr.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("word", "kept"),
+    [
+        ("password", "pass"),
+        ("Passwd", "Pass"),
+        ("SECRET", "SECRET"),
+        ("token", "token"),
+        ("transport_url", "transport_url"),
+        ("private_key", "private_key"),
+        ("ansible_ssh_pass", "ansible_ssh_pass"),
+        ("ansible_become_pass", "ansible_become_pass"),
+        ("api_key", "api_key"),
+        ("credential", "credential"),
+        ("Application_Credential_Secret", "Application_Credential"),
+    ],
+)
+def test_inventory_error_line_redacted_after_secret_word(env, word, kept):
+    stderr = f"ERROR: bad value for {word}=FAKE-value rabbit://u:FAKE-p@h in line 3\n"
+    result = _inventory_fails_with(env, stderr.encode())
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"write-agent-ssh-trust: ansible-inventory --list failed: "
+        f"ERROR: bad value for {kept} [REDACTED]\n"
+    )
+    assert "FAKE-" not in result.stderr
+
+
+def test_inventory_error_line_only_from_first_64_kib(env):
+    stderr = b"w" * 70000 + b"\n" + LOCALE_ERROR.encode() + b"\n"
+    result = _inventory_fails_with(env, stderr)
+    assert result.returncode == 1
+    assert (
+        result.stderr
+        == "write-agent-ssh-trust: ansible-inventory --list failed (no Ansible ERROR line)\n"
+    )
+
+
+def test_large_inventory_stderr_does_not_break_success(env):
+    (env.state / "inv_stderr").write_bytes(b"[WARNING]: LEAKMARK\n" * 100000)
+    result = env.run_tty()
+    assert result.returncode == 0, result.stderr
+    assert "LEAKMARK" not in result.stdout + result.stderr
 
 
 def test_inventory_without_controller_stops_before_ansible(env):
@@ -1016,7 +1148,9 @@ def test_no_network_eval_or_shell_c():
         assert not re.match(r"\s*(ssh|scp|sftp)\s", line), line
     targets = re.findall(r"(?:^|\s)\d*>>?\s*([^\s)]+)", code)
     assert targets
-    assert set(targets) <= {"&2", "/dev/null"}, targets
+    # Besides stderr and /dev/null only descriptor copies (the stderr pipe of
+    # ansible-inventory): never a file.
+    assert set(targets) <= {"&2", "/dev/null", "&1", "&3", "&4"}, targets
 
 
 def test_ansible_command_is_fixed_slurp_only():
@@ -1058,6 +1192,20 @@ def test_helpers_match_write_agent_config():
         "as_agent() {",
     ):
         assert block(RAW, start) == block(other, start), start
+
+
+def test_ansible_error_line_identical_in_both_writers():
+    """The ansible_error_line function body is byte-identical in both scripts."""
+    other = (ROOT / "runtime" / "write-agent-config.sh").read_text(encoding="utf-8")
+
+    def body(text):
+        start = "\nansible_error_line() {\n"
+        assert text.count(start) == 1
+        begin = text.index(start)
+        return text[begin : text.index("\n}\n", begin) + 3]
+
+    assert body(RAW) == body(other)
+    assert "    for word in pass secret token transport_url key credential; do\n" in body(RAW)
 
 
 # --- README ------------------------------------------------------------------------------------

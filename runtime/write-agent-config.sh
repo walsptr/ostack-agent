@@ -17,7 +17,10 @@
 #     only <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml
 #     (home from passwd); none or more than one: exit 1, use --inventory
 #   - runs "ansible-inventory -i INVENTORY --list" once, as the operator
-#     (stderr discarded). Its JSON holds passwords in group and host
+#     with LC_ALL=C.UTF-8 (Ansible needs a UTF-8 locale; the rest of the
+#     script keeps LC_ALL=C). Its stderr is kept in memory only (at most
+#     64 KiB); on failure only its first "ERROR:" line is shown, cleaned
+#     and cut to 300 characters. Its JSON holds passwords in group and host
 #     variables: it is kept in a shell variable only (at most 8 MiB), never
 #     written to a file and never printed
 #   - strips that JSON, still as the operator, with the trusted system python3
@@ -30,9 +33,10 @@
 #     prints the Controller and Compute* hosts that go into config.yaml;
 #     "ansible -i INVENTORY --one-line -m ansible.builtin.stat -a
 #     'path=/etc/localtime ...' HOSTS" runs once as the operator (from PATH,
-#     trusted; under timeout, stdin /dev/null, stderr discarded, output at
-#     most 4 MiB, no become option, no other module); "node-timezones.py zone
-#     HOSTS" maps the /etc/localtime symlinks to one zone name, printed as
+#     trusted; LC_ALL=C.UTF-8, under timeout, stdin /dev/null, stderr
+#     discarded, output at most 4 MiB, no become option, no other module);
+#     "node-timezones.py zone HOSTS" maps the /etc/localtime symlinks to one
+#     zone name, printed as
 #     "log_timezone: ZONE (from /etc/localtime on N nodes)". A node
 #     unreachable or failed, not a symlink, an unknown or mixed zone: exit 1,
 #     use --log-timezone (never a silent UTC). With --log-timezone, ansible
@@ -70,6 +74,12 @@ readonly DEFAULT_CLOUD=overcloud-reader
 readonly STAT=/usr/bin/stat
 readonly READLINK=/usr/bin/readlink
 readonly HEAD=/usr/bin/head
+readonly CAT=/usr/bin/cat
+# Ansible (ansible-core 2.14 and later) refuses to run unless the locale
+# encoding is UTF-8; the script body keeps LC_ALL=C (byte semantics), only
+# each ansible-inventory/ansible call gets this locale.
+readonly ANSIBLE_LOCALE=C.UTF-8
+readonly MAX_ERR_BYTES=65536
 readonly MAX_INPUT_BYTES=$((8 * 1024 * 1024))
 readonly CONFIG_DISPLAY="~$AGENT_USER/.config/ostack-agent/config.yaml"
 # shellcheck disable=SC2088 # literal text shown to the operator
@@ -93,6 +103,39 @@ fail() {
     shift
     printf 'write-agent-config: %s\n' "$*" >&2
     exit "$code"
+}
+
+# First "ERROR:" line of the captured Ansible stderr $1, cleaned for the
+# terminal: control characters dropped, other non-ASCII bytes shown as "?",
+# anything after a secret-like word replaced, at most 300 characters.
+# Prints nothing without such a line. Never prints another stderr line.
+ansible_error_line() {
+    local line lower word prefix end cut
+    if [[ "$1" == ERROR:* ]]; then
+        line=$1
+    elif [[ "$1" == *$'\n'ERROR:* ]]; then
+        line="ERROR:${1#*$'\n'ERROR:}"
+    else
+        return 0
+    fi
+    line=${line%%$'\n'*}
+    line=${line//[[:cntrl:]]/}
+    line=${line//[^[:print:]]/?}
+    lower=${line,,}
+    cut=${#line}
+    for word in pass secret token transport_url key credential; do
+        prefix=${lower%%"$word"*}
+        if [ "${#prefix}" -lt "${#lower}" ]; then
+            end=$((${#prefix} + ${#word}))
+            if [ "$end" -lt "$cut" ]; then
+                cut=$end
+            fi
+        fi
+    done
+    if [ "$cut" -lt "${#line}" ]; then
+        line="${line:0:cut} [REDACTED]"
+    fi
+    printf '%s' "${line:0:300}"
 }
 
 usage() {
@@ -355,13 +398,30 @@ fi
 # The exit codes of ansible-inventory and head are appended after a newline,
 # so the listing itself keeps its trailing newlines. Nothing is written to a
 # file (no here-string or here-document, which may use temporary files).
+# Its stderr goes to a second pipe (fd 3, at most MAX_ERR_BYTES kept, the
+# rest drained) whose cleaned first ERROR: line is appended as the last line
+# (after an "E", so that line is never empty and never stripped);
+# the listing and the exit codes go to the outer substitution through fd 4.
 set +e
 raw=$(
-    "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list </dev/null 2>/dev/null |
-        "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
-    printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    {
+        inventory_err=$(
+            {
+                LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list </dev/null 2>&3 |
+                    "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
+                printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+            } 3>&1 >&4 | {
+                "$HEAD" -c "$MAX_ERR_BYTES"
+                "$CAT" >/dev/null
+            }
+        )
+    } 4>&1
+    printf '\nE%s' "$(ansible_error_line "$inventory_err")"
 )
 set -e
+error_line=${raw##*$'\n'}
+error_line=${error_line#E}
+raw=${raw%$'\n'*}
 statuses=${raw##*$'\n'}
 listing=${raw%$'\n'*}
 raw=""
@@ -369,8 +429,12 @@ if [ "${#listing}" -gt "$MAX_INPUT_BYTES" ]; then
     fail 1 "the ansible-inventory output is larger than 8 MiB"
 fi
 if [ "$statuses" != "0 0" ] || [ -z "$listing" ]; then
-    fail 1 "ansible-inventory --list failed; check the inventory file"
+    if [ -n "$error_line" ]; then
+        fail 1 "ansible-inventory --list failed: $error_line"
+    fi
+    fail 1 "ansible-inventory --list failed (no Ansible ERROR line)"
 fi
+error_line=""
 
 # --- minimal inventory: filtered as the operator, before the user boundary ------
 # Only group hosts/children and the ctlplane_ip host variable are kept; the
@@ -426,7 +490,7 @@ if [ "$seen_tz" -eq 0 ]; then
 
     set +e
     raw=$(
-        ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_LOAD_CALLBACK_PLUGINS=0 \
+        LC_ALL="$ANSIBLE_LOCALE" ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_LOAD_CALLBACK_PLUGINS=0 \
             "$TIMEOUT" -k 10 "$ANSIBLE_TIMEOUT" \
             "$ANSIBLE" -i "$INVENTORY" --one-line -m ansible.builtin.stat \
             -a 'path=/etc/localtime get_checksum=false get_mime=false get_attributes=false' \

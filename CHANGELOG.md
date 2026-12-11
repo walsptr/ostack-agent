@@ -75,6 +75,21 @@ the commit it was built from.
   only by time and instance/port UUID. RHOSO is unchanged (EDPM libvirt
   and OVN logs stay Unknown).
 
+### Fixed
+- `runtime/install.sh`, `runtime/write-agent-config.sh` and
+  `runtime/write-agent-ssh-trust.sh` run every `ansible-inventory`,
+  `ansible-playbook` and `ansible` call with `LC_ALL=C.UTF-8`
+  (`readonly ANSIBLE_LOCALE`); the script bodies keep `export LC_ALL=C`.
+  Before, ansible-core 2.14 and later refused to run ("Ansible requires
+  the locale encoding to be UTF-8; Detected None") on the director.
+- A failing `ansible-inventory` no longer says "check the inventory file":
+  `install.sh` prints `ansible-inventory --graph failed (see the Ansible
+  error above)` after the Ansible stderr; the writer scripts keep the
+  `--list` stderr in memory (at most 64 KiB, no file) and show only its
+  first `ERROR:` line, cleaned (control characters dropped, non-ASCII as
+  `?`, anything after a secret-like word replaced by `[REDACTED]`, at most
+  300 characters), or `(no Ansible ERROR line)` without echoing anything.
+
 ### Changed
 - Docs: the RHOSP RCA reference states when a compute log line without a
   request id is evidence: a `libvirt` line on the same `--node` and time as

@@ -112,8 +112,9 @@ else:
     sys.exit(2)
 """,
     "ansible-inventory": """
-log({"cmd": "ansible-inventory", "argv": sys.argv[1:]})
+log({"cmd": "ansible-inventory", "argv": sys.argv[1:], "lc_all": os.environ.get("LC_ALL")})
 if flag("inv_fail"):
+    sys.stderr.write("ERROR: Ansible requires the locale encoding to be UTF-8; Detected None.\\n")
     sys.exit(1)
 with open(os.path.join(STATE, "graph"), encoding="utf-8") as fh:
     sys.stdout.write(fh.read())
@@ -133,7 +134,8 @@ else:
 st = os.fstat(0)
 null = os.stat("/dev/null")
 log({"cmd": "ansible-playbook", "argv": args, "phase": phase,
-     "stdin_null": stat.S_ISCHR(st.st_mode) and st.st_rdev == null.st_rdev})
+     "stdin_null": stat.S_ISCHR(st.st_mode) and st.st_rdev == null.st_rdev,
+     "lc_all": os.environ.get("LC_ALL")})
 print("PLAY [Install ostack-node-wrapper] ***")
 print(phase + "-" + group + "-output")
 if flag("pb_" + phase + "_big"):
@@ -786,8 +788,30 @@ def test_inventory_failure(env):
     env.set("inv_fail")
     result = env.run(*NODES, input=YES)
     assert result.returncode == 1
-    assert result.stderr == "install: ansible-inventory --graph failed; check the inventory file\n"
+    assert result.stderr == (
+        "ERROR: Ansible requires the locale encoding to be UTF-8; Detected None.\n"
+        "install: ansible-inventory --graph failed (see the Ansible error above)\n"
+    )
+    assert "check the inventory file" not in result.stderr
     assert env.calls("ansible-playbook") == []
+
+
+def test_every_ansible_call_runs_with_utf8_locale(env):
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 0, result.stderr
+    calls = env.ansible()
+    phases = [e.get("phase") for e in calls if e["cmd"] == "ansible-playbook"]
+    assert [e["cmd"] for e in calls][0] == "ansible-inventory"
+    assert set(phases) == {"check", "apply", "rerun"}
+    assert [e["lc_all"] for e in calls] == ["C.UTF-8"] * len(calls)
+
+
+def test_ansible_locale_only_on_ansible_calls():
+    code = "\n".join(_code_lines())
+    assert "readonly ANSIBLE_LOCALE=C.UTF-8" in code
+    assert code.count('LC_ALL="$ANSIBLE_LOCALE"') == 2
+    assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$NODE_INVENTORY" --graph' in code
+    assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_PLAYBOOK" -i "$NODE_INVENTORY"' in code
 
 
 def test_inventory_output_too_large(env):

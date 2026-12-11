@@ -17,7 +17,10 @@
 #     only <operator home>/overcloud-deploy/*/tripleo-ansible-inventory.yaml
 #     (home from passwd); none or more than one: exit 1, use --inventory
 #   - runs "ansible-inventory -i INVENTORY --list" once, as the operator
-#     (stderr discarded). Its JSON holds passwords: it is kept in a shell
+#     with LC_ALL=C.UTF-8 (Ansible needs a UTF-8 locale; the rest of the
+#     script keeps LC_ALL=C). Its stderr is kept in memory only (at most
+#     64 KiB); on failure only its first "ERROR:" line is shown, cleaned
+#     and cut to 300 characters. Its JSON holds passwords: it is kept in a shell
 #     variable only (at most 8 MiB), never written to a file and never printed
 #   - strips that JSON, still as the operator, with the trusted system python3
 #     ("python3 -I -S runtime/minimize-inventory.py", next to this script)
@@ -26,9 +29,10 @@
 #   - reads /etc/ssh/ssh_host_ed25519_key.pub of exactly those hosts with one
 #     ad-hoc "ansible -i INVENTORY --one-line -m ansible.builtin.slurp -a
 #     src=/etc/ssh/ssh_host_ed25519_key.pub HOSTS" as the operator, over the
-#     inventory's own already trusted connection (from PATH, trusted; under
-#     timeout, stdin /dev/null, stderr discarded, output at most 4 MiB, no
-#     become option, no other module). The keys are never scanned from the
+#     inventory's own already trusted connection (from PATH, trusted;
+#     LC_ALL=C.UTF-8, under timeout, stdin /dev/null, stderr discarded,
+#     output at most 4 MiB, no become option, no other module). The keys
+#     are never scanned from the
 #     network (no key scan, no trust on first use)
 #   - "node-host-keys.py keys TARGETS" checks that output and prints one line
 #     "<ctlplane_ip> ssh-ed25519 <base64>" per node; any doubt (a node
@@ -68,6 +72,12 @@ readonly AGENT_USER=ostack-agent
 readonly STAT=/usr/bin/stat
 readonly READLINK=/usr/bin/readlink
 readonly HEAD=/usr/bin/head
+readonly CAT=/usr/bin/cat
+# Ansible (ansible-core 2.14 and later) refuses to run unless the locale
+# encoding is UTF-8; the script body keeps LC_ALL=C (byte semantics), only
+# each ansible-inventory/ansible call gets this locale.
+readonly ANSIBLE_LOCALE=C.UTF-8
+readonly MAX_ERR_BYTES=65536
 readonly TIMEOUT=/usr/bin/timeout
 readonly MAX_INPUT_BYTES=$((8 * 1024 * 1024))
 readonly MAX_ANSIBLE_BYTES=$((4 * 1024 * 1024))
@@ -95,6 +105,39 @@ fail() {
     shift
     printf 'write-agent-ssh-trust: %s\n' "$*" >&2
     exit "$code"
+}
+
+# First "ERROR:" line of the captured Ansible stderr $1, cleaned for the
+# terminal: control characters dropped, other non-ASCII bytes shown as "?",
+# anything after a secret-like word replaced, at most 300 characters.
+# Prints nothing without such a line. Never prints another stderr line.
+ansible_error_line() {
+    local line lower word prefix end cut
+    if [[ "$1" == ERROR:* ]]; then
+        line=$1
+    elif [[ "$1" == *$'\n'ERROR:* ]]; then
+        line="ERROR:${1#*$'\n'ERROR:}"
+    else
+        return 0
+    fi
+    line=${line%%$'\n'*}
+    line=${line//[[:cntrl:]]/}
+    line=${line//[^[:print:]]/?}
+    lower=${line,,}
+    cut=${#line}
+    for word in pass secret token transport_url key credential; do
+        prefix=${lower%%"$word"*}
+        if [ "${#prefix}" -lt "${#lower}" ]; then
+            end=$((${#prefix} + ${#word}))
+            if [ "$end" -lt "$cut" ]; then
+                cut=$end
+            fi
+        fi
+    done
+    if [ "$cut" -lt "${#line}" ]; then
+        line="${line:0:cut} [REDACTED]"
+    fi
+    printf '%s' "${line:0:300}"
 }
 
 usage() {
@@ -314,13 +357,30 @@ fi
 # The exit codes of the pipe are appended after a newline, so the output
 # itself keeps its trailing newlines. Nothing is written to a file (no
 # here-string or here-document, which may use temporary files).
+# Its stderr goes to a second pipe (fd 3, at most MAX_ERR_BYTES kept, the
+# rest drained) whose cleaned first ERROR: line is appended as the last line
+# (after an "E", so that line is never empty and never stripped);
+# the listing and the exit codes go to the outer substitution through fd 4.
 set +e
 raw=$(
-    "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list </dev/null 2>/dev/null |
-        "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
-    printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    {
+        inventory_err=$(
+            {
+                LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$INVENTORY" --list </dev/null 2>&3 |
+                    "$HEAD" -c "$((MAX_INPUT_BYTES + 1))"
+                printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+            } 3>&1 >&4 | {
+                "$HEAD" -c "$MAX_ERR_BYTES"
+                "$CAT" >/dev/null
+            }
+        )
+    } 4>&1
+    printf '\nE%s' "$(ansible_error_line "$inventory_err")"
 )
 set -e
+error_line=${raw##*$'\n'}
+error_line=${error_line#E}
+raw=${raw%$'\n'*}
 statuses=${raw##*$'\n'}
 listing=${raw%$'\n'*}
 raw=""
@@ -328,8 +388,12 @@ if [ "${#listing}" -gt "$MAX_INPUT_BYTES" ]; then
     fail 1 "the ansible-inventory output is larger than 8 MiB"
 fi
 if [ "$statuses" != "0 0" ] || [ -z "$listing" ]; then
-    fail 1 "ansible-inventory --list failed; check the inventory file"
+    if [ -n "$error_line" ]; then
+        fail 1 "ansible-inventory --list failed: $error_line"
+    fi
+    fail 1 "ansible-inventory --list failed (no Ansible ERROR line)"
 fi
+error_line=""
 
 # --- targets: minimal inventory -> "host=ctlplane_ip,...", as the operator --------
 # The passwords of the listing never leave this shell: only the filters run
@@ -375,7 +439,7 @@ KEYS_HINT="cannot read the host keys of the nodes; nothing sent to $AGENT_USER"
 readonly KEYS_HINT
 set +e
 raw=$(
-    ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_LOAD_CALLBACK_PLUGINS=0 \
+    LC_ALL="$ANSIBLE_LOCALE" ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_LOAD_CALLBACK_PLUGINS=0 \
         "$TIMEOUT" -k 10 "$ANSIBLE_TIMEOUT" \
         "$ANSIBLE" -i "$INVENTORY" --one-line -m ansible.builtin.slurp \
         -a 'src=/etc/ssh/ssh_host_ed25519_key.pub' \
