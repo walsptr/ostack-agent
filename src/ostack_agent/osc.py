@@ -9,7 +9,9 @@
   keystoneauth1 Session; no binary is resolved and no child is started;
 - ``openstack_cli`` set (or no ``inprocess`` runner): the ``openstack``
   binary runs as a child process. That path is NOT covered by the HTTP
-  guard; only the argv guard below protects it.
+  guard; the argv guard below protects it, and it is refused for an admin
+  credential (``role_check``: an ``admin`` role in the token, or roles that
+  cannot be verified, fail closed).
 
 Both paths share the argv guard, the format option and ``cloud`` checks,
 the failure classification and the strict JSON parsing with redaction.
@@ -161,6 +163,13 @@ FORBIDDEN_MESSAGE = (
     "403: policy denies this for the reader role \u2014 ask an operator with admin to run it"
 )
 NOT_FOUND_MESSAGE = "404: not found \u2014 check the name or ID (list the resource first)"
+ADMIN_CLI_REFUSED_MESSAGE = (
+    "openstack_cli is refused for an admin credential (the HTTP guard cannot protect "
+    "a child process); remove openstack_cli from config.yaml"
+)
+ROLE_UNVERIFIED_MESSAGE = "cannot verify the credential role; openstack_cli refused"
+# Role that refuses the subprocess path (compared lower-case, exactly).
+ADMIN_ROLE = "admin"
 
 _FORMAT_LONG = "--format"
 _FORBIDDEN_RE = re.compile(r"\b403\b|\bforbidden\b|\bpolicy\b", re.IGNORECASE)
@@ -191,6 +200,9 @@ Runner = Callable[[List[str], Dict[str, str]], RunResult]
 # In-process runner: (args without "openstack", cloud, region) -> RunResult;
 # osc_inprocess.run_inprocess.
 InprocessRunner = Callable[[List[str], Optional[str], Optional[str]], RunResult]
+# Role check of the subprocess path: config -> role names of the reader
+# cloud's token (cli.osc_role_check, ReadOnlyCloud.current_role_names).
+RoleCheck = Callable[[Config], Sequence[str]]
 
 
 def run_subprocess(argv: List[str], env: Dict[str, str]) -> RunResult:
@@ -317,6 +329,7 @@ def run_openstack(
     runner: Runner = run_subprocess,
     resolve: Callable[[Config], str] = resolve_openstack,
     inprocess: Optional[InprocessRunner] = None,
+    role_check: Optional[RoleCheck] = None,
 ) -> Any:
     """Run one read-only ``openstack`` command; return its redacted JSON data.
 
@@ -327,9 +340,11 @@ def run_openstack(
     ``inprocess(args, cloud, region)`` runs the command in-process (its
     :class:`ReadOnlyViolation`/:class:`OscError` propagate unchanged; no
     binary is resolved). Otherwise the binary is resolved again (no cache)
-    and ``[<binary>, *args, "-f", "json"]`` is run with :func:`child_env`.
-    Both results go through the same failure classification and JSON
-    parsing. Failures raise :class:`OscError` with one line.
+    and ``[<binary>, *args, "-f", "json"]`` is run with :func:`child_env`;
+    when ``role_check`` is given it runs first on that path only (see
+    :func:`check_subprocess_role`), before the binary is resolved. Both
+    results go through the same failure classification and JSON parsing.
+    Failures raise :class:`OscError` with one line.
     """
     check_openstack_argv(args)
     tokens = list(args)
@@ -342,8 +357,34 @@ def run_openstack(
     if cfg.openstack_cli is None and inprocess is not None:
         result = inprocess(list(tokens), cfg.cloud, cfg.region)
     else:
+        if role_check is not None:
+            check_subprocess_role(cfg, role_check)
         result = _run_binary(cfg, tokens, runner, resolve)
     return _result_data(result)
+
+
+def check_subprocess_role(cfg: Config, role_check: RoleCheck) -> None:
+    """Refuse the subprocess path for an admin credential; fail closed.
+
+    The HTTP guard cannot protect a child process, so the ``openstack``
+    binary only runs with a credential whose token has no ``admin`` role
+    (implied roles are in the token). :class:`OscError` with
+    :data:`ADMIN_CLI_REFUSED_MESSAGE` when it has; with
+    :data:`ROLE_UNVERIFIED_MESSAGE` when the roles cannot be read (any
+    error of ``role_check``, a result that is not a list/tuple of strings,
+    or no role at all). Neither message echoes a detail.
+    """
+    try:
+        roles = role_check(cfg)
+        valid = isinstance(roles, (list, tuple)) and all(isinstance(r, str) for r in roles)
+        names = {role.strip().lower() for role in roles} if valid else set()
+    except Exception:  # fail closed on any role check failure, never echo it
+        raise OscError(ROLE_UNVERIFIED_MESSAGE) from None
+    names.discard("")
+    if not names:
+        raise OscError(ROLE_UNVERIFIED_MESSAGE)
+    if ADMIN_ROLE in names:
+        raise OscError(ADMIN_CLI_REFUSED_MESSAGE)
 
 
 def _run_binary(

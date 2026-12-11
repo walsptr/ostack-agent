@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ostack_agent import cli
-from ostack_agent.api.client import HTTP_GUARD_NOT_INSTALLED
+from ostack_agent.api.client import HTTP_GUARD_NOT_INSTALLED, ApiError
 from ostack_agent.cli import (
     ERROR_EXIT,
     OS_MAX_RECORD_LINES,
@@ -23,11 +23,13 @@ from ostack_agent.cli import (
     os_commands_help,
 )
 from ostack_agent.osc import (
+    ADMIN_CLI_REFUSED_MESSAGE,
     FORBIDDEN_MESSAGE,
     FORMAT_OPTION_MESSAGE,
     MAX_STDOUT_BYTES,
     NO_CLOUD_MESSAGE,
     NOT_FOUND_MESSAGE,
+    ROLE_UNVERIFIED_MESSAGE,
     TIMEOUT_MESSAGE,
     UNAVAILABLE_MESSAGE,
     OscError,
@@ -70,6 +72,8 @@ class Fake:
         self.calls: List[Tuple[List[str], Dict[str, str]]] = []
         self.resolves = 0
         self.inproc_calls: List[Tuple[List[str], Optional[str], Optional[str]]] = []
+        self.roles: Any = ("member", "reader")
+        self.role_checks = 0
 
     def inprocess(self, args: List[str], cloud: Optional[str], region: Optional[str]) -> RunResult:
         self.inproc_calls.append((list(args), cloud, region))
@@ -86,6 +90,12 @@ class Fake:
     def resolve(self, cfg: Any) -> str:
         self.resolves += 1
         return BIN
+
+    def role_check(self, cfg: Any) -> Tuple[str, ...]:
+        self.role_checks += 1
+        if isinstance(self.roles, BaseException):
+            raise self.roles
+        return self.roles
 
 
 def _setup(
@@ -107,6 +117,7 @@ def _setup(
     monkeypatch.setattr(cli, "osc_runner", fake.runner)
     monkeypatch.setattr(cli, "osc_resolve", fake.resolve)
     monkeypatch.setattr(cli, "osc_inprocess_runner", fake.inprocess)
+    monkeypatch.setattr(cli, "osc_role_check", fake.role_check)
     return fake
 
 
@@ -662,3 +673,82 @@ def test_help_describes_both_paths() -> None:
     assert "child process" in flat
     assert "not covered by the HTTP guard" in flat
     assert "Needs the [osc] extra or openstack_cli" not in flat
+
+
+# --------------------------------------------------------------------------
+# R4-e2c: openstack_cli refused for an admin credential
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "roles, message",
+    [
+        (("admin", "member", "reader"), ADMIN_CLI_REFUSED_MESSAGE),
+        (ApiError("Unauthorized: token=FakeOscToken4 LEAKMARK"), ROLE_UNVERIFIED_MESSAGE),
+        (ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED + " LEAKMARK"), ROLE_UNVERIFIED_MESSAGE),
+        ((), ROLE_UNVERIFIED_MESSAGE),
+    ],
+)
+def test_openstack_cli_refused_for_admin_or_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roles: Any, message: str
+) -> None:
+    config = (
+        "platform: rhosp\ncloud: lab-reader-LEAKMARK\nregion: region-LEAKMARK\n"
+        f"openstack_cli: {BIN}\n"
+    )
+    fake = _setup(tmp_path, monkeypatch, [{"ID": SID}], config=config)
+    fake.roles = roles
+    result = _invoke("server", "list")
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert _single_stderr_line(result) == f"ostack: {message}"
+    assert fake.role_checks == 1
+    assert fake.resolves == 0 and fake.calls == [] and fake.inproc_calls == []
+    for leak in ("LEAKMARK", "FakeOscToken4", BIN, "lab-reader"):
+        assert leak not in result.output
+
+
+def test_openstack_cli_reader_role_output_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [{"ID": SID, "Name": "web-01"}]
+    fake = _setup(tmp_path, monkeypatch, rows)
+    baseline = _invoke("server", "list")
+    fake.roles = ("reader",)
+    reader = _invoke("server", "list")
+    assert baseline.exit_code == reader.exit_code == 0
+    assert reader.stdout == baseline.stdout and "web-01" in reader.stdout
+    assert fake.role_checks == 2 and fake.resolves == 2 and len(fake.calls) == 2
+
+
+def test_default_path_never_checks_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _setup(tmp_path, monkeypatch, [], config=CONFIG_DEFAULT)
+    fake.roles = ("admin",)
+    assert _invoke("server", "list").exit_code == 0
+    assert fake.role_checks == 0 and len(fake.inproc_calls) == 1
+
+
+def test_default_role_check_uses_guarded_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: List[Any] = []
+
+    class FakeCloud:
+        def __init__(self, factory: Any) -> None:
+            seen.append(factory)
+
+        def current_role_names(self) -> Tuple[str, ...]:
+            return ("reader",)
+
+    def factory(cfg: Any) -> str:
+        seen.append(cfg)
+        return "guarded-factory"
+
+    monkeypatch.setattr(cli, "default_connection_factory", factory)
+    monkeypatch.setattr(cli, "ReadOnlyCloud", FakeCloud)
+    cfg = cli.Config(cloud="lab-reader")
+    assert cli.default_osc_role_check(cfg) == ("reader",)
+    assert seen == [cfg, "guarded-factory"]
+
+
+def test_help_mentions_admin_refusal() -> None:
+    flat = " ".join(os_commands_help().split())
+    assert "refused when the token of the reader cloud has the admin role" in flat

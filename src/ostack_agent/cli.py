@@ -1453,12 +1453,24 @@ def _node_json(result: CheckResult) -> Dict[str, Any]:
 # ostack os (guarded read-only openstack CLI)
 # ---------------------------------------------------------------------------
 
+
+def default_osc_role_check(cfg: Config) -> Tuple[str, ...]:
+    """Role names of the reader cloud's token, read through the HTTP guard.
+
+    Used by ``ostack os`` only on the ``openstack_cli`` subprocess path: the
+    token request goes through the guarded session of
+    :func:`default_connection_factory`; nothing else is requested.
+    """
+    return ReadOnlyCloud(default_connection_factory(cfg)).current_role_names()
+
+
 # Dependency injection points for `ostack os`: the in-process runner (used
-# when openstack_cli is not set) and the subprocess runner and binary
-# resolver (used when it is) handed to osc.run_openstack. Tests replace them
-# (tests/conftest.py installs ones that fail hard, so no test runs a real
-# openstack); nothing else should.
+# when openstack_cli is not set) and the role check, subprocess runner and
+# binary resolver (used when it is) handed to osc.run_openstack. Tests
+# replace them (tests/conftest.py installs ones that fail hard, so no test
+# runs a real openstack or opens a real connection); nothing else should.
 osc_inprocess_runner: osc.InprocessRunner = osc_inprocess.run_inprocess
+osc_role_check: osc.RoleCheck = default_osc_role_check
 osc_runner: osc.Runner = osc.run_subprocess
 osc_resolve: Callable[[Config], str] = osc.resolve_openstack
 
@@ -1505,7 +1517,8 @@ def os_commands_help() -> str:
         "(pip install 'ostack-agent[osc]'); the HTTP guard lets only read requests",
         "(GET/HEAD and the token request) reach the API. With openstack_cli set in",
         "config.yaml that binary runs as a child process instead (not covered by",
-        "the HTTP guard).",
+        "the HTTP guard); it is refused when the token of the reader cloud has the",
+        "admin role or its roles cannot be verified (one extra token request).",
         "",
         "Allowed commands (RESOURCE ACTION):",
     ]
@@ -1564,7 +1577,12 @@ def os_command(ctx: typer.Context) -> None:
     try:
         cfg = load_config()
         data = osc.run_openstack(
-            cfg, args, runner=osc_runner, resolve=osc_resolve, inprocess=osc_inprocess_runner
+            cfg,
+            args,
+            runner=osc_runner,
+            resolve=osc_resolve,
+            inprocess=osc_inprocess_runner,
+            role_check=osc_role_check,
         )
         text = render_json(data) if json_out else _os_text(data)
     except (ConfigError, ReadOnlyViolation, osc.OscError, ValueError) as exc:

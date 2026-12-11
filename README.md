@@ -2509,7 +2509,8 @@ other request is refused before it is sent and the command fails with
 `HTTP request refused by the read-only guard (only GET/HEAD and the Keystone
 token request are allowed)` (exit 1). When the optional `openstack_cli` key
 is set, that binary runs as a child process instead; that path is only
-protected by the argv guard below, not by the HTTP guard. See
+protected by the argv guard below, not by the HTTP guard, and it is refused
+for an admin credential (see below). See
 [`openstack_cli` and the `[osc]` extra](#openstack_cli-and-the-osc-extra).
 
 ```
@@ -2550,6 +2551,17 @@ result as a table whose columns are the keys of the first item (at most 40
 rows), `(none)` when empty; long values are cut. Any other shape prints
 `unexpected openstack output` and exits 1. `--json` prints the redacted
 JSON.
+
+With `openstack_cli` set, every command first reads the role names of the
+reader cloud's token (one extra Keystone token request, through the HTTP
+guard; Keystone includes implied roles). If the token has the `admin` role
+the command is refused before the binary is resolved or run:
+`openstack_cli is refused for an admin credential (the HTTP guard cannot
+protect a child process); remove openstack_cli from config.yaml` (exit 1).
+If the roles cannot be read (authentication or connection error, no role at
+all) it fails closed with `cannot verify the credential role; openstack_cli
+refused` (exit 1). The default in-process path does not do this check: the
+HTTP guard protects it whatever the role.
 
 ```console
 $ ostack os server list
@@ -3813,7 +3825,9 @@ By default (no `openstack_cli`) `ostack os` runs python-openstackclient
 in-process behind the read-only HTTP guard; no `openstack` binary is used.
 To run another installation as a child process instead, set the optional
 top-level key (that path is NOT covered by the HTTP guard; only the argv
-guard of `ostack os` applies, so prefer the default):
+guard of `ostack os` applies, so prefer the default; it is refused when the
+token of `cloud` has the `admin` role or its roles cannot be verified, see
+[`ostack os`](#ostack-os)):
 
 ```yaml
 openstack_cli: /opt/osc-venv/bin/openstack

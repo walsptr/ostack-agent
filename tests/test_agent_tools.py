@@ -34,8 +34,10 @@ from ostack_agent.agent.tools import (
 from ostack_agent.api.client import HTTP_GUARD_NOT_INSTALLED
 from ostack_agent.cli import os_commands_help
 from ostack_agent.osc import (
+    ADMIN_CLI_REFUSED_MESSAGE,
     FORBIDDEN_MESSAGE,
     NOT_FOUND_MESSAGE,
+    ROLE_UNVERIFIED_MESSAGE,
     OscError,
     OscUnavailable,
     RunResult,
@@ -668,6 +670,7 @@ def _osc(
     fake = FakeOsc(result)
     monkeypatch.setattr(cli, "osc_runner", fake.runner)
     monkeypatch.setattr(cli, "osc_resolve", fake.resolve)
+    monkeypatch.setattr(cli, "osc_role_check", lambda cfg: ("reader",))
     return fake
 
 
@@ -702,6 +705,31 @@ def test_os_json_output_redacted(config: Path, monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["id"] == SHOW_ID
     assert OSC_SECRETS[0] not in result.output
+
+
+@pytest.mark.parametrize(
+    "roles, message",
+    [(("admin", "reader"), ADMIN_CLI_REFUSED_MESSAGE), ((), ROLE_UNVERIFIED_MESSAGE)],
+)
+def test_os_openstack_cli_admin_refused_like_cli(
+    roles: Any, message: str, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _osc(config, monkeypatch, [{"ID": SHOW_ID}])
+    monkeypatch.setattr(cli, "osc_role_check", lambda cfg: roles)
+    argv = ["os", "server", "list"]
+    result = run_ostack(argv)
+    expected = _cli_os(argv)
+    assert result.exit_code == expected.exit_code == 1
+    assert result.output == expected.stderr.strip() == f"ostack: {message}"
+    assert fake.calls == []
+
+
+def test_os_openstack_cli_reader_role_runs(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _osc(config, monkeypatch, [{"ID": SHOW_ID, "Name": "web-01"}])
+    result = run_ostack(["os", "server", "list"])
+    assert result.exit_code == 0, result.output
+    assert "web-01" in result.output
+    assert fake.calls == [[OSC_BIN, "server", "list", "-f", "json"]]
 
 
 GUARD_REFUSED_OS = [

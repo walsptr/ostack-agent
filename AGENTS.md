@@ -53,7 +53,9 @@ src/ostack_agent/          Python package, two entry points (below)
   api/                     OpenStack API reads (openstacksdk / openstack CLI)
   osc.py                   `ostack os` core: argv guard, format/cloud checks, path choice, shared failure
                            classification + strict JSON parse + redaction; `openstack_cli` set = that binary as a
-                           child process (argv list, allowlisted env, cwd /, timeout; NOT behind the HTTP guard)
+                           child process (argv list, allowlisted env, cwd /, timeout; NOT behind the HTTP guard),
+                           refused first when the reader token has the `admin` role or its roles cannot be read
+                           (`role_check` = `cli.osc_role_check` -> `ReadOnlyCloud.current_role_names`, fail closed)
   osc_inprocess.py         default `ostack os` path (no `openstack_cli`): python-openstackclient `OpenStackShell`
                            in-process ([osc] extra), HTTP guard installed right after osc_lib `setup_auth` and
                            verified fail closed before the command (session guarded, `sdk_connection` on the same

@@ -90,6 +90,7 @@ def _no_real_openstack(*args, **kwargs):  # type: ignore[no-untyped-def]
 @pytest.fixture(autouse=True)
 def _no_openstack_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "osc_inprocess_runner", _no_real_openstack)
+    monkeypatch.setattr(cli, "osc_role_check", _no_real_openstack)
     monkeypatch.setattr(cli, "osc_runner", _no_real_openstack)
     monkeypatch.setattr(cli, "osc_resolve", _no_real_openstack)
 

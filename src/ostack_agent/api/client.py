@@ -462,6 +462,27 @@ def _application_credential_id(access: Any) -> Any:
     return credential.get("id") if isinstance(credential, Mapping) else None
 
 
+def _token_role_names(access: Any) -> Any:
+    """Role names of a keystoneauth ``AccessInfoV3`` (implied roles included).
+
+    ``role_names`` is read first; older keystoneauth releases (or a property
+    failing on an odd token body) fall back to the raw token body
+    (``_data["token"]["roles"][*]["name"]``).
+    """
+    try:
+        found = getattr(access, "role_names", None)
+    except (KeyError, TypeError, AttributeError):
+        found = None
+    if isinstance(found, (list, tuple)):
+        return found
+    data = getattr(access, "_data", None)
+    token = data.get("token") if isinstance(data, Mapping) else None
+    roles = token.get("roles") if isinstance(token, Mapping) else None
+    if not isinstance(roles, (list, tuple)):
+        return ()
+    return [role.get("name") for role in roles if isinstance(role, Mapping)]
+
+
 class ReadOnlyCloud:
     """Read-only entry point exposing the ``compute``, ``network``,
     ``block_storage``, ``image`` and ``identity`` facades.
@@ -469,8 +490,9 @@ class ReadOnlyCloud:
     One connection is opened lazily on first use and shared by all facades.
     The factory and the connection live in name-mangled slots, so the usual
     names (``_conn``, ``connection``, ``session``, ...) hit the deny path;
-    only ID strings (:meth:`current_project_id`,
-    :meth:`current_application_credential`) leave the facade.
+    only ID and role name strings (:meth:`current_project_id`,
+    :meth:`current_application_credential`, :meth:`current_role_names`) leave
+    the facade.
     """
 
     __slots__ = (
@@ -541,6 +563,28 @@ class ReadOnlyCloud:
         except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
             raise _api_error(exc) from None
         return user_id, credential_id
+
+    def current_role_names(self) -> Tuple[str, ...]:
+        """Sorted, unique role names of the connection's token.
+
+        Keystone puts the implied roles in the token too, so a role that
+        implies ``admin`` shows up as ``admin``. Names are stripped; values
+        that are not non-empty strings are ignored. An empty tuple means no
+        role could be read (no auth plugin, or a token without roles). Only
+        the name strings are returned; the connection, session, auth plugin
+        and token never leave the facade. No API call is made besides the
+        token request itself.
+        """
+        try:
+            session = self.__connect().session
+            auth = getattr(session, "auth", None)
+            get_access = getattr(auth, "get_access", None)
+            if not callable(get_access):
+                return ()
+            names = _token_role_names(get_access(session))
+        except (sdk_exc.SDKException, ksa_exc.ClientException) as exc:
+            raise _api_error(exc) from None
+        return tuple(sorted({text for text in map(_id_text, names) if text}))
 
     @property
     def compute(self) -> ReadOnlyCompute:

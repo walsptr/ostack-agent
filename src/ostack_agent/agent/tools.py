@@ -23,8 +23,9 @@ Security properties:
   ``ostack os``: by default in-process behind the read-only HTTP guard
   (:func:`ostack_agent.osc_inprocess.run_inprocess`, no child process), or,
   when ``openstack_cli`` is set in ``config.yaml``, that binary as a child
-  process (fixed environment, timeout); the argv checks above apply to it
-  too.
+  process (fixed environment, timeout; refused for an admin credential or
+  when the token roles cannot be verified); the argv checks above apply to
+  it too.
 - stdin is empty while the command runs; stdout and stderr are captured.
 - the process never exits: ``SystemExit`` (click usage errors, ``typer.Exit``)
   becomes the exit code the ``ostack`` CLI would return; any other exception

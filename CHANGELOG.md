@@ -129,6 +129,15 @@ the commit it was built from.
   `-R -P` too.
 
 ### Security
+- `ostack os` with `openstack_cli` set (the child process path, not covered
+  by the HTTP guard) is refused for an admin credential: before the binary
+  is resolved or run, the role names of the reader cloud's token are read
+  (one extra token request, through the HTTP guard; implied roles
+  included). The `admin` role prints `openstack_cli is refused for an admin
+  credential (the HTTP guard cannot protect a child process); remove
+  openstack_cli from config.yaml`; roles that cannot be read fail closed
+  with `cannot verify the credential role; openstack_cli refused` (exit 1,
+  no detail echoed). The default in-process path is unchanged.
 - HTTP guard on the API session: `ostack info`/`ostack events` connections
   are built with `readonly.check_http_request` on the keystoneauth1
   session's transport, so every request (SDK calls, discovery, token
