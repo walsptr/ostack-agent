@@ -10,6 +10,13 @@
 # ostack-agent user or as any user other than stack, and the runtime profile
 # denies sudo.
 #
+# Pre-check (before step 1, after the user and child script checks, only
+# when steps 2-3 or 5 run, as they call Ansible): "LC_ALL=C.UTF-8 locale
+# charmap" (locale from PATH, trusted like sudo; stdin /dev/null, stderr
+# dropped, output never shown) must print exactly UTF-8 and exit 0; else the
+# run stops with one fixed line naming glibc-minimal-langpack or
+# glibc-langpack-en, before any sudo or host change.
+#
 # Steps (each prints a header "== step N: NAME ==", or "(skipped)"):
 #   1 runtime user: "sudo -n -- <dir>/setup-runtime-user.sh" (with
 #     --claude-binary or --claude-version when given, then --wheelhouse DIR
@@ -62,6 +69,7 @@
 # Exit codes: 0 done, 1 a step failed (a child or ansible-playbook exit code
 # of 1 or 2 is passed on, any other becomes 1; doctor reported FAIL;
 # OS_AUTH_URL not set; a child script or the playbook missing or untrusted;
+# the C.UTF-8 locale not available or locale missing or untrusted in PATH;
 # no single inventory found; a confirmation not answered y; the second
 # playbook run not idempotent), 2 usage error or wrong user.
 set +x
@@ -93,6 +101,7 @@ readonly HEAD=/usr/bin/head
 # each ansible-inventory/ansible-playbook call gets this locale.
 readonly ANSIBLE_LOCALE=C.UTF-8
 readonly MAX_GRAPH_BYTES=1048576
+readonly MAX_CHARMAP_BYTES=64
 readonly MAX_PLAYBOOK_BYTES=8388608
 # shellcheck disable=SC2088 # literal text shown to the operator
 readonly INVENTORY_GLOB_HINT="~/overcloud-deploy/*/tripleo-ansible-inventory.yaml"
@@ -403,6 +412,32 @@ if [ "$SKIP_NODES" -eq 0 ] && [ "$seen_inventory" -ne 0 ]; then
     owner=$("$STAT" -L -c %u -- "$INVENTORY") || owner=""
     if [ "$owner" != "$uid" ]; then
         fail 2 "--inventory file is not owned by the current user"
+    fi
+fi
+
+# --- C.UTF-8 locale: Ansible (steps 2-3 and 5) needs it ---------------------------
+# Checked before step 1, so that a missing locale stops the run before sudo or
+# any host change. "locale charmap" runs with only LC_ALL changed (as each
+# Ansible call), stdin /dev/null, stderr dropped (glibc prints noisy warnings
+# there when the locale is missing) and stdout capped; it passes only when
+# stdout is exactly UTF-8 and both sides of the pipe exit 0. Nothing of its
+# output is ever shown.
+if [ "$SKIP_NODES" -eq 0 ] || [ "$SKIP_CONFIG" -eq 0 ]; then
+    LOCALE_CMD=$(resolve locale)
+    readonly LOCALE_CMD
+    check_trusted "$LOCALE_CMD" locale
+    set +e
+    raw=$(
+        LC_ALL="$ANSIBLE_LOCALE" "$LOCALE_CMD" charmap </dev/null 2>/dev/null |
+            "$HEAD" -c "$((MAX_CHARMAP_BYTES + 1))"
+        printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+    )
+    set -e
+    statuses=${raw##*$'\n'}
+    charmap=${raw%$'\n'*}
+    raw=""
+    if [ "$statuses" != "0 0" ] || [ "$charmap" != $'UTF-8\n' ]; then
+        fail 1 "the $ANSIBLE_LOCALE locale is not available (Ansible needs a UTF-8 locale); install glibc-minimal-langpack or glibc-langpack-en and run again"
     fi
 fi
 

@@ -5,8 +5,10 @@ child scripts (``setup-runtime-user.sh``, ``create-reader-credential.sh``,
 ``write-agent-config.sh``, ``write-agent-ssh-trust.sh``) that log their argv,
 whether stdin is a terminal and whether ``OS_AUTH_URL`` is set, and exit with
 a configured code, and a copy of ``node-wrapper/install.yml`` next to it.
-Fakes for ``sudo``, ``id``, ``getent``, ``ansible-inventory`` and
-``ansible-playbook`` come first in PATH. The fake ``sudo`` runs ``-n --
+Fakes for ``sudo``, ``id``, ``getent``, ``locale``, ``ansible-inventory`` and
+``ansible-playbook`` come first in PATH. The fake ``locale`` logs its argv,
+``LC_ALL`` and whether stdin is ``/dev/null``, writes a noisy line to stderr
+and prints the configured charmap (``UTF-8`` by default). The fake ``sudo`` runs ``-n --
 <script> ...`` (step 1) and only logs the doctor ``runuser`` command (step 6),
 printing one fake doctor line. The fake ``ansible-inventory`` prints the
 ``--graph`` fixture (fictional hosts only); the fake ``ansible-playbook``
@@ -118,6 +120,16 @@ if flag("inv_fail"):
     sys.exit(1)
 with open(os.path.join(STATE, "graph"), encoding="utf-8") as fh:
     sys.stdout.write(fh.read())
+""",
+    "locale": """
+import stat
+st = os.fstat(0)
+null = os.stat("/dev/null")
+log({"cmd": "locale", "argv": sys.argv[1:], "lc_all": os.environ.get("LC_ALL"),
+     "stdin_null": stat.S_ISCHR(st.st_mode) and st.st_rdev == null.st_rdev})
+sys.stderr.write("locale: Cannot set LC_ALL to default locale: " + value("locale_err", "") + "\\n")
+sys.stdout.write(value("charmap", "UTF-8") + "\\n")
+sys.exit(int(value("locale_rc", "0")))
 """,
     "ansible-playbook": """
 import stat
@@ -809,9 +821,141 @@ def test_every_ansible_call_runs_with_utf8_locale(env):
 def test_ansible_locale_only_on_ansible_calls():
     code = "\n".join(_code_lines())
     assert "readonly ANSIBLE_LOCALE=C.UTF-8" in code
-    assert code.count('LC_ALL="$ANSIBLE_LOCALE"') == 2
+    assert code.count('LC_ALL="$ANSIBLE_LOCALE"') == 3
+    assert 'LC_ALL="$ANSIBLE_LOCALE" "$LOCALE_CMD" charmap </dev/null 2>/dev/null |' in code
     assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_INVENTORY" -i "$NODE_INVENTORY" --graph' in code
     assert 'LC_ALL="$ANSIBLE_LOCALE" "$ANSIBLE_PLAYBOOK" -i "$NODE_INVENTORY"' in code
+
+
+# --- C.UTF-8 locale pre-check ----------------------------------------------------------
+
+NO_LOCALE = (
+    "install: the C.UTF-8 locale is not available (Ansible needs a UTF-8 locale); "
+    "install glibc-minimal-langpack or glibc-langpack-en and run again\n"
+)
+LOCALE_RUNS = [[*NODES], [SKIP], [*NODES, "--skip-config"], [SKIP, "--skip-credential"]]
+
+
+@pytest.mark.parametrize("args", LOCALE_RUNS)
+def test_locale_check_passes_and_runs_before_step_1(env, args):
+    result = env.run(*args, input=YES)
+    assert result.returncode == 0, result.stderr
+    entries = [e for e in env.log() if e["cmd"] == "locale"]
+    assert entries == [
+        {"cmd": "locale", "argv": ["charmap"], "lc_all": "C.UTF-8", "stdin_null": True}
+    ]
+    cmds = [e["cmd"] for e in env.log()]
+    first_sudo = cmds.index("sudo")
+    assert cmds.index("locale") < first_sudo
+    assert cmds.index("id") < cmds.index("locale")
+    assert "locale" not in cmds[first_sudo:]
+    # stderr of locale is never shown
+    assert result.stderr == ""
+    assert result.stdout.startswith("== step 1: runtime user ==\n")
+
+
+@pytest.mark.parametrize("args", LOCALE_RUNS)
+@pytest.mark.parametrize(
+    ("charmap", "rc"),
+    [
+        ("ANSI_X3.4-1968", "0"),
+        ("UTF-8", "1"),
+        ("UTF-8", "3"),
+        ("", "0"),
+        ("utf-8", "0"),
+        ("UTF-8x", "0"),
+        ("UTF-8\nUTF-8", "0"),
+    ],
+)
+def test_locale_not_available_stops_before_sudo(env, args, charmap, rc):
+    env.set("charmap", charmap)
+    env.set("locale_rc", rc)
+    result = env.run(*args, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == NO_LOCALE
+    assert result.stdout == ""
+    assert env.calls("locale") == [["charmap"]]
+    assert env.calls("sudo") == []
+    assert env.steps() == []
+
+
+def test_locale_output_too_large(env):
+    env.set("charmap", "UTF-8" + "x" * 4096)
+    result = env.run(SKIP)
+    assert result.returncode == 1
+    assert result.stderr == NO_LOCALE
+    assert env.calls("sudo") == []
+
+
+def test_locale_output_never_echoed(env):
+    env.set("charmap", SECRET)
+    env.set("locale_err", SECRET)
+    result = env.run(*NODES, input=YES)
+    assert result.returncode == 1
+    assert result.stderr == NO_LOCALE
+    assert SECRET not in result.stdout + result.stderr
+    assert "Cannot set LC_ALL" not in result.stdout + result.stderr
+
+
+def test_locale_missing_from_path(env):
+    (env.bin / "locale").unlink()
+    result = env.run(SKIP, env={"PATH": str(env.bin)})
+    assert result.returncode == 1
+    assert result.stderr == "install: command not found in PATH: locale\n"
+    assert env.calls("sudo") == []
+    assert env.children() == []
+
+
+def test_untrusted_locale_in_path(env):
+    (env.bin / "locale").chmod(0o777)
+    result = env.run(SKIP)
+    assert result.returncode == 1
+    assert result.stderr == (
+        "install: untrusted locale command (directory or file writable by group/other); fix PATH\n"
+    )
+    assert env.calls("locale") == []
+    assert env.calls("sudo") == []
+
+
+def test_locale_not_checked_when_ansible_steps_skipped(env):
+    (env.bin / "locale").unlink()
+    result = env.run(SKIP, "--skip-config", env={"PATH": str(env.bin)})
+    assert result.returncode == 0, result.stderr
+    assert env.calls("locale") == []
+    assert env.children() == [
+        "setup-runtime-user.sh",
+        "create-reader-credential.sh",
+        "doctor",
+    ]
+
+
+def test_locale_not_checked_when_both_skipped_even_if_missing_charmap(env):
+    env.set("charmap", "ANSI_X3.4-1968")
+    result = env.run(SKIP, "--skip-config", "--skip-credential")
+    assert result.returncode == 0, result.stderr
+    assert env.calls("locale") == []
+
+
+def test_locale_checked_after_user_and_child_checks(env):
+    env.set("uname", "someone")
+    result = env.run(SKIP)
+    assert result.returncode == 2
+    assert env.calls("locale") == []
+    env.set("uname", "stack")
+    (env.runtime / "write-agent-config.sh").unlink()
+    result = env.run(SKIP)
+    assert result.returncode == 1
+    assert "is missing, not a regular executable file" in result.stderr
+    assert env.calls("locale") == []
+
+
+def test_header_and_readme_document_locale_check():
+    header = " ".join(line.lstrip("#").strip() for line in RAW.splitlines()[:90])
+    assert '"LC_ALL=C.UTF-8 locale charmap"' in header
+    assert "glibc-minimal-langpack or glibc-langpack-en" in header
+    assert "the C.UTF-8 locale not available" in header
+    readme = " ".join(README.split())
+    assert NO_LOCALE.strip() in readme
 
 
 def test_inventory_output_too_large(env):
@@ -1313,7 +1457,10 @@ def test_no_yes_eval_or_shell_c():
         # overcloudrc is sourced by the operator, never by the script
         assert not re.match(r"\s*(source|\.)\s", line), line
     targets = re.findall(r"(?:^|\s)\d*>>?\s*([^\s)]+)", code)
-    assert set(targets) <= {"&2"}, targets
+    # only the stderr of "locale charmap" is dropped; nothing is written
+    assert set(targets) <= {"&2", "/dev/null"}, targets
+    assert targets.count("/dev/null") == 1
+    assert code.count("2>/dev/null") == 1
 
 
 def test_sudo_only_two_fixed_commands():

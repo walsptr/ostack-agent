@@ -76,6 +76,14 @@ the commit it was built from.
   and OVN logs stay Unknown).
 
 ### Fixed
+- `runtime/install.sh` checks that the `C.UTF-8` locale is available before
+  step 1 (before any `sudo` or host change) when steps 2-3 or 5 will run:
+  `LC_ALL=C.UTF-8 locale charmap` (`locale` from `PATH`, trusted like
+  `sudo`, stdin `/dev/null`, output never shown) must print exactly
+  `UTF-8` and exit 0, else exit 1 with `the C.UTF-8 locale is not
+  available (Ansible needs a UTF-8 locale); install glibc-minimal-langpack
+  or glibc-langpack-en and run again`. Not run with both `--skip-nodes`
+  and `--skip-config`.
 - `runtime/install.sh`, `runtime/write-agent-config.sh` and
   `runtime/write-agent-ssh-trust.sh` run every `ansible-inventory`,
   `ansible-playbook` and `ansible` call with `LC_ALL=C.UTF-8`

@@ -123,6 +123,18 @@ runtime/install.sh --skip-nodes --wheelhouse /home/stack/ostack-agent-wheelhouse
   dropped, cut to 300 characters, anything after `pass`, `secret`,
   `token`, `transport_url`, `key` or `credential` replaced), never another
   line.
+- When steps 2-3 or step 5 will run (they call Ansible), `install.sh`
+  first checks that the `C.UTF-8` locale is available, after the user and
+  child script checks and before step 1 (so before any `sudo` or host
+  change): `LC_ALL=C.UTF-8 locale charmap` (`locale` from `PATH`, trusted
+  like `sudo`; stdin from `/dev/null`, its output never shown) must print
+  exactly `UTF-8` and exit 0. Otherwise the run stops with exit 1 and
+  `install: the C.UTF-8 locale is not available (Ansible needs a UTF-8
+  locale); install glibc-minimal-langpack or glibc-langpack-en and run
+  again` (or `command not found in PATH: locale`): install one of those
+  packages (`sudo dnf install glibc-minimal-langpack`) and run
+  `install.sh` again. With both `--skip-nodes` and `--skip-config` the
+  check is not run.
 - The child scripts are taken only from the directory of `install.sh`
   itself (symlinks of `install.sh` resolved), never from `PATH`; each must
   be a regular executable file (not a symlink), and neither it nor that
