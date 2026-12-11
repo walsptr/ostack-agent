@@ -687,6 +687,9 @@ runtime/create-reader-credential.sh --expires-in-days 1
 runtime/create-reader-credential.sh --access-rules "$PWD/access-rules.example.yaml"
 # the credential belongs to a dedicated Keystone user (see below)
 runtime/create-reader-credential.sh --dedicated-user <project>
+# admin credential of that user: Keystone does not limit it
+# (read the risks under --role admin below first)
+runtime/create-reader-credential.sh --role admin --accept-admin-risk --dedicated-user <project>
 # revoke: delete the credential and remove the clouds.yaml entry
 runtime/create-reader-credential.sh --revoke
 runtime/create-reader-credential.sh --revoke --dedicated-user <project>
@@ -694,6 +697,10 @@ runtime/create-reader-credential.sh --revoke --dedicated-user <project>
 
 `--expires-in-days` and `--access-rules` can be combined with each other and
 with `--dedicated-user`; `--revoke` takes only `--dedicated-user`.
+`--role reader|admin` (default `reader`) and `--accept-admin-risk` are for
+create only: `--role admin` needs both `--accept-admin-risk` and
+`--dedicated-user`, and `--accept-admin-risk` needs `--role admin` (else
+exit 2 before anything runs).
 `runtime/create-reader-credential.sh --help` prints the usage.
 
 Prerequisites (checked before anything is created):
@@ -736,7 +743,8 @@ What it does and prints:
   `overcloud-reader` entry is replaced; other entries in that file are kept,
   but YAML comments and formatting in it are lost.
 - On success it prints exactly three lines: `credential:` (the name),
-  `expires:` (UTC) and `clouds.yaml:` (the file path).
+  `expires:` (UTC) and `clouds.yaml:` (the file path); with `--role admin`
+  a fourth line `role: admin` follows.
 - If the credential was created but writing `clouds.yaml` failed, it deletes
   that credential again. If the create call itself failed, nothing is
   deleted (its state is unknown); it prints a hint to check
@@ -748,7 +756,8 @@ What it does and prints:
   it again is a no-op.
 - Exit codes: `0` ok, `1` failed (missing prerequisite, credential already
   exists, create, write, delete or remove failed, interrupted), `2` usage
-  error (including an invalid `--access-rules` file), wrong user (root or
+  error (including an invalid `--access-rules` file, or `--role admin`
+  without `--accept-admin-risk` or `--dedicated-user`), wrong user (root or
   `ostack-agent`), `OS_AUTH_URL` missing, an invalid `OS_REGION_NAME` or
   `OS_INTERFACE`, or an empty or relative `PATH` entry.
 
@@ -816,6 +825,54 @@ Security notes:
   user, and the runtime profile (`runtime/claude-settings.json`) denies
   `openstack` and `sudo`.
 
+**`--role admin --accept-admin-risk --dedicated-user PROJECT` (admin
+credential).** With the default policies of RHOSP 17.1 some reads
+(`ostack info hypervisor`, `service`, `agent`) need `admin` (see the policy
+note below). This mode gives the dedicated Keystone user `ostack-agent` the
+`admin` role on `PROJECT` and creates the credential with that role. Know
+what that means before you use it:
+
+- Keystone does not limit this credential: it can do everything an admin
+  can, on the whole cloud (with the Wallaby default policies a project admin
+  is effectively a cloud admin). Read-only is not enforced by the server but
+  only inside the `ostack` process, which lets nothing but `GET`/`HEAD` and
+  the token request leave it (HTTP guard), runs only the allowlisted
+  list/show pairs of its `os` subcommand and does not start the `openstack_cli` child process
+  for an admin credential (see the guard section after Configuration
+  below).
+- Nothing outside that process is guarded. While the credential is valid, a
+  shell as `ostack-agent`, `claude` started outside the runtime profile, or
+  any program that reads `~ostack-agent/.config/openstack/clouds.yaml` is a
+  cloud admin. Keep operators from getting a shell as `ostack-agent`;
+  example sudoers rules for that isolation follow in a later release
+  (roadmap R4-e6).
+- Consent is the flag `--accept-admin-risk`; there is no prompt. Right
+  before the create call the script prints a fixed `WARNING:` (three lines)
+  to stderr.
+- The expiry is shorter and always set: `--expires-in-days` is 1 to 7, the
+  default is 1 day (reader: 1 to 30, default 2). Rotate by `--revoke
+  --dedicated-user PROJECT` and a new run.
+- Only `--dedicated-user` is accepted: the credential never belongs to the
+  operator's own admin user. An existing user `ostack-agent` is reused only
+  if its role assignments are direct `reader` and/or `admin` on `PROJECT`
+  (no other role, project, domain, system or inherited scope, no group);
+  otherwise it stops with exit 1. A reader user from an earlier run is
+  promoted (`admin` is added, `reader` stays). The other way round, the
+  reader mode refuses a user that holds `admin`: remove the role first.
+- `--unrestricted` is never used, and `--access-rules FILE` works as above
+  (it only helps under the conditions of path (a)). The credential and cloud
+  names stay `ostack-agent-reader` and `overcloud-reader`, so `config.yaml`
+  and `--revoke` do not change. Its description,
+  `ostack-agent admin (read-only enforced by ostack-agent)`, is no server-side
+  limit either.
+- `--revoke --dedicated-user PROJECT` deletes the credential but never the
+  `admin` role of the user. Remove it by hand when you no longer need it
+  (manual reference, as the operator):
+
+  ```sh
+  openstack role remove --user ostack-agent --user-domain <domain> --project <project> admin
+  ```
+
 #### Manual steps (reference)
 
 Run either command as the operator, with the operator's own credentials, in
@@ -856,7 +913,10 @@ then shows an error row for `network` only). Options:
   director templates. This is a cloud configuration change, outside the
   agent.
 - Not recommended: create the credential from a user that holds `admin` in
-  the project. With the Wallaby default policies a project admin is
+  the project. If you accept that risk anyway, use the script mode
+  `--role admin --accept-admin-risk --dedicated-user PROJECT` described
+  above instead of a manual credential, so that `ostack` enforces read-only
+  in its own process. With the Wallaby default policies a project admin is
   effectively a cloud admin, and only access rules (path (a), which needs
   `service_type` set on every service) would stand between the credential
   and any write. If used at all, first prove in a lab that a non-GET

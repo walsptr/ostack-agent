@@ -1400,7 +1400,7 @@ def test_create_piped_directly_to_sudo():
     assert "$(" not in dedicated[0] and "`" not in dedicated[0]
     assert re.match(
         r'^"\$PYTHON3" -I -c "\$IDENTITY" create "\$DEDICATED_PROJECT" "\$AGENT_USER" '
-        r'"\$CRED_NAME" "\$CRED_DESCRIPTION" "\$EXPIRES" "\$RULES_JSON" '
+        r'"\$CRED_NAME" "\$ROLE" "\$DESCRIPTION" "\$EXPIRES" "\$RULES_JSON" '
         r'\| "\$SUDO" -n /usr/sbin/runuser -u "\$AGENT_USER" -- '
         r'/usr/bin/env -i HOME="\$AGENT_HOME" '
         r'PATH=/usr/bin:/bin "\$AGENT_PYTHON" -I -c "\$WRITER" write "\$AGENT_HOME" "\$CLOUD_NAME" '

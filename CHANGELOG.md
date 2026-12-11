@@ -9,6 +9,21 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `runtime/create-reader-credential.sh --role admin --accept-admin-risk
+  --dedicated-user PROJECT`: the dedicated Keystone user `ostack-agent` gets
+  role `admin` on `PROJECT` (granted when missing) and the credential is
+  created with role `admin`, never unrestricted, description
+  `ostack-agent admin (read-only enforced by ostack-agent)`. `--role admin`
+  without `--accept-admin-risk` or `--dedicated-user`, `--accept-admin-risk`
+  without `--role admin`, a repeated or invalid `--role`, or `--role` /
+  `--accept-admin-risk` with `--revoke` is a usage error (exit 2, fixed
+  message, before any command runs). Expiry for admin: 1 to 7 days, default
+  1. A user is reused for admin only with direct `reader` and/or `admin` on
+  `PROJECT` (no other role or scope, no group). A fixed three-line
+  `WARNING:` goes to stderr before the create; on success a fourth line
+  `role: admin` follows. Credential and cloud names are unchanged; the
+  reader mode (default, also `--role reader`) behaves as before. `--revoke`
+  never removes the admin role assignment (README gives the manual command).
 - `ostack-agent doctor` check `locale` (last, after `extras`): runs
   `/usr/bin/locale charmap` with the minimal child environment plus
   `LC_ALL=C.UTF-8` and needs exit 0 and exactly `UTF-8`. Otherwise a

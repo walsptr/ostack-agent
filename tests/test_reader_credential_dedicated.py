@@ -52,6 +52,7 @@ ADMIN_PROJECT_ID = "3" * 32
 DOMAIN = "default"
 READER_ID = "role-reader"
 MEMBER_ID = "role-member"
+ADMIN_ID = "role-admin"
 USER = "ostack-agent"
 NEW_USER_ID = "9" * 32
 OLD_USER_ID = "8" * 32
@@ -124,9 +125,10 @@ class Response:
 
 
 class Adapter:
-    def __init__(self, who, user_id=None):
+    def __init__(self, who, user_id=None, project_id=None):
         self.who = who
         self.user_id = user_id
+        self.project_id = project_id
 
     def get(self, url, **kw):
         return self._request("GET", url, **kw)
@@ -223,6 +225,17 @@ class Adapter:
             if method == "POST" and len(parts) == 3:
                 if self.who != "user" or self.user_id != uid:
                     return Response(403, {})
+                # Like Keystone: every role of the credential must be a role
+                # of the token, i.e. directly assigned on the token's project.
+                scope = {"project": {"id": self.project_id}}
+                assigned = {
+                    a["role"]["id"]
+                    for a in ks["assignments"]
+                    if a.get("user", {}).get("id") == uid and a.get("scope") == scope
+                }
+                wanted = data["application_credential"].get("roles") or []
+                if not wanted or any(r.get("id") not in assigned for r in wanted):
+                    return Response(403, {})
                 cred = dict(data["application_credential"], id=_value("cred_id"), user_id=uid)
                 ks["creds"].append(cred)
                 made = dict(cred, secret=_value("secret"))
@@ -237,8 +250,8 @@ class Adapter:
 
 
 class Connection:
-    def __init__(self, who, user_id=None):
-        self.identity = Adapter(who, user_id)
+    def __init__(self, who, user_id=None, project_id=None):
+        self.identity = Adapter(who, user_id, project_id)
 
     def connect_as(self, **kwargs):
         logged = dict(kwargs)
@@ -249,7 +262,7 @@ class Connection:
             raise RuntimeError("authentication failed with password " + password)
         for user in _load()["users"]:
             if user["id"] == kwargs.get("user_id") and user.get("password") == _digest(password):
-                return Connection("user", user["id"])
+                return Connection("user", user["id"], kwargs.get("project_id"))
         raise RuntimeError("authentication failed")
 
 
@@ -282,6 +295,7 @@ def _keystone():
         "roles": [
             {"id": READER_ID, "name": "reader", "domain_id": None},
             {"id": MEMBER_ID, "name": "member", "domain_id": None},
+            {"id": ADMIN_ID, "name": "admin", "domain_id": None},
         ],
         "users": [],
         "assignments": [],
@@ -468,6 +482,7 @@ def test_python3_argv_env_and_writer(denv):
         PROJECT,
         USER,
         CRED_NAME,
+        "reader",
         "ostack-agent read-only",
         expires,
         "",
@@ -1261,8 +1276,11 @@ def _run_identity(*args):
     [
         [],
         ["create"],
-        ["create", "p", "u", "c", "d", "e"],
-        ["create", "p", "u", "c", "d", "e", "r", "extra"],
+        ["create", "p", "u", "c", "reader", "d", "e"],
+        ["create", "p", "u", "c", "reader", "d", "e", "r", "extra"],
+        ["create", "p", "u", "c", "member", "d", "e", "r"],
+        ["create", "p", "u", "c", "Admin", "d", "e", "r"],
+        ["create", "p", "u", "c", "", "d", "e", "r"],
         ["delete", "p", "u"],
         ["delete", "p", "u", "c", "extra"],
         ["revoke", "p", "u"],

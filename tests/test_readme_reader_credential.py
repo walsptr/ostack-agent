@@ -109,6 +109,8 @@ def test_script_options_parsed() -> None:
         "--expires-in-days",
         "--access-rules",
         "--dedicated-user",
+        "--role",
+        "--accept-admin-risk",
         "--revoke",
     }
 
@@ -155,6 +157,17 @@ def test_readme_shows_every_mode() -> None:
     assert ["--dedicated-user", "<project>"] in calls
     assert ["--revoke"] in calls
     assert ["--revoke", "--dedicated-user", "<project>"] in calls
+    admin = ["--role", "admin", "--accept-admin-risk", "--dedicated-user", "<project>"]
+    assert admin in calls
+    # Every --role admin call in the README carries the consent and the
+    # dedicated user, as the script requires.
+    for args in _readme_calls(_setup_section()):
+        if "--role" not in args:
+            continue
+        role = args[args.index("--role") + 1]
+        assert role in ("reader", "admin")
+        if role == "admin":
+            assert "--accept-admin-risk" in args and "--dedicated-user" in args
 
 
 def test_readme_runs_script_after_sourcing_overcloudrc() -> None:
@@ -267,6 +280,56 @@ SCRIPT_PHRASES = (
     "The agent never runs this script",
     "denies `openstack` and `sudo`",
 )
+
+
+ADMIN_PHRASES = (
+    "`--role reader|admin` (default `reader`) and `--accept-admin-risk` are for create only",
+    "`--role admin` needs both `--accept-admin-risk` and `--dedicated-user`",
+    "`--accept-admin-risk` needs `--role admin` (else exit 2 before anything runs)",
+    "a fourth line `role: admin` follows",
+    "Keystone does not limit this credential",
+    "it can do everything an admin can, on the whole cloud",
+    "Read-only is not enforced by the server but only inside the `ostack` process",
+    "Nothing outside that process is guarded",
+    "a shell as `ostack-agent`, `claude` started outside the runtime profile",
+    "is a cloud admin",
+    "(roadmap R4-e6)",
+    "Consent is the flag `--accept-admin-risk`; there is no prompt",
+    "prints a fixed `WARNING:` (three lines) to stderr",
+    "`--expires-in-days` is 1 to 7, the default is 1 day (reader: 1 to 30, default 2)",
+    "the credential never belongs to the operator's own admin user",
+    "direct `reader` and/or `admin` on `PROJECT`",
+    "the reader mode refuses a user that holds `admin`",
+    "`--unrestricted` is never used, and `--access-rules FILE` works as above",
+    "names stay `ostack-agent-reader` and `overcloud-reader`",
+    "`ostack-agent admin (read-only enforced by ostack-agent)`",
+    "deletes the credential but never the `admin` role of the user",
+    "openstack role remove --user ostack-agent --user-domain <domain> --project <project> admin",
+)
+
+
+@pytest.mark.parametrize("phrase", ADMIN_PHRASES)
+def test_script_part_admin_phrases(phrase: str) -> None:
+    assert _normalized(phrase) in _normalized(_script_part())
+
+
+def test_admin_facts_behind_phrases() -> None:
+    """The admin phrases above match the script's constants and messages."""
+    constants = _constants()
+    assert constants["ADMIN_MAX_DAYS"] == "7"
+    assert constants["ADMIN_DEFAULT_DAYS"] == "1"
+    assert constants["MAX_DAYS"] == "30"
+    assert constants["DEFAULT_DAYS"] == "2"
+    assert (
+        'readonly ADMIN_CRED_DESCRIPTION="ostack-agent admin (read-only enforced by ostack-agent)"'
+        in RAW
+    )
+    assert 'say "role: admin"' in RAW
+    assert RAW.count("create-reader-credential: WARNING: ") == 3
+    out = _normalized(_help())
+    assert "--role reader|admin" in out
+    assert "--accept-admin-risk" in out
+    assert f"{constants['MIN_DAYS']}..{constants['ADMIN_MAX_DAYS']} (default 1)" in out
 
 
 @pytest.mark.parametrize("phrase", SCRIPT_PHRASES)

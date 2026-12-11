@@ -8,6 +8,8 @@
 #     source ~/overcloudrc
 #     runtime/create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]
 #         [--dedicated-user PROJECT]
+#     runtime/create-reader-credential.sh --role admin --accept-admin-risk
+#         --dedicated-user PROJECT [--expires-in-days N] [--access-rules FILE]
 #     runtime/create-reader-credential.sh --revoke [--dedicated-user PROJECT]
 # The agent never runs this script: it refuses to run as root or as the
 # ostack-agent user, and the runtime profile denies openstack and sudo.
@@ -65,6 +67,20 @@
 # the writer, given no input at all, exits 1 without a message. When the
 # writer fails, the identity block deletes that credential again as admin.
 #
+# --role reader|admin (create only; default reader, which is everything
+# above). --role admin needs --accept-admin-risk and --dedicated-user PROJECT
+# (else exit 2 before any command runs); the expiry is then 1..7 days
+# (default 1). The identity block looks up role admin (global, exactly one),
+# reuses user ostack-agent only when its assignments are direct reader and/or
+# admin on PROJECT (nothing else, no groups), grants admin on PROJECT when
+# missing and creates the credential with role admin, never unrestricted,
+# description "ostack-agent admin (read-only enforced by ostack-agent)". The
+# credential and cloud names stay the same. Before the create a fixed
+# warning goes to stderr: while the credential is valid, a shell as
+# ostack-agent is a cloud admin; read-only is only enforced by ostack-agent.
+# The admin role assignment of the user is never removed (not by --revoke);
+# remove it by hand (README). No prompt: --accept-admin-risk is the consent.
+#
 # --revoke (same user, environment and prerequisite checks): deletes the
 # credential ostack-agent-reader when it is listed, then removes the
 # overcloud-reader entry from the agent's clouds.yaml (same writer rules, other
@@ -87,7 +103,8 @@
 # exists, access rules could not be validated, project missing or ambiguous,
 # user ostack-agent has other roles or groups, create, write, delete or remove
 # failed, interrupted), 2 usage error (including an unusable or invalid
-# --access-rules file), wrong user (root or ostack-agent) or OS_AUTH_URL
+# --access-rules file, --role admin without --accept-admin-risk or
+# --dedicated-user), wrong user (root or ostack-agent) or OS_AUTH_URL
 # missing/invalid (forgot to source overcloudrc).
 set +x
 set -euo pipefail
@@ -102,6 +119,9 @@ readonly MIN_DAYS=1
 readonly MAX_DAYS=30
 readonly DEFAULT_DAYS=2
 readonly CRED_DESCRIPTION="ostack-agent read-only"
+readonly ADMIN_MAX_DAYS=7
+readonly ADMIN_DEFAULT_DAYS=1
+readonly ADMIN_CRED_DESCRIPTION="ostack-agent admin (read-only enforced by ostack-agent)"
 readonly STAT=/usr/bin/stat
 readonly READLINK=/usr/bin/readlink
 readonly AUTH_URL_RE='^https?://[^[:space:][:cntrl:]]+$'
@@ -361,8 +381,11 @@ import re
 import secrets
 import sys
 
-ROLE = "reader"
-USER_DESCRIPTION = "ostack-agent read-only service user"
+ROLES = ("reader", "admin")
+USER_DESCRIPTIONS = {
+    "reader": "ostack-agent read-only service user",
+    "admin": "ostack-agent service user (admin, read-only enforced by ostack-agent)",
+}
 PASSWORD_BYTES = 48
 HEX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -435,15 +458,16 @@ def find_project(api, value):
     return safe_id(project, "unexpected project id"), domain
 
 
-def reader_role(api):
-    resp = call(api, "get", "/roles", (200,), "cannot list roles", params={"name": ROLE})
+def find_role(api, name):
+    """ID of the global role called name (exactly one, no domain_id)."""
+    resp = call(api, "get", "/roles", (200,), "cannot list roles", params={"name": name})
     roles = [
         role
         for role in body(resp, "roles", "cannot list roles")
-        if isinstance(role, dict) and role.get("name") == ROLE and not role.get("domain_id")
+        if isinstance(role, dict) and role.get("name") == name and not role.get("domain_id")
     ]
     if len(roles) != 1:
-        raise Fail("role reader not found")
+        raise Fail("role " + name + " not found")
     return safe_id(roles[0], "unexpected role id")
 
 
@@ -466,23 +490,24 @@ def find_user(api, name, domain):
     return users[0] if users else None
 
 
-def create_user(api, name, domain, project_id):
+def create_user(api, name, domain, project_id, role):
     user = {
         "name": name,
         "domain_id": domain,
         "default_project_id": project_id,
         "enabled": True,
-        "description": USER_DESCRIPTION,
+        "description": USER_DESCRIPTIONS[role],
     }
     resp = call(api, "post", "/users", (201,), "cannot create user " + name, json={"user": user})
     return safe_id(body(resp, "user", "cannot create user " + name), "unexpected user id")
 
 
-def check_reuse(api, user, name, project_id, role_id):
-    """Return True when the user already has reader on the project.
+def check_reuse(api, user, name, project_id, role_id, allowed):
+    """Return True when the user already has role_id on the project.
 
-    Any other assignment (other role, other project, domain, system,
-    inherited, via a group) or any group membership refuses the reuse.
+    Only direct assignments of a role in allowed (role IDs) on the project
+    are accepted. Any other assignment (other role, other project, domain,
+    system, inherited, via a group) or any group membership refuses the reuse.
     """
     user_id = safe_id(user, "unexpected user id")
     refused = "user " + name + " has other roles or groups"
@@ -497,18 +522,21 @@ def check_reuse(api, user, name, project_id, role_id):
         params={"user.id": user_id},
     )
     assignments = body(resp, "role_assignments", "cannot list role assignments")
+    has_role = False
     for item in assignments:
         if not isinstance(item, dict) or "group" in item:
             raise Fail(refused)
         role = item.get("role")
-        if not isinstance(role, dict) or role.get("id") != role_id:
+        if not isinstance(role, dict) or role.get("id") not in allowed:
             raise Fail(refused)
         if item.get("scope") != {"project": {"id": project_id}}:
             raise Fail(refused)
+        if role.get("id") == role_id:
+            has_role = True
     resp = call(api, "get", "/users/" + user_id + "/groups", (200,), "cannot list groups")
     if body(resp, "groups", "cannot list groups"):
         raise Fail(refused)
-    return bool(assignments)
+    return has_role
 
 
 def credentials_named(api, user_id, cred_name):
@@ -524,21 +552,27 @@ def credentials_named(api, user_id, cred_name):
     return [c for c in creds if isinstance(c, dict) and c.get("name") == cred_name]
 
 
-def create(project_value, name, cred_name, description, expires, rules_json):
+def create(project_value, name, cred_name, role, description, expires, rules_json):
+    if role not in ROLES:
+        raise Fail("bad arguments")
     rules = json.loads(rules_json) if rules_json else None
     if rules is not None and not isinstance(rules, list):
         raise Fail("access rules are not a list")
     conn = connect()
     api = conn.identity
     project_id, domain = find_project(api, project_value)
-    role_id = reader_role(api)
+    # reader: only reader may already be assigned. admin: reader and/or admin
+    # (a user created earlier in reader mode can be promoted).
+    reader_id = find_role(api, "reader")
+    role_id = reader_id if role == "reader" else find_role(api, role)
+    allowed = (reader_id, role_id)
     user = find_user(api, name, domain)
     if user is None:
-        user_id = create_user(api, name, domain, project_id)
-        has_reader = False
+        user_id = create_user(api, name, domain, project_id, role)
+        has_role = False
     else:
         user_id = safe_id(user, "unexpected user id")
-        has_reader = check_reuse(api, user, name, project_id, role_id)
+        has_role = check_reuse(api, user, name, project_id, role_id, allowed)
     if credentials_named(api, user_id, cred_name):
         raise Fail(
             "credential "
@@ -547,13 +581,13 @@ def create(project_value, name, cred_name, description, expires, rules_json):
             + name
             + " already exists; remove it first with --revoke --dedicated-user"
         )
-    if not has_reader:
+    if not has_role:
         call(
             api,
             "put",
             "/projects/" + project_id + "/users/" + user_id + "/roles/" + role_id,
             OK_PUT,
-            "cannot grant role reader",
+            "cannot grant role " + role,
         )
     password = secrets.token_urlsafe(PASSWORD_BYTES)
     call(
@@ -636,7 +670,7 @@ def delete_credentials(project_value, name, cred_name, strict):
 def main():
     args = sys.argv[1:]
     try:
-        if len(args) == 7 and args[0] == "create":
+        if len(args) == 8 and args[0] == "create" and args[4] in ROLES:
             create(*args[1:])
         elif len(args) == 4 and args[0] == "delete":
             delete_credentials(*args[1:], strict=True)
@@ -668,6 +702,8 @@ fail() {
 usage() {
     say "usage: create-reader-credential.sh [--expires-in-days N] [--access-rules FILE]"
     say "                                   [--dedicated-user PROJECT]"
+    say "       create-reader-credential.sh --role admin --accept-admin-risk --dedicated-user PROJECT"
+    say "                                   [--expires-in-days N] [--access-rules FILE]"
     say "       create-reader-credential.sh --revoke [--dedicated-user PROJECT] | -h | --help"
     say "Run as the stack user after 'source ~/overcloudrc'. Creates the reader"
     say "application credential $CRED_NAME (expires in N days, $MIN_DAYS..$MAX_DAYS,"
@@ -678,9 +714,16 @@ usage() {
     say "--dedicated-user PROJECT: create the credential as Keystone user $AGENT_USER"
     say "(created or reused; only role reader on PROJECT, no other roles or groups)"
     say "with a random password that is never shown or kept; needs python3 with openstacksdk."
+    say "--role reader|admin: role of the credential (default reader). --role admin needs"
+    say "--accept-admin-risk and --dedicated-user PROJECT; it grants role admin on PROJECT"
+    say "to Keystone user $AGENT_USER (reuse: only reader/admin on PROJECT) and expires in"
+    say "N days, $MIN_DAYS..$ADMIN_MAX_DAYS (default $ADMIN_DEFAULT_DAYS). Read-only is then enforced only by"
+    say "ostack-agent: while it is valid, a shell as $AGENT_USER is a cloud admin."
+    say "--accept-admin-risk: consent to that risk (only with --role admin; no prompt)."
     say "--revoke deletes $CRED_NAME and removes cloud $CLOUD_NAME from that clouds.yaml."
     say "--revoke --dedicated-user PROJECT deletes $CRED_NAME of Keystone user $AGENT_USER"
-    say "instead (not the operator's); the user and its role assignments are not deleted."
+    say "instead (not the operator's); the user and its role assignments are not deleted"
+    say "(after --role admin, remove its admin role by hand, see README)."
     say "Exit codes: 0 ok, 1 failed, 2 usage error, wrong user or OS_AUTH_URL missing."
 }
 
@@ -688,6 +731,8 @@ usage() {
 DAYS=""
 ACCESS_RULES=""
 DEDICATED_PROJECT=""
+ROLE=""
+ACCEPT_ADMIN_RISK=""
 MODE=create
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -728,8 +773,26 @@ while [ "$#" -gt 0 ]; do
             DEDICATED_PROJECT=$2
             shift 2
             ;;
+        --role)
+            if [ -n "$ROLE" ] || [ "$MODE" != create ] || [ "$#" -lt 2 ]; then
+                fail 2 "invalid --role (see --help)"
+            fi
+            case "$2" in
+                reader | admin) ROLE=$2 ;;
+                *) fail 2 "--role must be reader or admin" ;;
+            esac
+            shift 2
+            ;;
+        --accept-admin-risk)
+            if [ -n "$ACCEPT_ADMIN_RISK" ] || [ "$MODE" != create ]; then
+                fail 2 "invalid --accept-admin-risk (see --help)"
+            fi
+            ACCEPT_ADMIN_RISK=1
+            shift
+            ;;
         --revoke)
-            if [ -n "$DAYS" ] || [ -n "$ACCESS_RULES" ] || [ "$MODE" != create ]; then
+            if [ -n "$DAYS" ] || [ -n "$ACCESS_RULES" ] || [ -n "$ROLE" ] ||
+                [ -n "$ACCEPT_ADMIN_RISK" ] || [ "$MODE" != create ]; then
                 fail 2 "--revoke takes no other option (see --help)"
             fi
             MODE=revoke
@@ -740,10 +803,33 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+# --role admin: explicit consent, dedicated user only, short expiry. Checked
+# before anything else runs (no command, no PATH or environment checks).
+if [ -z "$ROLE" ]; then
+    ROLE=reader
+fi
+DESCRIPTION=$CRED_DESCRIPTION
+if [ "$ROLE" = admin ]; then
+    if [ -z "$ACCEPT_ADMIN_RISK" ]; then
+        fail 2 "--role admin needs --accept-admin-risk (see --help)"
+    fi
+    if [ -z "$DEDICATED_PROJECT" ]; then
+        fail 2 "--role admin needs --dedicated-user PROJECT (see --help)"
+    fi
+    if [ -n "$DAYS" ] && [ "$DAYS" -gt "$ADMIN_MAX_DAYS" ]; then
+        fail 2 "--expires-in-days with --role admin must be from $MIN_DAYS to $ADMIN_MAX_DAYS"
+    fi
+    if [ -z "$DAYS" ]; then
+        DAYS=$ADMIN_DEFAULT_DAYS
+    fi
+    DESCRIPTION=$ADMIN_CRED_DESCRIPTION
+elif [ -n "$ACCEPT_ADMIN_RISK" ]; then
+    fail 2 "--accept-admin-risk needs --role admin (see --help)"
+fi
 if [ -z "$DAYS" ]; then
     DAYS=$DEFAULT_DAYS
 fi
-readonly DAYS MODE ACCESS_RULES DEDICATED_PROJECT
+readonly DAYS MODE ACCESS_RULES DEDICATED_PROJECT ROLE ACCEPT_ADMIN_RISK DESCRIPTION
 
 # --- access rules file: local checks before anything else (path not echoed) --
 if [ -n "$ACCESS_RULES" ]; then
@@ -971,6 +1057,16 @@ unknown_state_hint() {
     fi
 }
 
+# Fixed warning printed right before an admin credential is created.
+admin_warning() {
+    printf 'create-reader-credential: WARNING: --role admin: credential %s of Keystone user %s gets role admin on the project.\n' \
+        "$CRED_NAME" "$AGENT_USER" >&2
+    printf 'create-reader-credential: WARNING: while it is valid, a shell as %s (or claude outside the runtime profile, or anything that reads its clouds.yaml) is a cloud admin; read-only is enforced only by ostack-agent, not by Keystone.\n' \
+        "$AGENT_USER" >&2
+    printf 'create-reader-credential: WARNING: revoke it with --revoke --dedicated-user PROJECT; role admin of user %s stays until you remove it by hand (see README).\n' \
+        "$AGENT_USER" >&2
+}
+
 on_signal() {
     trap - INT TERM HUP
     unknown_state_hint "interrupted"
@@ -978,10 +1074,13 @@ on_signal() {
 }
 
 # --- create: the JSON output (with the secret) goes only into the writer -----
+if [ "$ROLE" = admin ]; then
+    admin_warning
+fi
 set +e
 trap on_signal INT TERM HUP
 if [ -n "$DEDICATED_PROJECT" ]; then
-    "$PYTHON3" -I -c "$IDENTITY" create "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME" "$CRED_DESCRIPTION" "$EXPIRES" "$RULES_JSON" \
+    "$PYTHON3" -I -c "$IDENTITY" create "$DEDICATED_PROJECT" "$AGENT_USER" "$CRED_NAME" "$ROLE" "$DESCRIPTION" "$EXPIRES" "$RULES_JSON" \
         | "$SUDO" -n /usr/sbin/runuser -u "$AGENT_USER" -- /usr/bin/env -i HOME="$AGENT_HOME" PATH=/usr/bin:/bin "$AGENT_PYTHON" -I -c "$WRITER" write "$AGENT_HOME" "$CLOUD_NAME" "$AUTH_URL" "$REGION" "$INTERFACE"
     STATUSES=("${PIPESTATUS[@]}")
 else
@@ -1017,3 +1116,6 @@ trap - INT TERM HUP
 say "credential: $CRED_NAME"
 say "expires: $EXPIRES UTC"
 say "clouds.yaml: $CLOUDS_FILE"
+if [ "$ROLE" = admin ]; then
+    say "role: admin"
+fi
