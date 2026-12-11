@@ -1,0 +1,30 @@
+# Example sudoers rules: operators run only ostack-agent as the user
+# ostack-agent, never a shell as that user.
+#
+# This file is an example. No script of ostack-agent installs it. Read the
+# README section "Operator access without a shell as ostack-agent" first:
+# it has the install steps, the operator commands and the limits.
+#
+# - %ostack-operators is a placeholder: use a group of operators WITHOUT
+#   root. Anyone who can become root can still become ostack-agent; these
+#   rules do not limit them.
+# - The run-as user is only ostack-agent (never root), the command is only
+#   the absolute path of the venv entry point, with an explicit argument
+#   list. login and logout are not allowed: storing or removing the
+#   provider token is an admin task.
+# - Operators type their own password, and the default env_reset of sudo
+#   drops their environment. Do not add tags, Defaults or other commands
+#   for this group: a shell as ostack-agent can read its cloud credential.
+# - The ask and audit rules end in a wildcard for the question and the
+#   audit options; ostack-agent refuses any unknown command or option
+#   with exit 2.
+
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent ""
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent chat
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent ask *
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent status
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent doctor
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent doctor --json
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent audit
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent audit *
+%ostack-operators ALL = (ostack-agent) /home/ostack-agent/venv/bin/ostack-agent --version

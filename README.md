@@ -309,7 +309,10 @@ on the agent host runs as that user (an admin opens a shell with
 TripleO note: on the director the default sudoers rule for `stack` only
 allows `(root)`, so `sudo -u`/`sudo -iu` to `ostack-agent` asks for a
 password. That is why this README uses `sudo runuser` (sudo to root, then
-`runuser` to `ostack-agent`); do not add a sudoers rule for it.
+`runuser` to `ostack-agent`); do not add a sudoers rule for it. The admin
+never needs one; the example rules in
+[Operator access without a shell as `ostack-agent`](#operator-access-without-a-shell-as-ostack-agent)
+are only for a group of operators without root.
 
 #### Upgrade: `setup-runtime-user.sh --upgrade`
 
@@ -845,9 +848,9 @@ what that means before you use it:
 - Nothing outside that process is guarded. While the credential is valid, a
   shell as `ostack-agent`, `claude` started outside the runtime profile, or
   any program that reads `~ostack-agent/.config/openstack/clouds.yaml` is a
-  cloud admin. Keep operators from getting a shell as `ostack-agent`;
-  example sudoers rules for that isolation follow in a later release
-  (roadmap R4-e6).
+  cloud admin. Keep operators from getting a shell as `ostack-agent`; see
+  [Operator access without a shell as `ostack-agent`](#operator-access-without-a-shell-as-ostack-agent)
+  for example sudoers rules and their limits.
 - Consent is the flag `--accept-admin-risk`; there is no prompt. Right
   before the create call the script prints a fixed `WARNING:` (three lines)
   to stderr.
@@ -1422,6 +1425,91 @@ does not allow, so on the agent host:
   `openstack application credential delete <name>`, run by the operator with
   the operator's own credentials (a human step; the agent never creates or
   deletes credentials).
+
+### Operator access without a shell as `ostack-agent`
+
+A shell as `ostack-agent` (also through `runuser -l`, `sudo -iu` or
+`sudo -u ostack-agent -s`) can read
+`~ostack-agent/.config/openstack/clouds.yaml`, so while an admin credential
+(step 2, `--role admin`) is valid that shell is a cloud admin, and with a
+reader credential it holds the reader secret. Operators who should only use
+the agent can get sudo rules that run nothing but `ostack-agent` as that
+user. The example
+[`runtime/sudoers-ostack-agent-operators.example`](runtime/sudoers-ostack-agent-operators.example)
+is only an example: no script installs it. It allows the group
+`%ostack-operators` (a placeholder) to run, as `(ostack-agent)` only,
+`/home/ostack-agent/venv/bin/ostack-agent` with exactly these arguments:
+none, `chat`, `ask *`, `status`, `doctor`, `doctor --json`, `audit`,
+`audit *` and `--version`. `login` and `logout` are not in it: storing or
+removing the provider token stays an admin task (`sudo runuser -l
+ostack-agent`). `ostack-agent` refuses any unknown command or option with
+exit 2, so the wildcards of `ask *` and `audit *` only pass the question
+and the documented options.
+
+Install it as root on the agent host. Do not edit the tracked file in the
+checkout: copy it out to a root-owned file first, replace
+`ostack-operators` there with the name of a group of operators without
+root, check the copy with `visudo`, then install it with fixed owner and
+mode:
+
+```sh
+install -m 0600 -o root -g root runtime/sudoers-ostack-agent-operators.example /root/ostack-agent-operators.sudoers
+vi /root/ostack-agent-operators.sudoers
+visudo -cf /root/ostack-agent-operators.sudoers
+install -m 0440 -o root -g root /root/ostack-agent-operators.sudoers /etc/sudoers.d/ostack-agent-operators
+visudo -c
+```
+
+Then check what an operator really gets with `sudo -l -U <operator>`: it
+must list only the rules of this file as `(ostack-agent)`, and no host-wide
+`Defaults` that weaken them (see the limits below).
+
+An operator in that group then starts the agent with the absolute venv
+path (sudo asks for the operator's own password):
+
+```sh
+sudo -u ostack-agent /home/ostack-agent/venv/bin/ostack-agent
+sudo -u ostack-agent /home/ostack-agent/venv/bin/ostack-agent chat
+sudo -u ostack-agent /home/ostack-agent/venv/bin/ostack-agent ask "is the control plane healthy?"
+sudo -u ostack-agent /home/ostack-agent/venv/bin/ostack-agent doctor
+sudo -u ostack-agent /home/ostack-agent/venv/bin/ostack-agent audit --since 1h
+```
+
+Know the limits of this isolation:
+
+- It only holds for operators without root. Anyone with sudo to root can
+  still become `ostack-agent`, including `stack` on a TripleO director
+  (its default rule is `(root) NOPASSWD: ALL`). The admin who installs and
+  maintains the agent needs no rule from this file and keeps using `sudo
+  runuser -l ostack-agent`.
+- Never give these operators a shell, `runuser`, `su`, `sudoedit`, an
+  editor, `python`, `ostack` or `claude` as `ostack-agent`, and keep the
+  runas user exactly `(ostack-agent)` (never `ALL` or `root`). Each of those
+  opens a shell or reads the credential.
+- The environment is cleaned by the default `env_reset` of sudo, so
+  `PYTHONPATH`, `LD_PRELOAD`, `CLAUDECODE` or `OSTACK_AGENT_SESSION` of the
+  operator do not reach `ostack-agent`. The example deliberately has no
+  `SETENV` tag (no environment passed on) and no `NOPASSWD` tag (the
+  operator types a password). Do not add `env_keep` or `Defaults` changes
+  for it. Host-wide `Defaults` in `/etc/sudoers` or another file in
+  `/etc/sudoers.d/` (for example `!env_reset` or a broad `env_keep`) still
+  apply to these rules and can weaken the isolation, so check every
+  operator with `sudo -l -U <operator>` after the install.
+- `/export` in the chat writes a new `.md` file as `ostack-agent` (mode
+  `0600`, never overwritten) at the path the operator chooses, so it can
+  only go where `ostack-agent` may write, and the operator reads the file
+  back only as `ostack-agent` or root. That includes the deploy copy where
+  Claude runs: an operator could create a new memory file there (such as
+  the local variant of `CLAUDE.md`) or a file under `.claude/`, which the `claude-code` provider may load as
+  instructions in later sessions of every operator. Read-only is still
+  enforced (the runtime profile and the argv and HTTP guards), so the risk
+  is misleading answers, not writes to the cloud; restricting the `/export`
+  directory is a planned follow-up.
+- The audit log (see
+  [`ostack-agent audit`](#ostack-agent-audit-audit-log)) records the
+  operator from the kernel login uid, which stays the real operator under
+  sudo, together with `SUDO_USER`. The log is shared: every operator in
+  the group can read all records with `ostack-agent audit`.
 
 ### Server-side read-only on RHOSP 17.1 (cloud owner)
 

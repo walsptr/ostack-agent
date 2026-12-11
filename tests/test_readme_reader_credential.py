@@ -293,7 +293,8 @@ ADMIN_PHRASES = (
     "Nothing outside that process is guarded",
     "a shell as `ostack-agent`, `claude` started outside the runtime profile",
     "is a cloud admin",
-    "(roadmap R4-e6)",
+    "see [Operator access without a shell as `ostack-agent`]"
+    "(#operator-access-without-a-shell-as-ostack-agent)",
     "Consent is the flag `--accept-admin-risk`; there is no prompt",
     "prints a fixed `WARNING:` (three lines) to stderr",
     "`--expires-in-days` is 1 to 7, the default is 1 day (reader: 1 to 30, default 2)",

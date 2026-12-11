@@ -9,6 +9,17 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `runtime/sudoers-ostack-agent-operators.example`: example sudoers rules
+  (installed by no script) that let a placeholder group `%ostack-operators`
+  run only `/home/ostack-agent/venv/bin/ostack-agent` as `(ostack-agent)`
+  with an explicit argument list (none, `chat`, `ask *`, `status`,
+  `doctor`, `doctor --json`, `audit`, `audit *`, `--version`; no `login` or
+  `logout`, no `NOPASSWD`, no `SETENV`). The new README subsection
+  "Operator access without a shell as `ostack-agent`" explains how to check
+  and install it, how operators run the agent with `sudo -u ostack-agent`
+  and the limits: anyone with root (including `stack` on a TripleO
+  director) can still become `ostack-agent`, `/export` writes as
+  `ostack-agent`, and the audit log keeps the real operator (login uid).
 - The full-screen chat banner of `ostack-agent` (`openai-compat` and
   `claude-code`) shows the same `credential:` line right after the status
   line, from one probe per chat made after the setup succeeded and before

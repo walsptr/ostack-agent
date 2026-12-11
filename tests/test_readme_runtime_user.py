@@ -241,8 +241,23 @@ def test_verify_runs_as_agent_user() -> None:
 OLD_SUDO_AS_AGENT_RE = re.compile(r"sudo\s+(?:-n\s+)?-i?u\s+ostack-agent\b")
 
 
+OPERATOR_ACCESS_HEADING = "### Operator access without a shell as `ostack-agent`"
+
+
+def _without_operator_access(text: str) -> str:
+    """README without the operator sudoers subsection (R4-e6).
+
+    That subsection documents ``sudo -u ostack-agent <venv>/ostack-agent``
+    for a group of operators with the example sudoers rules; its commands
+    are checked by ``tests/test_runtime_sudoers_example.py``.
+    """
+    start = text.index(OPERATOR_ACCESS_HEADING)
+    end = text.index("\n### ", start + len(OPERATOR_ACCESS_HEADING))
+    return text[:start] + text[end:]
+
+
 def test_readme_has_no_sudo_as_agent_user() -> None:
-    text = README.read_text(encoding="utf-8")
+    text = _without_operator_access(README.read_text(encoding="utf-8"))
     assert not OLD_SUDO_AS_AGENT_RE.search(text), OLD_SUDO_AS_AGENT_RE.search(text)
     # The admin's sudo list check of step 6 is a different form and stays.
     assert "sudo -l -U ostack-agent" in text
