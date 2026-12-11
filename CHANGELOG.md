@@ -129,6 +129,15 @@ the commit it was built from.
   `-R -P` too.
 
 ### Security
+- HTTP guard on the API session: `ostack info`/`ostack events` connections
+  are built with `readonly.check_http_request` on the keystoneauth1
+  session's transport, so every request (SDK calls, discovery, token
+  request, re-authentication, retries, redirects) is checked before it is
+  sent: only `GET`/`HEAD` and the Keystone token `POST` to
+  `<auth_url>/v3/auth/tokens` pass; anything else fails with a fixed
+  message and exit 1 and never reaches the network. No connection is made
+  when the `auth_url` is missing or invalid or the guard cannot be
+  installed. The `ostack os` subprocess is not covered yet.
 - `runtime/setup-runtime-user.sh` reads each `.git` file with a single
   `dd iflag=nofollow,nonblock` open under `timeout` and decides the size
   limit from the bytes actually read: a file swapped for a symlink after the

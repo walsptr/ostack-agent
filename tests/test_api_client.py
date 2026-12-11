@@ -207,19 +207,45 @@ def test_default_factory_requires_cloud_and_is_lazy(monkeypatch: pytest.MonkeyPa
     with pytest.raises(CloudNotConfigured):
         default_connection_factory(Config())
 
-    import openstack
+    import openstack.config
+    import openstack.connection
 
-    seen = {}
+    from ostack_agent.api import client as client_module
 
-    def fake_connect(**kwargs: Any) -> str:
-        seen.update(kwargs)
-        return "conn"
+    events: List[Any] = []
 
-    monkeypatch.setattr(openstack, "connect", fake_connect)
+    class _Region:
+        def __init__(self) -> None:
+            self.session = object()
+
+        def get_session(self) -> Any:
+            return self.session
+
+    region = _Region()
+
+    def fake_region(**kwargs: Any) -> Any:
+        events.append(("region", kwargs))
+        return region
+
+    class _Conn:
+        def __init__(self, config: Any) -> None:
+            events.append(("connection", config))
+            self.session = config.get_session()
+
+    monkeypatch.setattr(openstack.config, "get_cloud_region", fake_region)
+    monkeypatch.setattr(openstack.connection, "Connection", _Conn)
+    monkeypatch.setattr(
+        client_module, "install_http_guard", lambda session: events.append(("guard", session))
+    )
     factory = default_connection_factory(Config(cloud="lab-reader", region="regionOne"))
-    assert seen == {}
-    assert factory() == "conn"
-    assert seen == {"cloud": "lab-reader", "region_name": "regionOne"}
+    assert events == []
+    conn = factory()
+    assert isinstance(conn, _Conn)
+    assert events == [
+        ("region", {"cloud": "lab-reader", "region_name": "regionOne"}),
+        ("guard", region.session),
+        ("connection", region),
+    ]
 
 
 def test_module_exports_violation_from_readonly() -> None:

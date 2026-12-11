@@ -11,11 +11,16 @@ import contextlib
 import warnings
 from typing import Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Tuple
 
+import requests
 from keystoneauth1 import exceptions as ksa_exc
 from openstack import exceptions as sdk_exc
 
 from ostack_agent.config import Config
-from ostack_agent.readonly import ReadOnlyViolation
+from ostack_agent.readonly import (
+    ReadOnlyViolation,
+    check_http_request,
+    identity_token_target,
+)
 from ostack_agent.redact import redact_text
 
 __all__ = [
@@ -31,7 +36,9 @@ __all__ = [
     "ReadOnlyImage",
     "ReadOnlyNetwork",
     "ReadOnlyViolation",
+    "HTTP_GUARD_NOT_INSTALLED",
     "default_connection_factory",
+    "install_http_guard",
     "require_cloud",
     "to_dict",
 ]
@@ -583,13 +590,70 @@ def require_cloud(cfg: Config) -> str:
     return cfg.cloud
 
 
+# Fixed text when the HTTP guard cannot be put in place: no connection is
+# made and no request is sent.
+HTTP_GUARD_NOT_INSTALLED = (
+    "read-only HTTP guard could not be installed on the API session; no request was sent"
+)
+
+
+def install_http_guard(session: Any) -> None:
+    """Put the read-only HTTP guard on a keystoneauth1 ``Session``.
+
+    The guard wraps ``send`` of the session's ``requests.Session``: every
+    request the keystoneauth session makes (SDK proxies, version discovery,
+    the token request and re-authentication, retries and redirects) passes
+    through it with its final method and URL, and
+    :func:`~ostack_agent.readonly.check_http_request` refuses anything but
+    GET/HEAD and the POST to ``<auth_url>/v3/auth/tokens`` BEFORE the
+    transport adapter is reached. The identity endpoint is taken from the
+    session's auth plugin (``auth_url``), the URL keystoneauth posts to.
+
+    Fail closed: raises :class:`ReadOnlyViolation` (fixed message) when the
+    auth plugin has no usable ``auth_url`` or the guard cannot be installed.
+    """
+    auth = getattr(session, "auth", None)
+    token_target = identity_token_target(getattr(auth, "auth_url", None))
+    transport = getattr(session, "session", None)
+    if not isinstance(transport, requests.Session):
+        raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
+    original_send = transport.send
+
+    def guarded_send(request: Any, **kwargs: Any) -> Any:
+        check_http_request(
+            getattr(request, "method", None), getattr(request, "url", None), token_target
+        )
+        return original_send(request, **kwargs)
+
+    try:
+        transport.send = guarded_send  # type: ignore[method-assign]
+    except (AttributeError, TypeError):
+        raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED) from None
+    if transport.send is not guarded_send:
+        raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
+
+
 def default_connection_factory(cfg: Config) -> ConnectionFactory:
-    """Return a zero-argument factory opening the real connection lazily."""
+    """Return a zero-argument factory opening the real connection lazily.
+
+    The connection is built from the cloud region's keystoneauth session
+    after :func:`install_http_guard` put the read-only HTTP guard on it, so
+    no request of the connection (not even the first token request) can
+    bypass the guard. If the guard cannot be installed, or the connection
+    does not use the guarded session, no connection is returned.
+    """
     require_cloud(cfg)
 
     def _connect() -> Any:
-        import openstack
+        import openstack.config
+        import openstack.connection
 
-        return openstack.connect(cloud=cfg.cloud, region_name=cfg.region)
+        cloud_region = openstack.config.get_cloud_region(cloud=cfg.cloud, region_name=cfg.region)
+        session = cloud_region.get_session()
+        install_http_guard(session)
+        connection = openstack.connection.Connection(config=cloud_region)
+        if getattr(connection, "session", None) is not session:
+            raise ReadOnlyViolation(HTTP_GUARD_NOT_INSTALLED)
+        return connection
 
     return _connect

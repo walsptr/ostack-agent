@@ -9,7 +9,8 @@ These are pure functions: no process spawning, no I/O, and deliberately no switc
 turn the guard off.
 """
 
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 
 class ReadOnlyViolation(Exception):
@@ -693,3 +694,116 @@ def check_http_method(method: str) -> None:
     """Allow only GET and HEAD (case-insensitive)."""
     if not isinstance(method, str) or method.upper() not in HTTP_ALLOWED_METHODS:
         raise ReadOnlyViolation("HTTP method is not read-only")
+
+
+# Fixed refusal texts of the HTTP guard: they never echo the method, URL,
+# headers or body of the refused request (a URL may carry IDs or tokens).
+HTTP_GUARD_REFUSED = (
+    "HTTP request refused by the read-only guard "
+    "(only GET/HEAD and the Keystone token request are allowed)"
+)
+HTTP_GUARD_NO_IDENTITY = (
+    "read-only HTTP guard: the identity endpoint (auth_url) of the cloud is "
+    "missing or not a plain http(s) URL; no request was sent"
+)
+
+# The only non-read request that may leave the process: the Keystone v3
+# token request (password, application credential or token method).
+KEYSTONE_AUTH_PATH = "/v3/auth/tokens"
+
+# A trailing version segment of ``auth_url`` that keystoneauth replaces with
+# the discovered v3 endpoint (``https://keystone:5000/v3`` and
+# ``https://keystone:5000`` both post to ``.../v3/auth/tokens``).
+_AUTH_URL_VERSION_SEGMENTS: FrozenSet[str] = frozenset({"v3", "v2.0"})
+
+_DEFAULT_PORTS: Dict[str, int] = {"http": 80, "https": 443}
+
+# (scheme, host, port, path), all normalized: scheme and host in lower case,
+# the default port filled in. Built by :func:`identity_token_target`.
+TokenTarget = Tuple[str, str, int, str]
+
+
+def _url_parts(url: Any) -> Optional[TokenTarget]:
+    """Normalized ``(scheme, host, port, path)`` of a plain http(s) URL.
+
+    ``None`` for anything else: not a string, control characters or
+    whitespace, a query or fragment (even an empty ``?``/``#``), any percent
+    escape or backslash, user info, an unknown scheme, no host or an invalid
+    port.
+    """
+    if not isinstance(url, str) or not url or not url.isascii():
+        return None
+    if any(ch <= " " or ch == "\x7f" for ch in url):
+        return None
+    if any(ch in url for ch in "?#%\\@"):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    return scheme, host.lower(), _DEFAULT_PORTS[scheme] if port is None else port, parts.path
+
+
+def identity_token_target(auth_url: Any) -> TokenTarget:
+    """The one URL a POST may go to: ``<auth_url origin><prefix>/v3/auth/tokens``.
+
+    ``prefix`` is the path of ``auth_url`` without trailing slashes and
+    without one trailing ``/v3`` or ``/v2.0`` segment (``/identity/v3`` ->
+    ``/identity``). Raises :class:`ReadOnlyViolation` with
+    :data:`HTTP_GUARD_NO_IDENTITY` when ``auth_url`` is missing or not a
+    plain http(s) URL, or its path has empty, ``.`` or ``..`` segments.
+    """
+    parts = _url_parts(auth_url)
+    if parts is None:
+        raise ReadOnlyViolation(HTTP_GUARD_NO_IDENTITY)
+    scheme, host, port, path = parts
+    segments = path.rstrip("/").split("/")[1:] if path.rstrip("/") else []
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ReadOnlyViolation(HTTP_GUARD_NO_IDENTITY)
+    if segments and segments[-1] in _AUTH_URL_VERSION_SEGMENTS:
+        segments = segments[:-1]
+    prefix = "".join("/" + segment for segment in segments)
+    return scheme, host, port, prefix + KEYSTONE_AUTH_PATH
+
+
+def check_http_request(method: Any, url: Any, token_target: Any) -> None:
+    """Allow one outgoing HTTP request or raise :class:`ReadOnlyViolation`.
+
+    GET and HEAD (ASCII, case-insensitive) pass for any URL. POST passes
+    only when ``url`` normalizes to exactly ``token_target`` (same scheme,
+    host and port, path exactly ``<prefix>/v3/auth/tokens``, no trailing
+    slash, no query or fragment, no percent escape). Every other method
+    (PUT, PATCH, DELETE, OPTIONS, CONNECT, TRACE, unknown, empty, not a
+    string) is refused. The message is always :data:`HTTP_GUARD_REFUSED`.
+    """
+    if isinstance(method, str) and method.isascii():
+        verb = method.upper()
+        if verb in HTTP_ALLOWED_METHODS:
+            return
+        if verb == "POST" and _is_token_target(token_target):
+            if _url_parts(url) == token_target:
+                return
+    raise ReadOnlyViolation(HTTP_GUARD_REFUSED)
+
+
+def _is_token_target(value: Any) -> bool:
+    if not isinstance(value, tuple) or len(value) != 4:
+        return False
+    scheme, host, port, path = value
+    return (
+        isinstance(scheme, str)
+        and scheme in _DEFAULT_PORTS
+        and isinstance(host, str)
+        and bool(host)
+        and isinstance(port, int)
+        and not isinstance(port, bool)
+        and isinstance(path, str)
+        and path.endswith(KEYSTONE_AUTH_PATH)
+    )

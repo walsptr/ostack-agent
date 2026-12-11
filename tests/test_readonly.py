@@ -915,10 +915,11 @@ def test_module_has_no_process_or_io_imports() -> None:
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
+            imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert imported <= {"typing"}
+            imported.add(node.module)
+    # urllib.parse is pure string parsing (the HTTP guard), no I/O.
+    assert imported <= {"typing", "urllib.parse"}
     source = inspect.getsource(readonly)
     assert "subprocess" not in source
     assert "os.system" not in source

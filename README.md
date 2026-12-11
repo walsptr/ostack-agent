@@ -3890,6 +3890,19 @@ rule. It is default-deny and has no bypass switch:
   any read of secrets (`get secret`, `secret/x`, `pods,secrets`, `--raw`, `-f`)
   are rejected.
 - `check_http_method(method)` allows only `GET` and `HEAD`.
+- `check_http_request(method, url, token_target)` is the HTTP guard of the
+  in-process OpenStack API reads (`ostack info`, `ostack events`):
+  `api.client.default_connection_factory` installs it on the keystoneauth1
+  session before the first request, so every request of the connection
+  (SDK calls, version discovery, the token request, re-authentication,
+  retries and redirects) is checked with its final method and URL before it
+  is sent. `GET` and `HEAD` pass; the only `POST` allowed is the Keystone
+  token request to exactly `<auth_url>/v3/auth/tokens` (same scheme, host
+  and port as the cloud's `auth_url`, no query, no percent escape); every
+  other request is refused and never reaches the network. When the
+  `auth_url` is missing or not a plain `http(s)` URL, or the guard cannot
+  be installed, no connection is made. The `ostack os` subprocess is not
+  covered by this guard yet (only by `check_openstack_argv`).
 
 Denied option groups include: file-based output (`-o *-file`, `go-template`,
 `--template`, `-f`), kubeconfig/context switching (`--kubeconfig`, `--context`,

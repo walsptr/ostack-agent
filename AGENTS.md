@@ -47,7 +47,9 @@ src/ostack_agent/          Python package, two entry points (below)
   version.py               `ostack-agent --version` line: package version + optional build commit from git-ignored package-data `BUILD_COMMIT` (O_NOFOLLOW, fstat regular, <= 128 bytes, lower-case hex 7-40, 40 shortened to 12; invalid ignored silently; no process, no network, no write, stdlib only)
   config.py                loads config.yaml (platform, endpoints, nodes)
   detect.py                platform auto-detection (config always wins)
-  readonly.py              guard: refuses any non-read operation
+  readonly.py              guard: refuses any non-read operation (argv of openstack/oc, and the HTTP guard
+                           `check_http_request`: only GET/HEAD + POST to `<auth_url>/v3/auth/tokens`, installed
+                           on the keystoneauth1 Session by `api/client.py` `default_connection_factory`, fail closed)
   api/                     OpenStack API reads (openstacksdk / openstack CLI)
   platform/base.py         abstract adapter interface
   platform/rhosp.py        ssh + pcs + /var/log/containers
@@ -113,6 +115,12 @@ it is fed to an LLM.
 - **Read-only, enforced in code.** `readonly.py` must allowlist operations.
   No create/update/delete/set/unset/migrate/reboot/exec paths, ever. Tests must
   prove forbidden commands are rejected.
+- Every in-process OpenStack API request goes through the HTTP guard
+  (`readonly.check_http_request` on the keystoneauth1 Session's transport):
+  only GET/HEAD, plus POST to exactly `<auth_url>/v3/auth/tokens`. A connection
+  is only built with the guard installed (fail closed); never create a
+  keystoneauth/openstacksdk session or connection any other way. Refusal
+  messages are fixed and never echo the method or URL.
 - No generic "run arbitrary command" feature anywhere (CLI or node wrapper).
 - RHOSO: never use `pods/exec` / `oc rsh`; run openstack CLI locally with
   app credentials. Kolla: do not require docker group; read /var/log/kolla.
