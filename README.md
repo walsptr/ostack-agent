@@ -1190,7 +1190,7 @@ ssh tripleo-admin@<node>
 `ostack-agent doctor` (see [below](#ostack-agent-doctor)) repeats the
 `overcloudrc` check without reading the file and also checks
 `config.yaml`, the agent's `clouds.yaml` (private, with the `cloud` entry), that the reader credential authenticates (`ostack info quota`) and how long it stays valid (`ostack info credential --json`), the runtime profile, that every node answers the wrapper
-`version` over ssh and the optional extras; it must show no `FAIL` line.
+`version` over ssh, the optional extras and the `C.UTF-8` locale; it must show no `FAIL` line.
 
 Finally an admin (not `ostack-agent`) runs:
 
@@ -1898,7 +1898,7 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
 | `ostack-agent login` / `ostack-agent logout` | store (pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
 | `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
-| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry through `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true` and `claude --version` are started, no write; exit 1 when a check fails |
+| `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry through `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras, `C.UTF-8` locale for the install scripts): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true`, `claude --version` and `LC_ALL=C.UTF-8 /usr/bin/locale charmap` are started, no write; exit 1 when a check fails |
 | `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
 | `ostack-agent --version` | package version, plus `(commit <hash>)` when the build wrote `src/ostack_agent/BUILD_COMMIT`; no process, no network, no write |
 | `ostack chat [--allow-user NAME]` | deprecated (one note on stderr), use `ostack-agent chat`; start the agent (Claude Code) interactively with the read-only runtime profile, after preflight checks |
@@ -3422,7 +3422,8 @@ PASS  provider-cli  provider CLI: installed (version 2.1.7)
 PASS  isolation-overcloudrc  this user cannot open the overcloudrc of the stack user
 PASS  isolation-sudo  this user has no password-less sudo
 WARN  extras  optional extra missing: [osc] (ostack os); install with pip install 'ostack-agent[osc]'
-doctor: 9 pass, 1 warn, 0 fail
+PASS  locale  C.UTF-8 locale is available (needed by Ansible in the install scripts)
+doctor: 10 pass, 1 warn, 0 fail
 ```
 
 The checks, always in this order:
@@ -3539,6 +3540,17 @@ The checks, always in this order:
 - `extras`: the optional extras `[tui]` (full-screen chat) and `[osc]`
   (`ostack os`) are installed. A missing extra is a `WARN`, never a
   `FAIL`.
+- `locale`: the `C.UTF-8` locale that the install scripts give Ansible
+  is available: `/usr/bin/locale charmap` runs with the minimal child
+  environment plus `LC_ALL=C.UTF-8` (10 second limit) and must exit 0
+  and print exactly `UTF-8`. Anything else (another charmap such as
+  `ANSI_X3.4-1968`, no output, a non-zero exit) is a `WARN` with the hint
+  `the C.UTF-8 locale is not available; the install scripts need it for
+  Ansible: install glibc-minimal-langpack or glibc-langpack-en`; a missing
+  `/usr/bin/locale`, a timeout or another start error is a `WARN` ("cannot
+  tell"). Never a `FAIL`: the agent itself does not need Ansible. The
+  output of `locale` is never shown, and `doctor` does not change its own
+  locale.
 
 `ostack-agent doctor --json` prints the same as one JSON object:
 `{"checks": [{"name": ..., "state": ..., "hint": ...}, ...], "summary":
@@ -3550,15 +3562,16 @@ itself. Network access happens only in child processes: the
 `ostack node`), the `ostack info quota` of the `cloud-auth` check and the
 `ostack info credential --json` of the `credential-expiry` check (the
 read tool connects to Keystone and the quota APIs of the cloud; `doctor`
-imports no OpenStack library). Besides those it starts only two fixed
-commands, `/usr/bin/sudo -n true` and
-`<passwd home>/.local/bin/claude --version`. These four commands run
+imports no OpenStack library). Besides those it starts only three fixed
+commands, `/usr/bin/sudo -n true`,
+`<passwd home>/.local/bin/claude --version` and
+`LC_ALL=C.UTF-8 /usr/bin/locale charmap`. These five commands run
 without a shell or input, with error output discarded, a timeout (10
 seconds, 30 for the two `ostack` commands) and stdout capped at 4 KiB, each
 with a minimal environment of its own
 (`PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, plus `DISABLE_AUTOUPDATER=1` for
-`sudo` and `claude`, `HOME` for `claude` and `ostack`, and an absolute
-`OSTACK_CONFIG` for `ostack`): no other variable of the caller (such as
+`sudo`, `claude` and `locale`, `HOME` for `claude` and `ostack`, an absolute
+`OSTACK_CONFIG` for `ostack` and `LC_ALL=C.UTF-8` for `locale`): no other variable of the caller (such as
 `OS_PASSWORD` or a provider key) reaches them. Its output is fixed
 ASCII text, redacted the same way as `status`; it never prints a path
 below a home directory, the content of a file or a secret. A check that

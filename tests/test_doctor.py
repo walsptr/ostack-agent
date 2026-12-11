@@ -51,6 +51,7 @@ NAMES = [
     "isolation-overcloudrc",
     "isolation-sudo",
     "extras",
+    "locale",
 ]
 AGENT_HOME = "agent-home"
 VENV_BIN = "venv-bin"
@@ -149,10 +150,12 @@ def _fake_run(
     auth=(0, b""),
     timeouts=None,
     cred=(0, CREDENTIAL_OUT),
+    locale=(0, b"UTF-8\n"),
 ):
     """A fake runner: ``sudo -n true`` exits ``sudo``; ``claude --version`` gives
-    ``claude``; ``ostack info quota`` gives ``auth`` and ``ostack info credential
-    --json`` gives ``cred`` (or raises them)."""
+    ``claude``; ``ostack info quota`` gives ``auth``, ``ostack info credential
+    --json`` gives ``cred`` and ``locale charmap`` gives ``locale`` (or raises
+    them)."""
 
     def run(argv, env, timeout=None):
         if calls is not None:
@@ -161,6 +164,10 @@ def _fake_run(
             timeouts.append(timeout)
         if argv[0] == "/usr/bin/sudo":
             return sudo, b""
+        if argv[0] == "/usr/bin/locale":
+            if isinstance(locale, BaseException):
+                raise locale
+            return locale
         if argv[1:] == QUOTA_ARGS:
             if isinstance(auth, BaseException):
                 raise auth
@@ -1300,6 +1307,7 @@ def test_children_never_get_the_callers_environment(deploy, monkeypatch):
         CREDENTIAL_ARGS,
         ["--version"],
         ["-n", "true"],
+        ["charmap"],
     ]
     home = str(deploy.parent / AGENT_HOME)
     tool = str(deploy.parent / VENV_BIN / "ostack")
@@ -1320,6 +1328,7 @@ def test_children_never_get_the_callers_environment(deploy, monkeypatch):
     assert calls[0] == ([str(Path(home) / launcher.CLAUDE_INSTALL_REL), "--version"], claude_env)
     sudo_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **dict(launcher.AUTOUPDATE_ENV_VARS)}
     assert calls[1] == (["/usr/bin/sudo", "-n", "true"], sudo_env)
+    assert calls[2] == (["/usr/bin/locale", "charmap"], {**sudo_env, "LC_ALL": "C.UTF-8"})
     for argv, env in calls:
         assert isinstance(argv, list) and all(isinstance(a, str) for a in argv)
         assert PLANTED_SECRET not in repr(env)
@@ -1870,7 +1879,7 @@ def test_cli_credential_expiry_warn_exits_zero(env, monkeypatch, cred):
     data = json.loads(result.stdout)
     (entry,) = [c for c in data["checks"] if c["name"] == "credential-expiry"]
     assert entry["state"] == "WARN"
-    assert data["summary"] == {"pass": 9, "warn": 1, "fail": 0}
+    assert data["summary"] == {"pass": 10, "warn": 1, "fail": 0}
     assert LEAKMARK not in result.stdout and LEAK_SECRET not in result.stdout
 
 
@@ -2040,6 +2049,156 @@ def test_sudo_unknown_is_a_fail(exc):
         raise exc
 
     assert _sudo(raising) == CheckResult("isolation-sudo", FAIL, doctor.SUDO_UNKNOWN)
+
+
+# --------------------------------------------------------------------------
+# locale (fake runner; one optional real run of /usr/bin/locale)
+# --------------------------------------------------------------------------
+
+LOCALE_LEAKMARK = "LEAKMARK-planted-locale-output"
+
+
+def _locale(run_fn):
+    """``check_locale`` alone: no config, no state, only ``run_fn``."""
+    io = DoctorIO(
+        run_fn=run_fn,
+        load_config=_fail_hard,
+        ssh_runner=_fail_hard,
+        passwd_home=_fail_hard,
+        venv_bin=_fail_hard,
+        getenv=_fail_hard,
+    )
+    return doctor.check_locale(io, doctor._State())
+
+
+def test_locale_is_the_last_check_and_order_unchanged():
+    names = [name for name, _check in doctor.CHECKS]
+    assert names[-1] == "locale"
+    assert names[:-1] == NAMES[:-1]
+    assert doctor.run_checks(_io(None))[-1].name == "locale"
+
+
+def test_locale_runs_the_fixed_argv_env_and_timeout():
+    calls, timeouts = [], []
+    result = _locale(_fake_run(calls, timeouts=timeouts))
+    assert result == CheckResult("locale", PASS, doctor.LOCALE_OK)
+    assert doctor.LOCALE_ARGV == ("/usr/bin/locale", "charmap")
+    assert doctor.CHECK_LOCALE == "C.UTF-8"
+    ((argv, env),) = calls
+    assert isinstance(argv, list) and tuple(argv) == doctor.LOCALE_ARGV
+    assert env == {**doctor._child_env(), "LC_ALL": "C.UTF-8"}
+    assert set(env) == set(doctor._child_env()) | {"LC_ALL"}
+    assert timeouts == [None]  # RUN_TIMEOUT
+
+
+def test_locale_child_env_ignores_the_callers_environment(monkeypatch):
+    monkeypatch.setenv("LC_ALL", "POSIX")
+    monkeypatch.setenv("LANG", "planted")
+    monkeypatch.setenv("OS_PASSWORD", PLANTED_SECRET)
+    calls = []
+    _locale(_fake_run(calls))
+    ((_argv, env),) = calls
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["LANG"] == doctor.CHILD_LANG
+    assert PLANTED_SECRET not in repr(env)
+
+
+def test_locale_does_not_change_this_process_locale(monkeypatch):
+    import locale as locale_mod
+
+    def no_setlocale(*args, **kwargs):
+        pytest.fail("locale.setlocale called", pytrace=False)
+
+    monkeypatch.setattr(locale_mod, "setlocale", no_setlocale)
+    assert _locale(_fake_run()).state == PASS
+
+
+@pytest.mark.parametrize("out", [b"UTF-8", b"UTF-8\n"])
+def test_locale_pass(out):
+    assert _locale(_fake_run(locale=(0, out))) == CheckResult("locale", PASS, doctor.LOCALE_OK)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (0, b"ANSI_X3.4-1968\n"),
+        (0, b""),
+        (0, b"\n"),
+        (0, b"UTF-8\n\n"),
+        (0, b"UTF-8\nUTF-8\n"),
+        (0, b"utf-8\n"),
+        (0, b" UTF-8\n"),
+        (0, "UTF-8\u00e9\n".encode()),
+        (0, b"\xff\xfe"),
+        (0, (LOCALE_LEAKMARK + "\n").encode()),
+        (1, b"UTF-8\n"),
+        (1, b""),
+        (-9, b"UTF-8"),
+    ],
+)
+def test_locale_missing_is_a_warn(answer):
+    result = _locale(_fake_run(locale=answer))
+    assert result == CheckResult("locale", WARN, doctor.LOCALE_MISSING)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        FileNotFoundError(errno.ENOENT, "No such file", "/usr/bin/locale"),
+        TimeoutError("t"),
+        PermissionError(errno.EACCES, "denied"),
+        OSError(errno.EIO, "io"),
+    ],
+)
+def test_locale_cannot_run_is_a_warn(exc):
+    result = _locale(_fake_run(locale=exc))
+    assert result == CheckResult("locale", WARN, doctor.LOCALE_UNKNOWN)
+
+
+def test_locale_hints_are_fixed():
+    assert doctor.LOCALE_OK == (
+        "C.UTF-8 locale is available (needed by Ansible in the install scripts)"
+    )
+    assert doctor.LOCALE_MISSING == (
+        "the C.UTF-8 locale is not available; the install scripts need it for Ansible: "
+        "install glibc-minimal-langpack or glibc-langpack-en"
+    )
+    assert doctor.LOCALE_UNKNOWN == "cannot tell whether the C.UTF-8 locale is available"
+    install = (ROOT / "runtime" / "install.sh").read_text(encoding="utf-8")
+    assert "install glibc-minimal-langpack or glibc-langpack-en" in install
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_locale_output_is_never_shown(code):
+    out = f"{LOCALE_LEAKMARK} password={PLANTED_SECRET}\n".encode()
+    results = doctor.run_checks(_io(None, run_fn=_fake_run(locale=(code, out))))
+    assert results[-1] == CheckResult("locale", WARN, doctor.LOCALE_MISSING)
+    for text in (*doctor.render_text(results), doctor.render_json(results)):
+        assert LOCALE_LEAKMARK not in text
+        assert PLANTED_SECRET not in text
+
+
+def test_cli_locale_missing_is_a_warn_and_hidden(env, monkeypatch):
+    out = f"{LOCALE_LEAKMARK}\n".encode()
+    monkeypatch.setattr(doctor, "run_process", _fake_run(locale=(0, out)))
+    for args in ((), ("--json",)):
+        result = _doctor(env, args)
+        assert result.exit_code == 0, result.output
+        assert LOCALE_LEAKMARK not in result.stdout
+    data = json.loads(result.stdout)
+    assert data["checks"][-1] == {"name": "locale", "state": "WARN", "hint": doctor.LOCALE_MISSING}
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/locale"), reason="no /usr/bin/locale")
+def test_locale_real_process_pass_or_warn():
+    result = doctor.check_locale(DoctorIO(), doctor._State())
+    assert result.name == "locale"
+    assert result.state in (PASS, WARN)
+    assert result.hint in (
+        doctor.LOCALE_OK,
+        doctor.LOCALE_MISSING,
+        doctor.LOCALE_UNKNOWN,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -2286,6 +2445,7 @@ def test_cli_openai_compat_runs_no_claude(env, monkeypatch):
         [tool, *QUOTA_ARGS],
         [tool, *CREDENTIAL_ARGS],
         ["/usr/bin/sudo", "-n", "true"],
+        ["/usr/bin/locale", "charmap"],
     ]
 
 
@@ -2378,7 +2538,8 @@ def test_cli_all_pass(env):
         f"PASS  isolation-overcloudrc  {doctor.OVERCLOUDRC_OK}",
         f"PASS  isolation-sudo  {doctor.SUDO_OK}",
         f"PASS  extras  {doctor.EXTRAS_OK}",
-        "doctor: 10 pass, 0 warn, 0 fail",
+        f"PASS  locale  {doctor.LOCALE_OK}",
+        "doctor: 11 pass, 0 warn, 0 fail",
     ]
 
 
@@ -2387,7 +2548,7 @@ def test_cli_warn_only_exits_zero(env, monkeypatch):
     result = _doctor(env)
     assert result.exit_code == 0
     assert result.stdout.splitlines()[9].startswith("WARN  extras  ")
-    assert result.stdout.splitlines()[-1] == "doctor: 9 pass, 1 warn, 0 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 10 pass, 1 warn, 0 fail"
 
 
 def test_cli_json(env):
@@ -2396,7 +2557,7 @@ def test_cli_json(env):
     data = json.loads(result.stdout)
     assert [c["name"] for c in data["checks"]] == NAMES
     assert all(set(c) == {"name", "state", "hint"} for c in data["checks"])
-    assert data["summary"] == {"pass": 10, "warn": 0, "fail": 0}
+    assert data["summary"] == {"pass": 11, "warn": 0, "fail": 0}
 
 
 def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
@@ -2424,7 +2585,7 @@ def test_cli_readable_overcloudrc_fails_and_is_never_read(env, monkeypatch):
     assert len(fds) == 1
     assert result.exit_code == 1
     assert f"FAIL  isolation-overcloudrc  {doctor.OVERCLOUDRC_OPENABLE}" in result.stdout
-    assert result.stdout.splitlines()[-1] == "doctor: 9 pass, 0 warn, 1 fail"
+    assert result.stdout.splitlines()[-1] == "doctor: 10 pass, 0 warn, 1 fail"
     assert "OS_PASSWORD" not in result.stdout and "192.0.2.10" not in result.stdout
 
 
@@ -2781,5 +2942,9 @@ def test_agents_md_and_readme_mention_doctor():
     assert "- `nodes`: with `platform: rhosp`" in readme
     assert "- `cloud-auth`:" in readme
     assert "- `credential-expiry`:" in readme
+    assert "- `locale`:" in readme
+    assert f"PASS  locale  {doctor.LOCALE_OK}" in readme
+    assert doctor.LOCALE_MISSING in " ".join(readme.split())
+    assert "LC_ALL=C.UTF-8 /usr/bin/locale charmap" in agents
     assert "ostack info credential --json" in agents
     assert "ostack info quota" in agents

@@ -77,14 +77,19 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 - ``extras``: the optional extras ``[tui]`` (``prompt_toolkit``) and
   ``[osc]`` (``openstackclient``) are found by
   :func:`importlib.util.find_spec` (nothing is imported); a missing extra is
-  a ``WARN``, never a ``FAIL``.
+  a ``WARN``, never a ``FAIL``;
+- ``locale``: ``LC_ALL=C.UTF-8 locale charmap`` (:data:`LOCALE_ARGV`,
+  ``LC_ALL`` = :data:`CHECK_LOCALE`) must exit 0 and print exactly
+  ``UTF-8``: the install scripts run Ansible with that locale. Anything
+  else is a ``WARN`` (the agent runtime itself needs no Ansible), never a
+  ``FAIL``; no locale is set in this process.
 
 A check that raises anything unexpected is a ``FAIL`` with the fixed
 :data:`UNEXPECTED_HINT`, so ``doctor`` never prints a traceback. Hints are
 constants: no path below a home directory, no file content, no secret.
 
 Read-only: no file is written and this process opens no socket. The
-local processes are the four fixed argument lists above, started by
+local processes are the five fixed argument lists above, started by
 :func:`run_process` (no shell, no stdin, stderr discarded,
 :data:`RUN_TIMEOUT` or :data:`CLOUD_AUTH_TIMEOUT`, an explicit minimal
 environment, never ``os.environ``); their output is never shown, only a
@@ -147,6 +152,12 @@ CLOUDS_AUTH_TYPE = "v3applicationcredential"
 
 #: The only command of ``isolation-sudo`` (fixed absolute path, no shell).
 SUDO_ARGV: Tuple[str, ...] = ("/usr/bin/sudo", "-n", "true")
+#: The only command of ``locale`` (fixed absolute path, no shell) and the
+#: locale it is asked about (``LC_ALL`` of the child, nothing else added).
+LOCALE_ARGV: Tuple[str, ...] = ("/usr/bin/locale", "charmap")
+CHECK_LOCALE = "C.UTF-8"
+#: The exact stdout (one final newline removed) of an available locale.
+LOCALE_CHARMAP = b"UTF-8"
 #: ``PATH`` of every child process (never the caller's).
 CHILD_PATH = "/usr/bin:/bin"
 CHILD_LANG = "C.UTF-8"
@@ -294,6 +305,12 @@ NODES_BAD = (
     "{bad} of {total} node(s) do not answer the node wrapper (protocol 2): {names}; "
     "rerun node-wrapper/install.yml or runtime/write-agent-ssh-trust.sh"
 )
+LOCALE_OK = "C.UTF-8 locale is available (needed by Ansible in the install scripts)"
+LOCALE_MISSING = (
+    "the C.UTF-8 locale is not available; the install scripts need it for Ansible: "
+    "install glibc-minimal-langpack or glibc-langpack-en"
+)
+LOCALE_UNKNOWN = "cannot tell whether the C.UTF-8 locale is available"
 EXTRAS_OK = "optional extras [tui] and [osc] are installed"
 EXTRAS_MISSING = (
     "optional extra missing: {missing}; install with pip install 'ostack-agent[{names}]'"
@@ -779,6 +796,26 @@ def check_extras(io: DoctorIO, state: _State) -> CheckResult:
     return CheckResult("extras", WARN, hint)
 
 
+def check_locale(io: DoctorIO, state: _State) -> CheckResult:
+    """``locale charmap`` in a child with ``LC_ALL=C.UTF-8`` prints ``UTF-8``.
+
+    Uses neither ``state`` nor the config; never calls ``locale.setlocale``.
+    """
+    name = "locale"
+    env = _child_env()
+    env["LC_ALL"] = CHECK_LOCALE
+    try:
+        code, out = io.run_fn(list(LOCALE_ARGV), env)
+    except (TimeoutError, OSError):  # FileNotFoundError included
+        return CheckResult(name, WARN, LOCALE_UNKNOWN)
+    # The output is only compared, never shown.
+    if out.endswith(b"\n"):
+        out = out[:-1]
+    if code == 0 and out == LOCALE_CHARMAP:
+        return CheckResult(name, PASS, LOCALE_OK)
+    return CheckResult(name, WARN, LOCALE_MISSING)
+
+
 #: ``(name, check)`` in the fixed order of the output.
 CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("config", check_config),
@@ -791,6 +828,7 @@ CHECKS: Tuple[Tuple[str, Callable[[DoctorIO, _State], CheckResult]], ...] = (
     ("isolation-overcloudrc", check_overcloudrc),
     ("isolation-sudo", check_sudo),
     ("extras", check_extras),
+    ("locale", check_locale),
 )
 
 

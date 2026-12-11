@@ -9,6 +9,13 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack-agent doctor` check `locale` (last, after `extras`): runs
+  `/usr/bin/locale charmap` with the minimal child environment plus
+  `LC_ALL=C.UTF-8` and needs exit 0 and exactly `UTF-8`. Otherwise a
+  `WARN` (`the C.UTF-8 locale is not available; the install scripts need
+  it for Ansible: install glibc-minimal-langpack or glibc-langpack-en`, or
+  "cannot tell" when `locale` cannot run or times out); never a `FAIL`.
+  The output is never shown; `doctor` does not change its own locale.
 - `ostack-agent doctor` check `credential-expiry` (right after
   `cloud-auth`, only when it passes): runs `ostack info credential --json`
   as a child process with the `cloud-auth` environment and timeout and
