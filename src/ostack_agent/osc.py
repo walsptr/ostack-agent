@@ -54,7 +54,18 @@ import os
 import re
 import stat
 import sys
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import yaml
 
@@ -187,6 +198,30 @@ NO_SECURE_FILE = os.devnull
 MAX_CLOUDS_FILE_BYTES = 1024 * 1024
 # Role that refuses the subprocess path (compared lower-case, exactly).
 ADMIN_ROLE = "admin"
+
+# Most items a list of ``ostack os`` returns (equal to cli.MAX_LIST_FETCH,
+# kept equal by a test; this module does not import cli).
+OS_LIST_LIMIT = 500
+# List commands whose python-openstackclient command has ``--limit``; when
+# the user gives no limit, ``--limit OS_LIST_LIMIT + 1`` is appended so the
+# server returns at most one item more than is shown (best effort: OSC or
+# the service may still page further; the hard bound is the cut in
+# ``cli.os_command``). A fixed table, never derived from the argv.
+LIMIT_LIST_COMMANDS: FrozenSet[Tuple[str, ...]] = frozenset(
+    {
+        ("server", "list"),
+        ("flavor", "list"),
+        ("image", "list"),
+        ("volume", "list"),
+        ("volume", "snapshot", "list"),
+        ("volume", "backup", "list"),
+    }
+)
+LIMIT_MESSAGE = f"--limit must be between 1 and {OS_LIST_LIMIT}"
+_LIMIT_LONG = "--limit"
+# Shortest abbreviation of --limit that is recognized ("--li").
+_LIMIT_MIN_LEN = 4
+_LIMIT_VALUE_RE = re.compile(r"[0-9]{1,6}")
 
 _FORMAT_LONG = "--format"
 _FORBIDDEN_RE = re.compile(r"\b403\b|\bforbidden\b|\bpolicy\b", re.IGNORECASE)
@@ -412,6 +447,55 @@ def _is_format_option(arg: str) -> bool:
     return False
 
 
+def _is_limit_option(arg: str) -> bool:
+    """``--li``, ``--lim``, ``--limi``, ``--limit`` (any case, ``=value`` too)."""
+    if not arg.startswith("--"):
+        return False
+    name = arg.split("=", 1)[0].lower()
+    return len(name) >= _LIMIT_MIN_LEN and _LIMIT_LONG.startswith(name)
+
+
+def _valid_limit_value(value: Optional[str]) -> bool:
+    if value is None or not _LIMIT_VALUE_RE.fullmatch(value):
+        return False
+    return 1 <= int(value) <= OS_LIST_LIMIT
+
+
+def check_limit_option(tokens: Sequence[str]) -> bool:
+    """Validate the user's limit option; return whether one was given.
+
+    At most one limit option (see :func:`_is_limit_option`), as
+    ``--limit N`` or ``--limit=N``, with N an ASCII decimal integer
+    1..:data:`OS_LIST_LIMIT`. Anything else raises :class:`OscError` with
+    the fixed :data:`LIMIT_MESSAGE` (the value is never echoed).
+    """
+    positions = [i for i, arg in enumerate(tokens) if _is_limit_option(arg)]
+    if not positions:
+        return False
+    if len(positions) > 1:
+        raise OscError(LIMIT_MESSAGE)
+    index = positions[0]
+    arg = tokens[index]
+    if "=" in arg:
+        value: Optional[str] = arg.split("=", 1)[1]
+    else:
+        value = tokens[index + 1] if index + 1 < len(tokens) else None
+    if not _valid_limit_value(value):
+        raise OscError(LIMIT_MESSAGE)
+    return True
+
+
+def with_default_limit(tokens: List[str], user_limit: bool) -> List[str]:
+    """``tokens`` plus ``--limit OS_LIST_LIMIT + 1`` for a command of
+    :data:`LIMIT_LIST_COMMANDS` without a user limit; otherwise unchanged."""
+    if user_limit:
+        return list(tokens)
+    for command in LIMIT_LIST_COMMANDS:
+        if tuple(tokens[: len(command)]) == command:
+            return [*tokens, _LIMIT_LONG, str(OS_LIST_LIMIT + 1)]
+    return list(tokens)
+
+
 def _classify_failure(returncode: int, stderr: bytes) -> str:
     text = stderr[-MAX_STDERR_BYTES:].decode("utf-8", errors="replace")
     if _FORBIDDEN_RE.search(text):
@@ -472,7 +556,11 @@ def run_openstack(
 
     ``args`` is the argv without ``openstack``. Order: the read-only guard
     (:class:`ostack_agent.readonly.ReadOnlyViolation` propagates), format
-    options rejected, ``cloud`` required; nothing runs before these checks.
+    options rejected, ``cloud`` required, the user's limit option checked
+    (:func:`check_limit_option`); nothing runs before these checks. A list
+    command of :data:`LIMIT_LIST_COMMANDS` without a user limit gets
+    ``--limit OS_LIST_LIMIT + 1`` appended (:func:`with_default_limit`) and
+    the result is guarded again.
     Then, when ``openstack_cli`` is not set and ``inprocess`` is given,
     ``inprocess(args, cloud, region)`` runs the command in-process (its
     :class:`ReadOnlyViolation`/:class:`OscError` propagate unchanged; no
@@ -495,6 +583,9 @@ def run_openstack(
         raise OscError(FORMAT_OPTION_MESSAGE)
     if not cfg.cloud:
         raise OscError(NO_CLOUD_MESSAGE)
+    tokens = with_default_limit(tokens, check_limit_option(tokens))
+    # Guard the argv that is run, the added limit included.
+    check_openstack_argv(tokens)
     if cfg.openstack_cli is None and inprocess is not None:
         result = inprocess(list(tokens), cfg.cloud, cfg.region)
     else:

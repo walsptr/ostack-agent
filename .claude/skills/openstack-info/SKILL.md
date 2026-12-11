@@ -72,7 +72,7 @@ Prefer the `info` and `events` commands above when they cover the question:
 their output is shorter and names are already resolved. Otherwise run one `ostack os`
 command; `ostack os --help` lists every allowed command. Only `list` and `show`
 are allowed (some resources have only one). `--long` adds list columns,
-`--json` prints the raw JSON.
+`--json` prints the raw JSON. A list shows at most 500 items; when more exist the output says so (text: a `... more items not read (limit 500)` line; `--json`: `"truncated": true`). Then narrow the query with a filter, `--limit N` (1..500) and `--marker <last ID shown>` for the next page, or show one item by ID.
 
 | Area | Question | Command |
 | --- | --- | --- |

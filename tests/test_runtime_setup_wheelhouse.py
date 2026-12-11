@@ -13,6 +13,7 @@ too. All wheels are made-up files.
 import hashlib
 import os
 import shutil
+import stat
 import subprocess  # nosec B404 - test runs a local script with fixed argv
 import tempfile
 from pathlib import Path
@@ -63,6 +64,47 @@ remove_wheel_stage() {
     orig_remove_wheel_stage
 }
 """
+
+
+def _restore_owner_access(root):
+    """Give the owner rwx back on every directory under ``root`` (no symlink
+    is followed), so pytest can remove a tree a test made read-only."""
+    pending = [str(root)]
+    while pending:
+        path = pending.pop()
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if st.st_uid == os.getuid():
+            os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+        with os.scandir(path) as entries:
+            pending.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+
+
+def _not_owner_writable(root):
+    """Directories under ``root`` owned by the test user that lack owner rwx."""
+    bad = []
+    for top, dirs, _ in os.walk(root):
+        for name in dirs:
+            path = os.path.join(top, name)
+            st = os.lstat(path)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and stat.S_IMODE(st.st_mode) & stat.S_IRWXU != stat.S_IRWXU
+            ):
+                bad.append(path)
+    return bad
+
+
+@pytest.fixture(autouse=True)
+def _owner_access_restored(tmp_path):
+    """Teardown (before tmp_path's own): directories a test left without
+    owner write (e.g. a 0555 parent) get it back, so pytest can clean
+    /tmp/pytest-of-*; checked."""
+    yield
+    _restore_owner_access(tmp_path)
+    assert _not_owner_writable(tmp_path) == []
 
 
 def _sha(data):
@@ -823,6 +865,20 @@ def test_root_sticky_tmp_parent_accepted(tmp_path):
         _assert_accepted(tmp_path, bundle)
     finally:
         shutil.rmtree(base)
+
+
+@NOT_ROOT
+def test_restore_owner_access_makes_read_only_tree_writable(tmp_path):
+    parent, bundle = _parent(tmp_path, 0o755)
+    inner = bundle / "inner"
+    inner.mkdir()
+    inner.chmod(0)
+    bundle.chmod(0o500)
+    parent.chmod(0o555)
+    assert set(_not_owner_writable(tmp_path)) == {str(parent), str(bundle), str(inner)}
+    _restore_owner_access(tmp_path)
+    assert _not_owner_writable(tmp_path) == []
+    (inner / "probe").write_text("x", encoding="utf-8")
 
 
 @NOT_ROOT

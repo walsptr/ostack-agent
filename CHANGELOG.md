@@ -9,6 +9,19 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack os ... list` is bounded: a list result over 500 items is cut to
+  500 on both paths (in-process and `openstack_cli`); `--json` then prints
+  `{"items": [...], "truncated": true, "limit": 500}` (500 or fewer stay a
+  plain JSON array) and the text adds the fixed line `... more items not
+  read (limit 500); narrow the query (--limit, --marker, filters) or show
+  one by ID or name`. `server list`, `flavor list`, `image list`,
+  `volume list`, `volume snapshot list` and `volume backup list` get
+  `--limit 501` appended when the user gives no limit (server-side, best
+  effort). A user `--limit` (or an abbreviation down to `--li`) must be
+  1..500 and given once; anything else is refused with the fixed line
+  `--limit must be between 1 and 500` (exit 1, nothing run, value not
+  echoed). `ostack os --help` describes `--limit`, `--marker` paging and
+  `--all-projects`.
 - `ostack info server|volume|port --all-projects` (flag, off by default):
   lists every project (openstacksdk `all_projects=True`; ports without a
   project filter) and adds a `project_id` column to the text and `--json`

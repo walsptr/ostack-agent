@@ -1574,6 +1574,11 @@ OS_MAX_KEY_LEN = 60
 OS_JSON_FLAG = "--json"
 OS_HELP_FLAGS = ("--help", "-h")
 OS_UNEXPECTED_OUTPUT = "unexpected openstack output"
+# Fixed line after the table of an `ostack os` list cut at osc.OS_LIST_LIMIT.
+OS_LIST_NOT_READ_LINE = (
+    f"... more items not read (limit {osc.OS_LIST_LIMIT}); narrow the query "
+    "(--limit, --marker, filters) or show one by ID or name"
+)
 _OS_RAW_ARGS = "ostack_os_raw_args"
 
 
@@ -1602,6 +1607,14 @@ def os_commands_help() -> str:
         f"key: value lines (at most {OS_MAX_RECORD_LINES}) and a list result as a table",
         f"(at most {OS_MAX_ROWS} rows). Global options (--os-*, --debug, ...) and",
         "-f/--format are refused.",
+        "",
+        f"A list returns at most {osc.OS_LIST_LIMIT} items; when more were read, --json",
+        f'prints {{"items": [...], "truncated": true, "limit": {osc.OS_LIST_LIMIT}}} and the text',
+        f"adds one line. --limit N must be 1..{osc.OS_LIST_LIMIT}; without it, --limit "
+        f"{osc.OS_LIST_LIMIT + 1} is added",
+        "to: " + ", ".join(" ".join(c) for c in sorted(osc.LIMIT_LIST_COMMANDS)) + ".",
+        "Page with --marker <last ID shown>. server list and volume list take",
+        "--all-projects (only with a credential that may read all projects).",
         "",
         "By default the command runs in-process with the [osc] extra",
         "(pip install 'ostack-agent[osc]'); the HTTP guard lets only read requests",
@@ -1647,6 +1660,23 @@ def _os_text(data: Any) -> str:
     raise ValueError(OS_UNEXPECTED_OUTPUT)
 
 
+def _os_output(data: Any, json_out: bool) -> str:
+    """Output of ``ostack os``; a list over ``osc.OS_LIST_LIMIT`` items is cut.
+
+    Not cut: the JSON array or the table, unchanged. Cut (both paths): the
+    first ``OS_LIST_LIMIT`` items; ``--json`` prints
+    ``{"items": [...], "truncated": true, "limit": OS_LIST_LIMIT}``, the text
+    adds :data:`OS_LIST_NOT_READ_LINE` after the table.
+    """
+    limit = osc.OS_LIST_LIMIT
+    if not isinstance(data, list) or len(data) <= limit:
+        return render_json(data) if json_out else _os_text(data)
+    items = data[:limit]
+    if json_out:
+        return render_json({"items": items, "truncated": True, "limit": limit})
+    return _os_text(items) + "\n" + OS_LIST_NOT_READ_LINE
+
+
 @app.command(
     "os",
     cls=_RawArgsCommand,
@@ -1674,7 +1704,7 @@ def os_command(ctx: typer.Context) -> None:
             inprocess=osc_inprocess_runner,
             role_check=osc_role_check,
         )
-        text = render_json(data) if json_out else _os_text(data)
+        text = _os_output(data, json_out)
     except (ConfigError, ReadOnlyViolation, osc.OscError, ValueError) as exc:
         _fail(str(exc))
     _emit(text)

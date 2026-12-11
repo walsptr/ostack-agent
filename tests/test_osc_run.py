@@ -144,7 +144,7 @@ def test_format_option_rejected_with_static_message(fmt: List[str]) -> None:
 def test_non_format_options_pass_through(extra: List[str]) -> None:
     rec = Recorder()
     rec.run(["server", "list", *extra])
-    assert rec.calls[0][0] == [BIN, "server", "list", *extra, "-f", "json"]
+    assert rec.calls[0][0] == [BIN, "server", "list", *extra, "--limit", "501", "-f", "json"]
 
 
 def _all_commands() -> List[List[str]]:
@@ -163,7 +163,8 @@ def test_every_allowed_command_runs_exact_argv(args: List[str]) -> None:
     rec = Recorder()
     assert rec.run(args) == []
     assert len(rec.calls) == 1
-    assert rec.calls[0][0] == [BIN, *args, "-f", "json"]
+    limit = ["--limit", "501"] if tuple(args) in osc.LIMIT_LIST_COMMANDS else []
+    assert rec.calls[0][0] == [BIN, *args, *limit, "-f", "json"]
 
 
 def test_binary_resolved_again_on_every_call() -> None:
@@ -306,7 +307,7 @@ def test_default_runner_subprocess_arguments(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(subprocess, "run", fake_run)
     data = run_openstack(CFG, ["server", "list"], resolve=lambda cfg: BIN, role_check=reader_roles)
     assert data == [{"ID": "x"}]
-    assert seen["argv"] == [BIN, "server", "list", "-f", "json"]
+    assert seen["argv"] == [BIN, "server", "list", "--limit", "501", "-f", "json"]
     assert seen["shell"] is False
     assert seen["stdin"] is subprocess.DEVNULL
     assert seen["capture_output"] is True
@@ -575,7 +576,9 @@ def _both(cfg: Config, args: List[str], rec: Recorder, inproc: Inproc) -> Any:
 def test_inprocess_used_without_openstack_cli() -> None:
     rec, inproc = Recorder(), Inproc(RunResult(0, b'[{"ID": "a"}]', b""))
     assert _both(CFG, ["server", "list", "--long"], rec, inproc) == [{"ID": "a"}]
-    assert inproc.calls == [(["server", "list", "--long"], "lab-reader", "regionOne")]
+    assert inproc.calls == [
+        (["server", "list", "--long", "--limit", "501"], "lab-reader", "regionOne")
+    ]
     assert rec.calls == [] and rec.resolves == 0
 
 
@@ -585,7 +588,7 @@ def test_openstack_cli_set_uses_subprocess_not_inprocess() -> None:
     _both(cfg, ["server", "list"], rec, inproc)
     assert inproc.calls == []
     assert rec.resolves == 1
-    assert rec.calls[0][0] == [BIN, "server", "list", "-f", "json"]
+    assert rec.calls[0][0] == [BIN, "server", "list", "--limit", "501", "-f", "json"]
 
 
 def test_no_inprocess_runner_keeps_subprocess_path() -> None:

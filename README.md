@@ -2626,6 +2626,23 @@ must come first; per-command options and arguments follow
 (`ostack os server list --long --all-projects`,
 `ostack os port list --server <id>`).
 
+Lists are bounded. A `list` result over 500 items is cut to the first 500
+(both paths): `--json` then prints `{"items": [...], "truncated": true,
+"limit": 500}` (500 items or fewer stay a plain JSON array) and the text
+output adds the line `... more items not read (limit 500); narrow the query
+(--limit, --marker, filters) or show one by ID or name`. `server list`,
+`flavor list`, `image list`, `volume list`, `volume snapshot list` and
+`volume backup list` get `--limit 501` appended when no limit is given, so
+the server returns at most one item more than is shown (best effort: the
+client or the service page size can still differ; the cut at 500 is the
+hard bound). A `--limit N` of your own (also `--limit=N` or an abbreviation
+down to `--li`) must be 1..500 and given once, otherwise the command is
+refused before anything runs with `--limit must be between 1 and 500`
+(exit 1). Page with `--marker <last ID shown>`
+(`ostack os server list --limit 100 --marker <id>`). `server list` and
+`volume list` take `--all-projects`, which needs a credential whose policy
+allows reading all projects.
+
 Refused before anything runs (exit 1, one line on stderr, the rejected
 token is not echoed): any verb that changes state (`create`, `delete`,
 `set`, `migrate`, ...), secrets, tokens and consoles (`token issue`,

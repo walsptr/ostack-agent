@@ -154,7 +154,7 @@ def test_json_consumed_long_passed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     fake = _setup(tmp_path, monkeypatch, [{"ID": SID}])
     result = _invoke("server", "list", "--long", "--json")
     assert result.exit_code == 0, result.output
-    assert fake.calls[0][0] == [BIN, "server", "list", "--long", "-f", "json"]
+    assert fake.calls[0][0] == [BIN, "server", "list", "--long", "--limit", "501", "-f", "json"]
     assert json.loads(result.stdout) == [{"ID": SID}]
 
 
@@ -481,7 +481,7 @@ def test_default_path_runs_inprocess_only(tmp_path: Path, monkeypatch: pytest.Mo
 def test_default_path_without_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _setup(tmp_path, monkeypatch, [], config="platform: rhosp\ncloud: lab-reader\n")
     assert _invoke("server", "list").exit_code == 0
-    assert fake.inproc_calls == [(["server", "list"], "lab-reader", None)]
+    assert fake.inproc_calls == [(["server", "list", "--limit", "501"], "lab-reader", None)]
     assert fake.calls == [] and fake.resolves == 0
 
 
@@ -492,7 +492,7 @@ def test_openstack_cli_path_never_runs_inprocess(
     assert _invoke("server", "list").exit_code == 0
     assert fake.inproc_calls == []
     assert fake.resolves == 1
-    assert fake.calls[0][0] == [BIN, "server", "list", "-f", "json"]
+    assert fake.calls[0][0] == [BIN, "server", "list", "--limit", "501", "-f", "json"]
 
 
 @pytest.mark.parametrize(
@@ -639,6 +639,8 @@ def test_e2e_real_inprocess_server_list_json(
         "regionOne",
         "server",
         "list",
+        "--limit",
+        "501",
         "-f",
         "json",
     ]

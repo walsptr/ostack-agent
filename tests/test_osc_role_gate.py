@@ -131,7 +131,7 @@ def test_non_admin_role_runs_subprocess_as_before(names: Sequence[str]) -> None:
         CLI_CFG, ["server", "list"], runner=runner, resolve=lambda c: BIN, role_check=roles
     )
     assert data == [{"ID": "a"}]
-    assert calls == [[BIN, "server", "list", "-f", "json"]]
+    assert calls == [[BIN, "server", "list", "--limit", "501", "-f", "json"]]
     assert len(roles.calls) == 1
 
 
@@ -183,7 +183,7 @@ def test_inprocess_path_never_calls_role_check() -> None:
         inprocess=inprocess,
         role_check=role_check,
     )
-    assert data == [] and calls == [["server", "list"]]
+    assert data == [] and calls == [["server", "list", "--limit", "501"]]
 
 
 @pytest.mark.parametrize(

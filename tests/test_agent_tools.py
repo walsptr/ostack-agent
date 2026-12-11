@@ -694,7 +694,7 @@ def test_os_server_list_text_redacted(config: Path, monkeypatch: pytest.MonkeyPa
     fake = _osc(config, monkeypatch, rows)
     result = run_ostack(["os", "server", "list"])
     assert result.exit_code == 0, result.output
-    assert fake.calls == [[OSC_BIN, "server", "list", "-f", "json"]]
+    assert fake.calls == [[OSC_BIN, "server", "list", "--limit", "501", "-f", "json"]]
     assert SHOW_ID in result.output and "web-01" in result.output
     for secret in OSC_SECRETS:
         assert secret not in result.output
@@ -731,7 +731,7 @@ def test_os_openstack_cli_reader_role_runs(config: Path, monkeypatch: pytest.Mon
     result = run_ostack(["os", "server", "list"])
     assert result.exit_code == 0, result.output
     assert "web-01" in result.output
-    assert fake.calls == [[OSC_BIN, "server", "list", "-f", "json"]]
+    assert fake.calls == [[OSC_BIN, "server", "list", "--limit", "501", "-f", "json"]]
 
 
 GUARD_REFUSED_OS = [
@@ -866,7 +866,7 @@ def test_os_default_path_runs_inprocess(config: Path, monkeypatch: pytest.Monkey
     calls = _osc_inprocess(config, monkeypatch, RunResult(0, json.dumps(rows).encode(), b""))
     result = run_ostack(["os", "server", "list"])
     assert result.exit_code == 0, result.output
-    assert calls == [(["server", "list"], "lab-reader", None)]
+    assert calls == [(["server", "list", "--limit", "501"], "lab-reader", None)]
     assert "web-01" in result.output and OSC_SECRETS[0] not in result.output
 
 

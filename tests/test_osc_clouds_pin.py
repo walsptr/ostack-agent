@@ -434,7 +434,7 @@ def test_inprocess_path_pins_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
 
     rec = Recording()
     assert rec.run(Config(cloud="lab-reader"), inprocess=inprocess) == []
-    assert calls == [["server", "list"]] and rec.clouds == [] and rec.envs == []
+    assert calls == [["server", "list", "--limit", "501"]] and rec.clouds == [] and rec.envs == []
 
 
 def test_child_env_without_pin_has_no_client_file() -> None:
