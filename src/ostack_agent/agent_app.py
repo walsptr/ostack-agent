@@ -40,17 +40,21 @@ before :data:`CHAT_READY` (:func:`chat_banner`: the lines of
 :func:`ostack_agent.tui.view.status_line`, :data:`LINE_TIPS` and the width
 of the stderr terminal, :data:`BANNER_FALLBACK_COLUMNS` when unknown); stdout
 never gets it, ``ask`` and ``eval`` never print it. Right after the status
-line it has one ``credential:`` line (:func:`chat_credential_line`): the role
-class of the cloud credential from ONE call of :data:`credential_probe` per
-chat (default :func:`ostack_agent.doctor.probe_credential_role`: the child
+line it has one ``credential:`` line (:func:`credential_line` of
+:func:`chat_credential_role`): the role class of the cloud credential from
+ONE call of :data:`credential_probe` per chat (default
+:func:`ostack_agent.doctor.probe_credential_role`: the child
 ``<venv bin>/ostack info credential --json`` of ``doctor``, timeout
 :data:`ostack_agent.doctor.BANNER_CREDENTIAL_TIMEOUT`), shown only as the fixed
 :data:`CREDENTIAL_ADMIN` (``admin``), ``credential: <class>`` (``member``,
 ``reader``, ``unknown``) or :data:`CREDENTIAL_UNREADABLE` (no answer); the
 chat goes on in every case. The full-screen chat (:mod:`ostack_agent.tui.run`)
 shows the same line in its banner, from one call of
-:func:`chat_credential_line` after its setup. No other command runs the
-probe.
+:func:`chat_credential_role` after its setup. The same class is set on the
+chat's :class:`~ostack_agent.audit.AuditSession` before the first question,
+so every ``question`` record of the chat has it (``credential``, M5.5
+R4-e7b; ``null`` when the probe had no answer). No other command runs the
+probe (``ask`` records ``credential`` ``null``).
 
 ``chat`` reads one line at a time (prompt ``> `` on stderr only). The
 conversation (``TurnResult.messages`` of the last turn plus the new
@@ -239,7 +243,7 @@ from ostack_agent.agent.provider import (
 )
 from ostack_agent.agent.skills import SkillLibrary
 from ostack_agent.agent.transcript import DEFAULT_TITLE, clean_text, render_markdown
-from ostack_agent.audit import AuditError, AuditLog, AuditSession
+from ostack_agent.audit import AuditError, AuditLog, AuditSession, credential_class
 from ostack_agent.config import AgentConfig, Config, ConfigError, load_config
 from ostack_agent.exit_signals import SignalInterrupt
 from ostack_agent.export import ExportError, write_export
@@ -429,17 +433,20 @@ def credential_line(role: Optional[str]) -> str:
     return CREDENTIAL_UNREADABLE
 
 
-def chat_credential_line() -> str:
-    """The banner credential line from one call of :data:`credential_probe`.
+def chat_credential_role() -> Optional[str]:
+    """The role class from one call of :data:`credential_probe`, or None.
 
-    A probe that raises (other than ``KeyboardInterrupt``) is unreadable:
-    the chat always goes on.
+    Only exactly one of :data:`ostack_agent.audit.CREDENTIAL_CLASSES` is
+    returned; anything else, or a probe that raises (other than
+    ``KeyboardInterrupt``), is None: the chat always goes on. The chat makes
+    both its banner line (:func:`credential_line`) and the ``credential`` of
+    its audit session from this one value.
     """
     try:
         role = credential_probe()
-    except Exception:  # the banner line must never stop the chat
-        role = None
-    return credential_line(role)
+    except Exception:  # the probe must never stop the chat
+        return None
+    return credential_class(role)
 
 
 def load_provider_token() -> Optional[str]:
@@ -1719,6 +1726,8 @@ def run_chat_claude_code(
         if ready is None:
             return ERROR_EXIT
         session, aliases = ready
+        role = chat_credential_role()
+        audit_session.credential = role
         chat_banner(
             console,
             columns,
@@ -1727,7 +1736,7 @@ def run_chat_claude_code(
             agent_cfg.model,
             console.secrets,
             aliases,
-            credential=chat_credential_line(),
+            credential=credential_line(role),
         )
         console.err(CHAT_READY)
         exporter = Exporter(
@@ -2177,6 +2186,8 @@ def run_chat(
         if ready is None:
             return ERROR_EXIT
         provider, skills = ready
+        role = chat_credential_role()
+        session.credential = role
         chat_banner(
             console,
             columns,
@@ -2184,7 +2195,7 @@ def run_chat(
             PROVIDER_NAME,
             agent_cfg.model,
             console.secrets,
-            credential=chat_credential_line(),
+            credential=credential_line(role),
         )
         console.err(CHAT_READY)
         exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)

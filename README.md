@@ -1853,7 +1853,9 @@ itself (argv guard and HTTP guard), but use a reader credential when you
 can (step 2). `ask`, `eval`, `status`, `doctor`, `login`, `logout` and
 `audit` never run this child, and `ostack-agent status` stays offline. The
 line is made once per chat (not refreshed during it) and is shown only in
-the banner: never in the status bar, `/export` or the audit log.
+the banner: never in the status bar or `/export`. The audit log records
+only the same class (`credential` of each `question` record of the chat,
+see [`ostack-agent audit`](#ostack-agent-audit-audit-log)).
 
 ### Choosing and setting up a provider
 
@@ -3906,7 +3908,12 @@ agent user, `~/.local/state/ostack-agent/audit.jsonl` (home from the passwd
 database; directory `0700`, file `0600`). A `question` record holds the
 time (UTC), a session id per process or chat, the operator (the login user,
 also through `sudo`), `SUDO_USER`, the runtime user, the provider, the
-model and the redacted question (at most 2000 characters). A `tool` record
+model, the redacted question (at most 2000 characters) and `credential`:
+the role class of the cloud credential (`admin`, `member`, `reader` or
+`unknown`, from the one credential check of the chat that also makes the
+banner `credential:` line) or `null` when there is no answer and always
+for `ask` (which never runs that check). Never a raw role name or any
+other credential detail. A `tool` record
 holds the same identity fields, the redacted command (`argv`), its exit
 code and its duration. Tool output is never logged. The question is
 written before it is sent to the provider; when the log cannot be written
@@ -3920,7 +3927,7 @@ owns it and can change or remove it.
 
 ```
 $ ostack-agent audit --since 1h
-2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question | claude-code/sonnet | why is vm-a in ERROR?
+2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question | claude-code/sonnet | credential=reader | why is vm-a in ERROR?
 2026-12-09T10:00:01.250Z | 0123456789abcdef | stack | tool | exit=0 | 1250ms | ostack info server vm-a
 ```
 
@@ -3933,7 +3940,9 @@ $ ostack-agent audit --since 1h
   output is `no audit records`.
 - `--json` prints one document `{"records": [...], "omitted": n,
   "malformed": m}` with the record fields as written.
-- A missing value is shown as `-`. Every value is redacted again when it
+- A missing value is shown as `-` (`credential=-` also for records
+  written before the `credential` field existed; they are still read, and
+  `--json` gives them `"credential": null`). Every value is redacted again when it
   is read and every line is cleaned of terminal control characters, so the
   log content cannot move the cursor or start a new line.
 

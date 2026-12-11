@@ -36,7 +36,7 @@ from tests.test_agent_app import (
 )
 from tests.test_agent_app_claude_chat import PlanPopen, _preflight
 from tests.test_agent_app_claude_chat import env as claude_env  # noqa: F401  # pytest fixture
-from tests.test_audit_tui import answers, log_file, make_log
+from tests.test_audit_tui import answers, log_file, make_log, records
 from tests.test_tui_app import _pipe_input
 from tests.test_tui_run_claude import FakeSession, _fake_setup
 
@@ -382,3 +382,63 @@ def test_claude_tui_leakmark_never_shown_exported_or_audited(
     for text in everything:
         assert LEAKMARK not in text
     assert captured.out == ""
+
+
+# --------------------------------------------------------------------------
+# 3. the audit log records the same class (M5.5 R4-e7b)
+# --------------------------------------------------------------------------
+
+AUDIT_ROLES = [
+    ("admin", "admin"),
+    ("member", "member"),
+    ("reader", "reader"),
+    ("unknown", "unknown"),
+    (None, None),
+    (f"reader {LEAKMARK}", None),
+    (OSError(LEAKMARK), None),
+]
+
+
+def _expected_line(role: Any) -> str:
+    return agent_app.credential_line(role if isinstance(role, str) else None)
+
+
+@pytest.mark.parametrize("role, want", AUDIT_ROLES)
+def test_tui_audit_records_the_credential_class(env, monkeypatch, role, want):
+    probe = RecordingProbe(role)
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    runner = ScreenRunner(
+        lambda c: (c.submit("q1"), c.wait(WAIT), c.submit("/clear"), c.submit("q2"), c.wait(WAIT))
+    )
+    provider = Factory(answers("a1", "a2"))
+    assert _tui(env, runner, provider_factory=provider, audit=make_log(env)) == 0
+    assert probe.calls == 1
+    assert runner.credentials == [_expected_line(role)]
+    rows = [r for r in records(env) if r["event"] == "question"]
+    assert [r["question"] for r in rows] == ["q1", "q2"]
+    assert [r["credential"] for r in rows] == [want, want]
+    assert len({r["session"] for r in records(env)}) == 1
+    assert LEAKMARK not in log_file(env).read_text(encoding="ascii")
+
+
+@pytest.mark.parametrize("role, want", AUDIT_ROLES)
+def test_claude_tui_audit_records_the_credential_class(monkeypatch, tmp_path, role, want):
+    probe = RecordingProbe(role)
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    session = FakeSession()
+    _fake_setup(monkeypatch, session)
+    runner = ScreenRunner(
+        lambda c: (c.submit("q1"), c.wait(WAIT), c.submit("/clear"), c.submit("q2"), c.wait(WAIT))
+    )
+    where = {"tmp": tmp_path}
+    code = tui_run.run_tui_claude_code(
+        _claude_cfg(), err=lambda _t: None, app_runner=runner, audit=make_log(where)
+    )
+    assert code == 0 and session.closes == 1
+    assert probe.calls == 1 and session.turns == ["q1", "q2"]
+    assert runner.credentials == [_expected_line(role)]
+    rows = [r for r in records(where) if r["event"] == "question"]
+    assert [r["question"] for r in rows] == ["q1", "q2"]
+    assert [r["credential"] for r in rows] == [want, want]
+    assert len({r["session"] for r in records(where)}) == 1
+    assert LEAKMARK not in log_file(where).read_text(encoding="ascii")

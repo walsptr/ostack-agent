@@ -45,15 +45,17 @@ and given to the controller (fail-closed, see
 :mod:`ostack_agent.tui.claude_controller`); a failed setup makes no log.
 
 Banner credential line (M5.5 R4-e5c): both functions call
-:func:`ostack_agent.agent_app.chat_credential_line` (looked up at call
+:func:`ostack_agent.agent_app.chat_credential_role` (looked up at call
 time, so its :data:`~ostack_agent.agent_app.credential_probe` is the one in
 place) exactly once per chat, after a successful setup and before the
-application is built; a failed setup never calls it. The fixed line it
-gives (never anything of the probe's child) goes to ``app_runner`` as the
-keyword ``credential`` and is shown right after the status line of the
-full-screen banner. A probe that raises is the unreadable line; Ctrl-C
-while it runs exits 130 with the fixed ``interrupted`` line (the claude-code
-session is still closed).
+application is built; a failed setup never calls it. The fixed line of that
+class (:func:`~ostack_agent.agent_app.credential_line`, never anything of
+the probe's child) goes to ``app_runner`` as the keyword ``credential`` and
+is shown right after the status line of the full-screen banner; the same
+class is set on the chat's audit session before the first question
+(``credential`` of every ``question`` record, M5.5 R4-e7b). A probe that
+raises is the unreadable line; Ctrl-C while it runs exits 130 with the
+fixed ``interrupted`` line (the claude-code session is still closed).
 
 This module starts no process itself (the session is made by
 :mod:`ostack_agent.agent_app`; the one child of the credential probe is
@@ -128,8 +130,9 @@ def run_tui(
     ``app_runner(controller, status, credential=line)`` runs the
     application (``status()`` is the status bar of the active model;
     ``credential`` the banner line of
-    :func:`~ostack_agent.agent_app.chat_credential_line`, made once after a
-    successful setup).
+    :func:`~ostack_agent.agent_app.credential_line` of one
+    :func:`~ostack_agent.agent_app.chat_credential_role` after a
+    successful setup, whose class is also the audit session's).
     ``audit`` (default :func:`ostack_agent.agent_app.new_audit_log`, looked
     up at call time) gets one session id for the whole chat, made after a
     successful setup.
@@ -185,8 +188,11 @@ def run_tui(
 
             return controller, status
 
-        # Once per chat, after the setup and before the screen opens.
-        credential = agent_app.chat_credential_line()
+        # Once per chat, after the setup and before the screen opens; the
+        # same class goes to the audit session before the first question.
+        role = agent_app.chat_credential_role()
+        session.credential = role
+        credential = agent_app.credential_line(role)
         return _run_app(console, make, app_runner, [], credential)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
@@ -280,8 +286,11 @@ def run_tui_claude_code(
                 return controller, status
 
             # Once per chat, after the setup and before the screen opens;
-            # inside the try: Ctrl-C here still closes the session.
-            credential = agent_app.chat_credential_line()
+            # inside the try: Ctrl-C here still closes the session. The same
+            # class goes to the audit session before the first question.
+            role = agent_app.chat_credential_role()
+            audit_session.credential = role
+            credential = agent_app.credential_line(role)
             return _run_app(console, make, app_runner, made, credential)
         finally:
             # Every exit path: no new turn, the running one cancelled and

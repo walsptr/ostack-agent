@@ -491,7 +491,7 @@ def test_chat_question_record_failure_skips_the_turn_and_goes_on(env, clock):
     # Only q2 was sent, and as the first question of the conversation.
     assert len(provider.calls) == 1
     assert [m.content for m in provider.calls[0]][-1] == "q2"
-    assert [args[2:] for args in log.questions] == [("example-model", "q2")]
+    assert [args[2:] for args in log.questions] == [("example-model", "q2", None)]
 
 
 def test_chat_tool_record_failure_stops_the_turn_and_goes_on(env, clock, invoked):
@@ -601,3 +601,88 @@ def test_login_logout_status_doctor_write_no_audit_log(env, no_audit, monkeypatc
     result = runner.invoke(agent_cli.app, ["doctor"])
     assert result.exit_code == 0, result.output
     _no_state(no_audit)
+
+
+# --------------------------------------------------------------------------
+# credential role class (M5.5 R4-e7b)
+# --------------------------------------------------------------------------
+
+CRED_LEAKMARK = "LEAKMARK-wiring-cred-6113"
+
+
+class CountingProbe:
+    def __init__(self, role: Any) -> None:
+        self.role = role
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        if isinstance(self.role, BaseException):
+            raise self.role
+        return self.role
+
+
+@pytest.mark.parametrize(
+    "role, want, line",
+    [
+        ("admin", "admin", agent_app.CREDENTIAL_ADMIN),
+        ("member", "member", "credential: member"),
+        ("reader", "reader", "credential: reader"),
+        ("unknown", "unknown", "credential: unknown"),
+        (None, None, agent_app.CREDENTIAL_UNREADABLE),
+        (f"admin {CRED_LEAKMARK}", None, agent_app.CREDENTIAL_UNREADABLE),
+        (RuntimeError(CRED_LEAKMARK), None, agent_app.CREDENTIAL_UNREADABLE),
+    ],
+)
+def test_chat_records_the_probed_credential_class(env, monkeypatch, clock, role, want, line):
+    probe = CountingProbe(role)
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    cfg = _config(env, extra=MODELS)
+    lines = ["q1", "/clear", "q2", "/model small-model", "q3"]
+    code, out, err = chat(cfg, lines, answers("a1", "a2", "a3"), audit=make_log(env), clock=clock)
+    assert code == 0 and out == ["a1", "a2", "a3"]
+    assert probe.calls == 1  # one probe per chat
+    assert err.count(line) == 1  # the banner line of the same probe
+    rows = records(env)
+    assert [r["question"] for r in rows] == ["q1", "q2", "q3"]
+    assert [r["credential"] for r in rows] == [want] * 3
+    assert len({r["session"] for r in rows}) == 1
+    assert CRED_LEAKMARK not in log_file(env).read_text(encoding="ascii")
+
+
+def test_chat_credential_is_set_before_the_first_question(env, monkeypatch, clock):
+    seen: List[Any] = []
+    real = agent_app.AuditSession.question
+
+    def spy(self: Any, model: Any, question: Any) -> None:
+        seen.append(self.credential)
+        real(self, model, question)
+
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: "reader")
+    monkeypatch.setattr(agent_app.AuditSession, "question", spy)
+    code, _out, _err = chat(_config(env), ["q1"], answers("a1"), audit=make_log(env), clock=clock)
+    assert code == 0 and seen == ["reader"]
+
+
+def test_chat_credential_role_returns_only_a_class(monkeypatch):
+    for role in ("admin", "member", "reader", "unknown"):
+        monkeypatch.setattr(agent_app, "credential_probe", lambda r=role: r)
+        assert agent_app.chat_credential_role() == role
+    for bad in ("Admin", "", 1, b"admin", ["admin"], None, CRED_LEAKMARK):
+        monkeypatch.setattr(agent_app, "credential_probe", lambda b=bad: b)
+        assert agent_app.chat_credential_role() is None
+    monkeypatch.setattr(agent_app, "credential_probe", CountingProbe(OSError("x")))
+    assert agent_app.chat_credential_role() is None
+    monkeypatch.setattr(agent_app, "credential_probe", CountingProbe(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        agent_app.chat_credential_role()
+
+
+def test_ask_records_credential_null_and_never_probes(env, monkeypatch, clock):
+    probe = CountingProbe("admin")
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    code, out, _err = ask(_config(env), provider=answers("fine"), audit=make_log(env), clock=clock)
+    assert code == 0 and out == ["fine"]
+    assert probe.calls == 0
+    (row,) = records(env)
+    assert row["event"] == "question" and row["credential"] is None

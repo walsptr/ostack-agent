@@ -403,8 +403,8 @@ def test_question_record_failure_sends_nothing_and_goes_on(env, clock, invoked):
     assert [m.content for m in provider.calls[1]][-1] == "q3"
     assert "q2" not in [m.content for m in provider.calls[1]]
     assert [args[2:] for args in log.questions] == [
-        ("example-model", "q1"),
-        ("example-model", "q3"),
+        ("example-model", "q1", None),
+        ("example-model", "q3", None),
     ]
 
 

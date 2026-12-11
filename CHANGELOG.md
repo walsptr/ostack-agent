@@ -9,6 +9,16 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- The audit log records the role class of the cloud credential per chat
+  session: every `question` record has a new last field `credential`
+  (`admin`, `member`, `reader`, `unknown` or `null`), taken from the same
+  one probe per chat that makes the banner `credential:` line (line and
+  full-screen chat, both providers). Any other value is written as `null`;
+  `ask` (which never probes) always writes `null`. `ostack-agent audit`
+  shows it as `credential=<class>` (`credential=-` when null) and `--json`
+  always has the key; question records written before this change are
+  still read (with `credential` `null`), a `credential` outside the
+  classes or on a `tool` record is counted as malformed.
 - `runtime/sudoers-ostack-agent-operators.example`: example sudoers rules
   (installed by no script) that let a placeholder group `%ostack-operators`
   run only `/home/ostack-agent/venv/bin/ostack-agent` as `(ostack-agent)`

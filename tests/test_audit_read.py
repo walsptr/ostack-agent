@@ -196,6 +196,7 @@ def test_records_written_by_the_writer_read_back(home):
         "provider": "openai-compat",
         "model": "m1",
         "question": "why is vm-a down?",
+        "credential": None,
     }
     assert t["argv"] == ["ostack", "info", "server", "vm-a"]
     assert t["exit"] == 0 and t["duration_ms"] == 250
@@ -765,3 +766,86 @@ def test_read_order_is_oldest_first():
         "audit.jsonl",
     )
     assert audit.LOG_FILE == audit.READ_ORDER[-1]
+
+
+# --------------------------------------------------------------------------
+# credential role class (M5.5 R4-e7b): new and legacy question records
+# --------------------------------------------------------------------------
+
+
+def test_legacy_and_new_question_records_are_read(home):
+    legacy = question(at(3), "legacy")
+    assert "credential" not in legacy
+    put(
+        home,
+        "audit.jsonl",
+        lines(
+            legacy,
+            question(at(2), "new-null", credential=None),
+            question(at(1), "new-admin", credential="admin"),
+            tool(at(1)),
+        ),
+    )
+    result = read_records(now=NOW, home=str(home))
+    assert result.malformed == 0
+    q_legacy, q_null, q_admin, t = result.records
+    for record in (q_legacy, q_null, q_admin):
+        assert tuple(record) == audit.QUESTION_KEYS  # always the full shape
+    assert q_legacy["credential"] is None
+    assert q_null["credential"] is None
+    assert q_admin["credential"] == "admin"
+    assert tuple(t) == audit.TOOL_KEYS
+
+
+@pytest.mark.parametrize("role", audit.CREDENTIAL_CLASSES)
+def test_every_credential_class_is_read(home, role):
+    put(home, "audit.jsonl", lines(question(at(1), credential=role)))
+    (record,) = read_records(now=NOW, home=str(home)).records
+    assert record["credential"] == role
+
+
+@pytest.mark.parametrize(
+    "value", ["Admin", "", "admin ", "LEAKMARK-read-cred", 1, True, ["admin"], {"r": 1}, 1.5]
+)
+def test_credential_outside_the_classes_is_malformed(home, value):
+    put(home, "audit.jsonl", lines(question(at(1), credential=value), question(at(1), "ok")))
+    result = read_records(now=NOW, home=str(home))
+    assert result.malformed == 1
+    assert [r["question"] for r in result.records] == ["ok"]
+    assert "LEAKMARK" not in repr(result)
+
+
+def test_question_with_credential_and_another_extra_key_is_malformed(home):
+    put(home, "audit.jsonl", lines(question(at(1), credential="reader", role="admin")))
+    result = read_records(now=NOW, home=str(home))
+    assert result.records == () and result.malformed == 1
+
+
+def test_question_with_a_duplicate_credential_key_is_malformed(home):
+    base = json.dumps(question(at(1), credential="reader"), separators=(",", ":"))
+    line = base[:-1] + ',"credential":"admin"}\n'
+    put(home, "audit.jsonl", line)
+    result = read_records(now=NOW, home=str(home))
+    assert result.records == () and result.malformed == 1
+
+
+@pytest.mark.parametrize("value", [None, "admin"])
+def test_tool_record_with_credential_is_malformed(home, value):
+    put(home, "audit.jsonl", lines(tool(at(1), credential=value)))
+    result = read_records(now=NOW, home=str(home))
+    assert result.records == () and result.malformed == 1
+
+
+def test_writer_credential_reads_back(home):
+    log = AuditLog(
+        home=str(home),
+        clock=lambda: NOW.timestamp() - 60,
+        loginuid_reader=lambda: "1000\n",
+        environ={},
+        euid=lambda: os.geteuid(),
+        name_lookup={1000: "stack"}.get,
+    )
+    session = audit.AuditSession(log, "openai-compat", credential="member")
+    session.question("m", "q")
+    (record,) = read_records(now=NOW, home=str(home)).records
+    assert record["credential"] == "member"

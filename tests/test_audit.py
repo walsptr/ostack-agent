@@ -339,6 +339,7 @@ def test_question_record_has_exactly_the_allowed_keys(home):
         "provider": "claude-code",
         "model": "sonnet",
         "question": "why is vm1 in ERROR?",
+        "credential": None,
     }
 
 
@@ -359,7 +360,7 @@ def test_record_tool_signature_has_no_output_parameter():
     params = list(inspect.signature(AuditLog.record_tool).parameters)
     assert params == ["self", "session_id", "argv", "exit_code", "duration_s"]
     params = list(inspect.signature(AuditLog.record_question).parameters)
-    assert params == ["self", "session_id", "provider", "model", "question"]
+    assert params == ["self", "session_id", "provider", "model", "question", "credential"]
 
 
 @pytest.mark.parametrize(
@@ -774,3 +775,114 @@ def test_only_agent_app_and_agent_cli_import_audit():
         and re.search(r"ostack_agent\.audit|from \.? *import audit|\baudit\.", path.read_text())
     ]
     assert sorted(users) == ["agent_app.py", "agent_cli.py"]
+
+
+# --------------------------------------------------------------------------
+# credential role class (M5.5 R4-e7b)
+# --------------------------------------------------------------------------
+
+LEAKMARK = "LEAKMARK-audit-cred-5520"
+
+
+def test_credential_classes_match_the_role_classes():
+    from ostack_agent import doctor
+    from ostack_agent.api import credentials
+
+    assert audit.CREDENTIAL_CLASSES == ("admin", "member", "reader", "unknown")
+    assert audit.CREDENTIAL_CLASSES == credentials.ROLE_CLASSES
+    assert audit.CREDENTIAL_CLASSES == doctor._ROLE_CLASSES
+    assert audit.QUESTION_KEYS[-1] == "credential"
+    assert audit.LEGACY_QUESTION_KEYS == audit.QUESTION_KEYS[:-1]
+    assert "credential" not in audit.TOOL_KEYS
+
+
+def test_credentials_module_does_not_import_audit():
+    tree = ast.parse((PKG / "api" / "credentials.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names = [node.module or ""] + [alias.name for alias in node.names]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        assert not any("audit" in name for name in names)
+
+
+@pytest.mark.parametrize("role", audit.CREDENTIAL_CLASSES)
+def test_question_record_keeps_a_credential_class(home, role):
+    make_log(home).record_question("s", "claude-code", "m", "q", credential=role)
+    (rec,) = records(log_path(home))
+    assert tuple(rec) == audit.QUESTION_KEYS
+    assert rec["credential"] == role
+
+
+class _Str(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "Admin",
+        "ADMIN",
+        " admin",
+        "reader\n",
+        "",
+        "r" * 5000,
+        LEAKMARK,
+        f"admin {LEAKMARK}",
+        b"admin",
+        1,
+        True,
+        ["admin"],
+        {"role": "admin"},
+        _Str("admin"),
+        object(),
+    ],
+)
+def test_question_record_credential_outside_the_classes_is_null(home, value):
+    make_log(home).record_question("s", "claude-code", "m", "q", credential=value)
+    (rec,) = records(log_path(home))
+    assert tuple(rec) == audit.QUESTION_KEYS
+    assert rec["credential"] is None
+    text = log_path(home).read_text(encoding="ascii")
+    assert LEAKMARK not in text and "rrrr" not in text and "Admin" not in text
+
+
+def test_question_record_without_credential_is_null(home):
+    make_log(home).record_question("s", "claude-code", "m", "q")
+    (rec,) = records(log_path(home))
+    assert rec["credential"] is None
+
+
+def test_tool_record_has_no_credential(home):
+    log = make_log(home)
+    session = audit.AuditSession(log, "claude-code", "sess", credential="admin")
+    session.tool(["ostack", "detect"], 0, 0.1)
+    (rec,) = records(log_path(home))
+    assert tuple(rec) == audit.TOOL_KEYS
+
+
+def test_audit_session_keeps_the_credential_for_every_question(home):
+    log = make_log(home)
+    session = audit.AuditSession(log, "openai-compat")
+    assert session.credential is None
+    session.question("m", "q0")
+    session.credential = "reader"  # a chat sets it once, before its first question
+    session.question("m", "q1")
+    session.question("m2", "q2")
+    explicit = audit.AuditSession(log, "openai-compat", "fixed", credential="admin")
+    explicit.question("m", "q3")
+    rows = records(log_path(home))
+    assert [r["credential"] for r in rows] == [None, "reader", "reader", "admin"]
+    assert rows[0]["session"] == rows[1]["session"] == rows[2]["session"]
+    assert rows[3]["session"] == "fixed"
+
+
+def test_audit_session_credential_outside_the_classes_is_null(home):
+    session = audit.AuditSession(make_log(home), "openai-compat", credential=LEAKMARK)
+    session.question("m", "q")
+    (rec,) = records(log_path(home))
+    assert rec["credential"] is None
+    assert LEAKMARK not in log_path(home).read_text(encoding="ascii")

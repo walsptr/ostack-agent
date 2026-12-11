@@ -513,3 +513,66 @@ def test_recorder_failure_calls_on_failure_and_raises():
     with pytest.raises(AuditError):
         recorder.on_item(ToolResultView(tool_use_id="a", is_error=False, output=OUTPUT_MARK))
     assert failures == ["x"]
+
+
+# --------------------------------------------------------------------------
+# credential role class (M5.5 R4-e7b)
+# --------------------------------------------------------------------------
+
+CRED_LEAKMARK = "LEAKMARK-claude-cred-2290"
+
+
+@pytest.mark.parametrize(
+    "role, want, line",
+    [
+        ("admin", "admin", agent_app.CREDENTIAL_ADMIN),
+        ("reader", "reader", "credential: reader"),
+        ("member", "member", "credential: member"),
+        ("unknown", "unknown", "credential: unknown"),
+        (None, None, agent_app.CREDENTIAL_UNREADABLE),
+        (CRED_LEAKMARK, None, agent_app.CREDENTIAL_UNREADABLE),
+        (ValueError(CRED_LEAKMARK), None, agent_app.CREDENTIAL_UNREADABLE),
+    ],
+)
+def test_chat_records_the_probed_credential_class(env, monkeypatch, role, want, line):
+    calls: List[Any] = []
+
+    def probe() -> Any:
+        calls.append(())
+        if isinstance(role, BaseException):
+            raise role
+        return role
+
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    code, _out, err = _chat(env, [QUESTION, "/clear", QUESTION], audit=make_log(env))
+    assert code == 0
+    assert calls == [()]
+    assert err.count(line) == 1
+    rows = [row for row in records(env) if row["event"] == "question"]
+    assert len(rows) == 2
+    assert [row["credential"] for row in rows] == [want, want]
+    assert len({row["session"] for row in records(env)}) == 1
+    assert CRED_LEAKMARK not in _file_text(env)
+
+
+def test_chat_credential_is_set_before_the_first_question(env, monkeypatch):
+    seen: List[Any] = []
+    real = AuditSession.question
+
+    def spy(self: Any, model: Any, question: Any) -> None:
+        seen.append(self.credential)
+        real(self, model, question)
+
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: "admin")
+    monkeypatch.setattr(AuditSession, "question", spy)
+    code, _out, _err = _chat(env, [QUESTION], audit=make_log(env))
+    assert code == 0 and seen == ["admin"]
+
+
+def test_ask_records_credential_null_and_never_probes(env, monkeypatch):
+    calls: List[Any] = []
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: calls.append(()) or "admin")
+    code, _out, _err = _ask(env, audit=make_log(env))
+    assert code == 0 and calls == []
+    question = records(env)[0]
+    assert question["event"] == "question" and question["credential"] is None

@@ -389,7 +389,7 @@ def test_help_and_version_still_work(env, args):
 def test_status_logout_audit_never_probe_the_credential(env, monkeypatch, cfg, args):
     calls = []
     monkeypatch.setattr(agent_app, "credential_probe", lambda: calls.append(()) or "admin")
-    monkeypatch.setattr(agent_app, "chat_credential_line", _fail_hard)
+    monkeypatch.setattr(agent_app, "chat_credential_role", _fail_hard)
     _config(env, cfg)
     _store_token(env)
     result = runner.invoke(agent_cli.app, args, env={KEY_ENV: KEY})

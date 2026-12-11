@@ -132,12 +132,12 @@ def test_fixture_lines_oldest_first(home, no_side_paths):
     assert result.stderr == ""
     assert result.stdout.splitlines() == [
         "2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question"
-        " | claude-code/sonnet | why is vm-a in ERROR?",
+        " | claude-code/sonnet | credential=- | why is vm-a in ERROR?",
         "2026-12-09T10:00:01.250Z | 0123456789abcdef | stack | tool | exit=0 | 1250ms"
         " | ostack info server vm-a",
         "2026-12-09T10:00:06.000Z | 0123456789abcdef | - | tool | exit=1 | -ms | ostack cp-health",
         "2026-12-09T10:00:07.000Z | 0123456789abcdef | stack | question"
-        " | claude-code/sonnet | is the control plane healthy?",
+        " | claude-code/sonnet | credential=- | is the control plane healthy?",
         "7 malformed lines skipped",
     ]
     assert "must never be returned" not in result.stdout
@@ -538,7 +538,7 @@ def test_render_text_and_footers():
         (question(moment, provider=None, model=None), tool(moment, exit_code=None)), 4, 2
     )
     assert audit.render_text(result) == [
-        "2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question | -/- | q",
+        "2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question | -/- | credential=- | q",
         "2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | tool | exit=- | 12ms"
         " | ostack cp-health",
         "4 older records omitted (use --since/--limit)",
@@ -582,3 +582,59 @@ def test_readme_audit_section_matches_the_code():
     assert "$ ostack-agent audit --since 1h" in section
     assert " ".join(agent_cli.invalid_arguments("audit").split()) in section
     assert "There is no `ostack audit`" in section
+
+
+# --------------------------------------------------------------------------
+# credential role class (M5.5 R4-e7b)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("role", audit.CREDENTIAL_CLASSES)
+def test_record_line_shows_the_credential_class(role):
+    moment = datetime.datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    line = audit.record_line(question(moment, text="why?", credential=role))
+    assert line == (
+        "2026-12-09T10:00:00.000Z | 0123456789abcdef | stack | question"
+        f" | claude-code/sonnet | credential={role} | why?"
+    )
+
+
+def test_record_line_without_credential_is_a_dash():
+    moment = datetime.datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    for record in (question(moment), question(moment, credential=None)):
+        assert " | credential=- | q" in audit.record_line(record)
+
+
+def test_tool_line_is_unchanged_by_the_credential():
+    moment = datetime.datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    assert "credential" not in audit.record_line(tool(moment))
+
+
+def test_cli_text_and_json_show_the_credential(home, no_side_paths):
+    now = datetime.datetime.now(UTC)
+    put_log(home, jsonl(question(now, text="old"), question(now, text="new", credential="admin")))
+    text = invoke(["audit"])
+    assert text.exit_code == 0, text.output
+    lines = text.stdout.splitlines()
+    assert lines[0].endswith(" | claude-code/sonnet | credential=- | old")
+    assert lines[1].endswith(" | claude-code/sonnet | credential=admin | new")
+    document = json.loads(invoke(["audit", "--json"]).stdout)
+    for record in document["records"]:
+        assert list(record) == list(audit.QUESTION_KEYS)
+    assert [r["credential"] for r in document["records"]] == [None, "admin"]
+
+
+def test_readme_audit_example_matches_record_line():
+    """The README example lines are what record_line prints for those records."""
+    section = README.read_text(encoding="utf-8")
+    start = section.index(AUDIT_HEADING)
+    block = section[start:].split("```", 2)[1]
+    shown = [line for line in block.splitlines() if line.startswith("2026-")]
+    moment = datetime.datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    record = question(
+        moment, text="why is vm-a in ERROR?", credential="reader", session="0123456789abcdef"
+    )
+    later = datetime.datetime(2026, 12, 9, 10, 0, 1, 250000, tzinfo=UTC)
+    call = tool(later, argv=["ostack", "info", "server", "vm-a"], duration_ms=1250)
+    assert shown == [audit.record_line(record), audit.record_line(call)]
+    assert "credential" in readme_audit_section()

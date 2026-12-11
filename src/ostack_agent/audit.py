@@ -8,9 +8,14 @@ from ``HOME`` or ``XDG_STATE_HOME``; tests inject ``home``.
 Two events exist:
 
 * ``question``: ``ts``, ``event``, ``session``, ``operator``, ``sudo_user``,
-  ``runtime_user``, ``provider``, ``model``, ``question``.
+  ``runtime_user``, ``provider``, ``model``, ``question``, ``credential``.
 * ``tool``: ``ts``, ``event``, ``session``, ``operator``, ``sudo_user``,
   ``runtime_user``, ``argv``, ``exit``, ``duration_ms``.
+
+``credential`` (M5.5 R4-e7b) is the role class of the cloud credential of
+the session: exactly one of :data:`CREDENTIAL_CLASSES` or ``null`` (not
+probed, as in ``ask``, or no answer); any other value is recorded as
+``null``, never as given. Never a raw role name or credential detail.
 
 There is never a field for tool output. ``question`` and every ``argv``
 element go through :func:`redact.redact_text` first (an argv element that
@@ -52,8 +57,14 @@ one line again before it is returned. :func:`render_text` and
 ``ostack-agent audit``; they do no I/O.
 
 :class:`AuditSession` binds one log to one random session id
-(:func:`new_session_id`) and one provider name; the agent application makes one per
-``ask`` process and per line chat (openai-compat, M5.4 item 1b).
+(:func:`new_session_id`), one provider name and one credential class (set
+once per chat, before the first question); the agent application makes one
+per ``ask`` process and per chat.
+
+The reader also accepts the ``question`` records written before
+``credential`` existed (without that key); it returns them with
+``credential`` ``null``, so every returned ``question`` record has exactly
+:data:`QUESTION_KEYS`.
 """
 
 import datetime
@@ -121,7 +132,14 @@ QUESTION_KEYS = (
     "provider",
     "model",
     "question",
+    "credential",
 )
+# A ``question`` record written before M5.5 R4-e7b (no ``credential``).
+LEGACY_QUESTION_KEYS = QUESTION_KEYS[:-1]
+# The role classes of a cloud credential (same values as
+# ``api.credentials.ROLE_CLASSES``; not imported: audit stays independent of
+# the read tool modules).
+CREDENTIAL_CLASSES = ("admin", "member", "reader", "unknown")
 TOOL_KEYS = (
     "ts",
     "event",
@@ -275,6 +293,13 @@ def _duration_ms(value: object) -> Optional[int]:
     if value != value or value < 0 or value > 10**9:  # NaN, negative, absurd
         return None
     return int(round(value * 1000))
+
+
+def credential_class(value: object) -> Optional[str]:
+    """``value`` when it is exactly one of :data:`CREDENTIAL_CLASSES`, else None."""
+    if type(value) is str and value in CREDENTIAL_CLASSES:
+        return value
+    return None
 
 
 def _timestamp(seconds: float) -> str:
@@ -491,9 +516,18 @@ class AuditLog:
         }
 
     def question_record(
-        self, session_id: object, provider: object, model: object, question: object
+        self,
+        session_id: object,
+        provider: object,
+        model: object,
+        question: object,
+        credential: object = None,
     ) -> bytes:
-        """The encoded ``question`` record (at most :data:`MAX_RECORD_BYTES`)."""
+        """The encoded ``question`` record (at most :data:`MAX_RECORD_BYTES`).
+
+        ``credential`` is kept only when it is exactly one of
+        :data:`CREDENTIAL_CLASSES`; anything else is recorded as ``null``.
+        """
         record = self._base("question", session_id)
         record["provider"] = _text(provider, MAX_LABEL_CHARS)
         record["model"] = _text(model, MAX_LABEL_CHARS)
@@ -501,6 +535,7 @@ class AuditLog:
         limit = MAX_QUESTION_CHARS
         while True:
             record["question"] = None if redacted is None else _cut(redacted, limit)
+            record["credential"] = credential_class(credential)
             data = _encode(record)
             if len(data) <= MAX_RECORD_BYTES or limit <= len(TRUNCATED):
                 break
@@ -530,10 +565,17 @@ class AuditLog:
         return data
 
     def record_question(
-        self, session_id: object, provider: object, model: object, question: object
+        self,
+        session_id: object,
+        provider: object,
+        model: object,
+        question: object,
+        credential: object = None,
     ) -> None:
         """Append one ``question`` record. Raises :class:`AuditError` only."""
-        self._append(lambda: self.question_record(session_id, provider, model, question))
+        self._append(
+            lambda: self.question_record(session_id, provider, model, question, credential)
+        )
 
     def record_tool(
         self, session_id: object, argv: object, exit_code: object, duration_s: object
@@ -593,17 +635,26 @@ class AuditSession:
     """The audit records of one agent session: one log, one id, one provider.
 
     The id stays the same for the whole session (``/clear`` and ``/model``
-    do not change it). Both methods raise :class:`AuditError` only.
+    do not change it). ``credential`` is the role class of the cloud
+    credential of the session (None when not probed); a chat sets it once,
+    before its first question. Both methods raise :class:`AuditError` only.
     """
 
-    def __init__(self, log: AuditLog, provider: str, session_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        log: AuditLog,
+        provider: str,
+        session_id: Optional[str] = None,
+        credential: Optional[str] = None,
+    ) -> None:
         self.log = log
         self.provider = provider
         self.session_id = session_id if session_id is not None else new_session_id()
+        self.credential = credential
 
     def question(self, model: object, question: object) -> None:
         """Append the ``question`` record of one question sent to the provider."""
-        self.log.record_question(self.session_id, self.provider, model, question)
+        self.log.record_question(self.session_id, self.provider, model, question, self.credential)
 
     def tool(self, argv: object, exit_code: object, duration_s: object) -> None:
         """Append the ``tool`` record of one finished tool call (never its output)."""
@@ -634,7 +685,8 @@ class AuditReadResult(NamedTuple):
     """What :func:`read_records` found.
 
     ``records``: the newest valid records, oldest first (plain dicts with
-    exactly :data:`QUESTION_KEYS` or :data:`TOOL_KEYS`, every string redacted
+    exactly :data:`QUESTION_KEYS` or :data:`TOOL_KEYS` (a legacy ``question``
+    record with ``credential`` None), every string redacted
     and on one line). ``omitted``: valid records in range that did not fit
     ``limit``. ``malformed``: lines that were not a valid record.
     """
@@ -690,7 +742,8 @@ def _validate(record: object) -> datetime.datetime:
         raise _Malformed()
     event = record.get("event")
     if event == "question":
-        keys: Tuple[str, ...] = QUESTION_KEYS
+        # The legacy shape (before M5.5 R4-e7b) has no ``credential``.
+        keys: Tuple[str, ...] = QUESTION_KEYS if "credential" in record else LEGACY_QUESTION_KEYS
     elif event == "tool":
         keys = TOOL_KEYS
     else:
@@ -704,6 +757,9 @@ def _validate(record: object) -> datetime.datetime:
         for key in _QUESTION_LABELS:
             _check_text(record[key], MAX_LABEL_CHARS)
         _check_text(record["question"], MAX_QUESTION_CHARS)
+        value = record.get("credential")
+        if value is not None and credential_class(value) is None:
+            raise _Malformed()
     else:
         argv = record["argv"]
         if not isinstance(argv, list) or len(argv) > MAX_ARGV_ITEMS:
@@ -739,11 +795,14 @@ def _safe_text(value: Optional[str]) -> Optional[str]:
 
 
 def _sanitize(record: Dict[str, Any]) -> Dict[str, Any]:
-    """A fresh copy of a valid record with every string re-redacted, one line."""
+    """A fresh copy of a valid record with every string re-redacted, one line.
+
+    A legacy ``question`` record gets ``credential`` ``None``.
+    """
     out: Dict[str, Any] = {}
     keys = QUESTION_KEYS if record["event"] == "question" else TOOL_KEYS
     for key in keys:
-        value = record[key]
+        value = record.get(key)
         if key == "argv":
             out[key] = [_safe_text(item) for item in clean_argv(value)]
         elif isinstance(value, str):
@@ -938,14 +997,16 @@ def record_line(record: Mapping[str, Any]) -> str:
     """The text line of one record returned by :func:`read_records`.
 
     ``question``: ``ts | session | operator | question | provider/model |
-    question``; ``tool``: ``ts | session | operator | tool | exit=N |
-    Nms | argv joined by spaces``. ``None`` is shown as :data:`MISSING`.
+    credential=<class> | question`` (``credential=-`` when null);
+    ``tool``: ``ts | session | operator | tool | exit=N | Nms | argv joined
+    by spaces``. ``None`` is shown as :data:`MISSING`.
     Not yet cleaned for a terminal: the caller does that.
     """
     head = [_shown(record.get(key)) for key in ("ts", "session", "operator")]
     if record.get("event") == "question":
         model = f"{_shown(record.get('provider'))}/{_shown(record.get('model'))}"
-        tail = ["question", model, _shown(record.get("question"))]
+        credential = f"credential={_shown(record.get('credential'))}"
+        tail = ["question", model, credential, _shown(record.get("question"))]
     else:
         argv = record.get("argv") or []
         tail = [

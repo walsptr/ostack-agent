@@ -1352,7 +1352,7 @@ def test_default_credential_probe_is_the_doctor_probe(monkeypatch):
     assert calls == [()]
     # The chat uses the default when nothing replaced it.
     monkeypatch.setattr(agent_app, "credential_probe", agent_app.default_credential_probe)
-    assert agent_app.chat_credential_line() == "credential: member"
+    assert agent_app.chat_credential_role() == "member"
     assert len(calls) == 2
 
 
@@ -1376,27 +1376,28 @@ def _code_uses(tree: ast.AST, names: Sequence[str]) -> Dict[str, List[str]]:
 
 
 def test_credential_line_only_from_chat_functions():
-    """Only the four chats build the credential line; only it calls the probe."""
+    """Only the four chats probe the credential; only chat_credential_role calls the probe."""
     tree = ast.parse((Path(agent_app.__file__)).read_text(encoding="utf-8"))
-    users: Dict[str, List[str]] = {"chat_credential_line": [], "credential_probe": []}
+    users: Dict[str, List[str]] = {"chat_credential_role": [], "credential_probe": []}
     for func in ast.walk(tree):
         if not isinstance(func, ast.FunctionDef):
             continue
         for node in ast.walk(func):
             if isinstance(node, ast.Name) and node.id in users:
                 users[node.id].append(func.name)
-    assert sorted(users["chat_credential_line"]) == ["run_chat", "run_chat_claude_code"]
-    assert users["credential_probe"] == ["chat_credential_line"]
+    assert sorted(users["chat_credential_role"]) == ["run_chat", "run_chat_claude_code"]
+    assert users["credential_probe"] == ["chat_credential_role"]
+    assert not hasattr(agent_app, "chat_credential_line")  # one probe entry point only
     pkg = Path(agent_app.__file__).parent
     run_py = pkg / "tui" / "run.py"
     for path in pkg.rglob("*.py"):
         if path.name == "agent_app.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        uses = _code_uses(tree, ["credential_probe", "chat_credential_line"])
+        uses = _code_uses(tree, ["credential_probe", "chat_credential_role"])
         assert uses["credential_probe"] == [], path
         if path == run_py:
             # The full-screen chats (M5.5 R4-e5c): once each.
-            assert sorted(uses["chat_credential_line"]) == ["run_tui", "run_tui_claude_code"]
+            assert sorted(uses["chat_credential_role"]) == ["run_tui", "run_tui_claude_code"]
         else:
-            assert uses["chat_credential_line"] == [], path
+            assert uses["chat_credential_role"] == [], path

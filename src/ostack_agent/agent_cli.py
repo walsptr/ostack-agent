@@ -686,12 +686,12 @@ def audit_command(
     """Show the audit log (questions and tool calls), oldest first.
 
     Reads ~/.local/state/ostack-agent/audit.jsonl and its rotated copies of
-    this user. One line per record: question lines show the provider/model
-    and the question, tool lines the exit code, the duration and the
-    command; tool output is never logged. Read-only: creates, writes or
-    locks nothing, reads neither config.yaml nor the token file and runs no
-    process. An operator's record, not a tamper-proof log. Exit code 0, or
-    1 when the log cannot be read safely.
+    this user. One line per record: question lines show the provider/model,
+    the credential role class of the chat and the question, tool lines the
+    exit code, the duration and the command; tool output is never logged.
+    Read-only: creates, writes or locks nothing, reads neither config.yaml
+    nor the token file and runs no process. An operator's record, not a
+    tamper-proof log. Exit code 0, or 1 when the log cannot be read safely.
     """
     cli.refuse_nested_session(PROG)
     delta = None if since is None else normalize.parse_since(since)
