@@ -44,6 +44,7 @@ No ``subprocess`` and none of the agent application modules are used
 """
 
 import contextlib
+import importlib.metadata
 import io
 import locale
 import logging
@@ -65,10 +66,14 @@ from ostack_agent.osc import (
     MAX_STDOUT_BYTES,
     NO_CLOUD_MESSAGE,
     OSC_TIMEOUT,
+    PLUGIN_ENTRY_POINT_GROUP,
+    PLUGIN_ENTRY_POINTS,
     OscError,
     OscUnavailable,
     RunResult,
     _is_format_option,
+    plugin_for,
+    plugin_missing_message,
 )
 from ostack_agent.readonly import ReadOnlyViolation, check_openstack_argv
 
@@ -86,6 +91,8 @@ _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 SYSTEM_EXIT_OTHER = 2
 
 ShellFactory = Callable[[], Any]
+# Probe for an OSC plugin: pip package name (from osc.PLUGIN_COMMANDS) -> installed?
+PluginProbe = Callable[[str], bool]
 
 _RUN_LOCK = threading.Lock()
 
@@ -385,12 +392,44 @@ def _run_locked(factory: ShellFactory, argv: List[str]) -> RunResult:
     return RunResult(code, stdout.getvalue(), stderr.getvalue())
 
 
+def _extension_entry_points(group: str) -> Any:
+    """Entry points of ``group`` from the installed distributions' metadata.
+
+    ``importlib.metadata.entry_points()`` is a dict of group -> entry points
+    on Python 3.9 and an object with ``select`` on 3.10 and later. Only the
+    metadata is read: no plugin module is imported.
+    """
+    found = importlib.metadata.entry_points()
+    select = getattr(found, "select", None)
+    if callable(select):
+        return select(group=group)
+    return found.get(group, ())
+
+
+def plugin_installed(package: str) -> bool:
+    """Default ``plugin_available`` probe: is the OSC plugin ``package`` installed?
+
+    True when an entry point named ``osc.PLUGIN_ENTRY_POINTS[package]`` is in
+    the ``openstack.cli.extension`` group. Unknown package or any error ->
+    False (fail closed to the fixed message).
+    """
+    try:
+        name = PLUGIN_ENTRY_POINTS[package]
+        return any(
+            getattr(entry, "name", None) == name
+            for entry in _extension_entry_points(PLUGIN_ENTRY_POINT_GROUP)
+        )
+    except Exception:
+        return False
+
+
 def run_inprocess(
     args: Sequence[str],
     cloud: Optional[str],
     region: Optional[str],
     *,
     shell_factory: Optional[ShellFactory] = None,
+    plugin_available: Optional[PluginProbe] = None,
 ) -> RunResult:
     """Run one read-only ``openstack`` command in-process; return its raw result.
 
@@ -400,6 +439,12 @@ def run_inprocess(
     the shell runs ``["--os-cloud", cloud, ("--os-region-name", region),
     *args, "-f", "json"]`` with the HTTP guard installed. ``shell_factory``
     returns the base shell class (default :func:`load_openstack_shell`).
+
+    A command provided by an OSC plugin (:func:`ostack_agent.osc.plugin_for`)
+    first asks ``plugin_available(package)`` (default
+    :func:`plugin_installed`); anything but True raises :class:`OscError`
+    with the fixed ``openstack plugin not installed: <package>`` line before
+    the shell is built or the lock taken. Core commands never call the probe.
 
     Exit codes: an int from ``run()`` is returned as is; ``SystemExit`` gives
     its code (None -> 0, non-int -> 2). A refused or unguarded request
@@ -418,6 +463,11 @@ def run_inprocess(
             raise OscError(BAD_REGION_MESSAGE)
         argv += ["--os-region-name", region]
     argv += [*tokens, "-f", "json"]
+    package = plugin_for(tokens)
+    if package is not None:
+        probe = plugin_installed if plugin_available is None else plugin_available
+        if probe(package) is not True:
+            raise OscError(plugin_missing_message(package))
     factory = load_openstack_shell if shell_factory is None else shell_factory
     with _RUN_LOCK:
         return _run_locked(factory, argv)

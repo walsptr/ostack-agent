@@ -9,6 +9,16 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack os` (in-process path) refuses a placement (`resource provider
+  ...`, `trait list`), load balancer (`loadbalancer ...`) or orchestration
+  (`stack ...`) command whose python-openstackclient plugin is not
+  installed with one fixed line `openstack plugin not installed:
+  <package>` (`osc-placement`, `python-octaviaclient`,
+  `python-heatclient`), exit 1, before the client starts. Detection reads
+  only the `openstack.cli.extension` entry points of the installed
+  metadata (no plugin is imported; any error counts as not installed).
+  Before, these commands failed with `openstack failed (exit 2)`. The
+  `openstack_cli` path is unchanged.
 - The audit log records the role class of the cloud credential per chat
   session: every `question` record has a new last field `credential`
   (`admin`, `member`, `reader`, `unknown` or `null`), taken from the same

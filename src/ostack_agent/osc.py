@@ -219,6 +219,58 @@ LIMIT_LIST_COMMANDS: FrozenSet[Tuple[str, ...]] = frozenset(
     }
 )
 LIMIT_MESSAGE = f"--limit must be between 1 and {OS_LIST_LIMIT}"
+
+# Commands of ``readonly.OPENSTACK_COMMANDS`` that python-openstackclient
+# only knows through a plugin: resource prefix -> (pip package, entry point
+# name in the PLUGIN_ENTRY_POINT_GROUP group of that package's metadata).
+# The entry point names were checked against the published wheels
+# (osc-placement 4.9.1, python-octaviaclient 3.15.0, python-heatclient
+# 5.3.0). A prefix matches whole command words; the longest prefix wins. A
+# fixed table: the package named in PLUGIN_MISSING_MESSAGE only ever comes
+# from here, never from the argv.
+PLUGIN_ENTRY_POINT_GROUP = "openstack.cli.extension"
+PLUGIN_COMMANDS: Tuple[Tuple[str, Tuple[str, str]], ...] = (
+    ("resource provider", ("osc-placement", "placement")),
+    ("trait", ("osc-placement", "placement")),
+    ("loadbalancer", ("python-octaviaclient", "load_balancer")),
+    ("stack", ("python-heatclient", "orchestration")),
+)
+# pip package -> entry point name, derived from PLUGIN_COMMANDS.
+PLUGIN_ENTRY_POINTS: Dict[str, str] = {
+    package: entry_point for _prefix, (package, entry_point) in PLUGIN_COMMANDS
+}
+_PLUGIN_MATCH_ORDER: Tuple[Tuple[Tuple[str, ...], str], ...] = tuple(
+    sorted(
+        ((tuple(prefix.split()), package) for prefix, (package, _ep) in PLUGIN_COMMANDS),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+)
+PLUGIN_MISSING_MESSAGE = "openstack plugin not installed: {package}"
+
+
+def plugin_for(tokens: Sequence[str]) -> Optional[str]:
+    """The pip package of the OSC plugin that provides the command, or None.
+
+    ``tokens`` is an argv that already passed
+    :func:`ostack_agent.readonly.check_openstack_argv` (command words
+    first). None for a command of python-openstackclient itself (server,
+    flavor, volume, network, ...). Pure; the result only comes from
+    :data:`PLUGIN_COMMANDS`.
+    """
+    words = tuple(tokens)
+    for prefix, package in _PLUGIN_MATCH_ORDER:
+        if words[: len(prefix)] == prefix:
+            return package
+    return None
+
+
+def plugin_missing_message(package: str) -> str:
+    """The fixed one-line refusal for a missing plugin of the table."""
+    if package not in PLUGIN_ENTRY_POINTS:
+        raise ValueError("unknown plugin package")
+    return PLUGIN_MISSING_MESSAGE.format(package=package)
+
+
 _LIMIT_LONG = "--limit"
 # Shortest abbreviation of --limit that is recognized ("--li").
 _LIMIT_MIN_LEN = 4

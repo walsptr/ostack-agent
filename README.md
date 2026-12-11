@@ -2775,6 +2775,17 @@ refused before anything runs with `--limit must be between 1 and 500`
 `volume list` take `--all-projects`, which needs a credential whose policy
 allows reading all projects.
 
+The placement (`resource provider ...`, `trait list`), load balancer
+(`loadbalancer ...`) and orchestration (`stack ...`) commands need their
+python-openstackclient plugin (`osc-placement`, `python-octaviaclient`,
+`python-heatclient`) in the same venv. In-process, a missing plugin is
+detected from the installed package metadata (no plugin is imported) and the
+command is refused before anything runs with `openstack plugin not
+installed: <package>` (exit 1); install that package or use another source.
+The `openstack_cli` path does not check this. With a reader credential,
+placement reads are usually refused by policy (403) even with the plugin
+installed.
+
 Refused before anything runs (exit 1, one line on stderr, the rejected
 token is not echoed): any verb that changes state (`create`, `delete`,
 `set`, `migrate`, ...), secrets, tokens and consoles (`token issue`,
