@@ -6,7 +6,10 @@ needs it, and :func:`tui_available` tells whether it can be used.
 
 Screen: the chat pane (the launch banner of
 :func:`ostack_agent.tui.banner.banner_lines` for the width of the output at
-each redraw, with :data:`TUI_TIPS` and the status text, then an empty line,
+each redraw, with :data:`TUI_TIPS`, the status text and the optional
+``credential:`` line right after it (one fixed line of
+:func:`ostack_agent.agent_app.credential_line`, given by the caller), then
+an empty line,
 then the lines of :meth:`ChatController.lines`; each line a plain text
 fragment with a fixed style per ``class:*``, never parsed as HTML or ANSI,
 following the bottom line unless scrolled up with the keys below
@@ -83,7 +86,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ostack_agent import __version__
 from ostack_agent.agent_app import MAX_LINE_CHARS
-from ostack_agent.tui.banner import DEFAULT_COLUMNS, banner_lines
+from ostack_agent.tui.banner import DEFAULT_COLUMNS, NOT_TEXT, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
 from ostack_agent.tui.progress import progress_line
@@ -482,14 +485,19 @@ def build_application(
     output: Any = None,
     environ: Optional[Mapping[str, str]] = None,
     scroll: Optional[ChatScroll] = None,
+    credential: Optional[str] = None,
 ) -> Any:
     """Build the full-screen ``Application`` (needs ``prompt_toolkit``).
 
     ``environ`` (default: the process environment) only decides
     :func:`style_rules` (``NO_COLOR``); ``scroll`` (default: a new
     :class:`~ostack_agent.tui.scroll.ChatScroll`) is the scroll state of
-    the chat pane.
+    the chat pane. ``credential`` (None: no such line) is the banner line
+    shown right after the status text; anything but None or a string is a
+    ``TypeError`` before the application is built.
     """
+    if credential is not None and not isinstance(credential, str):
+        raise TypeError(NOT_TEXT.format(name="credential"))
     from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Point
@@ -520,7 +528,7 @@ def build_application(
     def chat_text() -> List[Tuple[str, str]]:
         lines = controller.lines()
         columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
-        banner = banner_lines(__version__, status_text(), columns, TUI_TIPS)
+        banner = banner_lines(__version__, status_text(), columns, TUI_TIPS, credential)
         progress = progress_text(controller, columns)
         total = chat_rows(lines, banner)
         free = pane_rows(chat_window[0] if chat_window else None)
@@ -710,13 +718,17 @@ def run_app(
     input: Any = None,  # noqa: A002  # prompt_toolkit's own parameter name
     output: Any = None,
     environ: Optional[Mapping[str, str]] = None,
+    credential: Optional[str] = None,
 ) -> int:
     """Run the application; the exit code (0 or 130).
 
-    On every exit path the active turn is cancelled and waited for
-    (bounded by :data:`EXIT_WAIT_S`) and the redraw callback is removed.
+    ``credential`` is the banner line of :func:`build_application`. On
+    every exit path the active turn is cancelled and waited for (bounded by
+    :data:`EXIT_WAIT_S`) and the redraw callback is removed.
     """
-    app = build_application(controller, status, input=input, output=output, environ=environ)
+    app = build_application(
+        controller, status, input=input, output=output, environ=environ, credential=credential
+    )
     try:
         result = app.run()
     except KeyboardInterrupt:

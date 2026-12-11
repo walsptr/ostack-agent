@@ -47,7 +47,10 @@ chat (default :func:`ostack_agent.doctor.probe_credential_role`: the child
 :data:`ostack_agent.doctor.BANNER_CREDENTIAL_TIMEOUT`), shown only as the fixed
 :data:`CREDENTIAL_ADMIN` (``admin``), ``credential: <class>`` (``member``,
 ``reader``, ``unknown``) or :data:`CREDENTIAL_UNREADABLE` (no answer); the
-chat goes on in every case. No other command runs the probe.
+chat goes on in every case. The full-screen chat (:mod:`ostack_agent.tui.run`)
+shows the same line in its banner, from one call of
+:func:`chat_credential_line` after its setup. No other command runs the
+probe.
 
 ``chat`` reads one line at a time (prompt ``> `` on stderr only). The
 conversation (``TurnResult.messages`` of the last turn plus the new
@@ -411,7 +414,7 @@ def default_credential_probe() -> Optional[str]:
     return doctor.probe_credential_role()
 
 
-# The credential probe of the line chat banner, called once per chat and
+# The credential probe of the chat banners, called once per chat and
 # looked up at call time; tests/conftest.py replaces it with one that runs
 # no process.
 credential_probe: Callable[[], Optional[str]] = default_credential_probe
@@ -1724,7 +1727,7 @@ def run_chat_claude_code(
             agent_cfg.model,
             console.secrets,
             aliases,
-            chat_credential_line(),
+            credential=chat_credential_line(),
         )
         console.err(CHAT_READY)
         exporter = Exporter(

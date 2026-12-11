@@ -367,7 +367,7 @@ def test_run_tui_one_session_made_after_setup_before_controller(tmp_path, monkey
             assert isinstance(kwargs["audit"], AuditSession)
             super().__init__(*args, **kwargs)
 
-    def app(controller: Any, status: Any) -> int:
+    def app(controller: Any, status: Any, **_kw: Any) -> int:
         _ask(controller, "first")
         assert controller.submit("/clear") == RESULT_HANDLED
         _ask(controller, "second")
@@ -393,7 +393,7 @@ def test_run_tui_audit_argument_wins_over_default(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_app, "setup_claude_session", lambda *a: (session, ()))
     monkeypatch.setattr(agent_app, "new_audit_log", _never_log)
 
-    def app(controller: Any, status: Any) -> int:
+    def app(controller: Any, status: Any, **_kw: Any) -> int:
         _ask(controller, "q")
         return 0
 
@@ -412,7 +412,7 @@ def test_run_tui_setup_none_makes_no_log(monkeypatch):
     monkeypatch.setattr(agent_app, "setup_claude_session", lambda *a: None)
     monkeypatch.setattr(agent_app, "new_audit_log", _never_log)
 
-    def app(controller: Any, status: Any) -> int:
+    def app(controller: Any, status: Any, **_kw: Any) -> int:
         raise AssertionError("no app")
 
     assert tui_run.run_tui_claude_code(_cfg(), err=lambda _t: None, app_runner=app) == 1
@@ -432,5 +432,5 @@ def test_run_tui_preflight_failure_writes_nothing(env):  # noqa: F811
     assert not (audit_home(env) / ".local").exists()
 
 
-def _no_app(controller: Any, status: Any) -> int:
+def _no_app(controller: Any, status: Any, **_kw: Any) -> int:
     raise AssertionError("no app")

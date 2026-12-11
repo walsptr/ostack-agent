@@ -81,8 +81,12 @@ class AppRunner:
         # (controller, status bar text at the start); the raw status too.
         self.calls: List[Tuple[Any, str]] = []
         self.statuses: List[Any] = []
+        # The credential keyword of each call.
+        self.credentials: List[Any] = []
 
-    def __call__(self, controller: Any, status: Any) -> Any:
+    def __call__(self, controller: Any, status: Any, **kw: Any) -> Any:
+        assert set(kw) == {"credential"}
+        self.credentials.append(kw["credential"])
         self.statuses.append(status)
         self.calls.append((controller, status() if callable(status) else status))
         if self.action is not None:
@@ -218,7 +222,7 @@ def test_warnings_and_dropped_env_before_app_no_ready_line(
         order.append("err")
         err.append(text)
 
-    def app(controller: Any, status: str) -> int:
+    def app(controller: Any, status: str, **_kw: Any) -> int:
         order.append("app")
         return 0
 

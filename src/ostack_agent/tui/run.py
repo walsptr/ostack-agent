@@ -43,8 +43,21 @@ secrets by that setup) is scrubbed from the chat view, the status bar and
 session id for the whole chat, kept across ``/clear``) is made the same way
 and given to the controller (fail-closed, see
 :mod:`ostack_agent.tui.claude_controller`); a failed setup makes no log.
+
+Banner credential line (M5.5 R4-e5c): both functions call
+:func:`ostack_agent.agent_app.chat_credential_line` (looked up at call
+time, so its :data:`~ostack_agent.agent_app.credential_probe` is the one in
+place) exactly once per chat, after a successful setup and before the
+application is built; a failed setup never calls it. The fixed line it
+gives (never anything of the probe's child) goes to ``app_runner`` as the
+keyword ``credential`` and is shown right after the status line of the
+full-screen banner. A probe that raises is the unreadable line; Ctrl-C
+while it runs exits 130 with the fixed ``interrupted`` line (the claude-code
+session is still closed).
+
 This module starts no process itself (the session is made by
-:mod:`ostack_agent.agent_app`).
+:mod:`ostack_agent.agent_app`; the one child of the credential probe is
+started by :mod:`ostack_agent.doctor` through it).
 
 Importing this module never needs the optional UI library
 (:mod:`ostack_agent.tui.app` imports it inside its functions only).
@@ -91,7 +104,8 @@ __all__ = ["APP_FAILED", "AppRunner", "run_tui", "run_tui_claude_code", "tui_ava
 APP_FAILED = f"{PROG}: the full-screen chat failed ({{name}})"
 
 AppController = Union[ChatController, ClaudeChatController]
-AppRunner = Callable[[AppController, Status], int]
+# app_runner(controller, status, credential=line) -> exit code.
+AppRunner = Callable[..., int]
 
 
 def run_tui(
@@ -110,8 +124,12 @@ def run_tui(
     """Full-screen chat with the agent loop; return the exit code (see module doc).
 
     Defaults as in :func:`ostack_agent.agent_app.run_chat`; ``err`` is the
-    stderr writer of the setup messages, ``app_runner(controller, status)``
-    runs the application (``status()`` is the status bar of the active model).
+    stderr writer of the setup messages,
+    ``app_runner(controller, status, credential=line)`` runs the
+    application (``status()`` is the status bar of the active model;
+    ``credential`` the banner line of
+    :func:`~ostack_agent.agent_app.chat_credential_line`, made once after a
+    successful setup).
     ``audit`` (default :func:`ostack_agent.agent_app.new_audit_log`, looked
     up at call time) gets one session id for the whole chat, made after a
     successful setup.
@@ -167,7 +185,9 @@ def run_tui(
 
             return controller, status
 
-        return _run_app(console, make, app_runner, [])
+        # Once per chat, after the setup and before the screen opens.
+        credential = agent_app.chat_credential_line()
+        return _run_app(console, make, app_runner, [], credential)
     except KeyboardInterrupt:
         console.err_quietly(INTERRUPTED)
         return INTERRUPTED_EXIT
@@ -259,7 +279,10 @@ def run_tui_claude_code(
 
                 return controller, status
 
-            return _run_app(console, make, app_runner, made)
+            # Once per chat, after the setup and before the screen opens;
+            # inside the try: Ctrl-C here still closes the session.
+            credential = agent_app.chat_credential_line()
+            return _run_app(console, make, app_runner, made, credential)
         finally:
             # Every exit path: no new turn, the running one cancelled and
             # waited for (its claude process group is ended and reaped).
@@ -278,13 +301,15 @@ def _run_app(
     make: Callable[[], Tuple[AppController, Status]],
     app_runner: Optional[AppRunner],
     made: List[AppController],
+    credential: Optional[str] = None,
 ) -> int:
     """Build the controller and status bar, run the application; the exit code.
 
     Any exception of ``make``, of the first status bar text or of the
     application (except Ctrl-C and an output error) prints
     :data:`APP_FAILED` with the type name only and returns 1. ``made``
-    receives the controller once it exists.
+    receives the controller once it exists; ``credential`` (the banner
+    line) goes to the runner as a keyword.
     """
     try:
         controller, status = make()
@@ -292,7 +317,7 @@ def _run_app(
         if callable(status):
             status()  # a status bar that cannot be built fails before the screen
         runner = app_runner if app_runner is not None else tui_app.run_app
-        code = runner(controller, status)
+        code = runner(controller, status, credential=credential)
     except (KeyboardInterrupt, OutputFailed):
         raise
     except Exception as exc:  # never a traceback or exception text

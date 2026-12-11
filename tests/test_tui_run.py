@@ -77,8 +77,12 @@ class AppRunner:
         # (controller, status bar text at the start); the raw status too.
         self.calls: List[Tuple[ChatController, str]] = []
         self.statuses: List[Any] = []
+        # The credential keyword of each call.
+        self.credentials: List[Any] = []
 
-    def __call__(self, controller: ChatController, status: Any) -> Any:
+    def __call__(self, controller: ChatController, status: Any, **kw: Any) -> Any:
+        assert set(kw) == {"credential"}
+        self.credentials.append(kw["credential"])
         self.statuses.append(status)
         self.calls.append((controller, status() if callable(status) else status))
         if self.raises is not None:
@@ -217,7 +221,7 @@ def test_preflight_warnings_on_stderr_before_app(env: Dict[str, Any]) -> None:
         order.append("err")
         err.append(line)
 
-    def app_runner(controller: ChatController, status: str) -> int:
+    def app_runner(controller: ChatController, status: str, **_kw: Any) -> int:
         order.append("app")
         return 0
 
@@ -343,7 +347,7 @@ def test_status_bar_follows_model_switch(env: Dict[str, Any]) -> None:
     seen: List[str] = []
     notes: List[List[str]] = []
 
-    def action(controller: ChatController, status: Any) -> int:
+    def action(controller: ChatController, status: Any, **_kw: Any) -> int:
         seen.append(status())
         assert controller.submit("/model big-model") == tui_run_controller.RESULT_HANDLED
         notes.append([text for _, text in controller.lines()])
@@ -373,7 +377,7 @@ def test_status_bar_and_allowlist_after_switching_back(env: Dict[str, Any]) -> N
     seen: List[str] = []
     listed: List[List[str]] = []
 
-    def action(controller: ChatController, status: Any) -> int:
+    def action(controller: ChatController, status: Any, **_kw: Any) -> int:
         for line in ("/model big-model", "/model example-model"):
             assert controller.submit(line) == tui_run_controller.RESULT_HANDLED
             seen.append(status())
@@ -395,7 +399,7 @@ def test_status_bar_after_switch_scrubs_secrets(env: Dict[str, Any]) -> None:
     cfg = _config(env, extra=f"  models: [m-{FAKE_KEY}]\n")
     texts: List[str] = []
 
-    def action(controller: ChatController, status: Any) -> int:
+    def action(controller: ChatController, status: Any, **_kw: Any) -> int:
         controller.submit(f"/model m-{FAKE_KEY}")
         texts.append(status())
         return 0
@@ -443,7 +447,9 @@ def test_app_exception_is_a_fixed_line(env: Dict[str, Any]) -> None:
 
 def test_default_app_runner_is_run_app_at_call_time(env: Dict[str, Any], monkeypatch) -> None:
     seen: List[str] = []
-    monkeypatch.setattr(tui_app, "run_app", lambda controller, status: seen.append(status) or 130)
+    monkeypatch.setattr(
+        tui_app, "run_app", lambda controller, status, **kw: seen.append(status) or 130
+    )
     code = tui_run.run_tui(
         _config(env),
         provider_factory=Factory(Scripted([])),
@@ -474,7 +480,7 @@ def test_e2e_question_answer_exit(env: Dict[str, Any]) -> None:
 
     with _pipe_input() as inp:
 
-        def app_runner(controller: ChatController, status: str) -> int:
+        def app_runner(controller: ChatController, status: str, credential: Any = None) -> int:
             def feeder() -> None:
                 try:
                     inp.send_text("is the control plane healthy?\r")
@@ -494,7 +500,9 @@ def test_e2e_question_answer_exit(env: Dict[str, Any]) -> None:
             thread = threading.Thread(target=feeder, name="test-feeder", daemon=True)
             thread.start()
             try:
-                return tui_app.run_app(controller, status, input=inp, output=output)
+                return tui_app.run_app(
+                    controller, status, input=inp, output=output, credential=credential
+                )
             finally:
                 thread.join(WAIT)
 

@@ -9,6 +9,12 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- The full-screen chat banner of `ostack-agent` (`openai-compat` and
+  `claude-code`) shows the same `credential:` line right after the status
+  line, from one probe per chat made after the setup succeeded and before
+  the screen opens (a failed setup runs no probe). The line is only in the
+  banner (not the status bar, `/export` or the audit log); Ctrl-C while the
+  probe runs exits 130 and the `claude-code` session is still closed.
 - The line-based chat banner of `ostack-agent` (`openai-compat` and
   `claude-code`) shows one `credential:` line right after the status line:
   `credential: admin (read-only enforced by ostack-agent)`,
@@ -17,8 +23,7 @@ the commit it was built from.
   read. The class comes from one child `<venv bin>/ostack info credential
   --json` per chat (the `doctor` child, same environment, 8-second timeout);
   nothing of its output is shown and the chat always goes on. `ask`, `eval`,
-  `status`, `doctor`, `login`, `logout` and `audit` do not run it; the
-  full-screen chat does not show the line yet.
+  `status`, `doctor`, `login`, `logout` and `audit` do not run it.
 - `ostack info credential` shows `role` (the class of the token's role
   names: `admin`, `member` (also `_member_`), `reader` or `unknown`; a raw
   role name is never shown, no extra API call) and `access_rules` (only the

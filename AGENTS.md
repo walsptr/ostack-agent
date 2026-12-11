@@ -23,7 +23,7 @@ Supported platforms (in this order of implementation):
 src/ostack_agent/          Python package, two entry points (below)
   cli.py                   `ostack`: read-only tool CLI; subcommands below
   agent_cli.py             `ostack-agent`: agent app (no args = chat, `chat`, `ask`, `eval`, `doctor`)
-  agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat); `ask` via claude_runner (claude-code); `eval` replays fixture scenarios (openai-compat); line chat banner (both providers) gets one `credential:` line from ONE `credential_probe` call per chat (default `doctor.probe_credential_role`; fixed text only; `ask`/`eval`/other commands never probe)
+  agent_app.py             `ostack-agent ask`/`chat` via the in-process agent loop (openai-compat); `ask` via claude_runner (claude-code); `eval` replays fixture scenarios (openai-compat); line chat and full-screen chat banners (both providers) get one `credential:` line from ONE `credential_probe` call per chat via `chat_credential_line` (default `doctor.probe_credential_role`; full-screen: called by `tui/run.py` after setup, before the screen opens, passed as `credential=` to `run_app`; fixed text only; `ask`/`eval`/other commands never probe)
   agent/prompt.py          fixed system prompt + first-turn messages (pure)
   agent/tools.py           in-process `ostack(argv)` tool for the agent (allowlist, no subprocess)
   agent/skills.py          bounded `load_skill`/`read_reference` tools (shipped skill .md only, no symlinks)

@@ -1361,8 +1361,22 @@ def test_credential_line_of_anything_else_is_unreadable(role):
     assert agent_app.credential_line(role) == agent_app.CREDENTIAL_UNREADABLE
 
 
+def _code_uses(tree: ast.AST, names: Sequence[str]) -> Dict[str, List[str]]:
+    """Functions of ``tree`` naming each of ``names`` (as a name or an attribute)."""
+    users: Dict[str, List[str]] = {name: [] for name in names}
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef):
+            continue
+        for node in ast.walk(func):
+            if isinstance(node, ast.Name) and node.id in users:
+                users[node.id].append(func.name)
+            elif isinstance(node, ast.Attribute) and node.attr in users:
+                users[node.attr].append(func.name)
+    return users
+
+
 def test_credential_line_only_from_chat_functions():
-    """Only the two line chats build the credential line; only it calls the probe."""
+    """Only the four chats build the credential line; only it calls the probe."""
     tree = ast.parse((Path(agent_app.__file__)).read_text(encoding="utf-8"))
     users: Dict[str, List[str]] = {"chat_credential_line": [], "credential_probe": []}
     for func in ast.walk(tree):
@@ -1374,8 +1388,15 @@ def test_credential_line_only_from_chat_functions():
     assert sorted(users["chat_credential_line"]) == ["run_chat", "run_chat_claude_code"]
     assert users["credential_probe"] == ["chat_credential_line"]
     pkg = Path(agent_app.__file__).parent
+    run_py = pkg / "tui" / "run.py"
     for path in pkg.rglob("*.py"):
         if path.name == "agent_app.py":
             continue
-        text = path.read_text(encoding="utf-8")
-        assert "credential_probe" not in text and "chat_credential_line" not in text, path
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        uses = _code_uses(tree, ["credential_probe", "chat_credential_line"])
+        assert uses["credential_probe"] == [], path
+        if path == run_py:
+            # The full-screen chats (M5.5 R4-e5c): once each.
+            assert sorted(uses["chat_credential_line"]) == ["run_tui", "run_tui_claude_code"]
+        else:
+            assert uses["chat_credential_line"] == [], path

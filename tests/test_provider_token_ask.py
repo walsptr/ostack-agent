@@ -254,7 +254,7 @@ def test_tui_openai_compat_never_reads_the_token(tmp_path, monkeypatch, no_token
     env_ = make_env(tmp_path, monkeypatch)
     calls: List[Dict[str, Any]] = []
 
-    def app_runner(controller: Any, status: Any) -> int:
+    def app_runner(controller: Any, status: Any, **_kw: Any) -> int:
         calls.append({"status": status()})
         return 0
 

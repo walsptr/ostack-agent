@@ -109,7 +109,7 @@ def test_tui_passes_token_and_scrubs_view_status_and_export(env, monkeypatch):
     rec = PlanPopen()
     seen: List[Any] = []
 
-    def app_runner(controller: Any, status: Any) -> int:
+    def app_runner(controller: Any, status: Any, **_kw: Any) -> int:
         seen.append(status())
         assert controller.submit(QUESTION) == RESULT_STARTED
         assert controller.wait(WAIT)

@@ -1993,3 +1993,90 @@ def test_readme_documents_mouse_wheel_marker_click_and_shift_drag() -> None:
     assert f"scrolls it by {WHEEL_ROWS} lines per notch" in text
     assert f"a click on the `{marker_line(80)}` line jumps back to the bottom" in text
     assert "Shift held down while dragging" in text
+
+
+# --------------------------------------------------------------------------
+# banner credential line (M5.5 R4-e5c)
+# --------------------------------------------------------------------------
+
+CREDENTIAL_LINES = [
+    agent_app.CREDENTIAL_ADMIN,
+    "credential: reader",
+    "credential: member",
+    "credential: unknown",
+    agent_app.CREDENTIAL_UNREADABLE,
+]
+
+
+def _pane_lines(application: Any) -> List[str]:
+    from prompt_toolkit.formatted_text import to_formatted_text
+
+    texts = to_formatted_text(_banner_window(application).text)
+    return "".join(t for _, t, *_ in texts).split("\n")
+
+
+@pytest.mark.parametrize("line", CREDENTIAL_LINES)
+def test_banner_credential_line_right_after_status(line: str) -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(
+            c, STATUS, input=inp, output=DummyOutput(), credential=line
+        )
+    expected = banner_lines(__version__, STATUS, 80, app_mod.TUI_TIPS, line)
+    fragments = to_formatted_text(_banner_window(application).text)
+    assert [t for s, t, *_ in fragments if s == app_mod.STYLE_BANNER] == expected
+    pane = _pane_lines(application)
+    assert pane[pane.index(STATUS) + 1] == line
+    assert pane[pane.index(STATUS) + 2] == app_mod.TUI_TIPS
+    assert pane.count(line) == 1
+
+
+def test_banner_without_credential_is_unchanged() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        default = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+        none = app_mod.build_application(
+            c, STATUS, input=inp, output=DummyOutput(), credential=None
+        )
+    expected = banner_lines(__version__, STATUS, 80, app_mod.TUI_TIPS)
+    assert _pane_lines(default)[: len(expected)] == expected
+    assert _pane_lines(none) == _pane_lines(default)
+    assert not any(text.startswith("credential:") for text in _pane_lines(default))
+
+
+@pytest.mark.parametrize("bad", [b"credential: reader", 1, ["credential: reader"], object()])
+def test_build_application_refuses_a_credential_that_is_not_text(bad: Any) -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp, pytest.raises(TypeError, match="^banner credential must be a"):
+        app_mod.build_application(c, STATUS, input=inp, output=DummyOutput(), credential=bad)
+
+
+def test_run_app_passes_the_credential_line(monkeypatch) -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.output import DummyOutput
+
+    seen: List[List[str]] = []
+
+    def run(self: Any, *args: Any, **kw: Any) -> int:
+        seen.append(_pane_lines(self))
+        return EXIT_OK
+
+    monkeypatch.setattr(Application, "run", run)
+    c = _make(FakeTurns())
+    line = "credential: reader"
+    with _pipe_input() as inp:
+        code = app_mod.run_app(c, STATUS, input=inp, output=DummyOutput(), credential=line)
+    assert code == EXIT_OK
+    (pane,) = seen
+    assert pane[pane.index(STATUS) + 1] == line

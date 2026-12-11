@@ -94,7 +94,7 @@ def test_tui_stop_line_is_the_neutral_message(env, monkeypatch, name, message):
     seen: List[str] = []
     shown: List[Any] = []
 
-    def app_runner(controller: Any, status: Any) -> int:
+    def app_runner(controller: Any, status: Any, **_kw: Any) -> int:
         assert controller.submit(QUESTION) == RESULT_STARTED
         assert controller.wait(WAIT)
         shown.extend(controller.lines())

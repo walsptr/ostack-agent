@@ -1737,8 +1737,8 @@ tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
 line is wider than the terminal, and with a non-empty `NO_COLOR` environment
 variable the full-screen chat uses no colors.
 
-**Credential line (line-based chat).** Right after the status line the
-line-based chat banner (both providers) shows the role class of the cloud
+**Credential line.** Right after the status line the chat banner (both
+providers, line-based and full-screen) shows the role class of the cloud
 credential, so the operator sees at once which kind of credential the agent
 reads with:
 
@@ -1750,7 +1750,10 @@ credential: unknown
 credential: unknown (run 'ostack-agent doctor')
 ```
 
-The class comes from one child process per chat, started before the banner:
+The class comes from one child process per chat, started before the banner
+(in the full-screen chat: after the setup succeeded and before the screen
+opens, so the terminal may wait up to the timeout before the screen
+appears):
 the same `<venv bin>/ostack info credential --json` as the `doctor` check
 `credential-role` (same minimal environment, nothing inherited), with an
 8-second timeout. Only the class is shown, never the credential id, name,
@@ -1761,7 +1764,8 @@ fails or prints anything unexpected, the line is
 itself (argv guard and HTTP guard), but use a reader credential when you
 can (step 2). `ask`, `eval`, `status`, `doctor`, `login`, `logout` and
 `audit` never run this child, and `ostack-agent status` stays offline. The
-full-screen chat does not show this line yet.
+line is made once per chat (not refreshed during it) and is shown only in
+the banner: never in the status bar, `/export` or the audit log.
 
 ### Choosing and setting up a provider
 
@@ -3214,7 +3218,8 @@ The screen has the conversation (your questions, the answers while they
 stream, one collapsed block per tool call), a status bar
 (`platform: ... | cloud: ... | provider: openai-compat | model: ...`, the
 active model, never the `base_url` or the key) and the input (one line, more
-with Alt+Enter). The same preflight runs
+with Alt+Enter). The banner at the top has the `credential:` line (see
+**Credential line** above). The same preflight runs
 before the screen opens; a setup error prints the same fixed message as the
 line-based chat and exits 1 without opening the screen. Preflight warnings
 are printed on stderr before the screen opens (visible again when it

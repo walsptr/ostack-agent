@@ -199,7 +199,7 @@ class Driver:
         self.results: List[str] = []
         self.controller: Optional[ChatController] = None
 
-    def __call__(self, c: ChatController, _status: Any) -> int:
+    def __call__(self, c: ChatController, _status: Any, **_kw: Any) -> int:
         self.controller = c
         for line in self.lines:
             self.results.append(c.submit(line))

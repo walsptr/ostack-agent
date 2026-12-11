@@ -377,3 +377,22 @@ def test_help_and_version_still_work(env, args):
     result = runner.invoke(agent_cli.app, args)
     assert result.exit_code == 0
     assert result.stderr == ""
+
+
+# --------------------------------------------------------------------------
+# no credential probe (M5.5 R4-e5c: only the chats run it)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cfg", [CLAUDE_MODEL_CFG, OPENAI_CFG, NO_AGENT_CFG])
+@pytest.mark.parametrize("args", [["status"], ["logout"], ["audit"], ["audit", "--json"]])
+def test_status_logout_audit_never_probe_the_credential(env, monkeypatch, cfg, args):
+    calls = []
+    monkeypatch.setattr(agent_app, "credential_probe", lambda: calls.append(()) or "admin")
+    monkeypatch.setattr(agent_app, "chat_credential_line", _fail_hard)
+    _config(env, cfg)
+    _store_token(env)
+    result = runner.invoke(agent_cli.app, args, env={KEY_ENV: KEY})
+    assert result.exit_code in (0, 1), result.output
+    assert calls == []
+    assert "credential:" not in result.output

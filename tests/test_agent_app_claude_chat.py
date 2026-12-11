@@ -1180,3 +1180,25 @@ def test_ask_does_not_probe(env, monkeypatch):
     )  # fmt: skip
     assert code == 0 and calls == []
     assert not any(text.startswith("credential:") for text in out + err)
+
+
+def test_chat_probe_interrupt_ends_the_chat(env, monkeypatch):
+    """Ctrl-C while the credential probe runs (follow-up M5.5 R4-e5b)."""
+    calls: List[Any] = []
+
+    def probe() -> Any:
+        calls.append(())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_app, "credential_probe", probe)
+    popen = PlanPopen()
+    stdout: List[str] = []
+    stderr: List[str] = []
+    code = agent_app.run_chat_claude_code(
+        load_config(), read_line=Script([QUESTION]), out=stdout.append, err=stderr.append,
+        preflight=_preflight(env), popen=popen, columns=lambda: 120,
+    )  # fmt: skip
+    assert code == agent_app.INTERRUPTED_EXIT and calls == [()]
+    assert stderr == [agent_app.INTERRUPTED] and stdout == []
+    assert popen.calls == []  # no question was ever sent
+    assert READY not in stderr
