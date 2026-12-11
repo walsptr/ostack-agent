@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from ostack_agent import agent_cli, cli, doctor, launcher
+from ostack_agent import agent_cli, cli, doctor, launcher, provider_token
 from ostack_agent.config import AgentConfig, Config, ConfigError, Node
 from ostack_agent.doctor import FAIL, PASS, WARN, CheckResult, DoctorIO
 from ostack_agent.platform import rhosp
@@ -229,6 +229,7 @@ def _io(root=None, **kw) -> DoctorIO:
     venv = Path(root).parent / VENV_BIN if root is not None else Path("/nonexistent-venv")
     kw.setdefault("venv_bin", lambda: str(venv))
     kw.setdefault("getenv", lambda name: None)
+    kw.setdefault("token_state", lambda: doctor.TOKEN_ABSENT)
     return DoctorIO(**kw)
 
 
@@ -2225,6 +2226,7 @@ def _provider(io, config=None):
 def _home_io(home, **kw):
     kw.setdefault("passwd_home", lambda: str(home))
     kw.setdefault("run_fn", _fake_run())
+    kw.setdefault("token_state", lambda: doctor.TOKEN_ABSENT)
     return DoctorIO(**kw)
 
 
@@ -2408,6 +2410,160 @@ def test_provider_cli_login_file_is_never_opened(agent_home, monkeypatch):
     assert PLANTED_SECRET not in result.hint
 
 
+# --- R4-4: the token of ``ostack-agent login`` counts as a login ---------
+
+TOKEN_LEAKMARK = "LEAKMARK-provider-token-0123456789abcdef"  # noqa: S105 - fake value
+
+
+def _recording_token_state(answer, calls):
+    def token_state():
+        calls.append(1)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return token_state
+
+
+def test_provider_cli_stored_token_is_a_pass_without_the_login_file(tmp_path):
+    home = _make_agent_home(tmp_path / "agent", login=False)
+    calls, seen = [], []
+
+    def lstat_fn(path):
+        seen.append(path)
+        return os.lstat(path)
+
+    io = _home_io(
+        home, token_state=_recording_token_state(doctor.TOKEN_PRESENT, calls), lstat_fn=lstat_fn
+    )
+    result = _provider(io)
+    assert result == CheckResult(
+        "provider-cli", PASS, doctor.PROVIDER_CLI_STORED_LOGIN.format(version="2.1.7")
+    )
+    assert "ostack-agent login" in result.hint and "2.1.7" in result.hint
+    assert calls == [1]
+    assert str(home / doctor.CLAUDE_CREDENTIALS_REL) not in seen
+
+
+@pytest.mark.parametrize("login", [True, False])
+def test_provider_cli_unusable_token_is_a_fail_whatever_the_login_file(tmp_path, login):
+    home = _make_agent_home(tmp_path / "agent", login=login)
+    calls = []
+    io = _home_io(home, token_state=_recording_token_state(doctor.TOKEN_UNUSABLE, calls))
+    result = _provider(io)
+    assert result == CheckResult("provider-cli", FAIL, doctor.PROVIDER_CLI_STORED_UNUSABLE)
+    assert "ostack-agent logout" in result.hint and "ostack-agent login" in result.hint
+    assert calls == [1]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "PRESENT",
+        "present ",
+        "",
+        None,
+        1,
+        b"present",
+        TOKEN_LEAKMARK,
+        RuntimeError(TOKEN_LEAKMARK),
+        provider_token.TokenError(TOKEN_LEAKMARK),
+        OSError(errno.EIO, TOKEN_LEAKMARK),
+    ],
+)
+def test_provider_cli_odd_token_state_fails_closed(agent_home, answer):
+    calls = []
+    io = _home_io(agent_home, token_state=_recording_token_state(answer, calls))
+    result = _provider(io)
+    assert result == CheckResult("provider-cli", FAIL, doctor.PROVIDER_CLI_STORED_UNUSABLE)
+    assert TOKEN_LEAKMARK not in result.hint
+    assert calls == [1]
+
+
+def test_provider_cli_absent_token_with_login_file_is_a_pass(agent_home):
+    calls = []
+    io = _home_io(agent_home, token_state=_recording_token_state(doctor.TOKEN_ABSENT, calls))
+    result = _provider(io)
+    assert result == CheckResult(
+        "provider-cli", PASS, doctor.PROVIDER_CLI_OK.format(version="2.1.7")
+    )
+    assert calls == [1]
+
+
+def test_provider_cli_absent_token_without_login_file_suggests_login(tmp_path):
+    home = _make_agent_home(tmp_path / "agent", login=False)
+    result = _provider(_home_io(home))
+    assert result == CheckResult(
+        "provider-cli", WARN, doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
+    )
+    assert "ostack-agent login" in result.hint
+
+
+def test_provider_cli_openai_compat_never_asks_the_token():
+    cfg = Config(agent=AgentConfig(provider="openai-compat", model="m"))
+    calls = []
+    io = DoctorIO(
+        run_fn=_fail_hard,
+        passwd_home=_fail_hard,
+        lstat_fn=_fail_hard,
+        token_state=_recording_token_state(doctor.TOKEN_PRESENT, calls),
+    )
+    assert _provider(io, cfg) == CheckResult("provider-cli", PASS, doctor.PROVIDER_OPENAI)
+    assert calls == []
+
+
+def test_provider_cli_missing_or_broken_cli_never_asks_the_token(tmp_path, agent_home):
+    calls = []
+    token_state = _recording_token_state(doctor.TOKEN_PRESENT, calls)
+    missing = _home_io(tmp_path / "empty", run_fn=_fail_hard, token_state=token_state)
+    assert _provider(missing).hint == doctor.PROVIDER_CLI_MISSING
+    broken = _home_io(agent_home, run_fn=lambda argv, env: (1, b""), token_state=token_state)
+    assert _provider(broken).hint == doctor.PROVIDER_CLI_BROKEN
+    (agent_home / launcher.CLAUDE_INSTALL_REL).chmod(0o600)
+    bad = _home_io(agent_home, run_fn=_fail_hard, token_state=token_state)
+    assert _provider(bad).hint == doctor.PROVIDER_CLI_BAD
+    assert calls == []
+
+
+def test_token_state_asked_at_most_once_per_run(env):
+    calls = []
+    io = _io(env / "home" / "ostack-agent")
+    io = dataclasses.replace(io, token_state=_recording_token_state(doctor.TOKEN_PRESENT, calls))
+    results = doctor.run_checks(io)
+    assert calls == [1]
+    assert [r for r in results if r.name == "provider-cli"][0].state == PASS
+
+
+def test_stored_token_state_maps_load_token(monkeypatch):
+    monkeypatch.setattr(provider_token, "load_token", lambda: TOKEN_LEAKMARK)
+    assert doctor.stored_token_state() == doctor.TOKEN_PRESENT
+    monkeypatch.setattr(provider_token, "load_token", lambda: None)
+    assert doctor.stored_token_state() == doctor.TOKEN_ABSENT
+
+    def raising():
+        raise provider_token.TokenError(provider_token.ERR_READ)
+
+    monkeypatch.setattr(provider_token, "load_token", raising)
+    assert doctor.stored_token_state() == doctor.TOKEN_UNUSABLE
+
+
+def test_stored_token_state_reads_the_real_file_of_a_tmp_home(tmp_path, monkeypatch):
+    home = tmp_path / "agent"
+    home.mkdir()
+    monkeypatch.setattr(provider_token, "passwd_home", lambda: str(home))
+    assert doctor.stored_token_state() == doctor.TOKEN_ABSENT
+    provider_token.save_token(TOKEN_LEAKMARK, home=str(home))
+    assert DoctorIO().token_state() == doctor.TOKEN_PRESENT
+    os.chmod(provider_token.token_path(str(home)), 0o644)
+    assert doctor.stored_token_state() == doctor.TOKEN_UNUSABLE
+
+
+def test_default_token_state_never_uses_the_real_home():
+    # tests/conftest.py makes provider_token.passwd_home fail the test.
+    with pytest.raises(pytest.fail.Exception):
+        DoctorIO().token_state()
+
+
 def test_installed_claude_public_matches_private(agent_home, tmp_path):
     assert launcher.installed_claude(str(agent_home)) == str(
         agent_home / launcher.CLAUDE_INSTALL_REL
@@ -2430,6 +2586,59 @@ def test_cli_not_logged_in_is_a_warn(env):
     assert result.stdout.splitlines()[7] == (
         "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
     )
+
+
+def _status():
+    return runner.invoke(agent_cli.app, ["status"])
+
+
+def _provider_line(result):
+    return result.stdout.splitlines()[7]
+
+
+def test_cli_stored_token_is_a_pass_and_never_shown(env):
+    (env / "home" / doctor.CLAUDE_CREDENTIALS_REL).unlink()
+    provider_token.save_token(TOKEN_LEAKMARK, home=str(env / "home"))
+    for args in ((), ("--json",)):
+        result = _doctor(env, args)
+        assert result.exit_code == 0, result.output
+        assert TOKEN_LEAKMARK not in result.stdout + result.stderr
+        assert "LEAKMARK" not in result.stdout + result.stderr
+    data = json.loads(result.stdout)
+    assert data["checks"][7] == {
+        "name": "provider-cli",
+        "state": "PASS",
+        "hint": doctor.PROVIDER_CLI_STORED_LOGIN.format(version="2.1.7"),
+    }
+
+
+def test_cli_status_and_doctor_agree_on_the_token(env):
+    home = env / "home"
+    (home / doctor.CLAUDE_CREDENTIALS_REL).unlink()
+    # No token: status "not logged in", doctor WARN.
+    status = _status()
+    assert agent_cli.STATUS_NOT_LOGGED_IN in status.stdout.splitlines()
+    assert _provider_line(_doctor(env)) == (
+        "WARN  provider-cli  " + doctor.PROVIDER_CLI_NO_LOGIN.format(version="2.1.7")
+    )
+    # A stored token: status "logged in" <=> doctor PASS.
+    provider_token.save_token(TOKEN_LEAKMARK, home=str(home))
+    status = _status()
+    assert status.exit_code == 0
+    assert agent_cli.STATUS_LOGGED_IN in status.stdout.splitlines()
+    assert TOKEN_LEAKMARK not in status.stdout
+    assert _provider_line(_doctor(env)) == (
+        "PASS  provider-cli  " + doctor.PROVIDER_CLI_STORED_LOGIN.format(version="2.1.7")
+    )
+    # A broken token file: status "unusable" <=> doctor FAIL.
+    os.chmod(provider_token.token_path(str(home)), 0o644)
+    status = _status()
+    assert status.exit_code == 1
+    assert agent_cli.STATUS_TOKEN_UNUSABLE in status.stdout.splitlines()
+    result = _doctor(env)
+    assert result.exit_code == 1
+    assert _provider_line(result) == f"FAIL  provider-cli  {doctor.PROVIDER_CLI_STORED_UNUSABLE}"
+    assert TOKEN_LEAKMARK not in result.stdout + status.stdout
 
 
 def test_cli_passwordless_sudo_fails(env, monkeypatch):
@@ -2485,6 +2694,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(doctor, "OVERCLOUDRC_PATH", str(tmp_path / "absent" / "overcloudrc"))
     _fake_extras(monkeypatch, found=True)
     monkeypatch.setattr(launcher, "passwd_home", lambda uid: str(home))
+    monkeypatch.setattr(provider_token, "passwd_home", lambda: str(home))
     venv_bin = _make_venv_bin(tmp_path / VENV_BIN)
     monkeypatch.setattr(launcher, "default_venv_bin", lambda: str(venv_bin))
     monkeypatch.setattr(doctor, "run_process", _fake_run())
@@ -2836,6 +3046,7 @@ def test_doctor_imports_no_process_socket_or_agent_module():
             assert name in (
                 "ostack_agent",
                 "ostack_agent.launcher",
+                "ostack_agent.provider_token",
                 "ostack_agent.config",
                 "ostack_agent.config.Config",
                 "ostack_agent.config.ConfigError",

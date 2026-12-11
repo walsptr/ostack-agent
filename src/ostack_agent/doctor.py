@@ -77,10 +77,18 @@ Each check returns one :class:`CheckResult` (``PASS``, ``WARN`` or
 - ``provider-cli``: for the ``claude-code`` provider (the default, also when
   the config is invalid) the Claude CLI installed below the passwd home
   (:func:`ostack_agent.launcher.installed_claude`) answers ``--version``
-  with a strict version string, and its login file
-  :data:`CLAUDE_CREDENTIALS_REL` exists as a regular file (only
-  ``lstat``: its content is never read; missing means ``WARN``). The
-  ``openai-compat`` provider uses no CLI: ``PASS`` without a process;
+  with a strict version string, then the login: first the token stored by
+  ``ostack-agent login`` (:attr:`DoctorIO.token_state`, by default
+  :func:`stored_token_state`: :func:`ostack_agent.provider_token.load_token`,
+  the same validation as ``ostack-agent status`` and chat/ask; called at
+  most once, only here, the token itself is discarded at once). A stored
+  token is a ``PASS``; an unusable one (or any other answer, or an
+  exception) is a ``FAIL`` (chat/ask fail closed on it and never fall back
+  to another login). Only without a stored token the login file
+  :data:`CLAUDE_CREDENTIALS_REL` of the Claude CLI must exist as a regular
+  file (only ``lstat``: its content is never read; missing means ``WARN``).
+  The ``openai-compat`` provider uses no CLI: ``PASS`` without a process
+  and without looking at the token;
 - ``isolation-overcloudrc``: :data:`OVERCLOUDRC_PATH` (the director
   credentials of the TripleO ``stack`` user) must not open for this user.
   It is opened with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and closed at
@@ -117,7 +125,8 @@ check runs ssh through the runner of the read tool
 argv as ``ostack logs``/``ostack node``) and only ever sends ``version``.
 Every I/O function is injectable (:class:`DoctorIO`) so the checks are
 tested with fakes. Only the standard library, PyYAML (``safe_load`` of
-``clouds.yaml``) and the package's config, launcher and RHOSP platform
+``clouds.yaml``) and the package's config, launcher, provider token (read
+only, :func:`ostack_agent.provider_token.load_token`) and RHOSP platform
 modules are used; no read tool module imports this one.
 """
 
@@ -132,7 +141,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from ostack_agent import launcher
+from ostack_agent import launcher, provider_token
 from ostack_agent.config import Config, ConfigError, load_config
 from ostack_agent.platform import rhosp
 
@@ -323,13 +332,25 @@ PROVIDER_CLI_BAD = (
     "or cannot be checked; reinstall it"
 )
 PROVIDER_CLI_BROKEN = "Claude CLI --version failed, timed out or printed no version; reinstall it"
+PROVIDER_CLI_STORED_LOGIN = (
+    "provider CLI: installed (version {version}); logged in with 'ostack-agent login'"
+)
+PROVIDER_CLI_STORED_UNUSABLE = (
+    "the stored provider token is unusable; run 'ostack-agent logout' and 'ostack-agent login'"
+)
 PROVIDER_CLI_NO_LOGIN = (
-    "Claude CLI {version} is not logged in; run 'claude' once as the agent user and log in"
+    "Claude CLI {version} is not logged in; run 'ostack-agent login' as the agent user "
+    "(or run 'claude' once and log in)"
 )
 PROVIDER_CLI_LOGIN_ODD = (
     "Claude CLI {version}: its login file is a symlink, not a regular file "
     "or cannot be checked; log in again"
 )
+#: The answers of :attr:`DoctorIO.token_state` (anything else is unusable).
+TOKEN_PRESENT = "present"  # noqa: S105  # nosec B105  # a state name, not a secret
+TOKEN_ABSENT = "absent"  # noqa: S105  # nosec B105  # a state name, not a secret
+TOKEN_UNUSABLE = "unusable"  # noqa: S105  # nosec B105  # a state name, not a secret
+TOKEN_STATES = (TOKEN_PRESENT, TOKEN_ABSENT, TOKEN_UNUSABLE)
 #: Failing node names shown in the ``nodes`` hint (config order).
 MAX_NODE_NAMES = 5
 NODES_NO_CONFIG = "nodes not checked: config.yaml is invalid"
@@ -394,6 +415,34 @@ class DoctorIO:
     venv_bin: Callable[[], str] = field(default=lambda: launcher.default_venv_bin())
     # One variable of this process's environment (only CONFIG_ENV_VAR is asked).
     getenv: Callable[[str], Optional[str]] = field(default=lambda name: os.environ.get(name))
+    # The state of the ``ostack-agent login`` token: one of TOKEN_STATES.
+    token_state: Callable[[], str] = field(default=lambda: stored_token_state())
+
+
+def stored_token_state() -> str:
+    """:data:`TOKEN_PRESENT`, :data:`TOKEN_ABSENT` or :data:`TOKEN_UNUSABLE`.
+
+    The token of ``ostack-agent login``, read and validated by
+    :func:`ostack_agent.provider_token.load_token` (passwd home, the same
+    rules as ``ostack-agent status`` and chat/ask). The token is dropped
+    here: only the state leaves this function.
+    """
+    try:
+        present = provider_token.load_token() is not None
+    except provider_token.TokenError:
+        return TOKEN_UNUSABLE
+    return TOKEN_PRESENT if present else TOKEN_ABSENT
+
+
+def _token_state(io: DoctorIO) -> str:
+    """``io.token_state()`` checked: anything but :data:`TOKEN_STATES` is unusable."""
+    try:
+        state = io.token_state()
+    except Exception:  # fail closed, the exception text is never shown
+        return TOKEN_UNUSABLE
+    if isinstance(state, str) and state in TOKEN_STATES:
+        return state
+    return TOKEN_UNUSABLE
 
 
 def run_process(
@@ -938,6 +987,13 @@ def check_provider_cli(io: DoctorIO, state: _State) -> CheckResult:
     version = _version(code, out)
     if version is None:
         return CheckResult(name, FAIL, PROVIDER_CLI_BROKEN)
+    # The token of ``ostack-agent login`` comes first: chat/ask use it when
+    # stored and fail closed when it is unusable.
+    token = _token_state(io)
+    if token == TOKEN_UNUSABLE:
+        return CheckResult(name, FAIL, PROVIDER_CLI_STORED_UNUSABLE)
+    if token == TOKEN_PRESENT:
+        return CheckResult(name, PASS, PROVIDER_CLI_STORED_LOGIN.format(version=version))
     credentials = os.path.join(home, CLAUDE_CREDENTIALS_REL)
     try:
         mode = io.lstat_fn(credentials).st_mode  # never opened, never read

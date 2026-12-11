@@ -3854,13 +3854,23 @@ The checks, always in this order:
   `runtime/setup-runtime-user.sh`); not executable, a dangling symlink,
   a failing or timed-out `--version` or output that is not a version:
   `FAIL` with a fixed hint (the output is never shown). Then the login
-  state: `~/.claude/.credentials.json` must exist as a regular file. It is
-  only looked up (`lstat`), never opened or read. When it is missing the
-  line is `WARN` ("not logged in": run `claude` once as the agent user and
-  log in); a symlink or anything other than a regular file is also `WARN`.
-  A `WARN` here does not change the exit code. With the `openai-compat`
-  provider no CLI is used: `PASS` without starting a process (its token
-  state is shown by `ostack-agent status`).
+  state, in this order. First the token stored by `ostack-agent login`
+  (`~/.config/ostack-agent/provider-token`, read and validated exactly as
+  `ostack-agent status` and chat/ask do; the token is never shown): a
+  stored token is `PASS` ("logged in with 'ostack-agent login'", the
+  Claude login file is then not looked at); an unusable token file is
+  `FAIL` (run `ostack-agent logout` and `ostack-agent login`), whatever the
+  Claude login file says, because chat and ask refuse to start with it and
+  never fall back to another login. Without a stored token,
+  `~/.claude/.credentials.json` must exist as a regular file. It is only
+  looked up (`lstat`), never opened or read. When it is missing the line
+  is `WARN` ("not logged in": run `ostack-agent login` as the agent user,
+  or run `claude` once and log in); a symlink or anything other than a
+  regular file is also `WARN`. A `WARN` here does not change the exit
+  code. So `ostack-agent status` "logged in" and this `PASS` agree, as do
+  "stored token unusable" and this `FAIL`. With the `openai-compat`
+  provider no CLI is used and the token is not looked at: `PASS` without
+  starting a process (its token state is shown by `ostack-agent status`).
 - `isolation-overcloudrc`: the agent user cannot open
   `/home/stack/overcloudrc` (the director admin credentials). The file is
   only opened (read-only, no symlink followed, non-blocking) and closed at

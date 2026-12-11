@@ -8,6 +8,15 @@ the commit it was built from.
 
 ## [Unreleased]
 
+### Changed
+- `ostack-agent doctor` `provider-cli` now counts the token stored by
+  `ostack-agent login` as a login: a stored token is `PASS` ("logged in
+  with 'ostack-agent login'") even without `~/.claude/.credentials.json`,
+  an unusable token file is `FAIL` (run `ostack-agent logout` and
+  `ostack-agent login`), matching `ostack-agent status` and chat/ask. The
+  "not logged in" `WARN` now suggests `ostack-agent login`. The token is
+  never shown; the `openai-compat` provider does not look at it.
+
 ### Added
 - The `[osc]` extra now also installs the python-openstackclient plugins
   `osc-placement`, `python-octaviaclient` and `python-heatclient`, so the
