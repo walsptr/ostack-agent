@@ -1,5 +1,5 @@
-STATUS: DONE
-TARGET: M5.4
+STATUS: IN PROGRESS
+TARGET: M5.5
 
 ## Ringkasan
 M0 selesai. Scaffold paket: `pyproject.toml` (src layout, Python >=3.9), CLI typer
@@ -651,6 +651,8 @@ Follow-up M5.4 item 5a (reviewer LOW/Info): (LOW) `ostack info credential a/b` m
 `doctor` `credential-expiry` M5.4 (item 5b) selesai: cek baru tepat setelah `cloud-auth` di `CHECKS`, hanya jalan bila `cloud-auth` PASS (state `cloud_auth` di `_State`; selain itu WARN "not checked" tanpa proses, juga bila home tidak absolut atau tool hilang). Satu proses anak tetap `<venv bin>/ostack info credential --json` (`CREDENTIAL_EXPIRY_ARGS`, env sama persis dengan `cloud-auth`, timeout `CLOUD_AUTH_TIMEOUT`). Parsing ketat: hanya `expires_in_seconds` (int bukan bool) dan `expires_at` `never`/`unknown` bila null; ≤ 0 FAIL, < 86400 WARN, ≥ 86400 PASS dengan sisa waktu diformat lokal (`_format_remaining`, disamakan test dengan `api/credentials.format_remaining` tanpa impor `ostack_agent.api`); never/unknown/exit ≠ 0/timeout/OSError/JSON tidak valid → WARN hint tetap. Tidak ada id/name/`expires_at` mentah di output (test LEAKMARK). README, AGENTS.md, CHANGELOG, DECISIONS diperbarui. 16673 test (9 skip). Semua item M5.4 selesai; planner berikutnya memverifikasi lalu menetapkan `STATUS: DONE`.
 
 Follow-up M5.4 item 5b (reviewer LOW/Info): (LOW) `_format_remaining` salinan `api/credentials.format_remaining` — pindahkan ke modul helper murni tanpa impor API bila format bersama bertambah. (Info) tipe kembalian `_parse_expiry` bisa `Optional[Union[int, str]]`. (Info) `OSError` saat start memakai hint `CLOUD_AUTH_NOT_STARTED`; karena `cloud-auth` baru saja lulus, hint bisa menyebut tool berubah di antara dua cek. Follow-up LOW 5a tetap terbuka (5c opsional).
+
+Uji lab ronde 4 (2026-12-11, manusia + agent): instal bersih dengan `runtime/install.sh` GAGAL di step 2 karena R4-1 (`LC_ALL=C`, Ansible butuh UTF-8); dengan patch locale sementara (hanya di salinan director) langkah 2–7 lulus. Uninstall/remove, upgrade (online dan wheelhouse), doctor, audit, isolasi, `ostack os` (200/403/ditolak), RCA No valid host dan kuota lulus. Laporan `docs/lab-tests/2026-12-11-rhosp17.1-round4.md`. Isu R4-1..R4-14 dan R4-a..R4-e (termasuk keputusan pemilik lab: credential admin dengan read-only ditegakkan ostack-agent) masuk milestone baru M5.5; TARGET M5.5. Urutan yang disarankan: R4-1, R4-e, R4-2, R4-3, lalu Medium, lalu Low.
 
 ## Next task
 - (tidak ada — M5.4 selesai dan terverifikasi, `STATUS: DONE`. Follow-up LOW/Info 5a/5b tetap opsional; milestone berikutnya M6 menunggu manusia menaikkan `TARGET`.)

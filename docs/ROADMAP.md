@@ -804,6 +804,156 @@ protocol changes.
    it has expired.
    Acceptance: tests with a fake clock and credential metadata.
 
+## M5.5 — lab fixes round 4 (from RHOSP 17.1 lab test 4, 2026-12-11)
+Report: `docs/lab-tests/2026-12-11-rhosp17.1-round4.md` (section 7). All items
+are done by the loop after the round-4 report commit (operator decision), each
+with tests and the usual DoD. Suggested order: R4-1, R4-e, R4-2, R4-3, then the
+Medium items, then Low.
+- R4-1 (High): `runtime/install.sh`, `runtime/write-agent-config.sh` and
+  `runtime/write-agent-ssh-trust.sh` set `export LC_ALL=C`; ansible-core 2.14
+  on the RHEL 9 director refuses it ("Ansible requires the locale encoding to
+  be UTF-8; Detected None"), so install.sh steps 2, 3 and 5 can never run.
+  The error is then reported as "ansible-inventory --graph failed; check the
+  inventory file" (misleading). The lab run used a temporary local patch
+  (`LC_ALL=C.UTF-8`, diff in the report).
+  Acceptance: every script that calls ansible / ansible-inventory /
+  ansible-playbook runs it with `C.UTF-8`; the real Ansible error line is
+  shown (not "check the inventory file"); a test runs real ansible-core with
+  the script environment when available (else at least asserts the
+  environment passed to ansible has a UTF-8 `LC_ALL`, never `C`); install.sh
+  and doctor check that a UTF-8 locale (`C.UTF-8`) is available and say so
+  clearly when it is not.
+- R4-e (High, lab owner decision 2026-12-11): admin credential with read-only
+  enforced by ostack-agent (DECISIONS entry required; AGENTS.md section 2/3
+  updated in the same task). Split into loop tasks:
+  1. HTTP guard: an interceptor on the keystoneauth1 Session (in-process) for
+     EVERY ostack request (SDK and `ostack os`): only GET/HEAD; the single
+     exception is POST to the Keystone auth path (`/v3/auth/tokens`, exact
+     match on the identity endpoint). Any other request raises
+     ReadOnlyViolation BEFORE it is sent. Tests with a fake transport:
+     POST/PUT/PATCH/DELETE to nova/neutron/cinder/glance/keystone are refused
+     and never sent; GET passes; auth passes.
+  2. `ostack os` runs python-openstackclient in-process (not a subprocess)
+     so the guard applies; the existing argv guard stays. The
+     `openstack_cli` subprocess fallback is disabled when the credential is
+     admin (the HTTP guard cannot protect it).
+  3. `create-reader-credential.sh --role admin`, which requires
+     `--accept-admin-risk`; the dedicated Keystone user of ostack-agent gets
+     the admin role on the admin project; `--expires-in-days` stays
+     mandatory (short default). README explains the risk honestly.
+  4. `--all-projects` for `ostack info server|volume|port` and
+     `ostack os ... list` (with paging/limit).
+  5. doctor shows the credential role; permanent WARN when admin without
+     server-side access rules. Banner/status: "credential: admin (read-only
+     enforced by ostack-agent)".
+  6. Operator isolation: README + example sudoers that only lets operators
+     run `/home/ostack-agent/venv/bin/ostack-agent` as ostack-agent (no
+     shell, no `runuser -l`); warning: a shell as ostack-agent = cloud admin.
+  7. Skills: drop the reader-403 advice when the credential is admin; still
+     never suggest a write action. The audit log records the credential role
+     per session.
+  Next lab round: admin negative tests (every write path refused by the
+  guard before the API), `--all-projects`, hypervisor/service/agent readable,
+  RCA again.
+- R4-2 (High for network RCA): real `ovn-controller.log` lines use a module
+  with a thread suffix (`...Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK ...`);
+  `normalize._VLOG_RE` only accepts `[A-Za-z0-9_.\-]+` as module, so the
+  lines get no timestamp and `--since` drops them: `ostack logs
+  ovn-controller` is always empty in the lab although the file has lines.
+  Acceptance: vlog modules with `(<thread>)` parsed (fixture from the scrubbed
+  lab line), test that such lines pass `--since`.
+- R4-3 (Medium): the `[osc]` extra installs python-openstackclient only; the
+  cloud has placement, octavia and heat, but osc-placement,
+  python-octaviaclient and python-heatclient are missing, so 22 allowed pairs
+  (resource provider*/trait, loadbalancer*, stack*) fail with "ostack:
+  openstack failed (exit 2)". Add the plugins to `[osc]` (and the
+  wheelhouse) or print "not installed: <plugin>" for an unknown command.
+  Note: with the project reader, placement reads are 403 anyway (lab, via
+  `openstack_cli`), so skills must not depend on them for a reader.
+- R4-4 (Medium): doctor `provider-cli` only looks at
+  `~/.claude/.credentials.json` and ignores the `ostack-agent login` token
+  (`~/.config/ostack-agent/provider-token`): status says "logged in", doctor
+  WARNs "not logged in; run 'claude' once ... and log in" (contradicts the
+  README flow). Acceptance: a stored token counts as logged in; advice names
+  `ostack-agent login`.
+- R4-5 (Medium): a rerun of `install.sh` (README form `--agent-addr ...
+  --skip-credential`) fails at step 5 after ~6 minutes: the config preview
+  and y/N come first, then "config.yaml already exists; nothing written";
+  ssh trust and doctor are skipped. An identical config should be reported
+  "unchanged" (or "exists" checked before preview/prompt) and the run should
+  go on. Low part: install.sh still asks y/N to apply when every `--check`
+  host reports changed=0.
+- R4-6 (Medium): TUI slash-command autocomplete is not discoverable: typing
+  "/" shows nothing (completion exists only on Tab). Show the matching
+  commands while typing "/" (popup or hint line); test.
+- R4-7 (Medium, skill quality; links R3-16): the agent called the `leftover`
+  `ovn-dbs-bundle`/`rabbitmq-bundle` containers a possible cause of DEGRADED
+  and advised "cleaning" them, while DEGRADED came only from a Stopped VIP
+  and leftover optional bundles are deliberately not counted (N-2).
+  `check-control-plane` and `references/rhosp.md` must explain `leftover`
+  lines and that they never decide the verdict; the agent names the lines
+  that decide the verdict. Prompt/skill text locked by tests.
+- R4-a (Medium): one-step login. `ostack-agent login` runs `claude
+  setup-token` (absolute path from the install) in its own pty (stdlib pty,
+  wide window e.g. 1000 columns), strips ANSI, extracts the login URL with a
+  regex and shows it with an ostack-agent message; asks for the
+  "authorization code" (no echo) and forwards it to the pty; captures the
+  token with a regex and stores it as provider-token (600, mktemp → mv,
+  symlink refused). The token never reaches the terminal, logs, audit, argv
+  or a temporary file; the pty buffer is discarded. Timeout 10 minutes,
+  Ctrl-C kills the child; unknown format → clear message + `ostack-agent
+  login --manual` (today's paste flow). Check `claude setup-token --help`;
+  if there is a more stable official option, use it and record it in
+  DECISIONS. Tests with a fake claude: no token leak to stdout/stderr/argv/
+  audit, timeout, cancel, unknown format.
+- R4-b (Medium; R3-9 not finished): the `~/.claude/settings.json` warning
+  fires on `{"autoUpdatesChannel": "stable"}` written by the CLI install
+  (seen in line chat, after leaving the TUI and on `ask` stderr). Warn only
+  for keys that change permissions/behaviour (permissions, hooks, env,
+  apiKeyHelper, ...): a deny-list of dangerous keys instead of an allowlist
+  of safe keys; cosmetic/update keys written by the CLI itself
+  (`autoUpdatesChannel`, `theme`, ...) never warn. Tests per key.
+- R4-c (Medium, UX): text in the TUI cannot be selected/copied (mouse
+  capture for wheel scrolling). Selection mode: a key (e.g. F2) or `/copy`
+  turns mouse capture off temporarily (status bar shows "mode seleksi"), the
+  same key brings wheel scrolling back; keyboard scrolling keeps working.
+  `/copy` can also copy the last answer to the clipboard when the terminal
+  supports OSC 52, fallback: save to a file and show its path. Banner tips
+  mention how to copy (Shift+drag / F2). Pilot test for the toggle.
+- R4-d (Low): line chat: tips printed only once; the banner shows the
+  configured model from the start (not "-" until the first turn), updated
+  in the status when the provider reports it; line-mode spinner visible
+  (spinning text + elapsed time on stderr, erased when the answer starts).
+  Test that the spinner appears while waiting and never on stdout.
+- R4-8 (Low): `remove-runtime-user.sh` leaves `/tmp/claude-<uid>/` and
+  `/tmp/cc-socks/` of the Claude CLI behind (owned by the removed uid; a
+  new ostack-agent with the same uid inherits them). Remove them (fixed
+  paths, owner check, no symlink follow) or list them in the summary.
+- R4-9 (Low): after the first ssh (doctor), OpenSSH `UpdateHostKeys` adds the
+  rsa/ecdsa host keys to `known_hosts` and writes `known_hosts.old`: not
+  TOFU (authenticated channel) but the file is no longer exactly the
+  Ansible-verified set. Add `UpdateHostKeys no` to the managed block; test.
+- R4-10 (Low): `setup-runtime-user.sh` rerun prints the "to add the extras,
+  ... pip install '...[osc,tui]'" hint even when both extras are installed.
+- R4-11 (Low): `create-reader-credential.sh` when the credential exists
+  prints the right line ("already exists; remove it first with --revoke")
+  and then a second, redundant "create failed; ... may exist: check ..."
+  line (one error only, as R3-8).
+- R4-12 (Low): low-volume logs rotated daily (libvirt `virtqemud.log`,
+  `ovn-metadata-agent.log`) are often empty: `ostack logs <svc> --since 3d`
+  prints "(no matching log lines)" without saying the current file is empty
+  and older lines are in `<log>.1`. Read `<log>.1` for `--since` too, or
+  print a note.
+- R4-13 (Low, operator): `ostack os` cannot map a VIP to a service; consider
+  `endpoint list` and `catalog list` in the allowlist (URLs only, redaction
+  tests) and a skill hint to map VIP → endpoint when an `ip-*` resource is
+  Stopped.
+- R4-14 (Low): `make wheelhouse` (`pip download` of the checkout) leaves
+  `src/ostack_agent.egg-info/` in the checkout (git-ignored); its PKG-INFO
+  holds the README, so `test_no_agent_path_references_script` fails on the
+  dev VM afterwards. Build metadata outside the source tree (temporary copy)
+  or remove it after the download; test.
+
 ## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 
