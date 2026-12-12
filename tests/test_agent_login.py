@@ -288,6 +288,110 @@ def test_login_arguments_refused_without_echo(home, monkeypatch, extra, tty):
     assert _tree(home) == []
 
 
+# --------------------------------------------------------------------------
+# login --manual (M5.5 R4-a1): the same paste flow, byte for byte
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stdin_text", [TOKEN + "\n", TOKEN + "\r\n", "\n", "bad token\n"])
+def test_login_manual_from_stdin_is_the_same_flow(home, stdin_text):
+    plain = runner.invoke(agent_cli.app, ["login"], input=stdin_text)
+    tree_plain = _tree(home)
+    provider_token.remove_token(str(home))
+    manual = runner.invoke(agent_cli.app, ["login", "--manual"], input=stdin_text)
+    assert (manual.exit_code, manual.stdout, manual.stderr) == (
+        plain.exit_code,
+        plain.stdout,
+        plain.stderr,
+    )
+    assert _tree(home) == tree_plain
+    _no_token_in(manual)
+
+
+def test_login_manual_from_stdin_saves(home):
+    result = runner.invoke(agent_cli.app, ["login", "--manual"], input=TOKEN + "\n")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == agent_cli.LOGIN_SAVED + "\n"
+    assert result.stderr == ""
+    assert provider_token.load_token(str(home)) == TOKEN
+
+
+def test_login_manual_tty_uses_getpass_and_the_same_hint(home, monkeypatch):
+    prompts = []
+
+    def fake_getpass(prompt):
+        prompts.append(prompt)
+        return TOKEN
+
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "read_hidden", fake_getpass)
+    result = runner.invoke(agent_cli.app, ["login", "--manual"])
+    assert result.exit_code == 0, result.output
+    assert prompts == [agent_cli.LOGIN_PROMPT]
+    assert result.stderr == agent_cli.LOGIN_HINT + "\n"
+    assert result.stdout == agent_cli.LOGIN_SAVED + "\n"
+    _no_token_in(result)
+
+
+@pytest.mark.parametrize("exc", [EOFError, KeyboardInterrupt])
+def test_login_manual_cancel(home, monkeypatch, exc):
+    def cancel(prompt):
+        raise exc()
+
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "read_hidden", cancel)
+    result = runner.invoke(agent_cli.app, ["login", "--manual"])
+    assert result.exit_code == 1
+    assert result.stderr == agent_cli.LOGIN_HINT + "\n" + agent_cli.LOGIN_CANCELLED + "\n"
+    assert _tree(home) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--manual", "--manual"],
+        ["--manual", TOKEN],
+        [TOKEN, "--manual"],
+        ["--manual", f"--token={TOKEN}"],
+        [f"--manual={TOKEN}"],
+        ["--manual="],
+        ["-m"],
+        ["--MANUAL"],
+        ["manual"],
+        ["--", "--manual", TOKEN],
+    ],
+)
+@pytest.mark.parametrize("tty", [False, True])
+def test_login_manual_with_other_arguments_refused_without_echo(home, monkeypatch, extra, tty):
+    monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: tty)
+    monkeypatch.setattr(agent_cli, "_read_token_line", _fail_hard)
+    monkeypatch.setattr(agent_cli.sys, "stdin", _NoRead())
+    result = runner.invoke(agent_cli.app, ["login", *extra])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == agent_cli.LOGIN_NO_ARGUMENTS + "\n"
+    _no_token_in(result)
+    assert _tree(home) == []
+
+
+@pytest.mark.parametrize("marker", ["OSTACK_AGENT_SESSION", "CLAUDECODE"])
+def test_login_manual_nesting_guard(home, monkeypatch, marker):
+    monkeypatch.setenv(marker, "1")
+    monkeypatch.setattr(agent_cli, "stdin_isatty", _fail_hard)
+    result = runner.invoke(agent_cli.app, ["login", "--manual"], input=TOKEN + "\n")
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    _no_token_in(result)
+    assert _tree(home) == []
+
+
+def test_login_help_mentions_manual(home):
+    result = runner.invoke(agent_cli.app, ["login", "--help"])
+    assert result.exit_code == 0
+    assert "--manual" in result.stdout
+    assert _tree(home) == []
+
+
 @pytest.mark.parametrize("extra", [["extra"], [TOKEN], [f"--x={TOKEN}"]])
 def test_logout_arguments_refused_without_echo(home, extra):
     provider_token.save_token(TOKEN, str(home))

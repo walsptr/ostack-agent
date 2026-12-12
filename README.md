@@ -3655,11 +3655,14 @@ echo (after one hint line on stderr), otherwise one line is read from stdin
 (both exit 0). Errors print one fixed line on stderr and exit 1. The token
 is never printed, and neither command reads `config.yaml` or starts a
 process, so they work before the config exists. Inside an agent session
-both refuse to start (exit 1). Neither takes an argument: `ostack-agent
-login <anything>` exits 2 with one fixed line and never echoes the argument
-(paste the token at the prompt or on stdin instead). On a terminal where
-echo cannot be turned off, `login` fails with `ostack-agent: login: cannot
-read the token` instead of reading the token with echo.
+both refuse to start (exit 1). Apart from `login --manual` (below),
+neither takes an argument: `ostack-agent login <anything>` exits 2 with one
+fixed line and never echoes the argument (paste the token at the prompt or
+on stdin instead). On a terminal where echo cannot be turned off, `login`
+fails with `ostack-agent: login: cannot read the token` instead of reading
+the token with echo. `ostack-agent login --manual` is the same paste flow
+(today also the default); it is the only option `login` accepts, at most
+once, and any other argument next to it is refused the same way.
 
 **Whose login this is.** The token belongs to the Claude account of the
 operator who runs `claude setup-token`; every `claude-code` session started

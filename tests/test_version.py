@@ -283,6 +283,7 @@ AGENT_SIDE = (
     "tui",
     "export",
     "provider_token",
+    "setup_token",
     "config_writer",
     "ssh_writer",
     "doctor",

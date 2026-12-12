@@ -338,6 +338,7 @@ FORBIDDEN_PACKAGE_MODULES = (
     "tui",
     "export",
     "provider_token",
+    "setup_token",
     "config_writer",
     "ssh_writer",
     "doctor",

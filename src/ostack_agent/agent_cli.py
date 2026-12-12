@@ -412,6 +412,7 @@ LOGIN_READ_FAILED = f"{PROG}: login: cannot read the token"
 LOGIN_NO_ARGUMENTS = (
     f"{PROG}: login: the token is read from the terminal or stdin, not from arguments"
 )
+LOGIN_MANUAL_OPTION = "--manual"
 LOGOUT_NO_ARGUMENTS = f"{PROG}: logout: takes no arguments"
 LOGGED_OUT = f"{PROG}: logged out"
 NOT_LOGGED_IN = f"{PROG}: not logged in"
@@ -482,10 +483,17 @@ def login(ctx: typer.Context) -> None:
 
     On a terminal it asks for the token without echo; otherwise it reads one
     line from stdin. The token is kept in ~/.config/ostack-agent/provider-token
-    (mode 0600) and is never printed. Needs no config.yaml. Takes no
-    arguments (a token given as an argument is refused, never echoed).
+    (mode 0600) and is never printed. Needs no config.yaml.
+
+    --manual: paste the token by hand (this flow; also the default for now).
+    Takes no other argument (a token given as an argument is refused, never
+    echoed).
     """
-    _refuse_arguments(ctx, LOGIN_NO_ARGUMENTS)
+    # `--manual` (at most once) selects the paste flow, today also the
+    # default; anything else is refused before it can be parsed or echoed.
+    if ctx.args not in ([], [LOGIN_MANUAL_OPTION]):
+        typer.echo(LOGIN_NO_ARGUMENTS, err=True, color=False)
+        raise typer.Exit(code=cli.USAGE_EXIT)
     cli.refuse_nested_session(PROG)
     try:
         if stdin_isatty():

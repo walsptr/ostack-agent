@@ -38,6 +38,7 @@ src/ostack_agent/          Python package, two entry points (below)
   claude_runner.py         runs `claude -p` stream-json (fixed argv, stdin question, deadline/cancel watchdog, always reaped)
   export.py                file writer of `/export`: new .md, O_EXCL|O_NOFOLLOW, mode 0600
   provider_token.py        the other file writer: provider token in ~/.config/ostack-agent (passwd home, 0700/0600, atomic, stdlib)
+  setup_token.py           pure parser of `claude setup-token` output: `clean_output` (bytes <= 256 KiB, ANSI/VT/OSC 8/C1 stripped, linear), `find_login_url` (one https URL on an exact `LOGIN_URL_HOSTS` host), `find_token` (one `sk-ant-` token passing `provider_token.valid_token`); fail closed to None, never raises, no I/O/process/socket
   tripleo_inventory.py     pure: TripleO `ansible-inventory --list` JSON -> config.yaml text (no I/O)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write|check` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup, identical bytes = `unchanged` (no write); `check` read-only prints absent/unchanged/differs; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
@@ -105,7 +106,7 @@ entry point (`ostack chat`/`ask`, `ostack-agent` with or without
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
-`providers/`, `tui/`, `export`, `provider_token`, `config_writer`,
+`providers/`, `tui/`, `export`, `provider_token`, `setup_token`, `config_writer`,
 `ssh_writer`, `doctor` nor `audit`.
 
 `ostack` CLI surface (skills only ever call these):

@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack-agent login --manual`: the existing paste flow (prompt, messages
+  and exit codes unchanged; plain `login` still uses it). `--manual` given
+  twice or next to any other argument exits 2 with the fixed line, never
+  echoing the argument.
+- Internal module `setup_token` (pure, no I/O): finds the login URL and the
+  token in captured `claude setup-token` output after stripping terminal
+  escapes; fails closed (no result) on oversized, ambiguous or unexpected
+  output. Not wired to `login` yet.
 - Full-screen chat (both providers): while the input is a `/` word, one
   grey hint line between the status bar and the input lists the matching
   slash commands (`/` all of them, `/e` -> `/export /exit`) followed by
