@@ -1348,3 +1348,14 @@ def test_readme_documents_the_script():
     manual = text.index("Manual steps (reference)")
     assert start < manual
     assert KEYSCAN not in text[:manual]
+
+
+def test_readme_documents_update_host_keys_no():
+    """R4-9: the block, the manual example and the upgrade note."""
+    text = _step5()
+    manual = text.index("Manual steps (reference)")
+    assert "`BatchMode`, `UpdateHostKeys no`" in text[:manual]
+    assert "managed block replaced" in text[:manual]
+    assert "-o UpdateHostKeys=no" in text[:manual]
+    assert "IdentitiesOnly yes UpdateHostKeys no" in text[manual:]
+    assert "known_hosts.old" in text[manual:]

@@ -134,6 +134,8 @@ ostack_ssh_options:
   - PermitLocalCommand=no
   - "-o"
   - RequestTTY=no
+  - "-o"
+  - UpdateHostKeys=no
 # The "version" line of the wrapper (protocol version 2).
 ostack_wrapper_version_output: ostack-node-wrapper 2
 # Opt-out when the agent host is not the Ansible control node: the ssh check

@@ -60,6 +60,8 @@ EXPECTED_OPTS = [
     "PermitLocalCommand=no",
     "-o",
     "RequestTTY=no",
+    "-o",
+    "UpdateHostKeys=no",
 ]
 
 
@@ -1425,6 +1427,35 @@ def test_version_command_and_argv():
     expected = ["ssh", *EXPECTED_OPTS, "-l", "ostack-ro", "--", "compute-0.example.test"]
     assert argv == expected + ["version"]
     assert ssh_argv(N1, None, "version") == ["ssh", *EXPECTED_OPTS, "--", "192.0.2.21", "version"]
+
+
+def _host_key_options(argv):
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-o" and "HostKey" in argv[i + 1]]
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        tail_command("nova-compute"),
+        grep_req_command("nova-compute", "req-" + "0" * 8 + "-0000-0000-0000-" + "0" * 12),
+        rhosp.check_command("uptime"),
+        rhosp.cp_command("pacemaker"),
+        rhosp.version_command(),
+    ],
+)
+@pytest.mark.parametrize("user", ["ostack-ro", None])
+def test_every_wrapper_request_disables_update_host_keys(remote, user):
+    """R4-9: ssh never learns extra host key types nor writes known_hosts.old."""
+    argv = ssh_argv(N1, user, remote)
+    assert argv[: 1 + len(EXPECTED_OPTS)] == ["ssh", *EXPECTED_OPTS]
+    assert _host_key_options(argv) == ["StrictHostKeyChecking=yes", "UpdateHostKeys=no"]
+    assert argv.count("UpdateHostKeys=no") == 1
+    assert not any("UserKnownHostsFile" in a or "accept-new" in a for a in argv)
+    assert "BatchMode=yes" in argv
+
+
+def test_ssh_options_order_is_fixed():
+    assert rhosp.SSH_OPTIONS[-4:] == ("-o", "RequestTTY=no", "-o", "UpdateHostKeys=no")
 
 
 @pytest.mark.parametrize(

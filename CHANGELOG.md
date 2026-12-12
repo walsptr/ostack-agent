@@ -118,6 +118,16 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- ssh to the nodes no longer lets OpenSSH update `known_hosts`: the managed
+  `~/.ssh/config` block of `ssh_writer` has `UpdateHostKeys no` in every
+  `Host` entry, and the adapter `SSH_OPTIONS` (every wrapper request, the
+  `doctor` `version` check) and `ostack_ssh_options` of the node installer
+  end with `-o UpdateHostKeys=no`. After the first connection
+  `known_hosts` used to gain the nodes' rsa/ecdsa keys and a
+  `known_hosts.old`; it now stays exactly the verified ed25519 keys. A
+  block written by an older version is replaced once (the first rerun of
+  `write-agent-ssh-trust.sh` shows `managed block replaced` and asks for
+  confirmation); keys or `known_hosts.old` already written are not removed.
 - `runtime/remove-runtime-user.sh` also removes the Claude CLI temporary
   directories `/tmp/claude-<uid>` and `/tmp/cc-socks` of the removed user,
   so a new `ostack-agent` with the same uid does not inherit them. Only

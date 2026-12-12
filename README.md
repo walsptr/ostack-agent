@@ -1220,7 +1220,7 @@ other answer of the check fails closed (exit 1). The lines are then piped to
 (`sudo -n /usr/sbin/runuser`), which shows the keys to add and the managed
 `~/.ssh/config` block (`User ostack-ro`, `IdentityFile
 ~/.ssh/id_ed25519_ostack_ro`, `IdentitiesOnly`, `StrictHostKeyChecking`,
-`BatchMode`). A conflict (another key or another `Host`/`Match` entry for a
+`BatchMode`, `UpdateHostKeys no`). A conflict (another key or another `Host`/`Match` entry for a
 node address) stops the script without a prompt: check it by hand, the
 writer never replaces a key. Otherwise the script asks for confirmation on
 the terminal (only `y`/`yes` continues; there is no option to skip it) and
@@ -1231,6 +1231,18 @@ already present and an unchanged block are left as they are. Exit 0 =
 written or already up to date, 1 = failed, conflict or not confirmed, 2 = usage error (argument
 values are never echoed) or wrong user.
 
+Upgrade note: a block written by an older version has no `UpdateHostKeys no`
+line, so the first rerun of `write-agent-ssh-trust.sh` (or of `install.sh`)
+after the upgrade shows the preview `~/.ssh/config: managed block replaced`
+and asks for confirmation once; later reruns are `already up to date`.
+`UpdateHostKeys no` (in the block and as `-o UpdateHostKeys=no` on every ssh
+call of the adapter, `doctor` and the installer check) stops OpenSSH from
+adding the nodes' rsa/ecdsa host keys to `known_hosts` after a connection and
+from writing `known_hosts.old`, so `known_hosts` stays exactly the verified
+ed25519 keys. Extra rsa/ecdsa lines or a `known_hosts.old` written by an
+older version are not removed automatically: after checking them, delete
+them by hand.
+
 #### Manual steps (reference)
 
 Tell ssh to use the key for the node addresses in `~/.ssh/config` of
@@ -1240,7 +1252,12 @@ Tell ssh to use the key for the node addresses in `~/.ssh/config` of
 Host 192.0.2.*
     IdentityFile ~/.ssh/id_ed25519_ostack_ro
     IdentitiesOnly yes
+    UpdateHostKeys no
 ```
+
+`UpdateHostKeys no` keeps ssh from adding the nodes' other host keys
+(rsa/ecdsa) to `known_hosts` and from writing `known_hosts.old` after a
+connection, so the file keeps only the ed25519 keys you verified.
 
 The adapter calls ssh with `BatchMode=yes` and `StrictHostKeyChecking=yes`
 and `ssh_user: ostack-ro`, so there is never a prompt: the host keys of all

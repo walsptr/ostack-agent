@@ -292,6 +292,7 @@ def test_render_block_exact():
         "    IdentitiesOnly yes\n"
         "    StrictHostKeyChecking yes\n"
         "    BatchMode yes\n"
+        "    UpdateHostKeys no\n"
     )
     assert block == (
         BEGIN_MARKER
@@ -371,6 +372,48 @@ def test_config_replace_in_place_and_unchanged():
     assert again.text == result.text
 
 
+FIXTURES = Path(__file__).parent / "fixtures" / "rhosp" / "ssh"
+
+
+def _old_block(addresses):
+    """The managed block as rendered before R4-9 (no UpdateHostKeys line)."""
+    return render_ssh_config_block(addresses).replace("    UpdateHostKeys no\n", "")
+
+
+def test_render_block_every_host_disables_update_host_keys():
+    lines = render_ssh_config_block([A1, A2, V6]).split("\n")
+    hosts = [i for i, line in enumerate(lines) if line.startswith("Host ")]
+    assert len(hosts) == 3
+    for index in hosts:
+        assert lines[index + 5 : index + 7] == ["    BatchMode yes", "    UpdateHostKeys no"]
+    assert lines.count("    UpdateHostKeys no") == 3
+    assert lines.count("    StrictHostKeyChecking yes") == 3
+    assert not [line for line in lines if "UserKnownHostsFile" in line]
+
+
+def test_old_block_is_not_a_valid_block_argument():
+    old = _old_block([A1, A2])
+    assert old != render_ssh_config_block([A1, A2])
+    with pytest.raises(SshTrustError):
+        merge_ssh_config("", old)
+
+
+def test_old_block_in_the_fixture_is_replaced_outside_byte_identical():
+    existing = (FIXTURES / "config").read_text(encoding="ascii")
+    assert "UpdateHostKeys" not in existing
+    old = _old_block([A1])
+    assert old in existing
+    start = existing.index(old)
+    result = merge_ssh_config(existing, BLOCK)
+    assert result.action == "replaced"
+    assert result.text == existing[:start] + BLOCK + existing[start + len(old) :]
+    assert result.conflicts == ()
+    same_hosts = merge_ssh_config(existing, render_ssh_config_block([A1]))
+    assert same_hosts.action == "replaced"
+    again = merge_ssh_config(result.text, BLOCK)
+    assert again.action == "unchanged" and again.text == result.text
+
+
 def test_config_idempotent_after_append():
     first = merge_ssh_config("Host x\n", BLOCK)
     second = merge_ssh_config(first.text, BLOCK)
@@ -420,7 +463,7 @@ def test_config_conflict_after_block_and_negation():
     existing = BLOCK + f"Host 192.0.2.* !{A1}\n    Port 2222\n"
     result = merge_ssh_config(existing, BLOCK)
     assert result.action == "unchanged"
-    assert result.conflicts == (Conflict(A2, st.REASON_HOST, 15),)
+    assert result.conflicts == (Conflict(A2, st.REASON_HOST, 17),)
     assert result.warnings == ()
 
 

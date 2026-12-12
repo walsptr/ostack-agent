@@ -106,6 +106,8 @@ SSH_OPTIONS = (
     "PermitLocalCommand=no",
     "-o",
     "RequestTTY=no",
+    "-o",
+    "UpdateHostKeys=no",
 )
 SSH_TIMEOUT = 60  # seconds per node, whole ssh invocation
 

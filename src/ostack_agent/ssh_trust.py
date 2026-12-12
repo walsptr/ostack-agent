@@ -11,7 +11,8 @@ existing files, shows the result and asks for confirmation.
   existing line byte-identical. A different or revoked key for a node address
   is reported as a conflict and never replaced here.
 * :func:`render_ssh_config_block` / :func:`merge_ssh_config` build and place
-  one marked block (``Host <addr>`` per node) in ``~/.ssh/config``. The block
+  one marked block (``Host <addr>`` per node, ``UpdateHostKeys no`` so ssh
+  never adds other host key types) in ``~/.ssh/config``. The block
   is appended at the END of a file without one, so global options at the top
   of the file never move into one of our ``Host`` sections; other ``Host`` /
   ``Match`` lines for the node addresses are reported as conflicts, and
@@ -383,6 +384,10 @@ def render_ssh_config_block(
             "    IdentitiesOnly yes",
             "    StrictHostKeyChecking yes",
             "    BatchMode yes",
+            # OpenSSH must not add other host key types (rsa/ecdsa) learned
+            # after authentication, nor write known_hosts.old: known_hosts
+            # stays exactly the verified ssh-ed25519 set.
+            "    UpdateHostKeys no",
         ]
     lines.append(END_MARKER)
     return "\n".join(lines) + "\n"

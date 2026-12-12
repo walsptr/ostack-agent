@@ -717,6 +717,33 @@ def test_check_without_ssh_dir_is_differs_and_creates_nothing(home):
     assert not _ssh(home).exists()
 
 
+def test_check_old_block_is_differs_then_write_upgrades_it(home):
+    """R4-9: a block written before ``UpdateHostKeys no`` is replaced once."""
+    old_block = BLOCK.replace(b"    UpdateHostKeys no\n", b"")
+    assert old_block != BLOCK
+    head = b"Host bastion\n    User operator\n"
+    tail = b"Host other-*\n    User someone\n"
+    _setup(home, known_hosts=KEYS, config=head + old_block + tail)
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (0, "differs\n", "")
+    assert _snapshot(home) == before
+    code, out, err = _run(["preview"], home=home)
+    assert code == 0 and err == ""
+    assert "~/.ssh/config: managed block replaced\n" in out
+    code, out, err = _run(["write"], home=home)
+    assert code == 0, err
+    assert out == (
+        "ssh writer: unchanged ~/.ssh/known_hosts\n"
+        "ssh writer: updated ~/.ssh/config (managed block replaced)\n"
+        f"ssh writer: the previous file is kept as ~/.ssh/config.bak.{STAMP}\n"
+    )
+    assert _kh(home).read_bytes() == KEYS
+    assert _cfg(home).read_bytes() == head + BLOCK + tail
+    code, out, err = _run(["check"], home=home, now=LATER)
+    assert (code, out, err) == (0, "unchanged\n", "")
+
+
 @pytest.mark.parametrize("missing", ["known_hosts", "config"])
 def test_check_with_one_file_missing_is_differs(home, missing):
     assert _run(["write"], home=home)[0] == 0
