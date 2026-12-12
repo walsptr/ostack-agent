@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser: more frame characters (not wired to `login` yet).
+  A token or login URL wrapped inside an ASCII box (`| ... |`, `+----+`
+  borders), block elements (U+2580-U+259F) or arrows (U+2190-U+21FF), or
+  followed by a Unicode space (NBSP, U+2000-U+200A, U+3000, ...) before the
+  line end, or continued on a line that starts with one, is now refused,
+  never cut short. A whole value in a one-line ASCII box followed by a
+  `+----+` border is refused too (login will fall back to `--manual`);
+  nothing refused before is accepted now. A wrapped login URL now makes
+  the whole result empty even when another valid URL is printed.
 - `setup_token` parser hardening (not wired to `login` yet): a token or
   login URL that looks wrapped onto the next line is refused, never cut
   short or joined, also when the next line is indented (spaces or tabs) or

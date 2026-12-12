@@ -59,13 +59,32 @@ _URL_DELIMITERS = frozenset(" \t\n\r\x0b\x0c\"'<>()`{}|\\^")
 _URL_LINE_RE = re.compile(rf"[{_URL_CHARS}]+")
 _URL_PREFIX = "https://"
 
-# Box-drawing characters (U+2500..U+257F) a terminal UI may draw around text.
-_BOX_CHARS = "".join(chr(code) for code in range(0x2500, 0x2580))
-# What is stripped from both ends of the line after a candidate before it is
-# compared with the rest of a wrapped value: spaces, tabs and box drawing.
-_EDGE_CHARS = " \t" + _BOX_CHARS
-_GAP_CHARS = frozenset(" \t")
-_BOX_SET = frozenset(_BOX_CHARS)
+# "Frame" characters a terminal UI may draw around text: box drawing
+# (U+2500..U+257F), block elements (U+2580..U+259F), arrows (U+2190..U+21FF)
+# and the ASCII box characters "|" and "+". "-", "=" and "_" are left out on
+# purpose: they are token/URL characters, and a "+---+" border is already a
+# line of token characters once its "+" corners are stripped (fail closed).
+FRAME_CHARS = frozenset(
+    [chr(code) for code in range(0x2500, 0x2580)]
+    + [chr(code) for code in range(0x2580, 0x25A0)]
+    + [chr(code) for code in range(0x2190, 0x2200)]
+    + ["|", "+"]
+)
+# "Gap" characters between a candidate and a frame or the end of its line:
+# space, tab and the Unicode spaces a terminal UI may print (NBSP, OGHAM
+# SPACE MARK, EN QUAD..HAIR SPACE, NARROW NBSP, MEDIUM MATHEMATICAL SPACE,
+# IDEOGRAPHIC SPACE).
+GAP_CHARS = frozenset(
+    [" ", "\t", "\u00a0", "\u1680", "\u202f", "\u205f", "\u3000"]
+    + [chr(code) for code in range(0x2000, 0x200B)]
+)
+# What is stripped from both ends of the line after a suspect candidate
+# before it is compared with the rest of a wrapped value: gap and frame.
+_EDGE_CHARS = "".join(sorted(GAP_CHARS | FRAME_CHARS))
+# The narrower strip of R4-a2d (spaces, tabs, box drawing), also tried so
+# the wider strip never accepts a value the narrower one refused (a line of
+# "+" only, or a "+" in front of the prefix).
+_BOX_EDGE_CHARS = " \t" + "".join(chr(code) for code in range(0x2500, 0x2580))
 
 # Characters of a token, the same set as provider_token.valid_token.
 _TOKEN_CHARS = r"A-Za-z0-9._~+/=\-"  # noqa: S105  # nosec B105  # a character class
@@ -194,11 +213,11 @@ def find_login_url(text: object) -> Optional[str]:
     (``"'<>()`{}|\\^``); a candidate followed by anything else (a non-ASCII
     or control character) is ignored like any other refused candidate, never
     cut short. A candidate that looks wrapped (see :class:`_WrapCheck`: the
-    next line, stripped of spaces, tabs and box drawing, is made of URL
-    characters only and does not start with ``https://``) is ignored the
-    same way, so a one-word line right after the URL refuses it too (fail
-    closed). The same URL seen twice counts once; no URL or more than one
-    different URL gives ``None``.
+    next line, stripped of gap and frame characters, is made of URL
+    characters only and does not start with ``https://``) makes the result
+    ``None``, whatever other URL is found, so a one-word line right after
+    the URL refuses it too (fail closed). The same URL seen twice counts
+    once; no URL or more than one different URL gives ``None``.
     """
     if not isinstance(text, str):
         return None
@@ -211,7 +230,7 @@ def find_login_url(text: object) -> Optional[str]:
             if end < size and text[end] not in _URL_DELIMITERS:
                 continue
             if wrap.wrapped(end):
-                continue
+                return None
             url = match.group(0).rstrip(_URL_TRAILING_PUNCT)
             if _url_ok(url):
                 found.add(url)
@@ -225,13 +244,16 @@ def find_login_url(text: object) -> Optional[str]:
 class _WrapCheck:
     """Says whether a candidate ending at a position may go on on the next line.
 
-    A candidate is suspect when it is followed, after optional spaces or
-    tabs, by ``\\n`` or by a box-drawing character (U+2500..U+257F, a
-    candidate drawn inside a box). A suspect candidate is wrapped when the
-    next line, with spaces, tabs and box-drawing characters stripped from
-    both ends, is not empty, does not start with ``own_prefix`` (such a line
-    is a candidate of its own, checked on its own) and is made of ``line_re``
-    characters only.
+    A candidate is suspect when it is followed, after optional gap
+    characters (:data:`GAP_CHARS`: space, tab, Unicode spaces), by ``\\n``
+    or by a frame character (:data:`FRAME_CHARS`: box drawing, block
+    elements, arrows, ASCII ``|`` and ``+``; a candidate drawn inside a
+    box). A suspect candidate is wrapped when the next line, with gap and
+    frame characters stripped from both ends, is not empty, does not start
+    with ``own_prefix`` (such a line is a candidate of its own, checked on
+    its own) and is made of ``line_re`` characters only. The same test is
+    also made on the line stripped of spaces, tabs and box drawing only, so
+    the wider strip only ever refuses more (fail closed).
 
     Candidates must be given in increasing order. The answer for one line
     is kept, so every line is looked at once as "the next line" and once
@@ -249,12 +271,12 @@ class _WrapCheck:
         text = self._text
         size = len(text)
         pos = end
-        while pos < size and text[pos] in _GAP_CHARS:
+        while pos < size and text[pos] in GAP_CHARS:
             pos += 1
         if pos >= size:
             return False
         ch = text[pos]
-        if ch != "\n" and ch not in _BOX_SET:
+        if ch != "\n" and ch not in FRAME_CHARS:
             return False
         if pos <= self._newline:
             return self._result  # same line as the previous suspect candidate
@@ -265,14 +287,19 @@ class _WrapCheck:
             return False
         start = newline + 1
         stop = text.find("\n", start)
-        line = text[start : size if stop == -1 else stop].strip(_EDGE_CHARS)
+        line = text[start : size if stop == -1 else stop]
         self._newline = newline
-        self._result = (
+        self._result = self._rest_like(line.strip(_EDGE_CHARS)) or self._rest_like(
+            line.strip(_BOX_EDGE_CHARS)
+        )
+        return self._result
+
+    def _rest_like(self, line: str) -> bool:
+        return (
             bool(line)
             and not line.startswith(self._own_prefix)
             and self._line_re.fullmatch(line) is not None
         )
-        return self._result
 
 
 def find_token(text: object) -> Optional[str]:

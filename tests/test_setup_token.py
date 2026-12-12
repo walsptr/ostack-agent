@@ -403,11 +403,31 @@ def test_wrapped_url_is_refused(text):
     assert st.find_login_url(text) is None
 
 
-def test_wrapped_url_is_ignored_not_cut():
-    # Refused like any other candidate: a whole URL elsewhere still counts.
+def test_wrapped_url_makes_the_result_none():
+    # R4-a2e: a wrapped candidate is never cut and never skipped in favour of
+    # another URL; the whole result is None (fail closed, like ambiguity).
     other = "https://claude.com/oauth/authorize?x=1"
-    assert st.find_login_url(f"{URL_HEAD}\n{URL_REST}\n\nor {other} here\n") == other
+    assert st.find_login_url(f"{URL_HEAD}\n{URL_REST}\n\nor {other} here\n") is None
+    assert st.find_login_url(f"or {other} here\n{URL_HEAD}\n{URL_REST}\n") is None
     assert st.find_login_url(f"{URL_HEAD}\n{URL_REST}\n") is None
+    # A wrapped candidate on a host that is not allowed refuses too.
+    assert st.find_login_url(f"{other} here\nhttps://example.com/a\nrest\n") is None
+
+
+def test_wider_gap_never_turns_ambiguity_into_a_result():
+    # Tester reproducer: before R4-a2e two different URLs = None; the second
+    # now looks wrapped (NBSP stripped, "=" is a URL character) and must not
+    # leave the first one as the answer.
+    text = (
+        "https://claude.ai/oauth/author\nDone.sk-ant- "
+        "https://claude.ai/oauth/authorize?code=true&client_id=x&state=y\n\xa0="
+    )
+    assert st.find_login_url(text) is None
+    assert st.find_login_url(st.clean_output(text.encode("utf-8"))) is None
+    # Token analog: find_token already returns None on any wrapped candidate.
+    token_text = f"{TOKEN} done\nDone. {LONG_TOKEN}\n\xa0="
+    assert st.find_token(token_text) is None
+    assert st.find_token(f"{LONG_TOKEN}\n\xa0=\n{LONG_TOKEN} ok\n") is None
 
 
 @pytest.mark.parametrize(
@@ -504,6 +524,154 @@ def test_wrapped_values_never_leak_in_exceptions_or_repr():
             assert "LEAKMARK" not in repr(result)
     for name in dir(st):
         assert "LEAKMARK" not in repr(getattr(st, name))
+
+
+# --------------------------------------------------------------------------
+# more frame and gap characters (R4-a2e): ASCII box, blocks, arrows, Unicode
+# spaces; only ever more fail closed
+# --------------------------------------------------------------------------
+
+
+def test_frame_and_gap_sets_are_locked():
+    expected_frame = (
+        {chr(c) for c in range(0x2500, 0x2580)}
+        | {chr(c) for c in range(0x2580, 0x25A0)}
+        | {chr(c) for c in range(0x2190, 0x2200)}
+        | {"|", "+"}
+    )
+    assert st.FRAME_CHARS == expected_frame
+    expected_gap = {" ", "\t", "\u00a0", "\u1680", "\u202f", "\u205f", "\u3000"} | {
+        chr(c) for c in range(0x2000, 0x200B)
+    }
+    assert st.GAP_CHARS == expected_gap
+    assert isinstance(st.FRAME_CHARS, frozenset) and isinstance(st.GAP_CHARS, frozenset)
+    # "-", "=", "_" and every token/URL character except "+" stay out of the frame.
+    for ch in "-=_" + "abcXYZ019.~/:?#[]@!$&*,;%":
+        assert ch not in st.FRAME_CHARS
+    token_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-")
+    assert st.FRAME_CHARS & token_chars == {"+"}
+    assert not st.GAP_CHARS & st.FRAME_CHARS
+    assert "\n" not in st.GAP_CHARS and "\n" not in st.FRAME_CHARS
+
+
+T_HEAD, T_REST = LONG_TOKEN[:40], LONG_TOKEN[40:]
+ASCII_BORDER = "+" + "-" * 60 + "+"
+NBSP = "\u00a0"
+EM_SPACE = "\u2003"
+IDEO_SPACE = "\u3000"
+
+
+def _layouts(head, rest):
+    return [
+        # ASCII box
+        f"| {head} |\n| {rest} |\n",
+        f"|{head}|\n|{rest}|\n",
+        # ASCII border above/below a wrapped ASCII box
+        f"{ASCII_BORDER}\n| {head} |\n| {rest} |\n{ASCII_BORDER}\n",
+        # block elements
+        f"\u258c {head} \u2590\n\u258c {rest} \u2590\n",
+        f"\u2588{head}\u2588\n\u2588{rest}\u2588\n",
+        # arrow border
+        f"\u2192 {head} \u2190\n\u2192 {rest} \u2190\n",
+        f"{head}\u21b5\n{rest}\n",
+        # Unicode spaces between the candidate and the newline
+        f"{head}{NBSP}\n{rest}\n",
+        f"{head}{IDEO_SPACE}\n{rest}\n",
+        f"{head} {NBSP}{IDEO_SPACE}\t\n{rest}\n",
+        # continuation line starting with Unicode spaces
+        f"{head}\n{NBSP}{rest}\n",
+        f"{head}\n{EM_SPACE}{EM_SPACE}{rest}{NBSP}\n",
+    ]
+
+
+@pytest.mark.parametrize("index", range(len(_layouts("h", "r"))))
+def test_new_frame_layouts_refuse_a_wrapped_token(index):
+    text = _layouts(T_HEAD, T_REST)[index]
+    assert provider_token.valid_token(T_HEAD)
+    assert st.find_token(text) is None
+
+
+@pytest.mark.parametrize("index", range(len(_layouts("h", "r"))))
+def test_new_frame_layouts_refuse_a_wrapped_url(index):
+    text = _layouts(URL_HEAD, URL_REST)[index]
+    assert st.find_login_url(text) is None
+
+
+@pytest.mark.parametrize("value,func", [(LONG_TOKEN, st.find_token), (URL, st.find_login_url)])
+def test_new_frame_characters_keep_the_usual_layouts(value, func):
+    # Whole value on one box-drawing line.
+    assert func(f"{BOX_TOP}\n{V} {value} {V}\n{BOX_BOTTOM}\n") == value
+    assert func(f"{V} {value} {V}\n{V}{' ' * 10}{V}\n") == value
+    # Followed by an empty line, a sentence with spaces, the end of the text.
+    assert func(f"{value}\n\nStore it safely.\n") == value
+    assert func(f"{value}\n{NBSP}\nDone.") == value
+    assert func(f"{value}\nStore this value securely.\n") == value
+    assert func(f"{value}\n  Paste code here if prompted > ") == value
+    assert func(value) == value
+    assert func(f"{value} ") == value
+    # A box of new frame characters closing after a whole value.
+    assert func(f"\u258c {value} \u2590\n\u2580\u2580\u2580\u2580\n") == value
+    assert func(f"| {value} |\n|{' ' * 10}|\n") == value
+    assert func(f"\u2192 {value}\n\u2190\u2190\u2190\n") == value
+
+
+def test_url_in_a_one_line_box_drawing_box_with_its_closing_box_is_kept():
+    assert st.find_login_url(f"{V} {URL} {V}\n{BOX_BOTTOM}\n") == URL
+    assert st.find_login_url(f"{BOX_TOP}\n{V} {URL} {V}\n{BOX_BOTTOM}\n\n") == URL
+
+
+def test_ascii_border_after_a_one_line_ascii_box_is_fail_closed():
+    # Documented false positive (docs/DECISIONS.md): "+" is stripped and
+    # "----" is a line of token/URL characters, so it looks like a wrapped
+    # rest: None, login falls back to --manual.
+    assert st.find_token(f"| {LONG_TOKEN} |\n{ASCII_BORDER}\n") is None
+    assert st.find_login_url(f"| {URL} |\n{ASCII_BORDER}\n") is None
+    assert st.find_token(f"{ASCII_BORDER}\n| {LONG_TOKEN} |\n{ASCII_BORDER}\n") is None
+    assert st.find_login_url(f"{ASCII_BORDER}\n| {URL} |\n{ASCII_BORDER}\n") is None
+
+
+@pytest.mark.parametrize("value,func", [(LONG_TOKEN, st.find_token), (URL, st.find_login_url)])
+def test_wider_strip_never_accepts_what_the_narrow_one_refused(value, func):
+    # A line of "+" only, or "+" in front of the own prefix, was a wrapped
+    # rest before R4-a2e; it still is.
+    assert func(f"{value}\n+\n") is None
+    assert func(f"{value}\n  ++  \n") is None
+    prefix = st.TOKEN_PREFIX if func is st.find_token else "https://"
+    assert func(f"{value}\n+{prefix}abc\n") is None
+
+
+def test_new_frame_layouts_never_raise_or_leak():
+    for text in _layouts(T_HEAD, T_REST) + _layouts(URL_HEAD, URL_REST):
+        for func in (st.find_token, st.find_login_url):
+            try:
+                result = func(text)
+            except Exception as exc:  # pragma: no cover - must not happen
+                assert "LEAKMARK" not in str(exc) and "LEAKMARK" not in repr(exc)
+                raise
+            assert result is None
+            assert "LEAKMARK" not in repr(result)
+    for name in dir(st):
+        assert "LEAKMARK" not in repr(getattr(st, name))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"| {TOKEN} |\n| {'a' * 40} |\n",
+        f"{ASCII_BORDER}\n| {URL} |\n{ASCII_BORDER}\n",
+        f"{TOKEN}{NBSP}\u2590 " * 20 + "\n" + IDEO_SPACE + "b" * 200 + "\n",
+        f"\u2192 {URL} \u2190" * 20 + "\n" + "+" * 200 + "\n",
+        f"sk-ant-{NBSP}+https://claude.ai/ \u2588\n",
+        ("|+" + NBSP) * 100 + "\n",
+    ],
+)
+def test_new_frame_wrap_checks_are_linear(unit):
+    text = _pathological(unit)
+    assert st.MAX_SCAN_BYTES - 2048 < len(text.encode("utf-8")) <= st.MAX_SCAN_BYTES
+    start = time.monotonic()
+    st.find_token(text)
+    st.find_login_url(text)
+    assert time.monotonic() - start < 1.0
 
 
 def test_token_after_cleaning_escapes():
