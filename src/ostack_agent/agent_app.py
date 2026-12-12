@@ -35,11 +35,14 @@ Output (line based, no TUI), the same for ``ask`` and every ``chat`` turn:
   with exit code 1 and no traceback.
 
 ``chat`` (both providers) first writes the launch banner on stderr, once,
-before :data:`CHAT_READY` (:func:`chat_banner`: the lines of
+before the first prompt (:func:`chat_banner`: the lines of
 :func:`ostack_agent.tui.banner.banner_lines` with the redacted
 :func:`ostack_agent.tui.view.status_line`, :data:`LINE_TIPS` and the width
-of the stderr terminal, :data:`BANNER_FALLBACK_COLUMNS` when unknown); stdout
-never gets it, ``ask`` and ``eval`` never print it. Right after the status
+of the stderr terminal, :data:`BANNER_FALLBACK_COLUMNS` when unknown); its
+:data:`LINE_TIPS` line is the one tips line of the chat. stdout never gets
+it, ``ask`` and ``eval`` never print it. The status line shows the
+configured ``agent.model``; a claude-code chat without one shows the fixed
+:data:`CLAUDE_MODEL_CHOSEN` (as ``ostack-agent status``). Right after the status
 line it has one ``credential:`` line (:func:`credential_line` of
 :func:`chat_credential_role`): the role class of the cloud credential from
 ONE call of :data:`credential_probe` per chat (default
@@ -113,7 +116,11 @@ turn that completed (a failed, timed out or interrupted turn, or one whose
 ``/clear`` (forget the session id and the shown history: the next turn
 starts a new conversation), ``/export [FILE.md]``, ``/model`` (static:
 the model reported by ``claude`` or ``-`` and a fixed line that the Claude
-CLI chooses it; no process is started), ``/exit``, ``/quit``.
+CLI chooses it; no process is started), ``/exit``, ``/quit``. After a turn
+in which the model reported by ``claude`` is first known or differs from
+the one last shown, one :data:`MODEL_LINE` (cleaned, redacted, path
+aliases applied) is written on stderr; the same model again writes
+nothing. The spinner of a turn is stopped before its answer is printed.
 ``/export`` writes what the chat showed, with the same file and path rules
 as above: per turn the question, each tool call (the parser's cleaned,
 redacted input summary), each tool result (``status: ok|error`` and the
@@ -356,8 +363,7 @@ AUDIT_QUESTION_FAILED = f"{PROG}: audit log unavailable; question not sent"
 AUDIT_TOOL_FAILED = f"{PROG}: audit log unavailable; turn stopped"
 # The stop message of a claude-code turn ended by a failed ``tool`` record.
 AUDIT_STOP_MESSAGE = "audit log unavailable"
-CHAT_READY = f"{PROG}: type /help for commands, /exit to leave"
-# The tips line of the line-based chat banner.
+# The tips line of the line-based chat banner: the one tips line of the chat.
 LINE_TIPS = "/help for commands, /exit to leave"
 # The banner width when the width of the stderr terminal is unknown.
 BANNER_FALLBACK_COLUMNS = 80
@@ -374,6 +380,9 @@ MODEL_LINE = "model: {model}"
 MODELS_LINE = "available: {models}"
 MODEL_SET = f"{PROG}: model set to {{model}}"
 UNKNOWN_MODEL = f"{PROG}: unknown model (type /model to list)"
+# The model value of a claude-code chat banner (and of ``ostack-agent
+# status``) when agent.model is not set: claude chooses it.
+CLAUDE_MODEL_CHOSEN = "chosen by the Claude CLI"
 CLAUDE_MODEL_FIXED = f"{PROG}: the model is chosen by the Claude CLI and cannot be changed here"
 # The longest printed model list (agent.models holds at most 16 names of at
 # most 128 characters).
@@ -795,6 +804,16 @@ def turn_spinner(console: Console, factory: Optional[SpinnerFactory]) -> Iterato
     finally:
         spinner.stop()
         console.spinner = None
+
+
+def end_turn_spinner(console: Console) -> None:
+    """Stop and erase the spinner of the running turn now (no-op without one).
+
+    :func:`turn_spinner` stops it again on exit (``stop`` is idempotent).
+    """
+    spinner, console.spinner = console.spinner, None
+    if spinner is not None:
+        spinner.stop()
 
 
 def _read_line(prompt: str) -> str:
@@ -1479,8 +1498,8 @@ class _ClaudeRenderer:
 
     The ``provider: ..., model: ...`` header is printed for the first
     :class:`SessionInfo` only, so a chat shows it once; :attr:`model` keeps
-    that cleaned model name (None until then). Everything else is collected
-    by :meth:`ClaudeTurn.add`.
+    the cleaned model name of the last one (None until then). Everything
+    else is collected by :meth:`ClaudeTurn.add`.
     """
 
     def __init__(self, console: Console, aliases: PathAliases, progress: bool = False) -> None:
@@ -1510,9 +1529,9 @@ class _ClaudeRenderer:
         console = self.console
         for item in stream:
             if isinstance(item, SessionInfo):
+                # Never the session id or the cwd.
+                self.model = console.line(item.model)
                 if not self.header_shown:
-                    # Never the session id or the cwd.
-                    self.model = console.line(item.model)
                     console.err(f"provider: {CLAUDE_CODE_PROVIDER}, model: " + self.model)
                     self.header_shown = True
             elif isinstance(item, ToolUseView):
@@ -1739,12 +1758,11 @@ def run_chat_claude_code(
             columns,
             cfg,
             CLAUDE_CODE_PROVIDER,
-            agent_cfg.model,
+            agent_cfg.model or CLAUDE_MODEL_CHOSEN,
             console.secrets,
             aliases,
             credential=credential_line(role),
         )
-        console.err(CHAT_READY)
         exporter = Exporter(
             console,
             cfg,
@@ -1871,6 +1889,8 @@ def _claude_chat_turn(
     # is killed and reaped and the session keeps its id.
     with contextlib.closing(stream):
         _render_audited(renderer, stream, turn, recorder, stop_on_error_result=True)
+    # The line-chat spinner (if any) ends before the answer is printed.
+    end_turn_spinner(renderer.console)
     stop_reason, text = _print_claude_answer(renderer.console, turn)
     return turn.messages(question, text, stop_reason, renderer.aliases)
 
@@ -1901,6 +1921,24 @@ class ShownHistory:
         self.omitted = 0
 
 
+def note_claude_model(
+    console: Console, renderer: _ClaudeRenderer, shown: Optional[str]
+) -> Optional[str]:
+    """Write :data:`MODEL_LINE` when ``claude`` reported a model other than ``shown``.
+
+    The model is the renderer's cleaned, redacted value with the path
+    aliases applied; nothing is written while it is unknown or unchanged.
+    Return the model now shown.
+    """
+    model = renderer.model
+    if not model:
+        return shown
+    model = alias_paths(model, renderer.aliases)
+    if model != shown:
+        console.err(MODEL_LINE.format(model=model))
+    return model
+
+
 def _claude_chat_loop(
     console: Console,
     session: ClosableClaudeSession,
@@ -1918,8 +1956,11 @@ def _claude_chat_loop(
     reported, else ``model``) before its turn starts; a failed record
     skips the turn (not in the ``/export`` history). Every tool result of
     a turn is recorded as one ``tool`` record (:class:`ClaudeAuditRecorder`).
+    After each turn the model ``claude`` reported is shown once when new
+    (:func:`note_claude_model`).
     """
     history = ShownHistory()
+    shown_model: Optional[str] = None
     while True:
         line, code = _read_input(console, read_line)
         if line is None:
@@ -1967,6 +2008,7 @@ def _claude_chat_loop(
             # claude is reaped (closing); the session id is unchanged and the
             # turn is not recorded for /export.
             console.err(INTERRUPTED)
+            shown_model = note_claude_model(console, renderer, shown_model)
             continue
         except (ValueError, RuntimeError) as exc:
             # Fixed runner messages; the question is never echoed.
@@ -1975,6 +2017,7 @@ def _claude_chat_loop(
         if console.failed:
             return ERROR_EXIT
         history.add(messages)
+        shown_model = note_claude_model(console, renderer, shown_model)
 
 
 def utc_now() -> datetime:
@@ -2233,7 +2276,6 @@ def run_chat(
             console.secrets,
             credential=credential_line(role),
         )
-        console.err(CHAT_READY)
         exporter = Exporter(console, cfg, agent_cfg, now if now is not None else utc_now)
         return _chat_loop(
             console,

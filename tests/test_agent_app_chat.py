@@ -493,7 +493,6 @@ def test_unknown_command_not_echoed(env, line):
     assert err[-1] == agent_app.UNKNOWN_COMMAND
     fixed = (
         "provider: openai-compat, model: example-model",
-        agent_app.CHAT_READY,
         agent_app.UNKNOWN_COMMAND,
     )
     assert all(e in fixed for e in err)
@@ -837,8 +836,8 @@ def test_readme_documents_openai_compat_chat():
 
 
 def _banner(err: Sequence[str]) -> List[str]:
-    """The stderr lines before CHAT_READY that are not the provider header."""
-    head = err[: err.index(agent_app.CHAT_READY)]
+    """The banner lines (up to the tips line) that are not the provider header."""
+    head = err[: err.index(agent_app.LINE_TIPS) + 1]
     return [line for line in head if not line.startswith("provider: ")]
 
 
@@ -851,7 +850,9 @@ def test_chat_banner_on_stderr_once_before_ready(env):
         __version__, status, 120, agent_app.LINE_TIPS, agent_app.CREDENTIAL_UNREADABLE
     )
     assert _banner(err) == expected
-    assert err.count(agent_app.CHAT_READY) == 1
+    # The tips are written once (M5.5 R4-d: no second ready line).
+    assert sum("/help" in line and "/exit" in line for line in err) == 1
+    assert err.count(agent_app.LINE_TIPS) == 1
     assert err.count(f"ostack-agent {__version__}") == 1
     assert ASCII_ART[1] in err
     assert "/help" in agent_app.LINE_TIPS and "/exit" in agent_app.LINE_TIPS
@@ -900,7 +901,8 @@ def test_stderr_columns_default(monkeypatch):
 
 def test_chat_banner_default_width_from_stderr(env, monkeypatch):
     monkeypatch.setattr(agent_app, "stderr_columns", lambda: 50)
-    _c, _o, err, _r = _chat(_config(env), [], Factory(_answers()))
+    # columns=None: the default width source (the helper injects one otherwise).
+    _c, _o, err, _r = _chat(_config(env), [], Factory(_answers()), columns=None)
     assert all(len(line) <= 50 for line in _banner(err))
     assert not any(art in err for art in ASCII_ART)
 
@@ -1306,7 +1308,7 @@ def test_chat_probe_interrupt_ends_the_chat(env, monkeypatch):
     monkeypatch.setattr(agent_app, "credential_probe", RecordingProbe(KeyboardInterrupt()))
     code, out, err, _r = _chat(_config(env), [Q1], Factory(_answers("a")), columns=lambda: 120)
     assert code == agent_app.INTERRUPTED_EXIT and out == []
-    assert agent_app.CHAT_READY not in err
+    assert agent_app.LINE_TIPS not in err
 
 
 def test_chat_not_started_does_not_probe(env, monkeypatch):
@@ -1401,3 +1403,107 @@ def test_credential_line_only_from_chat_functions():
             assert sorted(uses["chat_credential_role"]) == ["run_tui", "run_tui_claude_code"]
         else:
             assert uses["chat_credential_role"] == [], path
+
+
+# --------------------------------------------------------------------------
+# M5.5 R4-d: tips once, spinner end-to-end
+# --------------------------------------------------------------------------
+
+
+def _tips_count(err: Sequence[str]) -> int:
+    return sum("/help" in line and "/exit" in line for line in err)
+
+
+def test_chat_tips_once_and_stdout_empty_before_first_answer(env):
+    events: List[Tuple[str, str]] = []
+
+    def read_line(prompt: str) -> str:
+        events.append(("read", prompt))
+        return reader(prompt)
+
+    reader = Lines([Q1])
+    code = agent_app.run_chat(
+        _config(env),
+        read_line=read_line,
+        provider_factory=Factory(_answers("a1")),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        out=lambda text: events.append(("out", text)),
+        err=lambda text: events.append(("err", text)),
+        columns=lambda: 120,
+    )
+    assert code == 0
+    first_read = events.index(("read", "> "))
+    before = events[:first_read]
+    # The tips text once on stderr, before the first prompt; nothing on stdout.
+    assert _tips_count([text for kind, text in events if kind == "err"]) == 1
+    assert _tips_count([text for kind, text in before if kind == "err"]) == 1
+    assert ("err", agent_app.LINE_TIPS) in before
+    assert not any(kind == "out" for kind, _ in before)
+    assert [text for kind, text in events if kind == "out"] == ["a1"]
+
+
+def test_chat_banner_shows_the_configured_model(env):
+    _c, _o, err, _r = _chat(_config(env), [], Factory(_answers()), columns=lambda: 120)
+    status = [line for line in err if line.startswith("platform: ")]
+    assert status == ["platform: rhosp | cloud: - | provider: openai-compat | model: example-model"]
+
+
+def test_spinner_stops_before_the_answer_is_written(env):
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    states: List[Tuple[str, bool]] = []
+
+    def out(text: str) -> None:
+        states.append((text, probe.active()))
+        probe.out(text)
+
+    def err(text: str) -> None:
+        if text.startswith("> ostack"):
+            states.append((text, probe.active()))
+        probe.err(text)
+
+    reader = Lines([Q1, Q2])
+    code = agent_app.run_chat(
+        _config(env),
+        read_line=reader,
+        provider_factory=Factory(_tool_turns()),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        out=out,
+        err=err,
+        columns=lambda: CHAT_COLUMNS,
+        spinner_factory=probe,
+    )
+    assert code == 0
+    probe.assert_all_stopped()
+    # Active while the turn waits (tool line), stopped before each answer.
+    assert states == [
+        ("> ostack detect", True),
+        ("all good", False),
+        ("computes fine", False),
+    ]
+    assert_screen_clean(probe.log)
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_default_spinner_bytes_only_on_stderr(env, monkeypatch, capsys, tty):
+    monkeypatch.setattr(agent_app, "_stderr_isatty", lambda: tty)
+    monkeypatch.setenv("TERM", "xterm")
+    code = agent_app.run_chat(
+        _config(env),
+        read_line=Lines([Q1]),
+        provider_factory=Factory(_answers("ok")),
+        preflight=_user_preflight(),
+        environ={ENV_NAME: FAKE_KEY},
+        columns=lambda: CHAT_COLUMNS,
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert captured.out == "ok\n"
+    assert "\r" not in captured.out and "working" not in captured.out
+    if tty:
+        assert "\r" in captured.err and "working" in captured.err
+    else:
+        assert "\r" not in captured.err and "working" not in captured.err

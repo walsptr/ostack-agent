@@ -110,28 +110,31 @@ CHAT_COLUMNS = 100
 
 
 def strip_banner(err: List[str], tips: str) -> List[str]:
-    """``err`` without the full banner right before the ready line (asserted present once).
+    """``err`` without the full banner, which ends with the one ``tips`` line.
 
     The banner holds the ``credential:`` line of the chat (conftest's probe
-    answers None: the unreadable line).
+    answers None: the unreadable line). The tips line is asserted present
+    once (M5.5 R4-d: no second ready line repeats it).
     """
-    from ostack_agent import __version__, agent_app
+    from ostack_agent import __version__
 
-    if agent_app.CHAT_READY not in err:
+    if tips not in err:
         assert ASCII_ART[0] not in err, err
         return err
-    index = err.index(agent_app.CHAT_READY)
+    assert err.count(tips) == 1, err
+    end = err.index(tips) + 1
     size = len(ASCII_ART) + 4
-    assert index >= size, err
-    block = err[index - size : index]
+    assert end >= size, err
+    block = err[end - size : end]
     assert block[: len(ASCII_ART)] == list(ASCII_ART), err
     assert block[-4] == f"ostack-agent {__version__}", err
     assert block[-3].startswith("platform: "), err
     # The credential line (M5.5 R4-e5b): one fixed line from the probe.
     assert block[-2].startswith("credential: "), err
     assert block[-1] == tips, err
-    rest = err[: index - size] + err[index:]
+    rest = err[: end - size] + err[end:]
     assert ASCII_ART[0] not in rest, err
+    assert not any("/help" in line and "/exit" in line for line in rest), err
     return rest
 
 

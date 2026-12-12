@@ -59,7 +59,7 @@ def _answers(*texts: str) -> Scripted:
 
 
 def _fixed_only(err: Sequence[str], *extra: str) -> None:
-    allowed = {HEADER, agent_app.CHAT_READY, *extra}
+    allowed = {HEADER, *extra}
     assert [line for line in err if line not in allowed] == []
 
 

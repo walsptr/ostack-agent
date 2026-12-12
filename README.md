@@ -1862,8 +1862,12 @@ provider key and `base_url` replaced, deploy root and home shown as `.` and
 pane (also after `/clear`) and follows the terminal width; its tips name
 `/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice (exit) and F2 or
 Shift+drag (select text, see the selection mode below). The line-based chat
-writes it once on stderr before the ready line, never on stdout, with the
-tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
+writes it once on stderr before the first `> ` prompt, never on stdout, with
+the tips line `/help for commands, /exit to leave` (the only time the tips
+are shown; there is no second ready line). Its status line shows
+`agent.model`; a `claude-code` chat without `agent.model` shows
+`model: chosen by the Claude CLI` (as `ostack-agent status`), never `-`.
+`ostack-agent ask` and `eval` print no banner. No
 line is wider than the terminal, and with a non-empty `NO_COLOR` environment
 variable the full-screen chat uses no colors.
 
@@ -3253,8 +3257,12 @@ line-based (prompt `> ` on stderr, with the same stderr-only spinner as
 the line-based `openai-compat` chat while a turn runs). Each turn
 is one `claude -p ... --output-format stream-json --verbose` run, rendered
 exactly like [`ostack-agent ask`](#ostack-agent-ask-with-claude-code); the
-header `provider: claude-code, model: ...` is printed once per chat. As on
-that path, the tools are run by the Claude CLI itself under
+header `provider: claude-code, model: ...` is printed once per chat. After
+a turn in which the model reported by `claude` is first known or differs
+from the one shown last, one line `model: <model>` (cleaned, redacted,
+deploy root and home shown as `.` and `~`) goes to stderr; a turn with the
+same model writes nothing more. The spinner stops before the answer is
+printed. As on that path, the tools are run by the Claude CLI itself under
 `runtime/claude-settings.json`, not by the in-process allowlist.
 
 - The preflight of `ostack ask` and the clean environment are made once,
@@ -3533,8 +3541,11 @@ ostack-agent: full-screen chat needs the optional extra: pip install 'ostack-age
 
 ```
 $ ostack-agent
+ostack-agent 0.1.0
+platform: rhosp | cloud: overcloud | provider: openai-compat | model: example-model
+credential: reader
+/help for commands, /exit to leave
 provider: openai-compat, model: example-model
-ostack-agent: type /help for commands, /exit to leave
 > is the control plane healthy?
 > load_skill check-control-plane
   exit_code 0, 120 lines

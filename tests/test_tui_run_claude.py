@@ -232,7 +232,7 @@ def test_warnings_and_dropped_env_before_app_no_ready_line(
     assert code == 0
     assert any(line.startswith("WARNING: not passing OS_PASSWORD") for line in err)
     assert order[-1] == "app" and "app" not in order[:-1]
-    assert agent_app.CHAT_READY not in err
+    assert agent_app.LINE_TIPS not in err
     assert all(FAKE_OS_PASSWORD not in line for line in err)
     assert capsys.readouterr().out == ""
 

@@ -201,7 +201,7 @@ def test_success_prints_no_header_and_no_ready_line(env: Dict[str, Any]) -> None
     code, err, app = _tui(cfg, Factory(Scripted([])))
     assert code == 0 and len(app.calls) == 1
     assert not any(line.startswith("provider: ") for line in err)
-    assert agent_app.CHAT_READY not in err
+    assert agent_app.LINE_TIPS not in err
 
 
 def test_preflight_warnings_on_stderr_before_app(env: Dict[str, Any]) -> None:

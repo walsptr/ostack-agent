@@ -118,6 +118,19 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- Line-based chat (both providers): the tips `/help for commands, /exit to
+  leave` are shown once, as the last banner line; the second ready line
+  `ostack-agent: type /help for commands, /exit to leave` is gone. A
+  `claude-code` chat without `agent.model` shows
+  `model: chosen by the Claude CLI` in the banner status line (as
+  `ostack-agent status`) instead of `model: -`. After a turn in which the
+  model reported by `claude` is first known or changes, one line
+  `model: <model>` (redacted, paths aliased) goes to stderr; the same model
+  again writes nothing. The claude-code spinner now stops before the
+  answer is printed (as in the `openai-compat` chat). In the claude-code
+  line chat, after a model change, `/model`, `/export` and later audit
+  `question` records carry the latest reported model. The full-screen chat,
+  `ask` and `eval` are unchanged.
 - `ostack-agent login` logs in in one step on a terminal: with stdin and
   stderr on a terminal and no argument it runs `claude setup-token` itself
   on a pty (the `claude` of the chat preflight, `~/.local/bin/claude` below

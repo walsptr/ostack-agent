@@ -664,7 +664,7 @@ STATUS_CONFIG_UNUSABLE = (
 )
 STATUS_PROVIDER = "provider: {provider}"
 STATUS_MODEL = "model: {model}"
-STATUS_MODEL_CLAUDE = "model: chosen by the Claude CLI"
+STATUS_MODEL_CLAUDE = STATUS_MODEL.format(model=agent_app.CLAUDE_MODEL_CHOSEN)
 STATUS_MODEL_NONE = "model: -"
 STATUS_KEY_ENV = "api_key_env: {name} ({state})"
 STATUS_KEY_ENV_NONE = "api_key_env: - (not configured)"

@@ -45,7 +45,7 @@ SID_PATHS = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 SID_ERROR = "9f8e7d6c-5b4a-4392-8170-fedcba987654"
 HEADER = "provider: claude-code, model: claude-model-fixture"
 BASIC_ANSWER = "Checking the server status.\n\nThe server is in ERROR after a failed connection."
-READY = "ostack-agent: type /help for commands, /exit to leave"
+MODEL = "model: claude-model-fixture"
 
 FAKE = (
     FAKE_CLAUDE
@@ -247,7 +247,10 @@ def test_cli_end_to_end_with_fake_claude(env, monkeypatch):
     result = runner.invoke(agent_cli.app, ["chat"], input=QUESTION + "\n/exit\n")
     assert result.exit_code == 0, result.output
     assert result.stdout == BASIC_ANSWER + "\n"
-    assert HEADER in result.stderr and READY in result.stderr
+    assert HEADER in result.stderr
+    # The tips once (the banner line), never a second ready line (M5.5 R4-d).
+    assert result.stderr.count(agent_app.LINE_TIPS) == 1
+    assert "type /help" not in result.stderr
     assert len(rec.calls) == 1
     rec.assert_reaped()
 
@@ -279,7 +282,7 @@ def test_preflight_failure_no_process_no_read(env, case):
     code, out, err = _chat(env, [], popen=_never, preflight=preflight, read_line=_no_read)
     assert code == 1 and out == [] and len(err) == 1
     assert err[0].startswith("ostack-agent: ")
-    assert READY not in err
+    assert agent_app.LINE_TIPS not in err
 
 
 def test_preflight_env_and_session_made_once(env, monkeypatch, tmp_path):
@@ -435,7 +438,8 @@ def test_render_two_turns_header_once(env):
         "> ostack info server 11111111-2222-4333-8444-555555555555",
         "  exit ok, 3 lines",
     ]
-    assert err == [READY, HEADER] + turn + turn
+    # MODEL once, after the first turn: the same model again writes nothing.
+    assert err == [HEADER] + turn + [MODEL] + turn
     assert out == [BASIC_ANSWER, BASIC_ANSWER]
     joined = "\n".join(out + err)
     assert FAKE_SECRET not in joined
@@ -539,7 +543,7 @@ def test_path_alias_not_inside_a_word_or_path(before):
 def test_help_lists_claude_commands(env):
     code, out, err = _chat(env, ["/help"], popen=_never)
     assert code == 0 and out == []
-    assert err[1:] == list(agent_app.CLAUDE_CHAT_HELP)
+    assert err == list(agent_app.CLAUDE_CHAT_HELP)
     assert any(line.lstrip().startswith("/export [FILE.md]") for line in err)
 
 
@@ -549,23 +553,23 @@ def test_exit_commands_and_eof(env, lines):
     if not lines:
         script = Script([])
     code, out, err = _chat(env, [], popen=_never, read_line=script)
-    assert code == 0 and out == [] and err == [READY]
+    assert code == 0 and out == [] and err == []
     assert script.prompts == ["> "]
 
 
 def test_unknown_command_not_echoed(env):
     code, out, err = _chat(env, ["/secret password=hunter2", "/HELP"], popen=_never)
     assert code == 0 and out == []
-    assert err == [READY, agent_app.UNKNOWN_COMMAND, agent_app.UNKNOWN_COMMAND]
+    assert err == [agent_app.UNKNOWN_COMMAND, agent_app.UNKNOWN_COMMAND]
 
 
 @pytest.mark.parametrize("question", ["x" * (cli.MAX_QUESTION_LEN + 1), "a\udcff"])
 def test_invalid_question_not_echoed_no_process(env, question):
     code, out, err = _chat(env, [question, "/help"], popen=_never)
     assert code == 0 and out == []
-    assert err[1].startswith("ostack-agent chat: question is")
-    assert question not in err[1]
-    assert err[2:] == list(agent_app.CLAUDE_CHAT_HELP)
+    assert err[0].startswith("ostack-agent chat: question is")
+    assert question not in err[0]
+    assert err[1:] == list(agent_app.CLAUDE_CHAT_HELP)
 
 
 @pytest.mark.parametrize(
@@ -586,7 +590,7 @@ def test_session_turn_not_started_is_static(env, monkeypatch, error):
     code, out, err = _chat(env, ["first password=hunter2", "second"], popen=rec)
     assert code == 0
     name = type(error).__name__
-    assert err[1] == f"ostack-agent: cannot start the turn ({name})"
+    assert err[0] == f"ostack-agent: cannot start the turn ({name})"
     assert len(rec.calls) == 1 and rec.argv(0) == _base_argv(env)
     assert out == [BASIC_ANSWER]
     assert all(FAKE_SECRET not in line for line in err)
@@ -635,7 +639,7 @@ def test_ctrl_c_during_turn_reaps_and_keeps_session(env, tmp_path, monkeypatch):
 def test_ctrl_c_while_waiting_for_input_exits_130(env):
     code, out, err = _chat(env, [KeyboardInterrupt()], popen=_never)
     assert code == 130 and out == []
-    assert err == [READY, "ostack-agent: interrupted"]
+    assert err == ["ostack-agent: interrupted"]
 
 
 def test_stdout_write_error_exit_1(env):
@@ -669,7 +673,7 @@ def test_stderr_write_error_mid_stream_reaps(env, tmp_path):
 def test_input_read_error_exit_1(env):
     code, out, err = _chat(env, [OSError("io")], popen=_never)
     assert code == 1 and out == []
-    assert err == [READY, "ostack-agent: cannot read input"]
+    assert err == ["ostack-agent: cannot read input"]
 
 
 # --------------------------------------------------------------------------
@@ -901,7 +905,7 @@ def test_export_model_dash_without_init(env, tmp_path):
 def test_model_before_first_turn_static_no_process(env, line):
     code, out, err = _chat(env, [line], popen=_never)
     assert code == 0 and out == []
-    assert err == [READY, "model: -", agent_app.CLAUDE_MODEL_FIXED]
+    assert err == ["model: -", agent_app.CLAUDE_MODEL_FIXED]
     assert "not-echoed" not in "\n".join(err)
 
 
@@ -912,9 +916,11 @@ def test_model_after_turn_shows_init_model_and_changes_nothing(env, tmp_path):
         env, ["one", "/model", "/model other-model", "two", "/export"], popen=rec, now=lambda: FIXED
     )
     assert code == 0 and out == [BASIC_ANSWER, BASIC_ANSWER]
-    shown = ["model: claude-model-fixture", agent_app.CLAUDE_MODEL_FIXED]
-    start = err.index(shown[0])
+    shown = [MODEL, agent_app.CLAUDE_MODEL_FIXED]
+    start = err.index(agent_app.CLAUDE_MODEL_FIXED) - 1
     assert err[start : start + 4] == shown + shown
+    # The model update line once, after the first turn only.
+    assert err[start - 1] == MODEL and err.count(MODEL) == 3
     # No process for /model: the second turn still resumes the first session.
     assert len(rec.calls) == 2
     base = _base_argv(env)
@@ -975,14 +981,14 @@ def _raw_chat(
     return code, stdout, stderr
 
 
-def test_chat_banner_on_stderr_before_ready(env):
+def test_chat_banner_on_stderr_tips_once(env):
     code, out, err = _raw_chat(env, ["/exit"], lambda: 80)
     assert code == 0 and out == []
     status = "platform: rhosp | cloud: - | provider: claude-code | model: m"
     expected = banner_lines(
         __version__, status, 80, agent_app.LINE_TIPS, agent_app.CREDENTIAL_UNREADABLE
     )
-    assert err == expected + [READY]
+    assert err == expected  # the tips line of the banner only (M5.5 R4-d)
 
 
 def test_chat_banner_compact(env):
@@ -994,7 +1000,7 @@ def test_chat_banner_compact(env):
         agent_app.CREDENTIAL_UNREADABLE[:79],
         agent_app.LINE_TIPS,
     ]
-    assert err[4] == READY
+    assert len(err) == 4
     assert not any(art in err for art in ASCII_ART)
     assert all(len(line) <= 79 for line in err[:4])
 
@@ -1148,7 +1154,7 @@ def test_chat_banner_credential_line(env, monkeypatch, role, line):
     status = "platform: rhosp | cloud: - | provider: claude-code | model: m"
     expected = banner_lines(__version__, status, 120, agent_app.LINE_TIPS, line)
     assert err[: len(expected)] == expected
-    assert err[len(expected)] == READY
+    assert err.count(agent_app.LINE_TIPS) == 1
     assert err.count(line) == 1
     assert not any(text.startswith("credential:") for text in out)
 
@@ -1201,4 +1207,161 @@ def test_chat_probe_interrupt_ends_the_chat(env, monkeypatch):
     assert code == agent_app.INTERRUPTED_EXIT and calls == [()]
     assert stderr == [agent_app.INTERRUPTED] and stdout == []
     assert popen.calls == []  # no question was ever sent
-    assert READY not in stderr
+    assert agent_app.LINE_TIPS not in stderr
+
+
+# --------------------------------------------------------------------------
+# M5.5 R4-d: tips once, banner model, model update line, spinner
+# --------------------------------------------------------------------------
+
+
+def _fixture_with_model(tmp: Path, model: str) -> str:
+    """session_basic.jsonl with the init model replaced."""
+    text = (FIXTURES / "session_basic.jsonl").read_text(encoding="utf-8")
+    path = tmp / ("model_" + str(abs(hash(model))) + ".jsonl")
+    path.write_text(text.replace("claude-model-fixture", model), encoding="utf-8")
+    return str(path)
+
+
+def test_chat_tips_once_before_first_prompt_stdout_empty(env):
+    events: List[Tuple[str, str]] = []
+    script = Script([QUESTION])
+
+    def read_line(prompt: str) -> str:
+        events.append(("read", prompt))
+        return script(prompt)
+
+    code = agent_app.run_chat_claude_code(
+        load_config(),
+        read_line=read_line,
+        out=lambda text: events.append(("out", text)),
+        err=lambda text: events.append(("err", text)),
+        preflight=_preflight(env),
+        popen=PlanPopen(),
+        columns=lambda: 120,
+    )
+    assert code == 0
+    before = events[: events.index(("read", "> "))]
+    errs = [text for kind, text in events if kind == "err"]
+    assert sum("/help" in t and "/exit" in t for t in errs) == 1
+    assert ("err", agent_app.LINE_TIPS) in before
+    assert not any(kind == "out" for kind, _ in before)
+    assert [text for kind, text in events if kind == "out"] == [BASIC_ANSWER]
+
+
+@pytest.mark.parametrize(
+    "agent, shown",
+    [
+        ("agent:\n  provider: claude-code\n", "chosen by the Claude CLI"),
+        ("agent:\n  provider: claude-code\n  model: m\n", "m"),
+    ],
+)
+def test_chat_banner_model_from_the_start(env, agent, shown):
+    _write_config(env, agent)
+    code, out, err = _raw_chat(env, [], lambda: 120)
+    assert code == 0 and out == []
+    status = f"platform: rhosp | cloud: - | provider: claude-code | model: {shown}"
+    assert status in err
+    assert not any(line.endswith("| model: -") for line in err)
+    assert agent_cli.STATUS_MODEL_CLAUDE == agent_app.MODEL_LINE.format(
+        model=agent_app.CLAUDE_MODEL_CHOSEN
+    )
+
+
+def test_chat_banner_model_text_width_capped(env):
+    _write_config(env, "agent:\n  provider: claude-code\n")
+    code, _out, err = _raw_chat(env, [], lambda: 30)
+    assert code == 0
+    assert all(len(line) <= 30 for line in err)
+
+
+def test_model_line_when_first_known_then_on_change_only(env, tmp_path):
+    other = _fixture_with_model(tmp_path, "claude-model-other")
+    rec = PlanPopen([{}, {}, {"FAKE_FIXTURE": other}, {"FAKE_FIXTURE": other}])
+    code, out, err = _chat(env, ["one", "two", "three", "four"], popen=rec)
+    assert code == 0 and out == [BASIC_ANSWER] * 4
+    models = [line for line in err if line.startswith("model: ")]
+    assert models == [MODEL, "model: claude-model-other"]
+    # Written after the answer of the turn that reported it, never on stdout.
+    assert not any(text.startswith("model: ") for text in out)
+    rec.assert_reaped()
+
+
+def test_model_line_redacted_and_path_aliased(env, tmp_path):
+    model = str(env["home"]) + "/models/x password=" + FAKE_SECRET
+    rec = PlanPopen([{"FAKE_FIXTURE": _fixture_with_model(tmp_path, model)}])
+    code, _out, err = _chat(env, ["one"], popen=rec)
+    assert code == 0
+    models = [line for line in err if line.startswith("model: ")]
+    assert len(models) == 1
+    assert models[0].startswith("model: ~/models/x")
+    assert FAKE_SECRET not in "\n".join(err)
+    assert str(env["home"]) not in models[0]
+
+
+def test_no_model_line_while_unknown(env, tmp_path):
+    fixture = tmp_path / "no_init.jsonl"
+    lines = (FIXTURES / "session_basic.jsonl").read_text(encoding="utf-8").splitlines(True)
+    fixture.write_text("".join(lines[1:]), encoding="utf-8")
+    rec = PlanPopen([{"FAKE_FIXTURE": str(fixture)}])
+    code, _out, err = _chat(env, ["one"], popen=rec)
+    assert code == 0
+    assert not any(line.startswith("model: ") for line in err)
+
+
+def test_claude_spinner_stops_before_the_answer(env):
+    from tests.test_agent_app_chat import assert_screen_clean
+    from tests.test_line_spinner import SpinnerProbe
+
+    probe = SpinnerProbe()
+    states: List[Tuple[str, bool]] = []
+
+    def out(text: str) -> None:
+        states.append((text, probe.active()))
+        probe.out(text)
+
+    def err(text: str) -> None:
+        if text.startswith("> "):
+            states.append((text, probe.active()))
+        probe.err(text)
+
+    code = agent_app.run_chat_claude_code(
+        load_config(),
+        read_line=Script([QUESTION]),
+        out=out,
+        err=err,
+        preflight=_preflight(env),
+        popen=PlanPopen(),
+        columns=lambda: CHAT_COLUMNS,
+        spinner_factory=probe,
+    )
+    assert code == 0
+    probe.assert_all_stopped()
+    assert states == [
+        ("> ostack info server 11111111-2222-4333-8444-555555555555", True),
+        (BASIC_ANSWER, False),
+    ]
+    assert_screen_clean(probe.log)
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_claude_default_spinner_bytes_only_on_stderr(env, monkeypatch, capsys, tty):
+    monkeypatch.setattr(agent_app, "_stderr_isatty", lambda: tty)
+    monkeypatch.setenv("TERM", "xterm")
+    rec = PlanPopen()
+    code = agent_app.run_chat_claude_code(
+        load_config(),
+        read_line=Script([QUESTION]),
+        preflight=_preflight(env),
+        popen=rec,
+        columns=lambda: CHAT_COLUMNS,
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert captured.out == BASIC_ANSWER + "\n"
+    assert "\r" not in captured.out and "working" not in captured.out
+    if tty:
+        assert "\r" in captured.err and "working" in captured.err
+    else:
+        assert "\r" not in captured.err and "working" not in captured.err
+    rec.assert_reaped()
