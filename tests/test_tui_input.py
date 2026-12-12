@@ -14,9 +14,12 @@ from ostack_agent.tui.input import (
     INPUT_MAX_ROWS,
     INPUT_PLACEHOLDER,
     SLASH_COMMANDS,
+    SLASH_HINT_NONE,
+    SLASH_HINT_TAB,
     InputHistory,
     input_rows,
     slash_completions,
+    slash_hint,
     tab_completion,
 )
 from ostack_agent.tui.view import (
@@ -196,6 +199,70 @@ def test_slash_completions_non_text() -> None:
 )
 def test_tab_completion(text: str, completed: object, candidates: List[str]) -> None:
     assert tab_completion(text) == (completed, candidates)
+
+
+# --------------------------------------------------------------------------
+# slash hint line
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("/", "/help /clear /export /model /exit /quit  (Tab completes)"),
+        ("/e", "/export /exit  (Tab completes)"),
+        ("/ex", "/export /exit  (Tab completes)"),
+        ("/exit", "/exit  (Tab completes)"),
+        ("/zz", "no matching command; /help lists commands"),
+        ("/HELP", "no matching command; /help lists commands"),
+        ("/help x", None),
+        ("/help ", None),
+        ("/\n", None),
+        ("/he\t", None),
+        ("why is server web-01 in ERROR?", None),
+        ("why /he", None),
+        ("", None),
+    ],
+)
+def test_slash_hint(text: str, expected: object) -> None:
+    assert slash_hint(text, 200) == expected
+
+
+def test_slash_hint_fixed_texts() -> None:
+    assert SLASH_HINT_TAB == "  (Tab completes)"
+    assert SLASH_HINT_NONE == "no matching command; /help lists commands"
+
+
+@pytest.mark.parametrize("text", [None, 1, b"/", ["/"]])
+def test_slash_hint_non_text(text: object) -> None:
+    assert slash_hint(text, 80) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("columns", [0, -1, True, False, 1.5, "80", None])
+def test_slash_hint_odd_columns(columns: object) -> None:
+    assert slash_hint("/", columns) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("columns", [1, 5, 13, 30])
+def test_slash_hint_cut_to_columns(columns: int) -> None:
+    full = slash_hint("/", 1000)
+    assert full is not None
+    cut = slash_hint("/", columns)
+    assert cut == full[:columns] and len(cut) == columns
+    assert slash_hint("/zz", 7) == SLASH_HINT_NONE[:7]
+
+
+@pytest.mark.parametrize("text", ["/LEAKMARK", "/eLEAKMARK", "/zz-LEAKMARK\x1b[31m"])
+def test_slash_hint_never_echoes_the_input(text: str) -> None:
+    hint = slash_hint(text, 500)
+    assert hint == SLASH_HINT_NONE
+    assert "LEAKMARK" not in hint
+
+
+@pytest.mark.parametrize("text", ["/", "/e", "/q", "/zz", "/exit"])
+def test_slash_hint_printable_ascii(text: str) -> None:
+    hint = slash_hint(text, 500)
+    assert hint and hint.isascii() and hint.isprintable()
 
 
 # --------------------------------------------------------------------------

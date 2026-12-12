@@ -3318,8 +3318,8 @@ to stderr first.
   in their own style); there is no separate "refused" style here.
 - The input works as on the `openai-compat` screen: Alt+Enter for a line
   break, Up/Down for the in-memory input history (kept by `/clear`, never
-  written to a file), Tab to complete a slash command, and a grey example
-  question on an empty input.
+  written to a file), the same slash hint line while typing `/`, Tab to
+  complete a slash command, and a grey example question on an empty input.
 - While a turn runs, the last line shows the same progress line as the
   `openai-compat` screen (spinner, elapsed time, `thinking...`,
   `running: <redacted command>` or `writing the answer...`).
@@ -3377,7 +3377,12 @@ closes).
   first/last line, walk the questions and commands sent in this session
   (newest first; Down ends on what you were typing). The input history is
   kept in memory only (never written to a file, at most 200 entries,
-  blank and repeated inputs skipped) and `/clear` keeps it. Tab completes a
+  blank and repeated inputs skipped) and `/clear` keeps it. Typing `/`
+  shows one grey hint line above the input with the commands that match
+  what you typed (`/` lists all of them, `/e` shows `/export /exit`), ending
+  with `(Tab completes)`; with no match it reads `no matching command;
+  /help lists commands`. The line goes away as soon as the input has a
+  space, is empty again, is sent, or is a plain question. Tab completes a
   slash command (`/he` -> `/help`; when several match, e.g. `/ex`, it
   lists them as a note). An empty input shows a grey example question
   that is never sent.

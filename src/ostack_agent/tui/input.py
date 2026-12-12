@@ -10,6 +10,10 @@ No I/O and no UI library: :mod:`ostack_agent.tui.app` binds them to keys.
 - :func:`slash_completions` / :func:`tab_completion`: the commands of
   :data:`SLASH_COMMANDS` that start with the input, only while the input
   is a ``/`` word without any whitespace.
+- :func:`slash_hint`: the one-line hint shown under the status bar while
+  the input is such a ``/`` word: the matching commands and
+  :data:`SLASH_HINT_TAB`, or the fixed :data:`SLASH_HINT_NONE` (the input
+  is never echoed).
 - :func:`input_rows`: the height of the input window, one row per line up
   to :data:`INPUT_MAX_ROWS`.
 - :data:`INPUT_PLACEHOLDER`: the example question shown on an empty input
@@ -24,6 +28,10 @@ INPUT_MAX_ROWS = 6
 INPUT_PLACEHOLDER = 'Ask about your cloud, e.g. "why is server web-01 in ERROR?"'
 # Every command of the chat (both providers), in the order of /help.
 SLASH_COMMANDS = ("/help", "/clear", "/export", "/model", "/exit", "/quit")
+# The end of a slash hint with candidates; fixed ASCII.
+SLASH_HINT_TAB = "  (Tab completes)"
+# The slash hint without any candidate; fixed, never the typed text.
+SLASH_HINT_NONE = "no matching command; /help lists commands"
 
 
 class InputHistory:
@@ -102,6 +110,26 @@ def slash_completions(text: str) -> List[str]:
     if any(ch.isspace() for ch in text):
         return []
     return [command for command in SLASH_COMMANDS if command.startswith(text)]
+
+
+def slash_hint(text: str, columns: int) -> Optional[str]:
+    """The hint line for the input ``text``, cut to ``columns``; None: no hint.
+
+    Only for a ``/`` word (the rule of :func:`slash_completions`): the
+    matching commands in the order of :data:`SLASH_COMMANDS` followed by
+    :data:`SLASH_HINT_TAB`, or :data:`SLASH_HINT_NONE` when none matches.
+    Built only from fixed ASCII text, never from ``text``. A ``columns``
+    that is not a positive integer gives None.
+    """
+    if isinstance(columns, bool) or not isinstance(columns, int) or columns < 1:
+        return None
+    if not isinstance(text, str) or not text.startswith("/"):
+        return None
+    if any(ch.isspace() for ch in text):
+        return None
+    candidates = slash_completions(text)
+    hint = " ".join(candidates) + SLASH_HINT_TAB if candidates else SLASH_HINT_NONE
+    return hint[:columns]
 
 
 def _common_prefix(words: List[str]) -> str:

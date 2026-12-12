@@ -21,7 +21,9 @@ the pane ends with one progress line styled :data:`STYLE_PROGRESS`:
 :func:`ostack_agent.tui.progress.progress_line` of
 :meth:`ChatController.progress`, spinner frame, elapsed time and phase, cut
 to the width), one status bar
-line and the input window (one row per line, at most
+line, the slash hint line (only while the input is a ``/`` word:
+:func:`~ostack_agent.tui.input.slash_hint` for the width, styled
+:data:`STYLE_PLACEHOLDER`; gone on any other input) and the input window (one row per line, at most
 :data:`~ostack_agent.tui.input.INPUT_MAX_ROWS`; on an empty input the
 example question :data:`~ostack_agent.tui.input.INPUT_PLACEHOLDER` styled
 :data:`STYLE_PLACEHOLDER`, never sent). With a non-empty ``NO_COLOR`` environment variable
@@ -45,7 +47,8 @@ Keys (the pure ``*_action`` functions below, testable without
 - Up/Down: move between the lines of a multi-line input; on its first
   (Up) or last (Down) line walk the input history, newest first, Down
   ending on the draft that was being typed;
-- Tab: completes a slash command (:func:`complete_action`);
+- Tab: completes a slash command (:func:`complete_action`); typing a ``/``
+  word shows the matching commands on the hint line above the input;
 - Ctrl-C: cancels the running turn (the application stays open); when idle
   exits 130, like Ctrl-C at the prompt of the line-based chat;
 - Esc: cancels the running turn; when idle does nothing (never exits, the
@@ -88,7 +91,13 @@ from ostack_agent import __version__
 from ostack_agent.agent_app import MAX_LINE_CHARS
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, NOT_TEXT, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
-from ostack_agent.tui.input import INPUT_PLACEHOLDER, InputHistory, input_rows, tab_completion
+from ostack_agent.tui.input import (
+    INPUT_PLACEHOLDER,
+    InputHistory,
+    input_rows,
+    slash_hint,
+    tab_completion,
+)
 from ostack_agent.tui.progress import progress_line
 from ostack_agent.tui.scroll import (
     PAGE_ROWS_FALLBACK,
@@ -505,7 +514,7 @@ def build_application(
     from prompt_toolkit.filters import Condition
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.keys import Keys
-    from prompt_toolkit.layout import Dimension, HSplit, Layout, Window
+    from prompt_toolkit.layout import ConditionalContainer, Dimension, HSplit, Layout, Window
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
     from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
     from prompt_toolkit.styles import Style
@@ -593,6 +602,23 @@ def build_application(
         BufferControl(buffer=buffer, input_processors=[placeholder]),
         height=lambda: Dimension.exact(input_rows(buffer.text)),
         style=STYLE_INPUT,
+    )
+
+    def hint_text() -> Optional[str]:
+        columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
+        return slash_hint(buffer.text, columns)
+
+    # Shown only while the input is a "/" word; built from fixed text only.
+    hint_line = ConditionalContainer(
+        Window(
+            FormattedTextControl(
+                lambda: [(STYLE_PLACEHOLDER, hint_text() or "")],
+                focusable=False,
+            ),
+            height=1,
+            style=STYLE_PLACEHOLDER,
+        ),
+        filter=Condition(lambda: hint_text() is not None),
     )
 
     bindings = KeyBindings()
@@ -694,7 +720,9 @@ def build_application(
         apply(event, toggle_action(controller))
 
     app = Application(
-        layout=Layout(HSplit([chat, status_bar, input_line]), focused_element=input_line),
+        layout=Layout(
+            HSplit([chat, status_bar, hint_line, input_line]), focused_element=input_line
+        ),
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=True,

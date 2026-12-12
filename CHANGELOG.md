@@ -8,6 +8,16 @@ the commit it was built from.
 
 ## [Unreleased]
 
+### Added
+- Full-screen chat (both providers): while the input is a `/` word, one
+  grey hint line between the status bar and the input lists the matching
+  slash commands (`/` all of them, `/e` -> `/export /exit`) followed by
+  `(Tab completes)`, or `no matching command; /help lists commands`. It is
+  built from fixed text only (the typed input is never echoed), cut to the
+  screen width, follows `NO_COLOR`, and disappears on a space, an empty
+  input, Enter or a plain question. Tab, the line chat, `ask` and `eval`
+  are unchanged.
+
 ### Changed
 - Rerunning `runtime/write-agent-ssh-trust.sh` (and so step 5 of
   `runtime/install.sh`) with the node host keys and the managed

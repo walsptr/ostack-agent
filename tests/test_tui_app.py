@@ -1175,7 +1175,7 @@ def test_placeholder_style_rule_and_no_color() -> None:
 
 
 def _input_window(application: Any) -> Any:
-    return list(application.layout.find_all_windows())[2]
+    return list(application.layout.find_all_windows())[3]
 
 
 def test_input_window_placeholder_and_height() -> None:
@@ -1346,8 +1346,9 @@ def test_build_application_layout_and_fragments() -> None:
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
     assert application.full_screen is True
     windows = list(application.layout.find_all_windows())
-    assert len(windows) == 3
-    chat, status_bar, input_line = (w.content for w in windows)
+    assert len(windows) == 4
+    chat, status_bar, hint, input_line = (w.content for w in windows)
+    assert isinstance(hint, FormattedTextControl)
     assert isinstance(chat, FormattedTextControl)
     assert isinstance(input_line, BufferControl)
     assert application.layout.current_control is input_line
@@ -2080,3 +2081,116 @@ def test_run_app_passes_the_credential_line(monkeypatch) -> None:
     assert code == EXIT_OK
     (pane,) = seen
     assert pane[pane.index(STATUS) + 1] == line
+
+
+# --------------------------------------------------------------------------
+# slash hint line (both providers share build_application)
+# --------------------------------------------------------------------------
+
+
+def _hint_window(application: Any) -> Any:
+    windows = list(application.layout.find_all_windows())
+    assert windows[2].style == app_mod.STYLE_PLACEHOLDER
+    return windows[2]
+
+
+def _hint_state(application: Any) -> Tuple[bool, str]:
+    """Whether the last render showed the hint line, and its text."""
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.formatted_text import to_formatted_text
+
+    window = _hint_window(application)
+    shown = window in application.layout.visible_windows
+    text = "".join(t for _, t, *_ in to_formatted_text(window.content.text))
+    return shown, text
+
+
+def _claude_controller() -> Any:
+    from tests.test_tui_claude_controller import FakeSession
+    from tests.test_tui_claude_controller import _make as make_claude
+
+    return make_claude(FakeSession())
+
+
+@pytest.mark.parametrize("provider", ["openai-compat", "claude-code"])
+def test_e2e_slash_hint_line(provider: str) -> None:
+    c = _make(FakeTurns()) if provider == "openai-compat" else _claude_controller()
+    seen: List[Tuple[bool, str]] = []
+
+    def look() -> None:
+        time.sleep(0.3)  # let the redraw of the last key run
+        seen.append(_hint_state(application_holder[0]))
+
+    def script(send: Callable[[str], None]) -> None:
+        look()  # empty input: no hint
+        send("/")
+        look()
+        send("ex")
+        look()
+        send("\x7f\x7f\x7f")  # Backspace to an empty input
+        look()
+        send("/he")
+        look()
+        send("\r")  # Enter: /help runs, the input is cleared
+        assert _until(lambda: len(c.lines()) > 0)
+        look()
+        send("why is /help LEAKMARK")
+        look()
+        send("\x15")  # Ctrl-U
+        send("/help x")
+        look()
+        send("\x15")
+        send("/zzLEAKMARK")
+        look()
+        send("\x15")
+        send("\x03")  # idle Ctrl-C exits 130
+
+    application_holder: List[Any] = []
+    code, application = _drive_app(c, script, application_holder)
+    assert code == EXIT_INTERRUPTED
+    tab = "  (Tab completes)"
+    assert seen[0][0] is False
+    assert seen[1] == (True, "/help /clear /export /model /exit /quit" + tab)
+    assert seen[2] == (True, "/export /exit" + tab)
+    assert seen[3][0] is False
+    assert seen[4] == (True, "/help" + tab)
+    assert seen[5][0] is False
+    assert seen[6][0] is False
+    assert seen[7][0] is False
+    assert seen[8] == (True, "no matching command; /help lists commands")
+    assert all("LEAKMARK" not in text for _, text in seen)
+
+
+def test_slash_hint_line_style_and_no_color() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.layout import ConditionalContainer
+    from prompt_toolkit.output import DummyOutput
+
+    c = _make(FakeTurns())
+    with _pipe_input() as inp:
+        application = app_mod.build_application(
+            c, STATUS, input=inp, output=DummyOutput(), environ={"NO_COLOR": "1"}
+        )
+    children = application.layout.container.get_children()
+    assert len(children) == 4
+    hint = children[2]
+    assert isinstance(hint, ConditionalContainer)
+    window = _hint_window(application)
+    height = window.preferred_height(80, 100)
+    assert (height.preferred, height.max) == (1, 1)
+    buffer = _input_window(application).content.buffer
+    assert hint.filter() is False
+    buffer.text = "/e"
+    assert hint.filter() is True
+    buffer.text = "/e "
+    assert hint.filter() is False
+    attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_PLACEHOLDER)
+    assert attrs.color in (None, "") and attrs.italic
+
+
+def test_tab_and_completions_note_unchanged_with_hint() -> None:
+    assert app_mod.COMPLETIONS_NOTE == "commands: {names}"
+    c = _make(FakeTurns())
+    assert app_mod.complete_action(c, "/he") == "/help"
+    assert app_mod.complete_action(c, "/ex") is None
+    assert _texts(c) == ["commands: /export /exit"]
