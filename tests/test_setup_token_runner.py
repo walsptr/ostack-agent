@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,35 @@ elif mode == "exit_on_line":
     show_url()
     read_code()
     sys.exit(7)
+elif mode == "token_first":
+    out(TOKEN + "\n")
+    show_url()
+    read_code()
+    out("\nDone, but nothing here.\n")
+    sys.exit(0)
+elif mode == "token_after_url":
+    show_url()
+    out("\n" + TOKEN + "\n")
+    read_code()
+    out("\nDone, but nothing here.\n")
+    sys.exit(0)
+elif mode == "token_first_other_after":
+    out(TOKEN + "\n")
+    show_url()
+    read_code()
+    out("\n" + TOKEN2 + "\n")
+    sys.exit(0)
+elif mode == "token_first_same_after":
+    out(TOKEN + "\n")
+    show_url()
+    read_code()
+    out("\n" + TOKEN + "\n\nStore it safely.\n")
+    sys.exit(0)
+elif mode == "echo":
+    show_url()
+    line = read_code()
+    out("\n" + line + "\n\nStore it safely.\n")
+    sys.exit(0)
 elif mode == "hang":
     time.sleep(60)
 elif mode == "hang_after_code":
@@ -342,6 +372,138 @@ def test_invalid_code_writes_nothing(fake_claude: str, tmp_path: Path, code: obj
     _reaped(spy)
     # A written line would end the fake with status 7; it was stopped instead.
     assert spy.procs[0].returncode == -signal.SIGTERM
+
+
+# --- token must come after the code ------------------------------------------
+
+
+def test_token_only_before_url_is_never_ok(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "token_first")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert calls.urls == [URL] and calls.reads == 1
+    _reaped(spy)
+    assert spy.procs[0].returncode == 0
+
+
+def test_token_printed_while_code_is_read_is_before_the_offset(
+    fake_claude: str, tmp_path: Path
+) -> None:
+    class Slow(_Calls):
+        def read_code(self) -> object:
+            time.sleep(0.5)  # the token is on the pty before the code is written
+            return super().read_code()
+
+    result, _, spy = _run(fake_claude, tmp_path, "token_after_url", calls=Slow())
+    assert result.outcome == NO_TOKEN and result.token is None
+    _reaped(spy)
+
+
+def test_token_before_and_other_after_code(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "token_first_other_after")
+    assert result.outcome == NO_TOKEN and result.token is None
+    _reaped(spy)
+
+
+def test_same_token_before_and_after_code(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "token_first_same_after")
+    assert result.outcome == OK and result.token == TOKEN
+    _reaped(spy)
+
+
+@pytest.mark.parametrize("code", [TOKEN, "abc" + setup_token.TOKEN_PREFIX + "xyz"])
+def test_code_with_token_prefix_writes_nothing(fake_claude: str, tmp_path: Path, code: str) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "echo", calls=_Calls(code=code))
+    assert result.outcome == INVALID_CODE and result.token is None
+    assert calls.reads == 1
+    _reaped(spy)
+    # A written line would end the echoing fake with status 0; it was stopped.
+    assert spy.procs[0].returncode == -signal.SIGTERM
+
+
+def test_echoed_code_is_not_a_token(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "echo")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert spy.procs[0].returncode == 0
+
+
+def test_token_inside_the_code_is_never_returned(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Second line of defence: with the prefix check out of the way, the echo
+    # of a pasted token is still not taken for the program's token.
+    monkeypatch.setattr(setup_token, "TOKEN_PREFIX", "zz-unused-")
+    result, _, spy = _run(fake_claude, tmp_path, "echo", calls=_Calls(code=TOKEN))
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert spy.procs[0].returncode == 0
+
+
+@pytest.mark.parametrize(
+    "mode,code",
+    [
+        ("token_first", CODE),
+        ("token_first_other_after", CODE),
+        ("token_first_same_after", CODE),
+        ("echo", TOKEN),
+        ("echo", CODE),
+    ],
+)
+def test_new_paths_do_not_leak(
+    fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture, mode: str, code: str
+) -> None:
+    result, _, _ = _run(fake_claude, tmp_path, mode, calls=_Calls(code=code))
+    out, err = capfd.readouterr()
+    for secret in (TOKEN, TOKEN2, CODE, "LEAKMARK", "OTHERMARK", "CODEMARK", "LEAKSTATE"):
+        assert secret not in out and secret not in err
+        assert secret not in repr(result) and secret not in str(result)
+
+
+# --- scans only on new output -----------------------------------------------------
+
+
+def _count_scans(monkeypatch: pytest.MonkeyPatch) -> dict:
+    counts = {"clean": 0, "polls": 0, "chunks": 0}
+    clean = setup_token.clean_output
+    read = setup_token_runner._Run.read
+    chunk = setup_token_runner._Run._read_chunk
+
+    def counting_clean(data):  # type: ignore[no-untyped-def]
+        counts["clean"] += 1
+        return clean(data)
+
+    def counting_read(self, until):  # type: ignore[no-untyped-def]
+        counts["polls"] += 1
+        return read(self, until)
+
+    def counting_chunk(self):  # type: ignore[no-untyped-def]
+        counts["chunks"] += 1
+        return chunk(self)
+
+    monkeypatch.setattr(setup_token, "clean_output", counting_clean)
+    monkeypatch.setattr(setup_token_runner._Run, "read", counting_read)
+    monkeypatch.setattr(setup_token_runner._Run, "_read_chunk", counting_chunk)
+    return counts
+
+
+def test_silent_child_is_not_rescanned(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = _count_scans(monkeypatch)
+    result, _, _ = _run(fake_claude, tmp_path, "hang", timeout_s=0.6)
+    assert result.outcome == TIMEOUT
+    assert counts["polls"] >= 5
+    assert counts["clean"] == 0
+
+
+def test_silent_child_after_code_is_not_rescanned(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = _count_scans(monkeypatch)
+    result, _, _ = _run(fake_claude, tmp_path, "hang_after_code", timeout_s=1.5)
+    assert result.outcome == TIMEOUT
+    assert counts["polls"] >= 10
+    # At most one scan per chunk of output (two parses each after the code).
+    assert counts["clean"] <= 2 * counts["chunks"]
+    assert counts["clean"] < counts["polls"]
 
 
 def test_longest_valid_code_is_accepted() -> None:

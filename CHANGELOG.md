@@ -23,6 +23,13 @@ the commit it was built from.
   (fixed outcomes: ok, no URL, no token, invalid code, timeout, cancelled,
   failed, too much output). Nothing is printed, logged or written; the
   program is always stopped and reaped. Not wired to `login` yet.
+- `setup_token` / `setup_token_runner` hardening (not wired to `login`
+  yet): a token that looks wrapped onto the next line, or a login URL
+  directly followed by a non-ASCII or other non-delimiter character, is
+  refused instead of returned cut short; a token is only accepted when it
+  is printed after the code was written (and is the one token of the whole
+  output); a code containing `sk-ant-` is refused before anything is
+  written; the output is parsed again only when new bytes arrived.
 - Full-screen chat (both providers): while the input is a `/` word, one
   grey hint line between the status bar and the input lists the matching
   slash commands (`/` all of them, `/e` -> `/export /exit`) followed by

@@ -197,8 +197,30 @@ def test_url_length_limit():
 
 def test_url_stops_at_non_url_character():
     assert st.find_login_url(f'"{URL}"') == URL
+    assert st.find_login_url(f"'{URL}'") == URL
     assert st.find_login_url(f"<{URL}>") == URL
-    assert st.find_login_url(URL + "étail") == URL
+    assert st.find_login_url(f"({URL})") == URL
+    assert st.find_login_url(f"{URL} next") == URL
+    assert st.find_login_url(f"{URL}\nnext") == URL
+    assert st.find_login_url(URL) == URL
+    assert st.find_login_url(f"Open {URL}.") == URL
+    # A URL that may continue past a non-URL character is refused, not cut.
+    assert st.find_login_url(URL + "étail") is None
+    assert st.find_login_url(URL + "\ufffd") is None
+    assert st.find_login_url(URL + ".étail") is None
+
+
+@pytest.mark.parametrize("delimiter", list(" \t\n\r\x0b\x0c\"'<>()`{}|\\^"))
+def test_url_every_delimiter_ends_a_url(delimiter):
+    assert st.find_login_url(f"{URL}{delimiter}rest") == URL
+
+
+@pytest.mark.parametrize("follower", ["é", "\ufffd", "\u00a0", "\u2028", "\x00", "\x7f", "\x1b"])
+def test_url_followed_by_non_delimiter_is_ignored(follower):
+    assert st.find_login_url(f"{URL}{follower}") is None
+    # Ignored like any other refused candidate: a good URL elsewhere still counts.
+    other = "https://claude.com/oauth/authorize?x=1"
+    assert st.find_login_url(f"{URL}{follower} {other}") == other
 
 
 def test_url_ignores_refused_ones_next_to_one_good():
@@ -263,8 +285,49 @@ def test_token_must_be_bounded_on_the_left(text):
     "left,right", [(" ", " "), ("\n", "\n"), ('"', '"'), (":", ","), ("(", ")")]
 )
 def test_token_bounded_by_non_token_characters(left, right):
-    assert st.find_token(f"token{left}{TOKEN}{right}done") == TOKEN
+    assert st.find_token(f"token{left}{TOKEN}{right} done") == TOKEN
     assert st.find_token(f"{TOKEN}{right}") == TOKEN
+
+
+LONG_TOKEN = "sk-ant-oat01-" + "LEAKMARK" + "aZ09_-" * 16  # noqa: S105 - fake value
+
+
+@pytest.mark.parametrize("cut", [20, 40, 100])
+def test_wrapped_token_is_refused(cut):
+    assert provider_token.valid_token(LONG_TOKEN[:cut])
+    wrapped = f"Token:\n{LONG_TOKEN[:cut]}\n{LONG_TOKEN[cut:]}\n\nStore this token securely.\n"
+    assert st.find_token(wrapped) is None
+    # Spaces at the end of either line do not hide the wrap.
+    assert st.find_token(f"{LONG_TOKEN[:cut]}   \n{LONG_TOKEN[cut:]}  \n") is None
+    assert st.find_token(f"{LONG_TOKEN[:cut]}\n{LONG_TOKEN[cut:]}") is None
+
+
+def test_wrap_check_keeps_the_usual_layouts():
+    assert st.find_token(f"{LONG_TOKEN}\nStore this token securely.\n") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}\n  indented line\n") == LONG_TOKEN
+    assert st.find_token(f"Token: {LONG_TOKEN}") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}\n") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}\n\nDone.") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}\n   \nDone.") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN} \n") == LONG_TOKEN
+
+
+def test_next_line_with_its_own_prefix_is_not_a_wrap():
+    assert st.find_token(f"{TOKEN}\n{TOKEN}\n") == TOKEN
+    assert st.find_token(f"{TOKEN}\n{TOKEN2}\n") is None
+
+
+def test_wrap_check_false_positive_is_fail_closed():
+    # A one-word line right after the token looks like a wrapped rest: None
+    # (login then falls back to --manual), never a cut or joined token.
+    assert st.find_token(f"{LONG_TOKEN}\nDone.") is None
+
+
+def test_wrap_check_is_linear():
+    text = (f"{TOKEN}\n" + "a" * 50 + "\n") * 2000
+    assert st.find_token(text) is None
+    text = (f"{TOKEN}\n" + "a b" * 50 + "\n") * 2000
+    assert st.find_token(text) == TOKEN
 
 
 def test_token_after_cleaning_escapes():

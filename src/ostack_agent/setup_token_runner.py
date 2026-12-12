@@ -10,6 +10,15 @@ parser to find the one token. The token is only returned to the caller in a
 :class:`SetupTokenResult`; it is never printed, logged, written to a file or
 put in an exception.
 
+A token is only accepted when it appears in the output read after the code
+was written (output already waiting on the pty is read first, then the
+offset is taken) AND the whole output still holds exactly that one token; a
+code that contains :data:`ostack_agent.setup_token.TOKEN_PREFIX` is refused
+before anything is written, and a token that is part of the code is never
+returned, so an echo of a pasted token is not taken for the program's
+token. The output is scanned again only when new bytes arrived (plus once
+at end of output and once after the exit grace time).
+
 Security and robustness properties:
 
 - argv is exactly ``[claude_path, "setup-token"]`` with an absolute path, no
@@ -149,12 +158,22 @@ def _validate(claude_path: Any, timeout_s: Any, callbacks: tuple) -> float:
 
 
 def _valid_code(code: object) -> bool:
-    """A code is 1..MAX_CODE_CHARS printable ASCII characters, no space."""
+    """A code is 1..MAX_CODE_CHARS printable ASCII characters, no space.
+
+    A code that contains the token prefix is refused: an echo of it could
+    otherwise be read back as the program's token.
+    """
     return (
         type(code) is str
         and 0 < len(code) <= MAX_CODE_CHARS
         and all("!" <= ch <= "~" for ch in code)
+        and setup_token.TOKEN_PREFIX not in code
     )
+
+
+def _wipe(buf: bytearray) -> None:
+    buf[:] = bytes(len(buf))
+    del buf[:]
 
 
 def _prepare_slave(slave: int) -> None:
@@ -250,6 +269,8 @@ class _Run:
         self.deadline = deadline
         self.buf = bytearray()
         self.eof = False
+        # Length of ``buf`` at the last scan.
+        self.scanned = 0
 
     def read(self, until: float) -> Optional[str]:
         """Read what is available before ``until``.
@@ -267,6 +288,20 @@ class _Run:
                 # slave side does not keep the run alive).
                 self.eof = True
             return None
+        return self._read_chunk()
+
+    def drain(self) -> Optional[str]:
+        """Read, without waiting, everything already waiting on the pty."""
+        while not self.eof:
+            ready, _, _ = select.select([self.master], [], [], 0)
+            if not ready:
+                return None
+            problem = self._read_chunk()
+            if problem:
+                return problem
+        return None
+
+    def _read_chunk(self) -> Optional[str]:
         try:
             data = os.read(self.master, READ_CHUNK)
         except OSError:  # EIO: every slave fd is closed
@@ -282,6 +317,27 @@ class _Run:
     def text(self) -> Optional[str]:
         return setup_token.clean_output(self.buf)
 
+    def should_scan(self) -> bool:
+        """True when bytes arrived since the last scan, or at end of output."""
+        if len(self.buf) == self.scanned and not self.eof:
+            return False
+        self.scanned = len(self.buf)
+        return True
+
+    def token_after(self, offset: int, code: str) -> Optional[str]:
+        """The token printed after ``offset`` that is also the one token of
+        the whole output and not part of ``code``, else ``None``."""
+        tail = self.buf[offset:]
+        try:
+            token = setup_token.find_token(setup_token.clean_output(tail))
+        finally:
+            _wipe(tail)
+        if token is None or token in code:
+            return None
+        if setup_token.find_token(self.text()) != token:
+            return None
+        return token
+
     def expired(self) -> bool:
         return not _now(self.clock) < self.deadline
 
@@ -292,8 +348,7 @@ class _Run:
         return empty if self.proc.returncode == 0 else FAILED
 
     def wipe(self) -> None:
-        self.buf[:] = bytes(len(self.buf))
-        del self.buf[:]
+        _wipe(self.buf)
 
 
 def _wait_url(run: _Run) -> Tuple[Optional[str], Optional[str]]:
@@ -303,21 +358,22 @@ def _wait_url(run: _Run) -> Tuple[Optional[str], Optional[str]]:
         problem = run.read(run.deadline)
         if problem:
             return problem, None
-        url = setup_token.find_login_url(run.text())
-        if url is not None:
-            return None, url
+        if run.should_scan():
+            url = setup_token.find_login_url(run.text())
+            if url is not None:
+                return None, url
         if run.eof:
             return run.exit_outcome(NO_URL), None
 
 
-def _wait_token(run: _Run) -> Tuple[Optional[str], Optional[str]]:
+def _wait_token(run: _Run, offset: int, code: str) -> Tuple[Optional[str], Optional[str]]:
     while True:
         if run.expired():
             return TIMEOUT, None
         problem = run.read(run.deadline)
         if problem:
             return problem, None
-        if setup_token.find_token(run.text()) is not None:
+        if run.should_scan() and run.token_after(offset, code) is not None:
             break
         if run.eof:
             return run.exit_outcome(NO_TOKEN), None
@@ -328,7 +384,7 @@ def _wait_token(run: _Run) -> Tuple[Optional[str], Optional[str]]:
         problem = run.read(grace_end)
         if problem:
             return problem, None
-    token = setup_token.find_token(run.text())
+    token = run.token_after(offset, code)
     if token is None:
         return NO_TOKEN, None
     return OK, token
@@ -346,9 +402,15 @@ def _session(
         return INVALID_CODE, None
     if run.expired():
         return TIMEOUT, None
+    # Output printed before the code is never where the token comes from:
+    # read what is already waiting, then remember where the code was written.
+    problem = run.drain()
+    if problem:
+        return problem, None
+    offset = len(run.buf)
     _write_all(run.master, code.encode("ascii") + b"\r")
     # A failed write (child gone) shows up as EOF in _wait_token.
-    return _wait_token(run)
+    return _wait_token(run, offset, code)
 
 
 def run_setup_token(

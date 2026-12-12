@@ -49,10 +49,17 @@ _NORMAL, _ESC_SEEN, _ESC_INTERMEDIATE, _CSI, _STRING, _STRING_ESC = range(6)
 _URL_CHARS = r"A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%"
 _URL_RE = re.compile(rf"(?<![{_URL_CHARS}])https://[{_URL_CHARS}]*")
 _URL_TRAILING_PUNCT = ".,;:!?"
+# What may directly follow a URL candidate: ASCII whitespace or a printable
+# ASCII character that is not a URL character (the end of the text too).
+# Anything else (a non-ASCII or control character) means the URL may be cut
+# short, so the candidate is refused, never truncated.
+_URL_DELIMITERS = frozenset(" \t\n\r\x0b\x0c\"'<>()`{}|\\^")
 
 # Characters of a token, the same set as provider_token.valid_token.
 _TOKEN_CHARS = r"A-Za-z0-9._~+/=\-"  # noqa: S105  # nosec B105  # a character class
 _TOKEN_RE = re.compile(rf"(?<![{_TOKEN_CHARS}]){re.escape(TOKEN_PREFIX)}[{_TOKEN_CHARS}]*")
+# A whole line of token characters: what the rest of a wrapped token looks like.
+_TOKEN_LINE_RE = re.compile(rf"[{_TOKEN_CHARS}]+")
 
 
 def _is_control(ch: str) -> bool:
@@ -143,7 +150,8 @@ def clean_output(data: object) -> Optional[str]:
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_SCAN_BYTES:
         return None
     try:
-        return _strip(bytes(data).decode("utf-8", errors="replace"))
+        # Decoded in place: no extra immutable copy of the bytes is made.
+        return _strip(data.decode("utf-8", errors="replace"))
     except Exception:  # fail closed, never raise
         return None
 
@@ -169,14 +177,22 @@ def find_login_url(text: object) -> Optional[str]:
     has a host listed exactly in :data:`LOGIN_URL_HOSTS` (no userinfo, no
     port), only printable ASCII URL characters and at most
     :data:`MAX_URL_CHARS` characters; trailing sentence punctuation is not
-    part of it. The same URL seen twice counts once; no URL or more than one
+    part of it. A candidate must end at the end of the text, at ASCII
+    whitespace or at a printable ASCII character that is not a URL character
+    (``"'<>()`{}|\\^``); a candidate followed by anything else (a non-ASCII
+    or control character) is ignored like any other refused candidate, never
+    cut short. The same URL seen twice counts once; no URL or more than one
     different URL gives ``None``.
     """
     if not isinstance(text, str):
         return None
     try:
         found = set()
+        size = len(text)
         for match in _URL_RE.finditer(text):
+            end = match.end()
+            if end < size and text[end] not in _URL_DELIMITERS:
+                continue
             url = match.group(0).rstrip(_URL_TRAILING_PUNCT)
             if _url_ok(url):
                 found.add(url)
@@ -187,14 +203,40 @@ def find_login_url(text: object) -> Optional[str]:
         return None
 
 
+def _wrapped(text: str, end: int) -> bool:
+    """True when the token candidate ending at ``end`` may continue on the next line.
+
+    That is the case when the candidate is followed (after optional spaces)
+    by ``\\n`` and the next line, without its trailing spaces, is not empty
+    and made of token characters only. A next line that starts with
+    :data:`TOKEN_PREFIX` is a candidate of its own (checked on its own; a
+    different one makes the result ``None``), not the rest of this one. Each
+    line is looked at for at most one candidate (the last one on the line
+    before it), so this stays linear.
+    """
+    size = len(text)
+    pos = end
+    while pos < size and text[pos] == " ":
+        pos += 1
+    if pos >= size or text[pos] != "\n":
+        return False
+    start = pos + 1
+    stop = text.find("\n", start)
+    line = text[start : size if stop == -1 else stop].rstrip(" ")
+    if line.startswith(TOKEN_PREFIX):
+        return False
+    return _TOKEN_LINE_RE.fullmatch(line) is not None
+
+
 def find_token(text: object) -> Optional[str]:
     """The one token in ``text``, or ``None``.
 
     A candidate starts with :data:`TOKEN_PREFIX`, is bounded on both sides
     by a character that is not a token character (or the start/end of the
     text) and must pass :func:`provider_token.valid_token`. ``None`` when
-    there is no candidate, when any candidate is not a valid token, or when
-    two different tokens are found; the same token seen twice counts once.
+    there is no candidate, when any candidate is not a valid token, when a
+    candidate looks wrapped (see :func:`_wrapped`), or when two different
+    tokens are found; the same token seen twice counts once.
     """
     if not isinstance(text, str):
         return None
@@ -202,7 +244,7 @@ def find_token(text: object) -> Optional[str]:
         found = set()
         for match in _TOKEN_RE.finditer(text):
             candidate = match.group(0)
-            if not provider_token.valid_token(candidate):
+            if not provider_token.valid_token(candidate) or _wrapped(text, match.end()):
                 return None
             found.add(candidate)
             if len(found) > 1:
