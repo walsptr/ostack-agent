@@ -1,7 +1,8 @@
 #!/bin/bash
 # remove-runtime-user.sh: remove the dedicated OS user ostack-agent created by
 # setup-runtime-user.sh, together with its home and the published public key
-# directory. Run by a human as root, e.g.
+# directory and the Claude CLI temporary directories of its uid in /tmp. Run
+# by a human as root, e.g.
 # "sudo runtime/remove-runtime-user.sh", after
 # "runtime/create-reader-credential.sh --revoke" (run as stack) has deleted
 # the reader application credential and the agent's clouds.yaml entry.
@@ -18,6 +19,12 @@
 #      must not be a symlink; no process may run as the user (pgrep -u);
 #      /var/lib/ostack-agent, when present, must be a root-owned directory
 #      (not a symlink) holding nothing but the regular file ostack-ro.pub.
+#      When the user exists, the two fixed Claude CLI paths /tmp/claude-<uid>
+#      (uid from the checked passwd entry) and /tmp/cc-socks are looked at:
+#      absent is skipped; a symlink, not a directory or not owned by that uid
+#      is never removed and only named as "not removed" in the summary (it
+#      does not stop the script). When the user does not exist, /tmp is
+#      never touched.
 #   2. neither the user nor /var/lib/ostack-agent exists: "nothing to
 #      remove", exit 0, no prompt. Only the directory exists: only the
 #      directory is offered for removal.
@@ -28,8 +35,13 @@
 #   4. userdel --remove -- ostack-agent (never --force), which also removes
 #      the home and the mail spool /var/spool/mail/ostack-agent; on failure
 #      (including exit 12: user removed but not its home) exit 1 and
-#      /var/lib/ostack-agent is kept. Then rm -f -- the public key copy and
-#      rmdir -- /var/lib/ostack-agent (never a recursive rm).
+#      /var/lib/ostack-agent and /tmp are kept. Then each /tmp directory
+#      that passed the checks is checked again (a directory, not a symlink,
+#      owned by the stored uid) and removed with
+#      rm -rf --one-file-system -- <path> (the only recursive rm, for these
+#      two fixed paths only; rm never follows symlinks inside). Then rm -f --
+#      the public key copy and rmdir -- /var/lib/ostack-agent (never a
+#      recursive rm).
 #
 # Never touched: the Keystone user and application credential (use
 # create-reader-credential.sh --revoke), the nodes (node-wrapper/uninstall.yml)
@@ -49,6 +61,8 @@ readonly AGENT_USER=ostack-agent
 readonly AGENT_HOME=/home/ostack-agent
 readonly PUB_DIR=/var/lib/ostack-agent
 readonly PUB_FILE="$PUB_DIR/ostack-ro.pub"
+# Parent of the Claude CLI temporary directories claude-<uid> and cc-socks.
+readonly TMP_ROOT=/tmp
 # Lowest uid of a regular user; setup-runtime-user.sh never creates a system
 # user, so a lower uid is not ours.
 readonly MIN_UID=1000
@@ -72,7 +86,9 @@ refuse() {
 usage() {
     say "usage: remove-runtime-user.sh [-h|--help]"
     say "Run as root. Removes the OS user $AGENT_USER, its private group, its home"
-    say "$AGENT_HOME and $PUB_DIR, after typing the user name to confirm."
+    say "$AGENT_HOME, $PUB_DIR and its Claude CLI directories $TMP_ROOT/claude-<uid>"
+    say "and $TMP_ROOT/cc-socks (only when owned by its uid), after typing the user"
+    say "name to confirm."
     say "Run runtime/create-reader-credential.sh --revoke (as stack) first."
     say "Never touches the Keystone user or credential, the nodes or /home/stack."
 }
@@ -98,6 +114,11 @@ check_root() {
 
 USER_PRESENT=0
 DIR_PRESENT=0
+# Numeric uid of the checked passwd entry (decimal, no leading zero).
+AGENT_UID=
+# /tmp directories that passed the checks / that are kept.
+TMP_DIRS=()
+TMP_KEPT=()
 
 # The passwd entry of the user: absent, or ours (uid >= MIN_UID, fixed home,
 # home not a symlink, no running process).
@@ -124,7 +145,32 @@ check_user() {
         refuse "processes of $AGENT_USER are running; end its sessions first"
     fi
     [ "$rc" -eq 1 ] || refuse "cannot check the processes of $AGENT_USER"
+    AGENT_UID=$((10#$uid))
     USER_PRESENT=1
+}
+
+# True when $1 is a directory (not a symlink) owned by AGENT_UID.
+tmp_dir_owned() {
+    local owner
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    owner=$(stat -c %u -- "$1") || return 1
+    [ "$owner" = "$AGENT_UID" ]
+}
+
+# The fixed Claude CLI paths of the user's uid: only when the user exists.
+check_tmp_dirs() {
+    local path
+    [ "$USER_PRESENT" = 1 ] || return 0
+    for path in "$TMP_ROOT/claude-$AGENT_UID" "$TMP_ROOT/cc-socks"; do
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            continue
+        fi
+        if tmp_dir_owned "$path"; then
+            TMP_DIRS+=("$path")
+        else
+            TMP_KEPT+=("$path")
+        fi
+    done
 }
 
 # PUB_DIR: absent, or a root-owned directory (not a symlink) holding only the
@@ -153,6 +199,7 @@ check_pub_dir() {
 }
 
 summary() {
+    local path
     say "This removes:"
     if [ "$USER_PRESENT" = 1 ]; then
         say "  - the OS user $AGENT_USER and its private group"
@@ -160,6 +207,9 @@ summary() {
         say "    provider token, clouds.yaml, ssh keys, Claude CLI and audit log"
         say "  - its mail spool /var/spool/mail/$AGENT_USER"
     fi
+    for path in "${TMP_DIRS[@]}"; do
+        say "  - $path (Claude CLI temporary files of $AGENT_USER)"
+    done
     if [ "$DIR_PRESENT" = 1 ]; then
         say "  - $PUB_DIR (the published public key ostack-ro.pub)"
     fi
@@ -167,6 +217,9 @@ summary() {
     say "  - the Keystone user and application credential of the agent"
     say "  - the nodes (wrapper and key: run node-wrapper/uninstall.yml)"
     say "  - /home/stack"
+    for path in "${TMP_KEPT[@]}"; do
+        say "  - not removed (not owned by $AGENT_USER / not a directory): $path"
+    done
     say "Run runtime/create-reader-credential.sh --revoke (as stack) first: it deletes"
     say "the reader credential and the agent's clouds.yaml entry."
 }
@@ -182,10 +235,19 @@ confirm() {
 }
 
 remove() {
+    local path
     if [ "$USER_PRESENT" = 1 ]; then
         userdel --remove -- "$AGENT_USER" ||
             fail 1 "userdel failed or was incomplete; $PUB_DIR was not removed; check $AGENT_USER and $AGENT_HOME manually"
     fi
+    for path in "${TMP_DIRS[@]}"; do
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            continue
+        fi
+        tmp_dir_owned "$path" ||
+            fail 1 "$path changed after the checks and was not removed; check it manually"
+        rm -rf --one-file-system -- "$path" || fail 1 "cannot remove $path; remove it manually"
+    done
     if [ "$DIR_PRESENT" = 1 ]; then
         rm -f -- "$PUB_FILE" || fail 1 "cannot remove $PUB_FILE; remove it manually"
         rmdir -- "$PUB_DIR" || fail 1 "cannot remove $PUB_DIR; remove it manually"
@@ -205,6 +267,7 @@ main() {
     check_root
     check_user
     check_pub_dir
+    check_tmp_dirs
     if [ "$USER_PRESENT" = 0 ] && [ "$DIR_PRESENT" = 0 ]; then
         say "nothing to remove"
         exit 0

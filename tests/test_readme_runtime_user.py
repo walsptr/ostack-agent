@@ -564,9 +564,15 @@ REMOVE_PHRASES = (
     "Only exactly `ostack-agent` confirms; any other answer or EOF stops with exit 1 and"
     " `not confirmed; nothing was changed`. The answer is never echoed.",
     "`userdel --remove -- ostack-agent` (never `--force`)",
-    "It never runs a recursive `rm`",
+    "It never runs a recursive `rm` except for those two fixed `/tmp` directories",
+    "`/tmp/claude-<uid>` (the uid of the checked passwd entry) and `/tmp/cc-socks`",
+    "`not removed (not owned by ostack-agent / not a directory): <path>`",
+    "When the user no longer exists, `/tmp` is never touched.",
+    "`rm -rf --one-file-system -- <path>`, which never follows a symlink inside it",
+    "keeps `/var/lib/ostack-agent` and the `/tmp` directories",
     "when the user no longer exists, only `/var/lib/ostack-agent` is removed",
-    "unless `userdel` failed, `rm -f` of `/var/lib/ostack-agent/ostack-ro.pub`",
+    "unless `userdel` failed, removes each listed `/tmp` directory, then runs `rm -f` of"
+    " `/var/lib/ostack-agent/ostack-ro.pub`",
     "If `userdel` fails or is incomplete",
     "keeps `/var/lib/ostack-agent`",
     "the OS user `ostack-agent` and its private group",
@@ -616,6 +622,12 @@ def test_readme_remove_matches_script() -> None:
     assert 'userdel --remove -- "$AGENT_USER"' in script
     assert "userdel failed or was incomplete" in script
     assert 'say "  - its mail spool /var/spool/mail/$AGENT_USER"' in script
+    assert constants["TMP_ROOT"] == "/tmp"  # noqa: S108  # nosec B108 - fixed path check
+    assert 'say "  - not removed (not owned by $AGENT_USER / not a directory): $path"' in script
+    assert 'fail 1 "cannot remove $path; remove it manually"' in script
+    assert 'fail 1 "$path changed after the checks and was not removed; check it manually"' in (
+        script
+    )
     assert "--yes" not in [ln.strip() for ln in script.splitlines() if not ln.startswith("#")]
 
 

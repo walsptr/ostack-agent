@@ -118,6 +118,15 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- `runtime/remove-runtime-user.sh` also removes the Claude CLI temporary
+  directories `/tmp/claude-<uid>` and `/tmp/cc-socks` of the removed user,
+  so a new `ostack-agent` with the same uid does not inherit them. Only
+  these two fixed paths, only when the user exists, only a directory (not
+  a symlink) owned by its uid, checked before the prompt and again right
+  before `rm -rf --one-file-system`, after `userdel` succeeded and before
+  `/var/lib/ostack-agent`; anything else is never removed and is named as
+  `not removed (not owned by ostack-agent / not a directory): <path>` in
+  the summary. `--help` and README name them.
 - Line-based chat (both providers): the tips `/help for commands, /exit to
   leave` are shown once, as the last banner line; the second ready line
   `ostack-agent: type /help for commands, /exit to leave` is gone. A

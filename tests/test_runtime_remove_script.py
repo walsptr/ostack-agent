@@ -1,8 +1,10 @@
 """Tests for ``runtime/remove-runtime-user.sh`` (remove the runtime OS user).
 
 The whole script runs without root: a probe copy replaces only the
-AGENT_HOME and PUB_DIR constants with paths under tmp_path and defines fake
-functions for ``id``, ``getent``, ``pgrep``, ``stat`` and ``userdel`` (and
+AGENT_HOME, PUB_DIR and TMP_ROOT constants with paths under tmp_path and
+defines fake functions for ``id``, ``getent``, ``pgrep``, ``stat`` (owner
+per path: FAKE_CLAUDE_UID / FAKE_SOCKS_UID under TMP_ROOT, else
+FAKE_DIR_UID) and ``userdel`` (and
 logging wrappers around ``rm``/``rmdir``, which then run for real on the
 tmp_path directory). Every fake appends its argv to FAKE_LOG; the write
 commands also print a ``[fake:<name>]`` marker on stdout so their position
@@ -27,6 +29,10 @@ NOT_ROOT = pytest.mark.skipif(
 )
 HOME_LINE = "readonly AGENT_HOME=/home/ostack-agent\n"
 PUB_LINE = "readonly PUB_DIR=/var/lib/ostack-agent\n"
+TMP_LINE = "readonly TMP_ROOT=/tmp\n"
+TMP_RM_LINE = (
+    'rm -rf --one-file-system -- "$path" || fail 1 "cannot remove $path; remove it manually"'
+)
 UMASK_LINE = "umask 077\n"
 WRITES = ("userdel", "rm", "rmdir")
 
@@ -50,8 +56,14 @@ pgrep() {
     return "$FAKE_PGREP_RC"
 }
 stat() {
+    local owner=$FAKE_DIR_UID
     fake_log stat "$@"
-    printf '%s\n' "$FAKE_DIR_UID"
+    case "${!#}" in
+        "$FAKE_TMP_ROOT"/cc-socks) owner=$FAKE_SOCKS_UID ;;
+        "$FAKE_TMP_ROOT"/*) owner=$FAKE_CLAUDE_UID ;;
+    esac
+    [ "$owner" != fail ] || return 1
+    printf '%s\n' "$owner"
 }
 userdel() {
     fake_log userdel "$@"
@@ -61,7 +73,11 @@ userdel() {
 rm() {
     fake_log rm "$@"
     printf '[fake:rm]\n'
-    [ "$FAKE_RM" = ok ] || return 1
+    case "$FAKE_RM" in
+        ok) ;;
+        fail-tmp) [ "$2" != --one-file-system ] || return 1 ;;
+        *) return 1 ;;
+    esac
     command rm "$@"
 }
 rmdir() {
@@ -89,10 +105,11 @@ CODE = _code_lines()
 
 def _probe(tmp_path):
     text = SCRIPT.read_text(encoding="utf-8")
-    for line in (HOME_LINE, PUB_LINE, UMASK_LINE):
+    for line in (HOME_LINE, PUB_LINE, TMP_LINE, UMASK_LINE):
         assert text.count(line) == 1, line
     text = text.replace(HOME_LINE, f"readonly AGENT_HOME={tmp_path / 'home'}\n")
     text = text.replace(PUB_LINE, f"readonly PUB_DIR={tmp_path / 'pub'}\n")
+    text = text.replace(TMP_LINE, f"readonly TMP_ROOT={tmp_path / 'tmp'}\n")
     text = text.replace(UMASK_LINE, UMASK_LINE + FAKES)
     probe = tmp_path / "remove-runtime-user.sh"
     probe.write_text(text, encoding="utf-8")
@@ -100,6 +117,7 @@ def _probe(tmp_path):
 
 
 def _layout(tmp_path, home=True, pub=True, pub_file=True):
+    (tmp_path / "tmp").mkdir()
     if home:
         (tmp_path / "home" / ".config" / "ostack-agent").mkdir(parents=True)
     if pub:
@@ -122,6 +140,9 @@ def _run(tmp_path, stdin="ostack-agent\n", args=(), probe=None, extra_env=None, 
         "FAKE_HOME": fake.get("home", str(tmp_path / "home")),
         "FAKE_PGREP_RC": str(fake.get("pgrep_rc", 1)),
         "FAKE_DIR_UID": fake.get("dir_uid", "0"),
+        "FAKE_TMP_ROOT": str(tmp_path / "tmp"),
+        "FAKE_CLAUDE_UID": fake.get("claude_uid", "1501"),
+        "FAKE_SOCKS_UID": fake.get("socks_uid", "1501"),
         "FAKE_USERDEL_RC": str(fake.get("userdel_rc", 0)),
         "FAKE_RM": fake.get("rm", "ok"),
         **(extra_env or {}),
@@ -222,7 +243,17 @@ def test_fixed_constants():
     ],
 )
 def test_forbidden_constructs_absent(pattern):
-    assert [line for line in CODE if re.search(pattern, line)] == []
+    # The one recursive rm: the fixed /tmp directories of the user's uid.
+    code = [line for line in CODE if line != TMP_RM_LINE]
+    assert [line for line in code if re.search(pattern, line)] == []
+
+
+def test_only_recursive_rm_is_the_tmp_dir_line():
+    assert CODE.count(TMP_RM_LINE) == 1
+    assert "readonly TMP_ROOT=/tmp" in CODE
+    assert [line for line in CODE if "TMP_ROOT/" in line and "for path in" in line] == [
+        'for path in "$TMP_ROOT/claude-$AGENT_UID" "$TMP_ROOT/cc-socks"; do'
+    ]
 
 
 def test_write_commands_use_fixed_argv():
@@ -230,7 +261,8 @@ def test_write_commands_use_fixed_argv():
         'userdel --remove -- "$AGENT_USER" ||'
     ]
     assert [line for line in CODE if re.search(r"^rm\b", line)] == [
-        'rm -f -- "$PUB_FILE" || fail 1 "cannot remove $PUB_FILE; remove it manually"'
+        TMP_RM_LINE,
+        'rm -f -- "$PUB_FILE" || fail 1 "cannot remove $PUB_FILE; remove it manually"',
     ]
     assert [line for line in CODE if re.search(r"^rmdir\b", line)] == [
         'rmdir -- "$PUB_DIR" || fail 1 "cannot remove $PUB_DIR; remove it manually"'
@@ -553,11 +585,16 @@ def test_rmdir_failure_exit_1(tmp_path):
 # 8. scope: only the fixed user and paths
 
 
-def test_commands_never_leave_fixed_paths(tmp_path):
+@pytest.mark.parametrize("with_tmp", [False, True])
+def test_commands_never_leave_fixed_paths(tmp_path, with_tmp):
     _layout(tmp_path)
+    tmp_dirs = {str(tmp_path / "tmp" / "claude-1501"), str(tmp_path / "tmp" / "cc-socks")}
+    if with_tmp:
+        _tmp_layout(tmp_path)
     result, calls = _run(tmp_path)
     assert result.returncode == 0
     allowed = {"ostack-agent", str(tmp_path / "pub"), str(tmp_path / "pub" / "ostack-ro.pub")}
+    allowed |= tmp_dirs
     for call in calls:
         assert "/home/stack" not in " ".join(call), call
         assert "sudo" not in call, call
@@ -566,8 +603,14 @@ def test_commands_never_leave_fixed_paths(tmp_path):
                 continue
             if arg.startswith("/") or arg == "ostack-agent" or arg == "passwd":
                 assert arg in allowed or arg == "passwd", call
-        if call[0] in ("rm", "rmdir"):
+        if call[0] == "rm" and call[-1] in tmp_dirs:
+            assert call == ["rm", "-rf", "--one-file-system", "--", call[-1]], call
+        elif call[0] in ("rm", "rmdir"):
             assert not any(a.startswith("-") and "r" in a.lower() for a in call[1:]), call
+    if with_tmp:
+        assert sorted(c[-1] for c in calls if c[0] == "rm" and c[-1] in tmp_dirs) == sorted(
+            tmp_dirs
+        )
 
 
 def test_environment_cannot_select_another_user(tmp_path):
@@ -588,3 +631,269 @@ def test_environment_cannot_select_another_user(tmp_path):
         assert (
             "stack" not in call and "/home/stack" not in call and str(other) not in " ".join(call)
         )
+
+
+# 9. Claude CLI directories in /tmp
+
+
+def _tmp_layout(tmp_path, claude=True, socks=True):
+    """claude-1501 and cc-socks with content, including a symlink to an outside file."""
+    outside = tmp_path / "outside.txt"
+    if not outside.exists():
+        outside.write_text("keep\n")
+    if claude:
+        d = tmp_path / "tmp" / "claude-1501"
+        (d / "proj" / "tasks").mkdir(parents=True)
+        (d / "proj" / "tasks" / "out.txt").write_text("x\n")
+        (d / "link").symlink_to(outside)
+        (d / "dirlink").symlink_to(tmp_path / "pub")
+    if socks:
+        d = tmp_path / "tmp" / "cc-socks"
+        d.mkdir()
+        (d / "s.sock").write_text("")
+        (d / "link").symlink_to(outside)
+
+
+def test_tmp_dirs_removed_after_userdel_before_pub_dir(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    tmp = tmp_path / "tmp"
+    claude, socks = tmp / "claude-1501", tmp / "cc-socks"
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert _writes(calls) == [
+        ["userdel", "--remove", "--", "ostack-agent"],
+        ["rm", "-rf", "--one-file-system", "--", str(claude)],
+        ["rm", "-rf", "--one-file-system", "--", str(socks)],
+        ["rm", "-f", "--", str(tmp_path / "pub" / "ostack-ro.pub")],
+        ["rmdir", "--", str(tmp_path / "pub")],
+    ]
+    # Checked once before the prompt and once again right before removal.
+    assert [c for c in calls if c[0] == "stat" and c[-1] == str(claude)] == [
+        ["stat", "-c", "%u", "--", str(claude)]
+    ] * 2
+    assert not claude.exists() and not socks.exists()
+    assert (tmp_path / "outside.txt").read_text() == "keep\n"
+    assert sorted(p.name for p in tmp.iterdir()) == []
+    out = result.stdout
+    assert f"  - {claude} (Claude CLI temporary files of ostack-agent)\n" in out
+    assert f"  - {socks} (Claude CLI temporary files of ostack-agent)\n" in out
+    assert out.index("This removes:") < out.index(str(claude)) < out.index("It does not touch:")
+    assert "not removed" not in out
+    assert out.index("Type ostack-agent to confirm: ") < out.index("[fake:userdel]")
+    assert result.stderr == ""
+
+
+def test_summary_unchanged_without_tmp_dirs(tmp_path):
+    _layout(tmp_path)
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "Claude CLI temporary files" not in result.stdout
+    assert "not removed" not in result.stdout
+    assert [c for c in calls if c[0] == "stat"] == [
+        ["stat", "-c", "%u", "--", str(tmp_path / "pub")]
+    ]
+
+
+@pytest.mark.parametrize("which", ["claude", "socks"])
+def test_tmp_dir_of_other_owner_not_removed(tmp_path, which):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    name = "claude-1501" if which == "claude" else "cc-socks"
+    other = "cc-socks" if which == "claude" else "claude-1501"
+    path = tmp_path / "tmp" / name
+    result, calls = _run(tmp_path, **{f"{which}_uid": "1600"})
+    assert result.returncode == 0, result.stderr
+    assert path.is_dir() and any(path.iterdir())
+    assert not (tmp_path / "tmp" / other).exists()
+    assert ["rm", "-rf", "--one-file-system", "--", str(path)] not in calls
+    out = result.stdout
+    line = f"  - not removed (not owned by ostack-agent / not a directory): {path}\n"
+    assert line in out
+    assert out.index("It does not touch:") < out.index(line) < out.index("Type ostack-agent")
+    assert f"{path} (Claude CLI temporary files" not in out
+
+
+def test_tmp_dir_stat_failure_not_removed(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path, socks=False)
+    path = tmp_path / "tmp" / "claude-1501"
+    result, calls = _run(tmp_path, claude_uid="fail")
+    assert result.returncode == 0, result.stderr
+    assert path.is_dir()
+    assert f"not removed (not owned by ostack-agent / not a directory): {path}" in result.stdout
+    assert [c[0] for c in _writes(calls)] == ["userdel", "rm", "rmdir"]
+
+
+def test_tmp_dir_symlink_not_followed(tmp_path):
+    _layout(tmp_path)
+    target = tmp_path / "target-dir"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep\n")
+    path = tmp_path / "tmp" / "claude-1501"
+    path.symlink_to(target)
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert path.is_symlink()
+    assert (target / "keep.txt").read_text() == "keep\n"
+    assert f"not removed (not owned by ostack-agent / not a directory): {path}" in result.stdout
+    assert not [c for c in calls if c[0] == "rm" and c[-1] == str(path)]
+    assert not [c for c in calls if c[0] == "stat" and c[-1] == str(path)]
+
+
+def test_tmp_dir_dangling_symlink_not_removed(tmp_path):
+    _layout(tmp_path)
+    path = tmp_path / "tmp" / "cc-socks"
+    path.symlink_to(tmp_path / "missing")
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert path.is_symlink()
+    assert f"not removed (not owned by ostack-agent / not a directory): {path}" in result.stdout
+    assert not [c for c in calls if c[0] == "rm" and c[-1] == str(path)]
+
+
+def test_tmp_regular_file_not_removed(tmp_path):
+    _layout(tmp_path)
+    path = tmp_path / "tmp" / "claude-1501"
+    path.write_text("x\n")
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert path.read_text() == "x\n"
+    assert f"not removed (not owned by ostack-agent / not a directory): {path}" in result.stdout
+    assert not [c for c in calls if c[0] == "rm" and c[-1] == str(path)]
+
+
+def test_claude_dir_of_other_uid_never_touched(tmp_path):
+    _layout(tmp_path)
+    other = tmp_path / "tmp" / "claude-1600"
+    other.mkdir()
+    (other / "f").write_text("x\n")
+    padded = tmp_path / "tmp" / "claude-01501"
+    padded.mkdir()
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (other / "f").exists() and padded.is_dir()
+    for call in calls:
+        assert str(other) not in call and str(padded) not in call, call
+    assert "claude-1600" not in result.stdout and "claude-01501" not in result.stdout
+
+
+def test_uid_with_leading_zero_uses_decimal_path(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path, socks=False)
+    result, calls = _run(tmp_path, uid="01501")
+    assert result.returncode == 0, result.stderr
+    assert ["rm", "-rf", "--one-file-system", "--", str(tmp_path / "tmp" / "claude-1501")] in calls
+    assert not (tmp_path / "tmp" / "claude-1501").exists()
+
+
+@pytest.mark.parametrize("stdin", ["", "yes\n", "ostack-agent \n"])
+def test_tmp_dirs_kept_without_confirmation(tmp_path, stdin):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    result, calls = _run(tmp_path, stdin=stdin)
+    assert result.returncode == 1
+    assert _writes(calls) == []
+    assert (tmp_path / "tmp" / "claude-1501" / "proj" / "tasks" / "out.txt").exists()
+    assert (tmp_path / "tmp" / "cc-socks" / "s.sock").exists()
+
+
+def test_user_absent_tmp_never_touched(tmp_path):
+    _layout(tmp_path, home=False)
+    _tmp_layout(tmp_path)
+    result, calls = _run(tmp_path, user="absent")
+    assert result.returncode == 0, result.stderr
+    assert [c[0] for c in calls] == ["id", "getent", "stat", "rm", "rmdir"]
+    for call in calls:
+        assert not any(str(tmp_path / "tmp") in a for a in call), call
+    assert (tmp_path / "tmp" / "claude-1501").is_dir()
+    assert (tmp_path / "tmp" / "cc-socks").is_dir()
+    assert "Claude CLI temporary files" not in result.stdout
+    assert "not removed" not in result.stdout
+
+
+def test_user_absent_only_tmp_dirs_nothing_to_remove(tmp_path):
+    (tmp_path / "tmp").mkdir()
+    _tmp_layout(tmp_path)
+    result, calls = _run(tmp_path, stdin="", user="absent")
+    assert result.returncode == 0
+    assert result.stdout == "nothing to remove\n"
+    assert [c[0] for c in calls] == ["id", "getent"]
+    assert (tmp_path / "tmp" / "claude-1501").is_dir()
+
+
+@pytest.mark.parametrize("rc", [8, 12])
+def test_userdel_failure_keeps_tmp_dirs(tmp_path, rc):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    result, calls = _run(tmp_path, userdel_rc=rc)
+    assert result.returncode == 1
+    assert _writes(calls) == [["userdel", "--remove", "--", "ostack-agent"]]
+    assert (tmp_path / "tmp" / "claude-1501").is_dir()
+    assert (tmp_path / "tmp" / "cc-socks").is_dir()
+
+
+def test_tmp_rm_failure_exit_1_keeps_pub_dir(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    claude = tmp_path / "tmp" / "claude-1501"
+    result, calls = _run(tmp_path, rm="fail-tmp")
+    assert result.returncode == 1
+    assert result.stderr == f"remove-runtime-user: cannot remove {claude}; remove it manually\n"
+    assert _writes(calls) == [
+        ["userdel", "--remove", "--", "ostack-agent"],
+        ["rm", "-rf", "--one-file-system", "--", str(claude)],
+    ]
+    assert (tmp_path / "pub" / "ostack-ro.pub").exists()
+    assert "removed.\n" not in result.stdout
+
+
+def _probe_with_hook(tmp_path, hook):
+    """Probe whose fake userdel also runs ``hook`` (a change after the checks)."""
+    probe = _probe(tmp_path)
+    text = probe.read_text(encoding="utf-8")
+    marker = "    printf '[fake:userdel]\\n'\n"
+    assert text.count(marker) == 1
+    probe.write_text(text.replace(marker, marker + f"    {hook}\n"), encoding="utf-8")
+    return probe
+
+
+def test_tmp_dir_replaced_by_symlink_after_checks_not_removed(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path, socks=False)
+    claude = tmp_path / "tmp" / "claude-1501"
+    target = tmp_path / "target-dir"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep\n")
+    hook = f'command rm -r -- "{claude}" && ln -s -- "{target}" "{claude}"'
+    result, calls = _run(tmp_path, probe=_probe_with_hook(tmp_path, hook))
+    assert result.returncode == 1
+    assert result.stderr == (
+        f"remove-runtime-user: {claude} changed after the checks and was not removed; "
+        "check it manually\n"
+    )
+    assert claude.is_symlink()
+    assert (target / "keep.txt").exists()
+    assert [c[0] for c in _writes(calls)] == ["userdel"]
+    assert (tmp_path / "pub" / "ostack-ro.pub").exists()
+
+
+def test_tmp_dir_gone_after_checks_is_skipped(tmp_path):
+    _layout(tmp_path)
+    _tmp_layout(tmp_path)
+    claude = tmp_path / "tmp" / "claude-1501"
+    result, calls = _run(tmp_path, probe=_probe_with_hook(tmp_path, f'command rm -r -- "{claude}"'))
+    assert result.returncode == 0, result.stderr
+    assert [c[-1] for c in _writes(calls)] == [
+        "ostack-agent",
+        str(tmp_path / "tmp" / "cc-socks"),
+        str(tmp_path / "pub" / "ostack-ro.pub"),
+        str(tmp_path / "pub"),
+    ]
+
+
+def test_help_names_tmp_dirs(tmp_path):
+    result = _run_real(["--help"], tmp_path)
+    assert result.returncode == 0
+    assert "/tmp/claude-<uid>" in result.stdout  # noqa: S108  # nosec B108 - help text
+    assert "/tmp/cc-socks" in result.stdout  # noqa: S108  # nosec B108 - help text

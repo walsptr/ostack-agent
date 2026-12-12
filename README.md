@@ -479,6 +479,16 @@ one check fails:
 - `/var/lib/ostack-agent`, when present, is a root-owned directory (not a
   symlink) that holds nothing but the regular file `ostack-ro.pub`.
 
+When the user exists, it also looks at the two fixed temporary directories
+of the Claude CLI: `/tmp/claude-<uid>` (the uid of the checked passwd
+entry) and `/tmp/cc-socks`. A directory that is not a symlink and is owned
+by that uid is listed under what it removes. A symlink, anything that is not
+a directory or a directory owned by another uid is never removed: the
+summary names it as `not removed (not owned by ostack-agent / not a
+directory): <path>` and the script goes on. They are removed so that a new
+`ostack-agent` user that gets the same uid later does not inherit them.
+When the user no longer exists, `/tmp` is never touched.
+
 When neither the user nor `/var/lib/ostack-agent` exists, it prints
 `nothing to remove` and exits 0 without asking. Otherwise it prints what it
 removes and what it does not touch, then asks `Type ostack-agent to confirm:`
@@ -487,18 +497,27 @@ other answer or EOF stops with exit 1 and `not confirmed; nothing was
 changed`. The answer is never echoed.
 
 It then runs `userdel --remove -- ostack-agent` (never `--force`) and, unless
-`userdel` failed, `rm -f` of `/var/lib/ostack-agent/ostack-ro.pub` and
-`rmdir` of `/var/lib/ostack-agent`; when the user no longer exists, only
-`/var/lib/ostack-agent` is removed. It never runs a recursive `rm`. If
-`userdel` fails or is incomplete (for example the user is gone but not its
-home), the script exits 1 and keeps `/var/lib/ostack-agent`; check the user
-and `/home/ostack-agent` by hand.
+`userdel` failed, removes each listed `/tmp` directory, then runs `rm -f`
+of `/var/lib/ostack-agent/ostack-ro.pub` and `rmdir` of
+`/var/lib/ostack-agent`; when the user no longer exists, only
+`/var/lib/ostack-agent` is removed. Right before a `/tmp` directory is
+removed it is checked again (a directory, not a symlink, owned by the same
+uid) and then removed with `rm -rf --one-file-system -- <path>`, which never
+follows a symlink inside it. It never runs a recursive `rm` except for those
+two fixed `/tmp` directories. If a `/tmp` directory changed after the checks
+(`<path> changed after the checks and was not removed; check it manually`)
+or cannot be removed (`cannot remove <path>; remove it manually`), the
+script exits 1 and keeps `/var/lib/ostack-agent`. If `userdel` fails or is
+incomplete (for example the user is gone but not its home), the script exits
+1 and keeps `/var/lib/ostack-agent` and the `/tmp` directories; check the
+user and `/home/ostack-agent` by hand.
 
 What it removes: the OS user `ostack-agent` and its private group, its whole
 home `/home/ostack-agent` (deploy copy, venv, `config.yaml`, provider
 token, `clouds.yaml`, ssh keys, Claude CLI and audit log), its mail spool
-`/var/spool/mail/ostack-agent` and `/var/lib/ostack-agent` (the published
-public key). What it does not touch: the Keystone user and application
+`/var/spool/mail/ostack-agent`, the Claude CLI directories
+`/tmp/claude-<uid>` and `/tmp/cc-socks` when owned by its uid, and
+`/var/lib/ostack-agent` (the published public key). What it does not touch: the Keystone user and application
 credential of the agent (steps 1 and 2), the nodes (step 3) and
 `/home/stack`.
 
