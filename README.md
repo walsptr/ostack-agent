@@ -816,7 +816,8 @@ fails, it prints one `identity: ...` line and the hint, nothing else:
   on `PROJECT` (no other role, other project, domain, system or inherited
   scope) and is not a member of any group; otherwise it stops with exit 1
   and changes nothing on that user. If the user already has a credential
-  `ostack-agent-reader`, it stops (exit 1): remove it first with
+  `ostack-agent-reader`, it stops (exit 1) with one error line and nothing
+  created or changed: remove it first with
   `--revoke --dedicated-user PROJECT`.
 - The user's password is reset to a new random value on every run. It is
   never printed or stored, so nobody knows it; only the application

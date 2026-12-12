@@ -393,13 +393,22 @@ OK_PUT = (200, 201, 204)
 CLOUD_ENV_VARS = ("OS_CLOUD", "OS_CLOUD_NAME")
 
 
+# Exit status of "credential already exists" only: nothing was created or
+# changed yet, so the shell prints no unknown-state hint (it still exits 1).
+EXIT_EXISTS = 3
+
+
 class Fail(Exception):
     """Failure with a static message (never exception text from a library)."""
 
 
-def die(msg):
+class Exists(Fail):
+    """The credential already exists; raised before any Keystone write."""
+
+
+def die(msg, code=1):
     sys.stderr.write("create-reader-credential: identity: " + msg + "\n")
-    sys.exit(1)
+    sys.exit(code)
 
 
 def call(api, method, url, ok, what, **kwargs):
@@ -574,7 +583,7 @@ def create(project_value, name, cred_name, role, description, expires, rules_jso
         user_id = safe_id(user, "unexpected user id")
         has_role = check_reuse(api, user, name, project_id, role_id, allowed)
     if credentials_named(api, user_id, cred_name):
-        raise Fail(
+        raise Exists(
             "credential "
             + cred_name
             + " of user "
@@ -679,7 +688,7 @@ def main():
         else:
             die("bad arguments")
     except Fail as exc:
-        die(str(exc))
+        die(str(exc), EXIT_EXISTS if type(exc) is Exists else 1)
     except Exception as exc:
         die("unexpected error (" + type(exc).__name__ + ")")
 
@@ -1090,6 +1099,12 @@ else
 fi
 set -e
 
+# Exit status 3 of the identity block means only "credential already exists":
+# its one error line is printed and nothing was created or changed. Any other
+# non-zero status (or a signal) leaves the state unknown.
+if [ -n "$DEDICATED_PROJECT" ] && [ "${STATUSES[0]}" -eq 3 ]; then
+    exit 1
+fi
 if [ "${STATUSES[0]}" -ne 0 ]; then
     unknown_state_hint "create failed"
     exit 1

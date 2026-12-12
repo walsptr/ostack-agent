@@ -66,7 +66,7 @@ elif args[:3] == ["application", "credential", "create"]:
         sys.stderr.write("create failed\\n")
         if flag("create_fail_after_output"):
             print(json.dumps({"id": value("cred_id", ""), "secret": value("secret", "")}))
-        sys.exit(1)
+        sys.exit(int(value("create_fail_code", "1")))
     print(json.dumps({"id": value("cred_id", ""), "secret": value("secret", "")}, indent=2))
 elif args[:3] == ["application", "credential", "delete"]:
     if flag("delete_fail"):

@@ -410,6 +410,16 @@ the commit it was built from.
   and OVN logs stay Unknown).
 
 ### Fixed
+- `runtime/create-reader-credential.sh --dedicated-user` (also with
+  `--role admin --accept-admin-risk`) with an existing credential
+  `ostack-agent-reader` prints one error line only (`... already exists;
+  remove it first with --revoke --dedicated-user`) and exits 1. The
+  misleading second line `create failed; credential ... may exist: check
+  ...` is gone: that check runs before any Keystone write. The identity
+  block exits with an internal status 3 on that path only; every other
+  identity failure (also after the role grant or password change), any
+  other status and a signal still print the unknown-state hint. The
+  non-dedicated path is unchanged.
 - `ostack logs ovn-controller` parses vlog lines whose module carries a
   thread suffix, such as
   `...Z|14604|pinctrl(ovn_pinctrl0)|INFO|DHCPACK ...`: the module is now

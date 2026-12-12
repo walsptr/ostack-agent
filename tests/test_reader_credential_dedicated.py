@@ -8,6 +8,7 @@ runs the identity code of the script with the real interpreter, with a fake
 recorded as its SHA-256 digest and length.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -67,6 +68,11 @@ args = sys.argv[1:]
 log({"cmd": "python3", "argv": args, "env": dict(os.environ)})
 if len(args) < 3 or args[:2] != ["-I", "-c"]:
     sys.exit(9)
+if flag("identity_sigterm"):
+    import signal
+    os.kill(os.getpid(), signal.SIGTERM)
+if flag("identity_exit"):
+    sys.exit(int(value("identity_exit", "1")))
 sys.path.insert(0, os.path.join(STATE, "sdk"))
 sys.argv = ["-c"] + args[3:]
 exec(compile(args[2], "<identity>", "exec"), {"__name__": "__main__"})
@@ -555,6 +561,16 @@ def test_access_rules_forwarded_unchanged(denv):
 
 # --- refusals (nothing written) ---------------------------------------------------
 
+EXISTS_LINE = (
+    "create-reader-credential: identity: credential ostack-agent-reader of user "
+    "ostack-agent already exists; remove it first with --revoke --dedicated-user"
+)
+HINT_LINE = (
+    "create-reader-credential: create failed; credential ostack-agent-reader of user "
+    "ostack-agent may exist: check 'openstack application credential list --user "
+    "ostack-agent' and run this script with --revoke --dedicated-user PROJECT"
+)
+
 
 def _assert_stopped(env, result, message):
     assert result.returncode == 1, result.stdout + result.stderr
@@ -662,8 +678,30 @@ def test_existing_credential_stops(denv):
     before = denv.keystone()
     result = denv.run("--dedicated-user", PROJECT)
     _assert_stopped(denv, result, "--revoke --dedicated-user")
-    assert "already exists" in result.stderr
+    assert result.stderr.splitlines() == [EXISTS_LINE]
+    assert "create failed" not in result.stderr
+    assert "may exist" not in result.stderr
     assert denv.keystone() == before
+    assert not [e for e in denv.sdk() if len(e["argv"]) == 3 and e["argv"][1] in WRITES]
+
+
+def test_existing_credential_admin_stops_with_one_error(denv):
+    denv.add_user(assignments=[_assignment()])
+    ks = denv.keystone()
+    ks["creds"].append({"id": "old-cred", "name": CRED_NAME, "user_id": OLD_USER_ID})
+    denv.save_keystone(ks)
+    before = denv.keystone()
+    result = denv.run("--role", "admin", "--accept-admin-risk", "--dedicated-user", PROJECT)
+    _assert_stopped(denv, result, "--revoke --dedicated-user")
+    # The fixed --role admin warning comes before the create; after it only
+    # the one identity error line.
+    lines = result.stderr.splitlines()
+    assert lines[-1] == EXISTS_LINE
+    assert all(line.startswith("create-reader-credential: WARNING: ") for line in lines[:-1])
+    assert "create failed" not in result.stderr
+    assert "may exist" not in result.stderr
+    assert denv.keystone() == before
+    assert not [e for e in denv.sdk() if len(e["argv"]) == 3 and e["argv"][1] in WRITES]
 
 
 def test_similar_credential_name_is_not_a_match(denv):
@@ -708,6 +746,59 @@ def test_credential_create_failure_never_deletes(denv):
     assert "cannot create the application credential" in result.stderr
     assert not denv.clouds.exists()
     _assert_no_password_leak(denv, result)
+
+
+@pytest.mark.parametrize(
+    "fail,message",
+    [
+        (f"PATCH /users/{NEW_USER_ID}", "cannot set the password of user ostack-agent"),
+        (
+            f"POST /users/{NEW_USER_ID}/application_credentials",
+            "cannot create the application credential",
+        ),
+    ],
+    ids=["after-grant", "after-grant-and-password"],
+)
+def test_failure_after_grant_keeps_unknown_state_hint(denv, fail, message):
+    denv.set("http_fail", fail)
+    result = denv.run("--dedicated-user", PROJECT)
+    _assert_unknown_state(denv, result)
+    # The role was granted before the failure: the state is unknown.
+    _sdk_entry(denv, "PUT", f"/projects/{PROJECT_ID}/users/{NEW_USER_ID}/roles/{READER_ID}")
+    assert result.stderr.splitlines() == [
+        "create-reader-credential: identity: " + message,
+        HINT_LINE,
+    ]
+    _sdk_entry(denv, "PATCH", f"/users/{NEW_USER_ID}")
+    if "PATCH" not in fail:
+        # Keystone kept the new password: it never shows up in the output.
+        _assert_no_password_leak(denv, result)
+
+
+@pytest.mark.parametrize("how", ["sigterm", "exit-2", "exit-4", "exit-1"])
+def test_identity_other_status_keeps_unknown_state_hint(denv, how):
+    if how == "sigterm":
+        denv.set("identity_sigterm")
+    else:
+        denv.set("identity_exit", how.split("-")[1])
+    result = denv.run("--dedicated-user", PROJECT)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [HINT_LINE]
+    assert denv.writes() == []
+    assert not denv.clouds.exists()
+
+
+def test_non_dedicated_create_status_3_keeps_unknown_state_hint(denv):
+    # Status 3 is only special for the identity block, never for openstack.
+    denv.set("create_fail")
+    denv.set("create_fail_code", "3")
+    result = denv.run()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert "create failed; credential ostack-agent-reader may exist" in result.stderr
+    assert "'openstack application credential list'" in result.stderr
+    assert not denv.clouds.exists()
 
 
 def test_auth_failure_message_is_static(denv):
@@ -1313,10 +1404,74 @@ def test_identity_block_shape():
     assert "--unrestricted" not in RAW
     # Library exception text is never printed (it could contain secrets).
     assert "str(exc)" in IDENTITY_PART  # only for the static Fail messages
-    assert re.search(r"except Fail as exc:\n\s+die\(str\(exc\)\)", IDENTITY_PART)
+    assert re.search(r"except Fail as exc:\n\s+die\(str\(exc\), ", IDENTITY_PART)
     assert IDENTITY_PART.count("str(exc)") == 1
     assert "type(exc).__name__" in IDENTITY_PART
     compile(IDENTITY_PART, "identity", "exec")
+
+
+def test_exists_exit_status_only_from_the_existing_credential_path():
+    tree = ast.parse(IDENTITY_PART)
+    # EXIT_EXISTS = 3, assigned once and read once (in main).
+    assigns = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "EXIT_EXISTS" for t in n.targets)
+    ]
+    assert len(assigns) == 1
+    assert isinstance(assigns[0].value, ast.Constant) and assigns[0].value.value == 3
+    loads = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id == "EXIT_EXISTS" and isinstance(n.ctx, ast.Load)
+    ]
+    assert len(loads) == 1
+    # The literal 3 is used nowhere else as a status.
+    threes = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == 3]
+    assert threes == [assigns[0].value]
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    main = funcs["main"]
+    assert any(n is loads[0] for n in ast.walk(main))
+    # Exists is a Fail raised exactly once, in create(), before the first
+    # Keystone write (role grant, password change, credential create).
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    assert [b.id for b in classes["Exists"].bases] == ["Fail"]
+    raises = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Raise)
+        and isinstance(n.exc, ast.Call)
+        and isinstance(n.exc.func, ast.Name)
+        and n.exc.func.id == "Exists"
+    ]
+    assert len(raises) == 1
+    assert any(n is raises[0] for n in ast.walk(funcs["create"]))
+    create_src = ast.get_source_segment(IDENTITY_PART, funcs["create"])
+    raise_at = create_src.index("raise Exists(")
+    for write in ('"put"', '"patch"', '"post"', "connect_as("):
+        assert raise_at < create_src.index(write), write
+    assert "already exists; remove it first with --revoke --dedicated-user" in create_src
+    names = [n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "Exists"]
+    assert len(names) == 2  # the raise and the exact type check in main
+    # die() exits 1 unless told otherwise; only main passes a status.
+    die = funcs["die"]
+    assert [a.arg for a in die.args.args] == ["msg", "code"]
+    assert [d.value for d in die.args.defaults] == [1]
+    assert "sys.exit(code)" in ast.get_source_segment(IDENTITY_PART, die)
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "die":
+            if len(call.args) > 1:
+                assert any(n is call for n in ast.walk(main))
+    assert "die(str(exc), EXIT_EXISTS if type(exc) is Exists else 1)" in IDENTITY_PART
+    # Shell: status 3 is special only after the identity create, and still
+    # exits 1 to the caller.
+    assert SHELL.count('"${STATUSES[0]}" -eq 3') == 1
+    assert (
+        'if [ -n "$DEDICATED_PROJECT" ] && [ "${STATUSES[0]}" -eq 3 ]; then\n    exit 1\nfi\n'
+        'if [ "${STATUSES[0]}" -ne 0 ]; then\n    unknown_state_hint "create failed"\n'
+    ) in SHELL
+    assert "exit 3" not in SHELL
 
 
 def test_python3_only_with_identity_code():
