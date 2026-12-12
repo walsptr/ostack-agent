@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser: a cursor-move or erase escape inside a token or URL
+  never cuts it (not wired to `login` yet). When the last visible character
+  before such a line break and the first one after it are both token or URL
+  characters (spaces around it ignored, no real line break in between), the
+  cleaned output gets a fixed mark (U+FFFD) before the break, so
+  `sk-ant-...<ESC[K>...rest ok` is refused instead of giving the cut first
+  part. Accepted cost: a value followed on the same line by an escape and
+  then a word (`sk-ant-... <ESC[K>Done.`) is refused too (`--manual`).
 - `setup_token` parser: cursor-move and erase escapes are line breaks (not
   wired to `login` yet). In the cleaned output every escape but SGR (colour)
   and the control strings (OSC, DCS, SOS, PM, APC) is now one line break:

@@ -22,6 +22,8 @@ TOKEN = "sk-ant-oat01-LEAKMARK0123456789abcdefABCDEF_-xyz"  # noqa: S105 - fake 
 TOKEN2 = "sk-ant-oat01-OTHERMARK0123456789abcdefABCDEF-xyz"  # noqa: S105 - fake value
 URL = "https://claude.ai/oauth/authorize?code=true&client_id=fake-id&state=LEAKMARK"
 ESC = "\x1b"
+# R4-a2h: written by clean_output before a soft break between two value characters
+M = st.SPLIT_MARK
 
 
 def _b(text):
@@ -59,11 +61,12 @@ def test_clean_invalid_utf8_replaced():
     "raw,expected",
     [
         # SGR leaves nothing; R4-a2g: every other CSI (private marker,
-        # intermediates, cursor move, erase) is a soft line break
+        # intermediates, cursor move, erase) is a soft line break; R4-a2h:
+        # one between two token/URL characters gets SPLIT_MARK (M) first
         (f"{ESC}[1;31mred{ESC}[0m", "red"),
         (f"{ESC}[?25lx{ESC}[?25h", "\nx\n"),
-        (f"a{ESC}[2Kb{ESC}[1A{ESC}[Gc", "a\nb\nc"),
-        (f"a{ESC}[1 qb", "a\nb"),
+        (f"a{ESC}[2Kb{ESC}[1A{ESC}[Gc", f"a{M}\nb{M}\nc"),
+        (f"a{ESC}[1 qb", f"a{M}\nb"),
         # CSI without a final character, ended by a control or non-ASCII
         # char or by the end of the text: a soft line break too (R4-a2g)
         (f"a{ESC}[12\nb", "a\nb"),
@@ -81,12 +84,12 @@ def test_clean_invalid_utf8_replaced():
         (f"a{ESC}^pm{ESC}\\b", "ab"),
         (f"a{ESC}_apc{ESC}\\b", "ab"),
         # two character escapes and nF escapes: soft line breaks (R4-a2g)
-        (f"a{ESC}7b{ESC}8c{ESC}=d{ESC}>e{ESC}Mf", "a\nb\nc\nd\ne\nf"),
-        (f"a{ESC}(Bb{ESC})0c{ESC}#8d", "a\nb\nc\nd"),
+        (f"a{ESC}7b{ESC}8c{ESC}=d{ESC}>e{ESC}Mf", f"a{M}\nb{M}\nc{M}\nd{M}\ne{M}\nf"),
+        (f"a{ESC}(Bb{ESC})0c{ESC}#8d", f"a{M}\nb{M}\nc{M}\nd"),
         # a broken escape (ESC before a control character or another ESC)
         # is a soft line break, then the char is handled (R4-a2g)
         (f"a{ESC}\nb", "a\nb"),
-        (f"a{ESC}{ESC}[1mb", "a\nb"),
+        (f"a{ESC}{ESC}[1mb", f"a{M}\nb"),
         # unterminated string swallows the rest (fail closed)
         (f"a{ESC}]0;never ended {TOKEN}", "a"),
         # ESC inside a string that is not ST starts a new escape
@@ -98,12 +101,12 @@ def test_clean_invalid_utf8_replaced():
         ("a\x90dcs\x9cb\x98sos\x9cc\x9epm\x9cd\x9fapc\x9ce", "abcde"),
         # NEL (U+0085) is a line break (R4-a2f); other C1 controls are soft
         # line breaks (R4-a2g)
-        ("a\x85b\x8fc", "a\nb\nc"),
+        ("a\x85b\x8fc", f"a\nb{M}\nc"),
         # newlines and other control characters
         ("a\r\nb\rc\n", "a\nb\nc\n"),
         ("a\r\r\nb", "a\n\nb"),
         # BS is a soft line break (R4-a2g); NUL, DEL, BEL are dropped
-        ("a\tb\x00c\x08d\x7fe\x07f", "a bc\ndef"),
+        ("a\tb\x00c\x08d\x7fe\x07f", f"a bc{M}\ndef"),
         # R4-a2f: TAB is a space; VT, FF, NEL, LS, PS are line breaks
         ("a\tb\x0bc\x0cd\x85e\u2028f\u2029g", "a b\nc\nd\ne\nf\ng"),
         ("a\r\x0bb", "a\n\nb"),
@@ -111,7 +114,7 @@ def test_clean_invalid_utf8_replaced():
         (f"a{ESC}]0;t\tx\x0by\x85z\u2028{chr(7)}b", "ab"),
         ("a\x90d\tc\x0bs\x85\u2029\x9cb", "ab"),
         # ending a CSI or an ESC, they are read again as text
-        (f"a{ESC}[12\tb", "a\n b"),
+        (f"a{ESC}[12\tb", f"a{M}\n b"),
         (f"a{ESC}\x0bb", "a\nb"),
         (f"a{ESC}\x85b", "a\nb"),
     ],
@@ -791,6 +794,9 @@ ESCAPE_SEPARATORS = [f"{ESC}E", f"{ESC}D", f"{ESC}M", f"{ESC}7", f"{ESC}8", f"{E
 ESCAPE_SEPARATORS += ["\x9bK", f"{ESC}[2K{ESC}[1A{ESC}[2K{ESC}[G", "\x08", "\x84"]
 ESCAPE_SEPARATORS += [f"{ESC}[{final}" for final in "ABCDEFGHfdKJ"]
 ESCAPE_SEPARATORS += [f"{ESC}[2;7{final}" for final in "ABCDEFGHfdKJ"]
+# R4-a2h: every soft-break escape of R4-a2g, also CSI without a final
+# character, a broken ESC and the other C1 controls
+BREAK_ESCAPES_ALL = ESCAPE_SEPARATORS + [f"{ESC}[12\x01", f"{ESC}\x01", "\x8d", "\x9b2G", "\x8f"]
 ODD_SEPARATORS = ["\u200c", "\u200d", "\u00ad", "\u2061", "\u180e", "\u034f", "é"]
 WRAP_GAPS = ["", " ", "\t", NBSP, IDEO_SPACE, EM_SPACE] + ZERO_WIDTH
 WRAP_BREAKS = ["\n", "\r\n", "\r"] + LINE_SEPARATORS
@@ -834,6 +840,14 @@ def _random_layout(rng, value):
         elif roll < 0.3:
             wrap = rng.choice(ESCAPE_SEPARATORS)  # a cursor move/erase (R4-a2g)
         elif roll < 0.4:
+            # R4-a2h: a cursor move/erase with random gaps around it, cut
+            # anywhere (also right after the prefix or before the last char)
+            cut = rng.randint(1, len(value) - 1)
+            head, rest = value[:cut], value[cut:]
+            wrap = rng.choice(WRAP_GAPS) + rng.choice(BREAK_ESCAPES_ALL) + rng.choice(WRAP_GAPS)
+            if rng.random() < 0.5:
+                wrap += rng.choice(BREAK_ESCAPES_ALL)
+        elif roll < 0.5:
             wrap = rng.choice(ODD_SEPARATORS + ZERO_WIDTH) + rng.choice(ODD_SEPARATORS)
         else:
             wrap = rng.choice(WRAP_GAPS) + rng.choice(FRAMES) + rng.choice(WRAP_BREAKS)
@@ -931,11 +945,16 @@ def test_escape_after_a_value_is_a_line_break(esc):
         # (a) escape then a one-word rest: never joined (None: fail closed)
         for follow in ("Done.", "Done", "abc", "=", "-id"):
             text = st.clean_output(_b(f"{value}{esc}{follow}"))
-            assert text == f"{value}\n{follow}"
+            # R4-a2h: both sides are value characters, so the break is marked
+            assert text == f"{value}{M}\n{follow}"
             assert func(text) in (None, value)
         assert func(st.clean_output(_b(f"{value}{esc}Done."))) is None
-        # escape then a sentence: the whole value is found
-        assert func(st.clean_output(_b(f"{value}{esc}Store it safely.\n"))) == value
+        # R4-a2h: escape then a sentence starting with a value character may
+        # be a cut value: refused (fail closed, was the whole value in R4-a2g)
+        assert func(st.clean_output(_b(f"{value}{esc}Store it safely.\n"))) is None
+        # a real line break or a non-value character keeps the value whole
+        assert func(st.clean_output(_b(f"{value}{esc}\r\nStore it safely.\n"))) == value
+        assert func(st.clean_output(_b(f"{value} <{esc}Store it safely.\n"))) == value
         assert func(st.clean_output(_b(f"{value}{esc}\r\n\r\nDone.\n"))) is None
         assert func(st.clean_output(_b(f"Token: {value}{esc}"))) == value
 
@@ -945,14 +964,15 @@ def test_escape_inside_a_value_never_cuts_or_joins_it(esc):
     for _, head, rest, func in VALUES:
         for tail in ("", "\n", "\r\n", "\nDone.\n", "\n\nStore it safely.\n", esc):
             text = st.clean_output(_b(f"{head}{esc}{rest}{tail}"))
-            # one line break, never more (no blank line between the parts)
-            assert text.startswith(f"{head}\n{rest}")
+            # one line break, never more (no blank line between the parts),
+            # marked as a possible cut (R4-a2h)
+            assert text.startswith(f"{head}{M}\n{rest}")
             assert func(text) is None
         # gap characters and line breaks around the escape are merged too
         for around in (" ", "  \n", "\n\n", f"\t{NBSP}\r\n \n"):
             raw = f"{head}{around}{esc}{around}{rest}\n"
             text = st.clean_output(_b(raw))
-            assert text.startswith(f"{head}\n")
+            assert text.startswith(f"{head}\n") or text.startswith(f"{head}{M}\n")
             assert func(text) is None
 
 
@@ -1060,6 +1080,111 @@ def test_escape_breaks_and_end_rule_are_linear(unit):
 
 
 # --------------------------------------------------------------------------
+# R4-a2h: a soft break between two value characters never cuts the value
+# --------------------------------------------------------------------------
+
+# R4-a2g soft-break escapes (BREAK_ESCAPES holds CSI K/A/B/C/D/G/H/J, a CSI
+# without a final, ESC E/D/M/7, nF ESC ( B, a broken ESC, 0x9B, BS, C1)
+SPLIT_ESCAPES = BREAK_ESCAPES + [f"{ESC}[K", "\x8f", "\x9a", f"{ESC}[", f"{ESC}(", INK_REDRAW]
+
+
+def _cuts(value, prefix):
+    return sorted({1, len(prefix), len(prefix) + 1, len(value) // 2, len(value) - 1})
+
+
+@pytest.mark.parametrize("esc", SPLIT_ESCAPES)
+def test_escape_cutting_a_token_gives_none(esc):
+    for k in _cuts(LONG_TOKEN, st.TOKEN_PREFIX):
+        head, rest = LONG_TOKEN[:k], LONG_TOKEN[k:]
+        for raw in (
+            f"{head}{esc}{rest} ok",
+            f"{head}  {esc} {rest} ok",
+            f"{head}{esc}{rest} ok\n",
+            f"Token: {head}{INK_REDRAW}{esc}{rest} ok\n\nStore it safely.\n",
+        ):
+            text = st.clean_output(_b(raw))
+            assert st.find_token(text) is None, (k, raw)
+            assert "LEAKMARK" not in repr(st.find_token(text))
+
+
+@pytest.mark.parametrize("esc", SPLIT_ESCAPES)
+def test_escape_cutting_a_url_gives_none(esc):
+    for k in _cuts(URL, "https://"):
+        head, rest = URL[:k], URL[k:]
+        for raw in (
+            f"{head}{esc}{rest} ok",
+            f"{head}  {esc} {rest} ok",
+            f"Open {head}{INK_REDRAW}{esc}{rest} ok\n",
+        ):
+            assert st.find_login_url(st.clean_output(_b(raw))) is None, (k, raw)
+
+
+def test_split_mark_rules():
+    erase = f"{ESC}[K"
+    # gap around the soft break is ignored: refused (accepted false positive)
+    assert st.find_token(st.clean_output(_b(f"{LONG_TOKEN} {erase}Done."))) is None
+    assert st.find_login_url(st.clean_output(_b(f"{URL} {erase}Done."))) is None
+    # a real line break after the escape: the token is whole
+    raw = f"{LONG_TOKEN}{erase}\r\nStore this token securely."
+    assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    raw = f"{LONG_TOKEN}\r\n{erase}Store this token securely."
+    assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    # a non-value ASCII character before the escape: the token is whole
+    assert st.find_token(st.clean_output(_b(f"{LONG_TOKEN} <{erase}Done."))) == LONG_TOKEN
+    assert st.find_login_url(st.clean_output(_b(f"{URL} <{erase}Done."))) == URL
+    # a non-value character after the escape: no mark
+    assert st.clean_output(_b(f"a{erase}{V}b")) == f"a\n{V}b"
+    assert st.clean_output(_b(f"a{erase} <b")) == "a\n <b"
+    # SGR and control strings are not characters: still marked
+    raw = f"a{ESC}[1m{erase}{ESC}]0;t{chr(7)}{ESC}[0m b"
+    assert st.clean_output(_b(raw)) == f"a{st.SPLIT_MARK}\n b"
+    # the mark is a fixed character, never a token end or URL delimiter
+    assert st.SPLIT_MARK == "\ufffd"
+    assert st.SPLIT_MARK not in st._TOKEN_ENDS
+    assert st.SPLIT_MARK not in st._URL_DELIMITERS
+
+
+def test_regressions_kept_by_the_split_mark():
+    raw = f"{LONG_TOKEN}\r\nStore this token securely.\r\n"
+    assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    # SGR colour in the middle of a token keeps it whole
+    raw = f"{T_HEAD}{ESC}[1;32m{T_REST}{ESC}[0m\r\nStore it safely.\r\n"
+    assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    # a token in a one-line box
+    for box in (f"{V} {LONG_TOKEN} {V}", f"| {LONG_TOKEN} |"):
+        raw = f"{BOX_TOP}\r\n{box}\r\n{BOX_BOTTOM}\r\n"
+        assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    # an Ink repaint on its own lines keeps the token whole
+    frame = f"Token:\n{LONG_TOKEN}\n\nStore it safely.\n"
+    assert st.find_token(st.clean_output(_b(frame + INK_REDRAW * 3 + frame))) == LONG_TOKEN
+
+
+def test_random_split_by_escape_is_none_or_whole():
+    rng = random.Random(4242)  # noqa: S311 - test data, not crypto
+    values = [(LONG_TOKEN, st.find_token), (URL, st.find_login_url)]
+    texts = ["", " ok", " Done.", "\nStore it safely.\n", "\r\nDone.", " <x", "abc"]
+    for _ in range(2000):
+        value, func = rng.choice(values)
+        k = rng.randint(1, len(value) - 1)
+        esc = "".join(rng.choice(SPLIT_ESCAPES) for _ in range(rng.randint(1, 3)))
+        gap_a, gap_b = rng.choice(WRAP_GAPS), rng.choice(WRAP_GAPS)
+        raw = value[:k] + gap_a + esc + gap_b + value[k:] + rng.choice(texts) + rng.choice(texts)
+        result = func(st.clean_output(_b(raw)))
+        assert result is None, repr(raw)
+
+
+@pytest.mark.parametrize("unit", [f"a{ESC}[K", f"a {ESC}[K b", f"a{ESC}[K{ESC}[K", "a\x08"])
+def test_split_mark_is_linear(unit):
+    data = _b(_pathological(unit))
+    start = time.monotonic()
+    text = st.clean_output(data)
+    assert text is not None and st.SPLIT_MARK in text
+    st.find_token(text)
+    st.find_login_url(text)
+    assert time.monotonic() - start < 1.0
+
+
+# --------------------------------------------------------------------------
 # never raises, never leaks
 # --------------------------------------------------------------------------
 
@@ -1073,6 +1198,8 @@ def test_fuzz_never_raises_and_never_leaks_in_repr():
     # R4-a2g escapes and characters that may not end a token
     pieces += [f"{ESC}E", f"{ESC}[2K", f"{ESC}[1A", f"{ESC}[G", f"{ESC}(B", "\x9bK", "\x08"]
     pieces += ["\u200c", "\u200d", "\u00ad", "\u034f", f"{ESC}[1;32m", f"{ESC}]8;;x{chr(7)}"]
+    # R4-a2h: soft breaks between value characters (SPLIT_MARK)
+    pieces += [f"{ESC}[K", f" {ESC}[K ", "\ufffd", TOKEN[:20], TOKEN[20:], URL[:15], URL[15:]]
     for _ in range(300):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 30)))
         data = text.encode("utf-8", errors="replace") + bytes([rng.randrange(256)])

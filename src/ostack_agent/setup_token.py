@@ -124,6 +124,16 @@ _TOKEN_ENDS = (
     | FRAME_CHARS
     | (GAP_CHARS - _ZERO_WIDTH)
 ) - _TOKEN_CHARSET
+# Every URL character (printable ASCII only).
+_URL_CHARSET = frozenset(
+    chr(code) for code in range(0x21, 0x7F) if _URL_LINE_RE.fullmatch(chr(code)) is not None
+)
+# Characters a soft break may split a value between: token or URL characters.
+_VALUE_CHARSET = _TOKEN_CHARSET | _URL_CHARSET
+# Fixed mark written right before a "joining" soft break (see _strip). It is
+# neither a token end nor a URL delimiter, so a value cut by an escape is
+# refused (fail closed); it carries nothing of the value.
+SPLIT_MARK = "\ufffd"
 
 
 def _is_control(ch: str) -> bool:
@@ -141,32 +151,51 @@ def _strip(text: str) -> str:
     line breaks right before it are dropped, and so are the gap characters
     and line breaks after it up to the next other character. So two parts
     of one value are never joined and never more than one line apart.
+
+    A soft break that "joins" two value characters (the last visible
+    non-gap character before it and the first one after it are both token
+    or URL characters, with no real line break in between; SGR and control
+    strings are not characters) may cut a value in two: :data:`SPLIT_MARK`
+    is written right before its ``\n``, so neither part is taken as a whole
+    value. Gap characters around the break are ignored (fail closed).
     """
     out: List[str] = []
     state = _NORMAL
     skip_lf = False
     soft = False  # since the last soft break: only gap characters written
+    last = ""  # last visible non-gap character since the last real line break
+    soft_at = -1  # index in ``out`` of the pending soft "\n", or -1
 
     def soft_break() -> None:
-        nonlocal soft
+        nonlocal soft, soft_at
         # Each pop removes one appended character: still linear.
         while out and (out[-1] == "\n" or out[-1] in GAP_CHARS):
             out.pop()
         out.append("\n")
         soft = True
+        soft_at = len(out) - 1
 
     def hard_break() -> None:
+        nonlocal last, soft_at
         if soft:
             while out[-1] != "\n":
                 out.pop()  # gap characters after the soft break
         else:
             out.append("\n")
+        last = ""
+        soft_at = -1
 
     def visible(ch: str) -> None:
-        nonlocal soft
+        nonlocal soft, last, soft_at
+        if ch in GAP_CHARS:
+            out.append(ch)
+            return
+        if soft_at >= 0 and last in _VALUE_CHARSET and ch in _VALUE_CHARSET:
+            out[soft_at] = SPLIT_MARK + "\n"  # one element: no shift, linear
         out.append(ch)
-        if ch not in GAP_CHARS:
-            soft = False
+        soft = False
+        last = ch
+        soft_at = -1
 
     i = 0
     n = len(text)
@@ -263,7 +292,13 @@ def clean_output(data: object) -> Optional[str]:
       (0x9B), BS and every other C1 control. Such a "soft" break never
       leaves a blank line (the gap characters and line breaks around it
       are merged into one ``\\n``), so it neither joins nor separates the
-      parts of a value more than one line.
+      parts of a value more than one line. When the last visible
+      character before such a break and the first one after it (gap
+      characters skipped, no real line break in between) are both token or
+      URL characters, :data:`SPLIT_MARK` (U+FFFD) is written right before
+      the ``\n``: the break may cut a value, so :func:`find_token` and
+      :func:`find_login_url` refuse the first part instead of returning it
+      cut short.
 
     Outside an escape, ``\\r\\n``, ``\\r``, VT, FF, NEL (U+0085), U+2028 and
     U+2029 become ``\\n``, TAB becomes one space and every other control
@@ -310,7 +345,9 @@ def find_login_url(text: object) -> Optional[str]:
     only and does not start with ``https://``; also when a non-delimiter gap
     or frame character such as NBSP or a box-drawing line comes first)
     makes the result ``None``, whatever other URL is found, so a one-word
-    line right after the URL refuses it too (fail closed). The same URL
+    line right after the URL refuses it too (fail closed). A URL cut by a
+    cursor-move or erase escape ends at :data:`SPLIT_MARK` (see
+    :func:`clean_output`), which is not a delimiter: refused. The same URL
     seen twice counts once; no URL or more than one different URL gives
     ``None``.
     """
@@ -430,7 +467,9 @@ def find_token(text: object) -> Optional[str]:
     visible gap character (:data:`GAP_CHARS` but the zero-width ones). Any
     other character (a token character after zero-width ones, U+200C,
     U+200D, U+00AD, a letter such as ``é``, a control character) gives
-    ``None`` (fail closed: the token may go on).
+    ``None`` (fail closed: the token may go on). This includes
+    :data:`SPLIT_MARK`, written by :func:`clean_output` where a cursor-move
+    or erase escape may split a token.
     """
     if not isinstance(text, str):
         return None
