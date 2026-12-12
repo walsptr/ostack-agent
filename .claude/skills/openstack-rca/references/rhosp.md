@@ -70,6 +70,16 @@ health is then not part of `cp-health` (use `ostack info agent` and
 Also check `quorum`, offline controllers, `failed actions:` and `fencing:`
 lines (see the `check-control-plane` skill).
 
+A `leftover` item in a `containers` line (a bundle replica container
+`Created` or `Exited (0)` not running on that node) is a normal pacemaker
+bundle artifact. Leftovers of a healthy bundle, or of an optional bundle
+that is not configured, never decide the verdict: they are informational.
+Never name a leftover as the cause of DEGRADED when another problem line is
+shown (for example `stopped:`, `failed actions:` or an unhealthy bundle),
+and never suggest to clean up, remove or restart leftover containers, not
+even as an operator action, unless their own bundle line is unhealthy. See
+the `check-control-plane` skill.
+
 ## Failure patterns
 
 Map the first error message to hypotheses, then prove or rule them out with

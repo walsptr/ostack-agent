@@ -1352,3 +1352,73 @@ def test_skill_text_is_role_neutral(path: Path) -> None:
 def test_skill_403_is_final_for_any_role(skill_dir: Path) -> None:
     flat = " ".join((skill_dir / "SKILL.md").read_text(encoding="utf-8").split())
     assert ROLE_NEUTRAL_403 in flat
+
+
+# R4-7: `leftover` lines never decide the verdict when another problem line is
+# shown, are never a reason to clean up containers, and the answer quotes the
+# lines that decide the verdict first.
+CP_SKILL = SKILLS_DIR / "check-control-plane" / "SKILL.md"
+
+
+def _flat(path: Path) -> str:
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    end = text.find("\n## ", start + len(heading))
+    return text[start:] if end == -1 else text[start:end]
+
+
+@pytest.mark.parametrize("path", [CP_SKILL, RCA_REFERENCE], ids=lambda p: p.name)
+def test_leftover_never_decides_the_verdict(path: Path) -> None:
+    flat = _flat(path)
+    for phrase in (
+        "normal pacemaker bundle artifact",
+        "never decide the verdict: they are informational",
+        "Never name a leftover as the cause of DEGRADED when",
+        "never suggest to clean up, remove or restart leftover containers, not even as an "
+        "operator action, unless",
+    ):
+        assert phrase.lower() in flat.lower(), phrase
+
+
+def test_check_control_plane_leftover_bullet_matches_the_code() -> None:
+    flat = _flat(CP_SKILL)
+    assert "a leftover of a missing, unknown or unhealthy bundle is the cause" not in flat
+    assert "With DEGRADED and no other reason" not in flat
+    assert "(`Created` or `Exited (0)`) not running on this node" in flat
+    assert "optional redis/ovn-dbs bundle that is not configured" in flat
+    assert (
+        "A leftover only blocks OK when its bundle is unhealthy, missing or unknown, its "
+        "replica index is not below T, or the leftover list is cut; the cause is then that "
+        "bundle line, `missing bundles:` or `output truncated`"
+    ) in flat
+    # Every problem line that outranks a leftover is named in the rule.
+    rule = flat[flat.index("Never name a leftover as the cause of DEGRADED") :]
+    rule = rule[: rule.index("Never suggest")]
+    for line in (
+        "`stopped:`",
+        "`failed actions:`",
+        "`fencing:`",
+        "`unhealthy` bundle",
+        "`missing bundles:`",
+        "`nodes:` offline/standby",
+        "`controllers: M online < N configured`",
+        "`quorum no`",
+        "`maintenance yes`",
+        "`error:`",
+        "`output truncated`",
+        "`unhealthy`/`exited`/`starting`/`other`/`malformed`",
+    ):
+        assert line in rule, line
+
+
+def test_check_control_plane_answer_quotes_deciding_lines_first() -> None:
+    answer = " ".join(_section(CP_SKILL.read_text(encoding="utf-8"), "## 5. Answer").split())
+    assert "the exact lines that decide the verdict" in answer
+    assert "`stopped: ip-192.0.2.10`), quoted before any informational line" in answer
+    assert "Call a shown `leftover` line informational" in answer
+    _, _, inline = extract_code(answer)
+    assert "stopped: ip-192.0.2.10" in inline
+    assert code_errors(CP_SKILL.read_text(encoding="utf-8")) == []

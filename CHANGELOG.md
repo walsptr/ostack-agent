@@ -19,6 +19,14 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- `check-control-plane` skill and the RHOSP RCA reference: a `leftover`
+  container line is a normal pacemaker bundle artifact and never decides
+  the verdict when its bundle is healthy or an optional bundle is not
+  configured; it is never named as the cause of DEGRADED when another
+  problem line (for example `stopped:`) is shown, and the agent never
+  suggests cleaning up, removing or restarting leftover containers. The
+  answer quotes the lines that decide the verdict before any informational
+  line. Verdict logic and CLI output are unchanged.
 - Rerunning `runtime/write-agent-ssh-trust.sh` (and so step 5 of
   `runtime/install.sh`) with the node host keys and the managed
   `~/.ssh/config` block already in place no longer shows a preview or asks
