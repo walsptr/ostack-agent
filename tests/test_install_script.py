@@ -1309,6 +1309,38 @@ def test_rerun_with_unchanged_config_goes_on_to_ssh_trust_and_doctor(env):
     assert result.stdout.index(unchanged) < result.stdout.index("== step 6: doctor ==")
 
 
+def test_rerun_with_unchanged_config_and_ssh_trust_reaches_doctor(env):
+    """R4-5c: both step 5 writers report "already up to date" (exit 0, no
+    preview, no prompt); with stdin not a terminal and empty, install goes on
+    to step 6 (doctor) and step 7."""
+    config_line = "~ostack-agent/.config/ostack-agent/config.yaml unchanged; nothing to write\n"
+    ssh_line = (
+        "ssh trust: ~ostack-agent/.ssh/known_hosts and ~ostack-agent/.ssh/config "
+        "already up to date; nothing written\n"
+    )
+    (env.state / "write-agent-config.sh_stdout").write_text(config_line, encoding="utf-8")
+    (env.state / "write-agent-ssh-trust.sh_stdout").write_text(ssh_line, encoding="utf-8")
+    result = env.run(SKIP, "--skip-credential", input="")
+    assert result.returncode == 0, result.stderr
+    assert env.children() == [
+        "setup-runtime-user.sh",
+        "write-agent-config.sh",
+        "write-agent-ssh-trust.sh",
+        "doctor",
+    ]
+    assert result.stdout.endswith(
+        "== step 5: agent config and ssh trust ==\n"
+        + config_line
+        + ssh_line
+        + "== step 6: doctor ==\n"
+        + DOCTOR_LINE
+        + NEXT_STEPS
+    )
+    assert "[y/N]" not in result.stdout + result.stderr
+    tty = {e["cmd"]: e["stdin_tty"] for e in env.log() if e["cmd"] in CHILDREN}
+    assert tty["write-agent-ssh-trust.sh"] is False
+
+
 # --- failures ----------------------------------------------------------------
 
 FAILS = [

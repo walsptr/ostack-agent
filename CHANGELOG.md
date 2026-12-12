@@ -9,6 +9,16 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Changed
+- Rerunning `runtime/write-agent-ssh-trust.sh` (and so step 5 of
+  `runtime/install.sh`) with the node host keys and the managed
+  `~/.ssh/config` block already in place no longer shows a preview or asks
+  `Write this to ...? [y/N]`: a new read-only `ssh_writer check` builds the
+  same plan as `preview`/`write` and prints `unchanged` or `differs`; on
+  `unchanged` the script prints `ssh trust: ~ostack-agent/.ssh/known_hosts
+  and ~ostack-agent/.ssh/config already up to date; nothing written` and
+  exits 0 without reading stdin, so `install.sh` goes on to the doctor. A
+  conflict now stops at the check (exit 1, conflict lines on stderr,
+  nothing written); any other answer fails closed.
 - Rerunning `runtime/install.sh` with the node wrapper already installed
   no longer asks "Apply node-wrapper/install.yml to these nodes?": when
   the `--check --diff` run of every group exits 0 and its `PLAY RECAP`

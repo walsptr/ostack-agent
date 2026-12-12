@@ -38,6 +38,12 @@
 #     "<ctlplane_ip> ssh-ed25519 <base64>" per node; any doubt (a node
 #     unreachable or failed, missing, not one valid ed25519 key): exit 1,
 #     nothing is sent to ostack-agent
+#   - pipes these lines to "python -I -m ostack_agent.ssh_writer check" run as
+#     ostack-agent (read only): "unchanged" (known_hosts and the managed config
+#     block already hold exactly these bytes) prints one line and exits 0
+#     without a preview or a prompt (stdin is never read, no terminal needed);
+#     "differs" goes on; a conflict, a writer error or any other answer stops
+#     here (fail closed), nothing written
 #   - pipes these lines to "python -I -m ostack_agent.ssh_writer preview" run
 #     as ostack-agent (sudo -n /usr/sbin/runuser -u ostack-agent; a root-only
 #     sudo rule such as the TripleO default for stack is enough) and shows
@@ -52,13 +58,14 @@
 # Root is only used through "sudo -n /usr/sbin/runuser -u ostack-agent"; the
 # script itself opens no path in the agent's home.
 #
-# Exit codes: 0 written, 1 failed or not confirmed (missing prerequisite,
-# inventory not found or ambiguous, ansible-inventory or ansible failed, timed
-# out or too large, a filter missing, untrusted or failed, preview failed or
-# found a conflict, write failed, no terminal, answer other than y/yes), 2
-# usage error (including an unusable --inventory file) or wrong user (root or
-# ostack-agent). A failing ssh writer write passes its exit code (1 or 2)
-# on; any failed preview is exit 1.
+# Exit codes: 0 written or already up to date, 1 failed or not confirmed
+# (missing prerequisite, inventory not found or ambiguous, ansible-inventory or
+# ansible failed, timed out or too large, a filter missing, untrusted or
+# failed, check or preview failed or found a conflict, write failed, no
+# terminal, answer other than y/yes), 2 usage error (including an unusable
+# --inventory file) or wrong user (root or ostack-agent). A failing ssh writer
+# check or write passes its exit code (1 or 2) on; any failed preview is exit
+# 1.
 set +x
 set -euo pipefail
 umask 077
@@ -491,6 +498,37 @@ run_writer() {
         *) return 1 ;;
     esac
 }
+
+# --- compare with ~/.ssh (read only, as the agent user) -----------------------------
+# "ssh_writer check" builds the same plan as preview/write and prints exactly
+# one word: unchanged or differs. Anything else fails closed. Its stdout is
+# kept in a variable (at most 64 bytes); its stderr (fixed writer lines, the
+# conflicts) passes through.
+set +e
+raw=$(
+    printf '%s' "$KEYS" |
+        as_agent "$AGENT_PYTHON" -I -m ostack_agent.ssh_writer check |
+        "$HEAD" -c 64
+    printf '\n%s %s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[2]}"
+)
+set -e
+statuses=${raw##*$'\n'}
+state=${raw%$'\n'*}
+raw=""
+case "$statuses" in
+    "0 0 0") ;;
+    "0 2 0") fail 2 "check failed; nothing written" ;;
+    *) fail 1 "check failed or found a conflict; nothing written" ;;
+esac
+case "$state" in
+    $'unchanged\n')
+        say "ssh trust: $SSH_DISPLAY already up to date; nothing written"
+        exit 0
+        ;;
+    $'differs\n') ;;
+    *) fail 1 "unexpected answer from the ssh writer check; nothing written" ;;
+esac
+state=""
 
 # --- preview (a conflict stops here, without a prompt) ------------------------------
 if ! run_writer preview; then

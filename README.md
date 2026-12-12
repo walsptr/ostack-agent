@@ -1186,7 +1186,17 @@ The keys are never scanned from the network (no trust on first use).
 `runtime/node-host-keys.py keys` turns that output into one
 `<ctlplane_ip> ssh-ed25519 <key>` line per node; a node unreachable or
 failed, missing, or without exactly one valid ed25519 key stops the script
-(exit 1) before anything reaches `ostack-agent`. The lines are piped to
+(exit 1) before anything reaches `ostack-agent`. The lines are first piped
+to `python -I -m ostack_agent.ssh_writer check` run as `ostack-agent` (read
+only, nothing created): it builds the same plan as `preview`/`write` and
+prints one word. `unchanged` (both `known_hosts` and `config` already hold
+exactly the bytes `write` would store, e.g. on a rerun of `install.sh`)
+makes the script print `ssh trust: ~ostack-agent/.ssh/known_hosts and
+~ostack-agent/.ssh/config already up to date; nothing written` and exit 0
+without a preview or a prompt (stdin is not read, no terminal needed), so
+`install.sh` goes on to the doctor. A conflict stops here (exit 1, the
+conflict lines on stderr, nothing written); `differs` goes on, and any
+other answer of the check fails closed (exit 1). The lines are then piped to
 `python -I -m ostack_agent.ssh_writer preview` run as `ostack-agent`
 (`sudo -n /usr/sbin/runuser`), which shows the keys to add and the managed
 `~/.ssh/config` block (`User ostack-ro`, `IdentityFile
@@ -1199,7 +1209,7 @@ pipes the same lines to `... ssh_writer write`, which updates
 `~ostack-agent/.ssh/known_hosts` and `~ostack-agent/.ssh/config` (mode 600,
 atomic, a changed file is backed up first). Running it again is safe: keys
 already present and an unchanged block are left as they are. Exit 0 =
-written, 1 = failed, conflict or not confirmed, 2 = usage error (argument
+written or already up to date, 1 = failed, conflict or not confirmed, 2 = usage error (argument
 values are never echoed) or wrong user.
 
 #### Manual steps (reference)

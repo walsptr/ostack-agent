@@ -4,8 +4,9 @@ Run as the agent user, never as a console script::
 
     venv/bin/python -I -m ostack_agent.ssh_writer preview
     venv/bin/python -I -m ostack_agent.ssh_writer write
+    venv/bin/python -I -m ostack_agent.ssh_writer check
 
-Both read ``<ip-address> ssh-ed25519 <base64>`` lines (the host key of each
+All three read ``<ip-address> ssh-ed25519 <base64>`` lines (the host key of each
 node, read from the node itself by the caller) from stdin, at most
 :data:`ostack_agent.ssh_trust.MAX_INPUT_BYTES`, strict UTF-8, and merge them
 with :mod:`ostack_agent.ssh_trust` into the existing ``known_hosts`` and
@@ -16,7 +17,7 @@ with :mod:`ostack_agent.ssh_trust` into the existing ``known_hosts`` and
   opened with ``O_NOFOLLOW | O_DIRECTORY`` and every later step works relative
   to that descriptor. It must be a directory owned by the effective uid and
   not writable by group or others; ``write`` creates it with mode 0700 when it
-  is missing, ``preview`` never creates or changes anything.
+  is missing, ``preview`` and ``check`` never create or change anything.
 * An existing ``known_hosts`` / ``config`` must be a regular file (not a
   symlink) owned by the effective uid, not writable by group or others and at
   most 4 MiB; otherwise nothing is written.
@@ -32,6 +33,12 @@ with :mod:`ostack_agent.ssh_trust` into the existing ``known_hosts`` and
   rewritten; changed old content is first copied to a new
   ``<name>.bak.<UTC YYYYmmddTHHMMSSZ>`` (``O_EXCL | O_NOFOLLOW``, 0600), which
   is removed again when the file itself cannot be replaced.
+* ``check`` builds the same plan as ``preview``/``write`` and prints exactly
+  one word: ``unchanged`` when the bytes ``write`` would store in both
+  ``known_hosts`` and ``config`` equal the current content (``write`` would
+  print ``unchanged`` twice and write nothing), otherwise ``differs``
+  (including a missing ``~/.ssh`` or file). A conflict is refused like
+  ``write`` (exit 1, conflict lines on stderr, no word on stdout). Read only.
 
 Exit codes: 0 success, 1 error (fixed lines on stderr), 2 usage error (one
 fixed line that never echoes an argument). Input values are never echoed;
@@ -73,7 +80,7 @@ BACKUP_INFIX = ".bak."
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
-USAGE = "usage: python -I -m ostack_agent.ssh_writer preview|write (host keys on stdin)"
+USAGE = "usage: python -I -m ostack_agent.ssh_writer preview|write|check (host keys on stdin)"
 ERR_USAGE = f"ssh writer: invalid arguments; {USAGE}"
 ERR_INPUT = "ssh writer: cannot read the host keys from stdin"
 ERR_TOO_BIG = "ssh writer: host key input is larger than 1 MiB"
@@ -131,6 +138,9 @@ _REASONS = {
 }
 _BLOCK_STATUS = {"appended": "new", "replaced": "replaced", "unchanged": "unchanged"}
 _DISPLAY = {KNOWN_HOSTS: "~/.ssh/known_hosts", CONFIG: "~/.ssh/config"}
+COMMANDS = ("preview", "write", "check")
+CHECK_UNCHANGED = "unchanged"
+CHECK_DIFFERS = "differs"
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -160,8 +170,8 @@ def _utc_now() -> datetime:
 
 
 def parse_args(argv: List[str]) -> Optional[str]:
-    """``"preview"`` or ``"write"``, or None for any usage error."""
-    if len(argv) == 1 and argv[0] in ("preview", "write"):
+    """``"preview"``, ``"write"`` or ``"check"``, or None for any usage error."""
+    if len(argv) == 1 and argv[0] in COMMANDS:
         return argv[0]
     return None
 
@@ -396,6 +406,21 @@ def _plan(raw: bytes, dir_fd: Optional[int]) -> _Plan:
     return _Plan(known_hosts, config, block, old_known_hosts, old_config)
 
 
+def _planned_files(plan: _Plan) -> List[Tuple[str, Optional[bytes], bytes]]:
+    """``(name, old bytes or None, new bytes)`` of both files, in write order."""
+    return [
+        (KNOWN_HOSTS, plan.old_known_hosts, _bytes(plan.known_hosts.text)),
+        (CONFIG, plan.old_config, _bytes(plan.config.text)),
+    ]
+
+
+def _check_word(plan: _Plan) -> str:
+    """``unchanged`` when ``write`` would leave both files as they are."""
+    if all(old == new for _, old, new in _planned_files(plan)):
+        return CHECK_UNCHANGED
+    return CHECK_DIFFERS
+
+
 def _conflict_lines(plan: _Plan) -> List[str]:
     lines = []
     for name, conflicts in (
@@ -493,13 +518,9 @@ def _write(plan: _Plan, home_fd: int, dir_fd: Optional[int], now: datetime) -> L
     else:
         own_fd = False
     try:
-        files: List[Tuple[str, Optional[bytes], bytes]] = [
-            (KNOWN_HOSTS, plan.old_known_hosts, _bytes(plan.known_hosts.text)),
-            (CONFIG, plan.old_config, _bytes(plan.config.text)),
-        ]
         lines = []
         updated_first = False
-        for name, old, new in files:
+        for name, old, new in _planned_files(plan):
             if old == new:
                 lines.append(f"ssh writer: unchanged {_DISPLAY[name]}")
                 continue
@@ -543,6 +564,10 @@ def _run(
         if conflicts:
             _err(stderr, _warning_lines(plan) + conflicts + [ERR_CONFLICT])
             return 1
+        if command == "check":
+            # Read only; the warnings are shown by the preview that follows a
+            # "differs", and were shown by the write that made "unchanged".
+            return 0 if _out(stdout, stderr, _check_word(plan) + "\n") else 1
         lines = _write(plan, home_fd, dir_fd, now())
     except WriterError as exc:
         _err(stderr, [str(exc)])
@@ -569,7 +594,7 @@ def main(
     home: Optional[str] = None,
     now: Optional[Callable[[], datetime]] = None,
 ) -> int:
-    """Run ``preview`` or ``write``; returns the exit code (0, 1 or 2)."""
+    """Run ``preview``, ``write`` or ``check``; returns the exit code (0, 1 or 2)."""
     err = stderr if stderr is not None else sys.stderr
     command = parse_args(list(sys.argv[1:] if argv is None else argv))
     if command is None:

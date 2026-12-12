@@ -210,6 +210,11 @@ count = len([n for n in os.listdir(STATE) if n.startswith("stdin.")])
 with open(os.path.join(STATE, "stdin." + str(count)), "wb") as fh:
     fh.write(data)
 mode = args[3] if len(args) > 3 else ""
+canned = os.path.join(STATE, mode + "_output")
+if os.path.exists(canned):
+    with open(canned, "rb") as fh:
+        sys.stdout.buffer.write(fh.read())
+    sys.exit(0)
 override = os.path.join(STATE, mode + "_rc")
 if os.path.exists(override):
     with open(override, encoding="utf-8") as fh:
@@ -395,7 +400,7 @@ def _preview_text(home):
 
 
 def _assert_not_written(env):
-    assert env.writer_calls() in ([], [["preview"]])
+    assert env.writer_calls() in ([], [["check"]], [["check"], ["preview"]])
     assert not (env.home / ".ssh").exists()
 
 
@@ -411,8 +416,8 @@ def test_success_preview_confirm_write(env):
     assert result.stderr == PROMPT
     assert env.calls("ansible-inventory") == [["-i", str(env.inventory), "--list"]]
     assert env.calls("ansible") == [["-i", str(env.inventory), *SLURP_ARGV, NODES]]
-    assert env.writer_calls() == [["preview"], ["write"]]
-    assert env.stdins() == [KEYS, KEYS]
+    assert env.writer_calls() == [["check"], ["preview"], ["write"]]
+    assert env.stdins() == [KEYS, KEYS, KEYS]
     ssh = env.home / ".ssh"
     assert stat.S_IMODE(ssh.stat().st_mode) == 0o700
     for name in ("known_hosts", "config"):
@@ -430,7 +435,7 @@ def test_step_order(env):
     assert steps[0] == "ansible-inventory"
     # minimize and targets run in one pipe: both start, in either order.
     assert sorted(steps[1:3]) == ["minimize", "targets"]
-    assert steps[3:] == ["ansible", "keys", "preview", "write"]
+    assert steps[3:] == ["ansible", "keys", "check", "preview", "write"]
     assert "keyscan" not in steps
 
 
@@ -438,7 +443,7 @@ def test_full_order_including_prerequisite(env):
     result = env.run_tty()
     assert result.returncode == 0, result.stderr
     cmds = [e["cmd"] for e in env.log() if e["cmd"] in ("sudo", "ansible-inventory", "ansible")]
-    assert cmds == ["sudo", "ansible-inventory", "ansible", "sudo", "sudo"]
+    assert cmds == ["sudo", "ansible-inventory", "ansible", "sudo", "sudo", "sudo"]
 
 
 def test_filters_run_as_operator_with_fixed_argv(env):
@@ -486,13 +491,14 @@ def test_every_sudo_call_uses_runuser_and_clean_env(env):
     assert result.returncode == 0, result.stderr
     fixed = SUDO_PREFIX + [f"HOME={env.home}", "PATH=/usr/bin:/bin"]
     calls = env.calls("sudo")
-    assert len(calls) == 3
+    assert len(calls) == 4
     for argv in calls:
         assert argv[: len(fixed)] == fixed
         assert "operator-password" not in json.dumps(argv)
     assert calls[0][len(fixed) :] == ["/usr/bin/test", "-x", str(env.python)]
-    assert calls[1][len(fixed) :] == [str(env.python), *WRITER, "preview"]
-    assert calls[2][len(fixed) :] == [str(env.python), *WRITER, "write"]
+    assert calls[1][len(fixed) :] == [str(env.python), *WRITER, "check"]
+    assert calls[2][len(fixed) :] == [str(env.python), *WRITER, "preview"]
+    assert calls[3][len(fixed) :] == [str(env.python), *WRITER, "write"]
     for entry in env.log():
         if entry["cmd"] == "python":
             assert set(entry["env"]) <= {"HOME", "PATH", "PWD", "SHLVL", "_", "LC_CTYPE"}
@@ -503,7 +509,7 @@ def test_every_sudo_call_uses_runuser_and_clean_env(env):
 def test_yes_answers_write(env, answer):
     result = env.run_tty(answer=answer)
     assert result.returncode == 0, result.stderr
-    assert env.writer_calls() == [["preview"], ["write"]]
+    assert env.writer_calls() == [["check"], ["preview"], ["write"]]
 
 
 @pytest.mark.parametrize("answer", [b"n\n", b"\n", b"no\n", b"yy\n", b" y\n", b"\x04"])
@@ -514,12 +520,120 @@ def test_other_answers_not_written(env, answer):
     _assert_not_written(env)
 
 
-def test_second_run_is_unchanged(env):
+UP_TO_DATE = (
+    "ssh trust: ~ostack-agent/.ssh/known_hosts and ~ostack-agent/.ssh/config "
+    "already up to date; nothing written\n"
+)
+
+
+def _snapshot(path):
+    out = []
+    for item in sorted(Path(path).rglob("*")) + [Path(path)]:
+        st = os.lstat(item)
+        data = item.read_bytes() if item.is_file() and not item.is_symlink() else None
+        out.append((str(item), st.st_ino, st.st_mode, st.st_mtime_ns, data))
+    return out
+
+
+def test_second_run_is_unchanged_without_preview_or_prompt(env):
     assert env.run_tty().returncode == 0
-    result = env.run_tty()
+    (env.state / "log").unlink()
+    before = _snapshot(env.home / ".ssh")
+    result = env.run_tty(answer=b"n\n")
     assert result.returncode == 0, result.stderr
-    assert "ssh writer: unchanged ~/.ssh/known_hosts" in result.stdout
+    assert result.stdout == f"inventory: {env.inventory}\n" + KEYS_LINE + UP_TO_DATE
+    assert result.stderr == ""
+    assert PROMPT not in result.stderr
+    assert env.writer_calls() == [["check"]]
+    assert _snapshot(env.home / ".ssh") == before
     assert sorted(os.listdir(env.home / ".ssh")) == ["config", "known_hosts"]
+
+
+def test_second_run_unchanged_without_a_terminal(env):
+    assert env.run_tty().returncode == 0
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith(UP_TO_DATE)
+    assert result.stderr == ""
+
+
+def test_second_run_unchanged_with_stdin_closed(env):
+    assert env.run_tty().returncode == 0
+    (env.state / "log").unlink()
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, "-c", 'exec 0<&-; exec "$0" "$1"', BASH, str(SCRIPT)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=env._env(None),
+        cwd=str(env.cwd),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith(UP_TO_DATE)
+    assert env.writer_calls() == [["check"]]
+
+
+def test_one_file_changed_goes_through_preview_and_prompt(env):
+    assert env.run_tty().returncode == 0
+    config = env.home / ".ssh" / "config"
+    config.write_bytes(b"Host bastion\n    User operator\n")  # managed block removed
+    (env.state / "log").unlink()
+    result = env.run_tty(answer=b"n\n")
+    assert result.returncode == 1
+    assert "ssh writer: preview, nothing written" in result.stdout
+    assert PROMPT in result.stderr
+    assert env.writer_calls() == [["check"], ["preview"]]
+
+
+@pytest.mark.parametrize("code,expected", [("1", 1), ("2", 2), ("3", 1), ("120", 1)])
+def test_check_failure_exit_code_without_preview(env, code, expected):
+    env.set("check_rc", code)
+    result = env.run_tty()
+    assert result.returncode == expected
+    assert result.stderr.endswith("nothing written\n")
+    assert PROMPT not in result.stderr
+    assert result.stdout == f"inventory: {env.inventory}\n" + KEYS_LINE
+    assert env.writer_calls() == [["check"]]
+    assert not (env.home / ".ssh").exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"unchanged",
+        b"differs",
+        b"absent\n",
+        b"Unchanged\n",
+        b"unchanged\n\n",
+        b"unchanged\ndiffers\n",
+        b" unchanged\n",
+        b"unchanged\n" + b"x" * 100,
+        b"LEAKMARK-" + SECRET_ARG.encode() + b"\n",
+        b"unchanged\nLEAKMARK\n",
+    ],
+)
+def test_unexpected_check_answer_fails_closed(env, data):
+    env.set_bytes("check_output", data)
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert result.stderr == (
+        "write-agent-ssh-trust: unexpected answer from the ssh writer check; nothing written\n"
+    )
+    assert "LEAKMARK" not in result.stdout + result.stderr
+    assert SECRET_ARG not in result.stdout + result.stderr
+    assert env.writer_calls() == [["check"]]
+    assert not (env.home / ".ssh").exists()
+
+
+def test_check_large_output_is_cut_and_fails_closed(env):
+    env.set_bytes("check_output", b"unchanged\n" * 100_000)
+    result = env.run_tty()
+    assert result.returncode == 1
+    assert env.writer_calls() == [["check"]]
+    assert PROMPT not in result.stderr
 
 
 def test_secrets_never_reach_the_agent_user(env):
@@ -832,12 +946,14 @@ def test_conflict_stops_without_prompt_and_write(env):
     before = known.read_bytes()
     result = env.run_tty()
     assert result.returncode == 1
-    assert "conflict:" in result.stdout
+    assert "conflict:" in result.stderr
     assert result.stderr.endswith(
-        "write-agent-ssh-trust: preview failed or found a conflict; nothing written\n"
+        ssh_writer.ERR_CONFLICT
+        + "\nwrite-agent-ssh-trust: check failed or found a conflict; nothing written\n"
     )
+    assert "preview" not in result.stdout
     assert PROMPT not in result.stderr
-    assert env.writer_calls() == [["preview"]]
+    assert env.writer_calls() == [["check"]]
     assert known.read_bytes() == before
     assert sorted(os.listdir(ssh)) == ["known_hosts"]
 
@@ -849,7 +965,7 @@ def test_preview_failure_exit_1_without_prompt(env, code):
     assert result.returncode == 1
     assert result.stderr.endswith("nothing written\n")
     assert PROMPT not in result.stderr
-    assert env.writer_calls() == [["preview"]]
+    assert env.writer_calls() == [["check"], ["preview"]]
 
 
 def test_no_tty_shows_preview_and_never_writes(env):
@@ -868,7 +984,7 @@ def test_write_failure_code_passed_on(env, code, expected):
     result = env.run_tty()
     assert result.returncode == expected
     assert result.stderr.endswith("write-agent-ssh-trust: write failed\n")
-    assert env.writer_calls() == [["preview"], ["write"]]
+    assert env.writer_calls() == [["check"], ["preview"], ["write"]]
 
 
 def test_no_yes_option(env):

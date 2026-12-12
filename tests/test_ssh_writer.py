@@ -705,6 +705,206 @@ def test_temp_file_is_exclusive_and_not_followed(monkeypatch, home):
 
 
 # --------------------------------------------------------------------------
+# 5b. check (R4-5c)
+# --------------------------------------------------------------------------
+
+
+def test_check_without_ssh_dir_is_differs_and_creates_nothing(home):
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (0, "differs\n", "")
+    assert _snapshot(home) == before
+    assert not _ssh(home).exists()
+
+
+@pytest.mark.parametrize("missing", ["known_hosts", "config"])
+def test_check_with_one_file_missing_is_differs(home, missing):
+    assert _run(["write"], home=home)[0] == 0
+    (_ssh(home) / missing).unlink()
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (0, "differs\n", "")
+    assert _snapshot(home) == before
+
+
+def test_check_after_write_is_unchanged_and_touches_nothing(home):
+    assert _run(["write"], home=home)[0] == 0
+    for path in (_kh(home), _cfg(home), _ssh(home)):
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    inodes = [os.lstat(p).st_ino for p in (_kh(home), _cfg(home))]
+    tree = _tree(_ssh(home))
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home, now=LATER)
+    assert (code, out, err) == (0, "unchanged\n", "")
+    assert _snapshot(home) == before
+    assert _tree(_ssh(home)) == tree
+    assert [os.lstat(p).st_ino for p in (_kh(home), _cfg(home))] == inodes
+    assert not [n for n in tree if ".bak." in n]
+
+
+@pytest.mark.parametrize(
+    "known_hosts, config",
+    [
+        (None, None),
+        (b"", b""),
+        (b"x", None),
+        ("fixture", "fixture"),
+        ("fixture", None),
+        (None, "fixture"),
+        ("done", "fixture"),
+        ("fixture", "done"),
+        ("done", b"Host bastion\n    User operator\n"),
+        ("done", "done"),
+        ("done+", "done"),
+        ("done", "done+"),
+    ],
+)
+def test_check_unchanged_iff_write_prints_two_unchanged(home, known_hosts, config):
+    """``check`` = ``unchanged`` exactly when ``write`` writes nothing."""
+    ref = Path(home).parent / "ref"
+    ref.mkdir()
+    assert _run(["write"], home=str(ref))[0] == 0
+    done = ref / ".ssh"
+
+    def value(spec, name):
+        if spec == "fixture":
+            return _fixture(name)
+        if spec == "done":
+            return (done / name).read_bytes()
+        if spec == "done+":
+            return (done / name).read_bytes() + b"# extra\n"
+        return spec
+
+    _setup(home, known_hosts=value(known_hosts, "known_hosts"), config=value(config, "config"))
+    before = _snapshot(home)
+    code, word, err = _run(["check"], home=home)
+    assert code == 0
+    assert err == ""
+    assert word in ("unchanged\n", "differs\n")
+    assert _snapshot(home) == before
+    code, out, err = _run(["write"], home=home, now=LATER)
+    assert code == 0, err
+    untouched = _snapshot(home) == before
+    two_unchanged = out == (
+        "ssh writer: unchanged ~/.ssh/known_hosts\nssh writer: unchanged ~/.ssh/config\n"
+    )
+    assert two_unchanged == untouched
+    assert (word == "unchanged\n") == two_unchanged
+
+
+def test_check_uses_the_same_plan_as_write(monkeypatch, home):
+    calls = []
+    real = sw._plan
+
+    def recording(raw, dir_fd):
+        calls.append(raw)
+        return real(raw, dir_fd)
+
+    monkeypatch.setattr(sw, "_plan", recording)
+    assert _run(["check"], home=home)[0] == 0
+    assert calls == [KEYS]
+
+
+def test_check_ignores_warnings_on_stdout(home):
+    _setup(home, config=b"Include conf.d/*\n")
+    assert _run(["write"], home=home)[0] == 0
+    code, out, err = _run(["check"], home=home, now=LATER)
+    assert (code, out, err) == (0, "unchanged\n", "")
+
+
+@pytest.mark.parametrize(
+    "known_hosts, config",
+    [
+        (f"{A1} ssh-ed25519 {K9}\n", None),
+        (f"@revoked {A1} ssh-ed25519 {K1}\n", None),
+        (None, f"Host {A2} # {PLANTED}\n    User root\n"),
+        (None, f"Match originalhost {V6}\n"),
+    ],
+)
+def test_check_conflict_is_exit_1_without_a_word(home, known_hosts, config):
+    _setup(
+        home,
+        known_hosts=None if known_hosts is None else known_hosts.encode(),
+        config=None if config is None else config.encode(),
+    )
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home)
+    assert code == 1
+    assert out == ""
+    assert "conflict: " in err
+    assert err.endswith(sw.ERR_CONFLICT + "\n")
+    assert PLANTED not in err
+    assert _snapshot(home) == before
+    _, _, write_err = _run(["write"], home=home)
+    assert write_err == err
+
+
+@pytest.mark.parametrize("mode", [0o720, 0o702, 0o777])
+def test_check_unsafe_ssh_dir_is_refused(home, mode):
+    _setup(home, known_hosts=b"", dir_mode=mode)
+    before = _snapshot(home)
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (1, "", sw.ERR_SSH_DIR + "\n")
+    assert _snapshot(home) == before
+
+
+def test_check_symlinked_ssh_dir_is_refused(home, tmp_path):
+    real = tmp_path / "real-ssh"
+    real.mkdir(mode=0o700)
+    os.symlink(str(real), str(_ssh(home)))
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (1, "", sw.ERR_SSH_DIR + "\n")
+    assert _tree(real) == []
+
+
+@pytest.mark.parametrize("name", ["known_hosts", "config"])
+def test_check_symlinked_file_is_refused(home, tmp_path, name):
+    target = tmp_path / "target"
+    target.write_bytes(b"")
+    _setup(home)
+    os.symlink(str(target), str(_ssh(home) / name))
+    code, out, err = _run(["check"], home=home)
+    assert (code, out, err) == (1, "", sw.ERR_FILE[name] + "\n")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        f"{PLANTED} ssh-ed25519 {K1}\n".encode(),
+        f"{A1} ssh-ed25519 {PLANTED}\n".encode(),
+        b"\xff" + PLANTED.encode(),
+        b"",
+    ],
+)
+def test_check_bad_input_is_fixed_and_not_echoed(home, data):
+    code, out, err = _run(["check"], data, home)
+    assert code == 1
+    assert out == ""
+    assert err.count("\n") == 1
+    assert err.startswith("ssh writer: ")
+    assert PLANTED not in err
+    assert _tree(home) == []
+
+
+def test_check_missing_home_is_fixed_error(tmp_path):
+    code, out, err = _run(["check"], home=str(tmp_path / "absent"))
+    assert (code, out, err) == (1, "", sw.ERR_HOME + "\n")
+
+
+@pytest.mark.parametrize("argv", [["check", "x"], ["check", "--force"], ["Check"]])
+def test_check_extra_arguments_are_usage_errors(home, argv):
+    out = io.BytesIO()
+    err = io.StringIO()
+    code = sw.main(argv, stdin=_NoRead(), stdout=out, stderr=err, home=home)
+    assert (code, out.getvalue(), err.getvalue()) == (2, b"", sw.ERR_USAGE + "\n")
+
+
+def test_usage_names_all_three_commands():
+    assert "preview|write|check" in sw.USAGE
+    assert "preview|write|check" in sw.ERR_USAGE
+
+
+# --------------------------------------------------------------------------
 # 6. output errors and unexpected errors
 # --------------------------------------------------------------------------
 
@@ -774,7 +974,7 @@ def _closed_pipe():
 
 
 @pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
-@pytest.mark.parametrize("command", ["preview", "write"])
+@pytest.mark.parametrize("command", ["preview", "write", "check"])
 def test_real_process_full_stdout_exits_1(home, command):
     with open("/dev/full", "wb") as full:
         proc = _child(home, command, full)
@@ -782,7 +982,7 @@ def test_real_process_full_stdout_exits_1(home, command):
     assert proc.stderr.decode() == sw.ERR_OUTPUT + "\n"
 
 
-@pytest.mark.parametrize("command", ["preview", "write"])
+@pytest.mark.parametrize("command", ["preview", "write", "check"])
 def test_real_process_closed_stdout_exits_1(home, command):
     fd = _closed_pipe()
     try:
