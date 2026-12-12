@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess  # nosec B404 - test runs a local script with fixed argv
+import sys
 from pathlib import Path
 
 import pytest
@@ -563,6 +564,11 @@ runuser() {
         test) [ "$FAKE_VENV_EXISTS" = 1 ] ;;
         /usr/bin/python3) return 0 ;;
         */bin/pip) return "$FAKE_PIP_RC" ;;
+        */bin/python)
+            echo "fake-check-noise"
+            echo "fake-check-err" >&2
+            return "$FAKE_PYTHON_RC"
+            ;;
         *) return 0 ;;
     esac
 }
@@ -576,9 +582,23 @@ def _raw_function(name):
     return "\n".join(lines[start : end + 1])
 
 
+_EXTRAS_CHECK_RE = re.compile(r"^readonly EXTRAS_CHECK_PY='([^'\n]*)'$", re.MULTILINE)
+
+
+def _extras_check_line():
+    raw = SCRIPT.read_text(encoding="utf-8")
+    matches = _EXTRAS_CHECK_RE.findall(raw)
+    assert len(matches) == 1
+    return _EXTRAS_CHECK_RE.search(raw).group(0)
+
+
+EXTRAS_CHECK_PY = _EXTRAS_CHECK_RE.search(SCRIPT.read_text(encoding="utf-8")).group(1)
+
+
 def _venv_probe():
     raw = SCRIPT.read_text(encoding="utf-8")
     constants = re.findall(r"^readonly [A-Z_]+=[^(\n]*$", raw, flags=re.MULTILINE)
+    constants.append(_extras_check_line())
     functions = [
         _raw_function(name)
         for name in ("say", "fail", "usage", "as_agent", "agent_exists", "parse_args", "setup_venv")
@@ -588,13 +608,14 @@ def _venv_probe():
     )
 
 
-def _run_venv(args, tmp_path, venv_exists=False, pip_rc=0):
+def _run_venv(args, tmp_path, venv_exists=False, pip_rc=0, python_rc=1):
     log = tmp_path / "runuser.log"
     env = {
         "PATH": "/usr/bin:/bin",
         "FAKE_LOG": str(log),
         "FAKE_VENV_EXISTS": "1" if venv_exists else "0",
         "FAKE_PIP_RC": str(pip_rc),
+        "FAKE_PYTHON_RC": str(python_rc),
     }
     result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
         [BASH, "-c", _venv_probe(), "probe", *args],
@@ -654,16 +675,175 @@ def test_pip_failure_with_no_extras_removes_venv(tmp_path):
     assert "--no-extras" not in result.stderr
 
 
+VENV_PYTHON = "/home/ostack-agent/venv/bin/python"
+EXTRAS_CHECK = [VENV_PYTHON, "-I", "-c", EXTRAS_CHECK_PY]
+VENV_EXISTS_LINE = "venv /home/ostack-agent/venv exists; skipped (not modified)"
+EXTRAS_HINT_LINE = f"to add the extras, as ostack-agent: {MANUAL_HINT}"
+
+
 @pytest.mark.parametrize("args", [[], ["--no-extras"]])
-def test_existing_venv_skipped_without_pip(tmp_path, args):
-    result, calls = _run_venv(args, tmp_path, venv_exists=True)
+@pytest.mark.parametrize("python_rc", [1, 2, 126, 127])
+def test_existing_venv_missing_extras_prints_old_hint(tmp_path, args, python_rc):
+    # Fail closed: any non-zero exit of the check (missing extra, python
+    # absent or not executable) prints the old hint, byte-identical.
+    result, calls = _run_venv(args, tmp_path, venv_exists=True, python_rc=python_rc)
     assert result.returncode == 0, result.stderr
-    assert calls == [["test", "-e", "/home/ostack-agent/venv"]]
-    lines = result.stdout.splitlines()
-    assert lines == [
-        "venv /home/ostack-agent/venv exists; skipped (not modified)",
-        f"to add the extras, as ostack-agent: {MANUAL_HINT}",
+    assert calls == [["test", "-e", "/home/ostack-agent/venv"], EXTRAS_CHECK]
+    assert result.stdout.splitlines() == [VENV_EXISTS_LINE, EXTRAS_HINT_LINE]
+    # The check's own stdout/stderr are discarded.
+    assert "fake-check" not in result.stdout + result.stderr
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("args", [[], ["--no-extras"]])
+def test_existing_venv_with_extras_prints_no_hint(tmp_path, args):
+    result, calls = _run_venv(args, tmp_path, venv_exists=True, python_rc=0)
+    assert result.returncode == 0, result.stderr
+    # Not modified: no pip, no new venv, no removal; only the check.
+    assert calls == [["test", "-e", "/home/ostack-agent/venv"], EXTRAS_CHECK]
+    assert _pip_calls(calls) == []
+    assert VENV_CREATE not in calls and RM_VENV not in calls
+    assert result.stdout.splitlines() == [
+        VENV_EXISTS_LINE,
+        "extras [osc,tui] already installed",
     ]
+    assert "pip install" not in result.stdout
+    assert "fake-check" not in result.stdout + result.stderr
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("args", [[], ["--no-extras"]])
+@pytest.mark.parametrize("python_rc", [0, 1])
+def test_new_venv_never_runs_extras_check(tmp_path, args, python_rc):
+    result, calls = _run_venv(args, tmp_path, python_rc=python_rc)
+    assert result.returncode == 0, result.stderr
+    assert EXTRAS_CHECK not in calls
+    assert not [c for c in calls if c and c[0] == VENV_PYTHON]
+    if args:
+        assert result.stdout.splitlines() == [
+            "venv created in /home/ostack-agent/venv with ostack-agent installed;"
+            " extras skipped (--no-extras)",
+            f"to add them later, as ostack-agent: {MANUAL_HINT}",
+        ]
+    else:
+        assert result.stdout.splitlines() == [
+            "venv created in /home/ostack-agent/venv with ostack-agent and the"
+            " [osc,tui] extras installed",
+        ]
+
+
+def test_extras_check_is_one_fixed_command():
+    assert _lines_with("EXTRAS_CHECK_PY") == [
+        _extras_check_line(),
+        'if as_agent "$VENV_DIR/bin/python" -I -c "$EXTRAS_CHECK_PY" >/dev/null 2>&1; then',
+    ]
+    # Stdlib importlib.metadata only: no import of the checked packages, no
+    # process, socket, file write, eval or input from argv/env/stdin.
+    assert "from importlib import metadata" in EXTRAS_CHECK_PY
+    for word in (
+        "__import__",
+        "import_module",
+        "subprocess",
+        "socket",
+        "urllib",
+        "open(",
+        "os.",
+        "argv",
+        "environ",
+        "stdin",
+        "input(",
+        "eval(",
+        "exec(",
+        "$",
+        "`",
+        "\\",
+    ):
+        assert word not in EXTRAS_CHECK_PY, word
+    imports = re.findall(r"(?:^|; )((?:from \S+ )?import [^;]+)", EXTRAS_CHECK_PY)
+    assert imports == ["import re, sys", "from importlib import metadata"]
+
+
+def _extras_check_names():
+    match = re.search(r"for x in \(([^)]*)\)", EXTRAS_CHECK_PY)
+    assert match
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def _requirement_name(item):
+    match = re.match(r"[A-Za-z0-9][A-Za-z0-9._\-]*", item)
+    assert match, item
+    return match.group(0)
+
+
+def test_extras_check_list_matches_pyproject():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    block = text[text.index("[project.optional-dependencies]") :]
+    block = block[: block.index("\n[", 1)]
+    expected = []
+    for extra in ("osc", "tui"):
+        body = re.search(rf"^{extra} = \[\n(.*?)^\]", block, flags=re.MULTILINE | re.DOTALL)
+        assert body, extra
+        items = re.findall(r'^\s*"([^"]+)",$', body.group(1), flags=re.MULTILINE)
+        assert items, extra
+        expected += [_requirement_name(item) for item in items]
+    assert _extras_check_names() == expected
+
+
+def _run_check(prefix, cwd):
+    return subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [sys.executable, "-I", "-c", prefix + EXTRAS_CHECK_PY],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+        cwd=str(cwd),
+    )
+
+
+def _norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def test_extras_check_real_run_matches_availability(tmp_path):
+    from importlib import metadata
+
+    have = {_norm(d.metadata["Name"] or "") for d in metadata.distributions()}
+    expected = {_norm(n) for n in _extras_check_names()} <= have
+    result = _run_check("", tmp_path)
+    assert (result.returncode == 0) == expected, result.stderr
+    assert result.returncode in (0, 1), result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("missing", [None, "python-heatclient", "prompt_toolkit"])
+def test_extras_check_real_run_on_fake_distributions(tmp_path, missing):
+    # Fake dist-info directories (Name spelled like real wheels) on a path
+    # put first: exit 0 only when every distribution is present.
+    if missing is not None:
+        from importlib import metadata
+
+        have = {_norm(d.metadata["Name"] or "") for d in metadata.distributions()}
+        if _norm(missing) in have:
+            pytest.skip(f"{missing} is installed in this interpreter")
+    site = tmp_path / "site"
+    for name in _extras_check_names():
+        if name == missing:
+            continue
+        info = site / f"{name.replace('-', '_')}-99.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 99.0\n", encoding="utf-8"
+        )
+    prefix = f"import sys; sys.path[:0] = [{str(site)!r}]; "
+    result = _run_check(prefix, tmp_path)
+    if missing is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
 
 
 def test_pip_extras_constant_and_target():

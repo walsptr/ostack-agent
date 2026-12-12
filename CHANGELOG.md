@@ -118,6 +118,14 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- `runtime/setup-runtime-user.sh` rerun on an existing `~/venv` prints the
+  `to add the extras` pip hint only when the `[osc,tui]` extras are not all
+  installed. A fixed read-only check runs as `ostack-agent`
+  (`<venv>/bin/python -I -c` with stdlib `importlib.metadata`, presence of
+  each distribution only, no version check, no import, no network, no
+  write); when it passes the script prints `extras [osc,tui] already
+  installed`, and any failure prints the old hint unchanged. The venv is
+  still never modified.
 - ssh to the nodes no longer lets OpenSSH update `known_hosts`: the managed
   `~/.ssh/config` block of `ssh_writer` has `UpdateHostKeys no` in every
   `Host` entry, and the adapter `SSH_OPTIONS` (every wrapper request, the

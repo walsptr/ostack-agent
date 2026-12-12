@@ -208,6 +208,11 @@ readonly SSH_KEY="$SSH_DIR/id_ed25519_ostack_ro"
 readonly PYTHON=/usr/bin/python3
 # Optional extras installed by default (fixed order), skipped with --no-extras.
 readonly PIP_EXTRAS='[osc,tui]'
+# Rerun check of an existing venv (fixed, no input): exit 0 only when every
+# distribution of the [osc,tui] extras is installed (importlib.metadata
+# presence only, no version check, no import of the packages, no network,
+# no write); a test keeps the list in sync with pyproject.toml.
+readonly EXTRAS_CHECK_PY='import re, sys; from importlib import metadata; n = lambda s: re.sub(r"[-_.]+", "-", s or "").lower(); sys.exit(0 if {n(x) for x in ("python-openstackclient", "osc-placement", "python-octaviaclient", "python-heatclient", "prompt_toolkit")} <= {n(d.metadata["Name"]) for d in metadata.distributions()} else 1)'
 # Root-owned copy of the public key, default ostack_agent_pubkey_file of
 # node-wrapper/install.yml (fixed paths, never from arguments or environment).
 readonly PUB_DIR=/var/lib/ostack-agent
@@ -737,11 +742,17 @@ write_build_commit() {
 }
 
 # Create the venv and install the deploy copy into it, as the agent user.
-# An existing venv is left alone (upgrades are a separate step).
+# An existing venv is left alone (upgrades are a separate step); the pip
+# hint for the extras is printed only when EXTRAS_CHECK_PY does not pass.
 setup_venv() {
     if agent_exists "$VENV_DIR"; then
         say "venv $VENV_DIR exists; skipped (not modified)"
-        say "to add the extras, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
+        # Read-only check as the agent; any failure prints the pip hint.
+        if as_agent "$VENV_DIR/bin/python" -I -c "$EXTRAS_CHECK_PY" >/dev/null 2>&1; then
+            say "extras [osc,tui] already installed"
+        else
+            say "to add the extras, as $AGENT_USER: $VENV_DIR/bin/pip install '${DEPLOY_DIR}${PIP_EXTRAS}'"
+        fi
         return 0
     fi
     if ! as_agent "$PYTHON" -m venv "$VENV_DIR" ||

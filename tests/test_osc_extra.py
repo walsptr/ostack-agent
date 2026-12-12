@@ -173,7 +173,13 @@ def _code_lines(path: Path) -> List[str]:
     ],
 )
 def test_scripts_install_the_extra_not_a_package_list(path: Path, needle: str) -> None:
-    code = "\n".join(_code_lines(path))
+    lines = _code_lines(path)
+    # The rerun presence check of setup-runtime-user.sh (R4-10) names the
+    # distributions to look them up, never to install them; it is the only
+    # line allowed to (its own drift test keeps it equal to pyproject.toml).
+    check = [line for line in lines if line.startswith("readonly EXTRAS_CHECK_PY=")]
+    assert len(check) == (1 if path == SETUP_SCRIPT else 0)
+    code = "\n".join(line for line in lines if line not in check)
     assert needle in code
     for package in OSC_PACKAGES:
         assert package not in code, package

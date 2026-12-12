@@ -208,7 +208,11 @@ What `setup-runtime-user.sh` does:
   extra](#openstack_cli-and-the-osc-extra)). If pip fails, the partial venv
   is removed and the script exits 1 with a hint to rerun with `--no-extras`.
   An existing `~/venv` is never modified; the script prints the manual pip
-  command to add the extras as `ostack-agent`.
+  command to add the extras as `ostack-agent` only when the `[osc,tui]`
+  extras are not all installed (a read-only presence check of their
+  distributions as `ostack-agent`; when it passes it prints `extras
+  [osc,tui] already installed`, and when the check cannot run the hint is
+  printed).
 - Dedicated ssh key `~/.ssh/id_ed25519_ostack_ro`; only its public key is
   printed, for the `ostack-ro` user on the nodes (step 5).
 - Public key copy for Ansible: the public key is read as `ostack-agent`,
