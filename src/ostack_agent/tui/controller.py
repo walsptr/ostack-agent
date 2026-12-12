@@ -42,6 +42,14 @@ Input rules are those of the line-based chat (:func:`view.parse_command`):
   ``/export`` names the new model; any other NAME (or no
   ``model_provider``) gets the fixed ``unknown model`` note, never echoed;
   a failing factory leaves the model unchanged;
+- ``/copy [FILE.md]`` (full-screen chat only) -> :func:`copy_answer` of
+  :meth:`ChatView.last_answer_text`: without FILE.md the injected
+  clipboard writer (:meth:`~ChatController.set_clipboard_writer`) gets the
+  OSC 52 sequence of :func:`~ostack_agent.tui.clipboard.osc52_sequence`,
+  with FILE.md the text goes to a new file through
+  :func:`~ostack_agent.agent_app.copy_to_file` (the ``/export`` writer);
+  one fixed note, never the text
+  or the path; a running turn goes on and the history is unchanged;
 - any other command -> ``unknown command``;
 - a question -> refused with a static note while a turn runs
   (:data:`RESULT_BUSY`), when :func:`ostack_agent.cli.question_problem`
@@ -73,7 +81,8 @@ static note naming only the exception type (``TURN_FAILED`` once an event
 was delivered). :meth:`~ChatController.wait` returns True only after the
 last turn thread, including its final ``on_change``, has finished.
 
-No terminal, no UI library, no child process, no network access.
+No terminal, no UI library, no child process, no network access; the
+only file written is the new file of ``/export`` or ``/copy FILE.md``.
 """
 
 import math
@@ -104,12 +113,15 @@ from ostack_agent.agent_app import (
     Exporter,
     ModelProvider,
     conversation_too_long,
+    copy_to_file,
     model_command,
     utc_now,
 )
 from ostack_agent.config import AgentConfig, Config
+from ostack_agent.tui.clipboard import osc52_sequence
 from ostack_agent.tui.view import (
     CMD_CLEAR,
+    CMD_COPY,
     CMD_EMPTY,
     CMD_EXIT,
     CMD_EXPORT,
@@ -137,7 +149,18 @@ BUSY_NOTE = f"{PROG}: {TURN_ACTIVE}"
 TURN_FAILED = f"{PROG}: the turn failed ({{name}})"
 QUESTION_REFUSED = f"{PROG} chat: {{problem}}"
 
+# /copy (full-screen chat only): the extra /help line and its fixed notes.
+COPY_HELP = "  /copy [FILE.md]   copy the last answer to the clipboard (OSC 52) or a new file"
+NOTHING_TO_COPY = f"{PROG}: nothing to copy"
+COPIED_OSC52 = (
+    f"{PROG}: copied the last answer via OSC 52; "
+    "if your terminal does not support it, use /copy FILE.md"
+)
+COPY_TOO_LARGE = f"{PROG}: the last answer is too large for OSC 52; use /copy FILE.md"
+COPY_NO_TERMINAL = f"{PROG}: cannot write to the terminal; use /copy FILE.md"
+
 RunTurn = Callable[..., TurnResult]
+ClipboardWriter = Callable[[str], None]
 Clock = Callable[[], datetime]
 Progress = Optional[Tuple[str, float]]
 
@@ -181,6 +204,39 @@ def _check_on_change(on_change: Any) -> None:
         raise TypeError("on_change must be callable")
 
 
+def check_clipboard_writer(writer: Any) -> None:
+    """TypeError unless ``writer`` is None or callable."""
+    if writer is not None and not callable(writer):
+        raise TypeError("clipboard writer must be callable")
+
+
+def copy_answer(text: Optional[str], path: str, writer: Optional[ClipboardWriter]) -> str:
+    """Run ``/copy [path]`` for the answer ``text``; the one fixed note. Never raises.
+
+    ``text`` is :meth:`ChatView.last_answer_text` (None: nothing to copy).
+    An empty ``path`` sends :func:`osc52_sequence` of ``text`` once to
+    ``writer`` (from the caller's thread: the UI thread); else ``text``
+    goes to the new file ``path`` through
+    :func:`~ostack_agent.agent_app.copy_to_file` (the rules and file writer
+    of ``/export``: ``.md`` only, new file, no symlink, mode 0600). The
+    note never holds the text, the path or an exception text.
+    """
+    if text is None:
+        return NOTHING_TO_COPY
+    if path:
+        return copy_to_file(text, path)
+    sequence = osc52_sequence(text)
+    if sequence is None:
+        return COPY_TOO_LARGE
+    if writer is None:
+        return COPY_NO_TERMINAL
+    try:
+        writer(sequence)
+    except Exception:  # a closed or broken terminal: never a traceback on screen
+        return COPY_NO_TERMINAL
+    return COPIED_OSC52
+
+
 def _closing_result() -> TurnResult:
     """A result that closes the view's turn without a stop line."""
     return TurnResult(messages=(), text="", stop_reason=STOP_DONE, steps=0, usage=Usage())
@@ -203,8 +259,12 @@ class ChatController:
         on_change: Optional[Callable[[], None]] = None,
         model_provider: Optional[ModelProvider] = None,
         audit: Optional[AuditSession] = None,
+        clipboard_writer: Optional[ClipboardWriter] = None,
     ) -> None:
         _check_on_change(on_change)
+        check_clipboard_writer(clipboard_writer)
+        # /copy without FILE.md: called from the UI thread only (in submit).
+        self._clipboard_writer = clipboard_writer
         if audit is not None and not isinstance(audit, AuditSession):
             raise TypeError("audit must be an AuditSession")
         # The audit session of the whole chat (one id across /clear and /model).
@@ -292,6 +352,11 @@ class ChatController:
         _check_on_change(on_change)
         self._on_change = on_change
 
+    def set_clipboard_writer(self, writer: Optional[ClipboardWriter]) -> None:
+        """Install (or remove with None) the writer of the ``/copy`` OSC 52 sequence."""
+        check_clipboard_writer(writer)
+        self._clipboard_writer = writer
+
     def add_note(self, text: str) -> None:
         """Add one static note line (cleaned, redacted and scrubbed by the view)."""
         self._notes((text,))
@@ -316,12 +381,15 @@ class ChatController:
             self.cancel()
             return RESULT_EXIT
         if kind == CMD_HELP:
-            self._notes(CHAT_HELP)
+            self._notes(CHAT_HELP + (COPY_HELP,))
             return RESULT_HANDLED
         if kind == CMD_CLEAR:
             return self._clear()
         if kind == CMD_EXPORT:
             self._export(command.argument)
+            return RESULT_HANDLED
+        if kind == CMD_COPY:
+            self._copy(command.argument)
             return RESULT_HANDLED
         if kind == CMD_MODEL:
             return self._model(command.argument)
@@ -381,6 +449,12 @@ class ChatController:
         finally:
             notes = self._take_console_notes()
         self._notes(notes)
+
+    def _copy(self, path: str) -> None:
+        with self._lock:
+            text = self._view.last_answer_text()
+        # Terminal or file I/O outside the lock (UI thread, like /export).
+        self._notes((copy_answer(text, path, self._clipboard_writer),))
 
     def _model(self, name: str) -> str:
         with self._lock:

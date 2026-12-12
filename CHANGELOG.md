@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- Full-screen chat (both providers): `/copy [FILE.md]` copies the last
+  finished answer (its redacted display lines, never a partial answer).
+  `/copy` sends it to the terminal clipboard as an OSC 52 sequence (base64,
+  at most 64 KiB; support cannot be detected, so it is always sent and the
+  note names `/copy FILE.md` as the fallback); `/copy FILE.md` writes it to
+  a new file with the rules of `/export` (`.md`, never overwritten, no
+  symlink, mode 0600, path never shown). `/help` and the slash hint list
+  it; the line-based chat is unchanged.
 - Full-screen chat (both providers): F2 turns a selection mode on or off.
   While it is on the mouse capture is off, so the terminal can select and
   copy text with a plain drag, and the status bar starts with

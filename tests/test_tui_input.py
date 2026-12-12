@@ -9,6 +9,7 @@ import pytest
 
 from ostack_agent import agent_app
 from ostack_agent.tui import input as input_mod
+from ostack_agent.tui.controller import COPY_HELP
 from ostack_agent.tui.input import (
     HISTORY_MAX,
     INPUT_MAX_ROWS,
@@ -24,6 +25,7 @@ from ostack_agent.tui.input import (
 )
 from ostack_agent.tui.view import (
     CLEAR_COMMAND,
+    COPY_COMMAND,
     EXIT_COMMANDS,
     EXPORT_COMMAND,
     HELP_COMMAND,
@@ -141,15 +143,23 @@ def test_history_non_text_is_ignored() -> None:
 
 
 def test_slash_commands_match_the_view_commands() -> None:
-    known = {HELP_COMMAND, CLEAR_COMMAND, EXPORT_COMMAND, MODEL_COMMAND, *EXIT_COMMANDS}
+    known = {
+        HELP_COMMAND,
+        CLEAR_COMMAND,
+        EXPORT_COMMAND,
+        MODEL_COMMAND,
+        *EXIT_COMMANDS,
+        COPY_COMMAND,
+    }
     assert set(SLASH_COMMANDS) == known
     assert len(SLASH_COMMANDS) == len(known)
 
 
 @pytest.mark.parametrize("help_lines", [agent_app.CHAT_HELP, agent_app.CLAUDE_CHAT_HELP])
 def test_slash_commands_in_sync_with_help(help_lines: tuple) -> None:
+    # The full-screen /help: the shared help plus the one /copy line.
     in_help = []
-    for line in help_lines:
+    for line in help_lines + (COPY_HELP,):
         in_help.extend(re.findall(r"(?<![\w.])/[a-z]+", line))
     assert set(in_help) == set(SLASH_COMMANDS)
 
@@ -162,6 +172,8 @@ def test_slash_commands_in_sync_with_help(help_lines: tuple) -> None:
         ("/e", ["/export", "/exit"]),
         ("/ex", ["/export", "/exit"]),
         ("/q", ["/quit"]),
+        ("/c", ["/clear", "/copy"]),
+        ("/co", ["/copy"]),
         ("/", list(SLASH_COMMANDS)),
         ("/x", []),
         ("/HELP", []),
@@ -186,7 +198,9 @@ def test_slash_completions_non_text() -> None:
     "text, completed, candidates",
     [
         ("/he", "/help", ["/help"]),
-        ("/c", "/clear", ["/clear"]),
+        ("/c", None, ["/clear", "/copy"]),
+        ("/cl", "/clear", ["/clear"]),
+        ("/co", "/copy", ["/copy"]),
         ("/e", "/ex", ["/export", "/exit"]),
         ("/ex", None, ["/export", "/exit"]),
         ("/exp", "/export", ["/export"]),
@@ -209,7 +223,10 @@ def test_tab_completion(text: str, completed: object, candidates: List[str]) -> 
 @pytest.mark.parametrize(
     "text, expected",
     [
-        ("/", "/help /clear /export /model /exit /quit  (Tab completes)"),
+        ("/", "/help /clear /export /model /exit /quit /copy  (Tab completes)"),
+        ("/c", "/clear /copy  (Tab completes)"),
+        ("/copy", "/copy  (Tab completes)"),
+        ("/copy x.md", None),
         ("/e", "/export /exit  (Tab completes)"),
         ("/ex", "/export /exit  (Tab completes)"),
         ("/exit", "/exit  (Tab completes)"),

@@ -385,6 +385,12 @@ NOTHING_TO_EXPORT = f"{PROG}: nothing to export"
 EXPORT_BAD_PATH = f"{PROG}: export: invalid file name"
 EXPORT_FAILED = f"{PROG}: export: cannot write file"
 EXPORTED = f"{PROG}: transcript exported ({{count}} messages)"
+# `/copy FILE.md` of the full-screen chat (tui.controller.copy_answer).
+COPY_BAD_PATH = f"{PROG}: copy: invalid file name"
+COPY_FAILED = f"{PROG}: copy: cannot write file"
+COPIED_FILE = f"{PROG}: last answer copied to a new file ({{count}} lines)"
+COPY_PREFIX = f"{PROG}: copy: "
+EXPORT_ERROR_PREFIX = "export: "
 SESSION_NOT_STARTED = f"{PROG}: cannot start the session ({{name}})"
 SESSION_CLOSED = "claude-code: the session is closed"
 UNKNOWN_TOOL_LINE = "> (unknown tool)"
@@ -1983,6 +1989,36 @@ def export_path_problem(path: str) -> Optional[str]:
     if any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in path):
         return "control character"
     return None
+
+
+def copy_to_file(text: str, path: str) -> str:
+    """``/copy FILE.md`` of the full-screen chat: ``text`` to a new file; the one note.
+
+    The path rules and the file writer of ``/export``
+    (:func:`export_path_problem`, only a leading ``~/`` expanded,
+    :func:`~ostack_agent.export.write_export`: ``.md`` only, new file, no
+    symlink followed, mode 0600). ``text`` is already redacted by the
+    caller (the shown answer). The note is fixed text: never the path, the
+    text or an exception text. Never raises.
+    """
+    if not isinstance(text, str) or not isinstance(path, str) or not path:
+        return COPY_BAD_PATH
+    if export_path_problem(path) is not None:
+        return COPY_BAD_PATH
+    if path.startswith("~/"):
+        # Only the home prefix: no environment variables, no globbing.
+        path = os.path.expanduser(path)
+    try:
+        write_export(path, text + "\n")
+    except ExportError as exc:
+        # Fixed messages of the export module, under the /copy prefix.
+        message = str(exc)
+        if message.startswith(EXPORT_ERROR_PREFIX):
+            return COPY_PREFIX + message[len(EXPORT_ERROR_PREFIX) :]
+        return COPY_FAILED
+    except (OSError, ValueError, TypeError):
+        return COPY_FAILED
+    return COPIED_FILE.format(count=len(text.split("\n")))
 
 
 class Exporter:

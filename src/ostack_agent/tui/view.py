@@ -61,6 +61,8 @@ is fed the events of :func:`~ostack_agent.agent.loop.run_turn` through
   Events that show nothing leave it unchanged;
 - ``add_note(text)`` adds one static note line (cleaned, redacted and
   scrubbed like every other line), during a turn or between turns;
+- ``last_answer_text()`` gives the text of the last finished answer block
+  for ``/copy`` (its redacted display lines; None during a turn);
 - ``end_turn(result)`` finishes the last segment; every answer segment then
   shows its final lines (:attr:`LiveText.final_lines`: the answer exactly
   as the line-based chat prints it, plus ``[answer truncated]``), with the
@@ -202,9 +204,13 @@ CMD_EXIT = "exit"
 CMD_HELP = "help"
 CMD_CLEAR = "clear"
 CMD_EXPORT = "export"
+CMD_COPY = "copy"
 CMD_MODEL = "model"
 CMD_UNKNOWN = "unknown"
 CMD_QUESTION = "question"
+
+# `/copy [FILE.md]` exists only in the full-screen chat (not in agent_app).
+COPY_COMMAND = "/copy"
 
 TURN_ACTIVE = "a turn is already active"
 NO_TURN = "no turn is active"
@@ -434,7 +440,8 @@ _Block = Union[_UserBlock, _AnswerBlock, _ToolBlock, _NoteBlock]
 class Command:
     """One parsed input line: ``kind`` (``CMD_*``) and its ``argument``.
 
-    ``argument`` is the export path (possibly empty) for ``CMD_EXPORT``, the
+    ``argument`` is the export path (possibly empty) for ``CMD_EXPORT`` and
+    the file path (possibly empty) for ``CMD_COPY``, the
     stripped model name (possibly empty) for ``CMD_MODEL`` and
     the stripped question for ``CMD_QUESTION`` (still to be checked with
     :func:`ostack_agent.cli.question_problem`); empty otherwise.
@@ -451,7 +458,8 @@ def parse_command(text: str) -> Command:
     with ``/`` is a command only when it equals one exactly (``/HELP``,
     ``/exit now`` and ``/export<TAB>x`` are ``CMD_UNKNOWN``); ``/export``
     alone or followed by a space carries the stripped rest as the path,
-    ``/model`` likewise the model name.
+    ``/model`` likewise the model name and ``/copy`` (full-screen chat
+    only) likewise its optional file path.
     Any other line is ``CMD_QUESTION``.
     """
     if not isinstance(text, str):
@@ -469,6 +477,8 @@ def parse_command(text: str) -> Command:
         return Command(CMD_CLEAR)
     if text == EXPORT_COMMAND or text.startswith(EXPORT_COMMAND + " "):
         return Command(CMD_EXPORT, text[len(EXPORT_COMMAND) + 1 :].strip())
+    if text == COPY_COMMAND or text.startswith(COPY_COMMAND + " "):
+        return Command(CMD_COPY, text[len(COPY_COMMAND) + 1 :].strip())
     if text == MODEL_COMMAND or text.startswith(MODEL_COMMAND + " "):
         return Command(CMD_MODEL, text[len(MODEL_COMMAND) + 1 :].strip())
     return Command(CMD_UNKNOWN)
@@ -611,6 +621,25 @@ class ChatView:
             raise RuntimeError(TURN_ACTIVE)
         self._blocks = []
         self._phase = None
+
+    def last_answer_text(self) -> Optional[str]:
+        """The text of the last finished answer block, for ``/copy``; None when there is none.
+
+        Built from the stored display lines of that block (cleaned,
+        redacted and scrubbed like every shown line; the raw markdown, not
+        the styled render), joined with line breaks, redacted and scrubbed
+        once more. None while a turn is active (a partial answer is never
+        copied), before any answer, after :meth:`clear` or when the text is
+        blank.
+        """
+        if self._active:
+            return None
+        for block in reversed(self._blocks):
+            if isinstance(block, _AnswerBlock):
+                lines = [_shown(line, self._secrets) for line in block.lines]
+                text = _scrub(redact_text("\n".join(lines)), self._secrets)
+                return text if text.strip() else None
+        return None
 
     def toggle_tool(self, index: int) -> bool:
         """Expand or collapse tool block ``index`` (0 = first); the new state.

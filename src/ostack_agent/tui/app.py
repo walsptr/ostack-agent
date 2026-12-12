@@ -83,11 +83,16 @@ the ``Window``); a click on the marker line goes back to the bottom
 event on the chat pane does nothing. A mouse event counts as a key press
 (it disarms the Ctrl-D exit confirmation).
 
+``/copy`` without a file: the controller gets :func:`clipboard_writer` of
+the application's own prompt_toolkit output (never ``sys.stdout``
+directly); it is called only from ``submit`` in the Enter handler (the UI
+thread), never from the turn thread, and removed again on exit.
+
 Every change of the view (also from the turn thread) asks for a redraw
 with ``Application.invalidate``; the application also redraws every
 :data:`REFRESH_INTERVAL_S` seconds so the spinner and the elapsed time move
 without any event. No child process, no network access, no
-file access.
+file access (``/copy FILE.md`` and ``/export`` write through the controller).
 """
 
 from dataclasses import dataclass
@@ -346,6 +351,23 @@ class SelectionMode:
     def mouse_enabled(self) -> bool:
         """True while the mode is off (the mouse drives the chat pane)."""
         return not self.active
+
+
+def clipboard_writer(output: Any) -> Callable[[str], None]:
+    """The ``/copy`` writer: ``output.write_raw(sequence)`` then ``output.flush()``.
+
+    ``output`` is the prompt_toolkit output of the application; the
+    sequence is the OSC 52 string of
+    :func:`~ostack_agent.tui.clipboard.osc52_sequence` (base64 between a
+    fixed prefix and terminator), written as is. Its errors reach the
+    controller, which shows one fixed note.
+    """
+
+    def write(sequence: str) -> None:
+        output.write_raw(sequence)
+        output.flush()
+
+    return write
 
 
 def style_rules(environ: Mapping[str, str]) -> Dict[str, str]:
@@ -792,6 +814,7 @@ def build_application(
     app.key_processor.after_key_press += lambda _sender: confirm.key_done()
     holder.append(app)
     controller.set_on_change(app.invalidate)
+    controller.set_clipboard_writer(clipboard_writer(app.output))
     return app
 
 
@@ -820,6 +843,7 @@ def run_app(
     finally:
         finish(controller)
         controller.set_on_change(None)
+        controller.set_clipboard_writer(None)
     if isinstance(result, int) and not isinstance(result, bool):
         return result
     return EXIT_OK

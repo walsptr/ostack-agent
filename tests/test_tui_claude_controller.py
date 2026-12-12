@@ -43,7 +43,7 @@ from ostack_agent.tui.claude_controller import (
     TURN_NOT_STARTED,
     ClaudeChatController,
 )
-from ostack_agent.tui.controller import QUESTION_REFUSED
+from ostack_agent.tui.controller import COPY_HELP, QUESTION_REFUSED
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
     STYLE_NOTE,
@@ -381,7 +381,8 @@ def test_help_lines() -> None:
     c = _make(FakeSession())
     assert c.submit("/help") == RESULT_HANDLED
     # One note per help line, through display_line (as the openai-compat TUI).
-    expected = [agent_app.display_line(line) for line in agent_app.CLAUDE_CHAT_HELP]
+    help_lines = agent_app.CLAUDE_CHAT_HELP + (COPY_HELP,)
+    expected = [agent_app.display_line(line) for line in help_lines]
     assert _styled(c, STYLE_NOTE) == expected == _texts(c)
 
 

@@ -2153,7 +2153,7 @@ def test_e2e_slash_hint_line(provider: str) -> None:
     assert code == EXIT_INTERRUPTED
     tab = "  (Tab completes)"
     assert seen[0][0] is False
-    assert seen[1] == (True, "/help /clear /export /model /exit /quit" + tab)
+    assert seen[1] == (True, "/help /clear /export /model /exit /quit /copy" + tab)
     assert seen[2] == (True, "/export /exit" + tab)
     assert seen[3][0] is False
     assert seen[4] == (True, "/help" + tab)

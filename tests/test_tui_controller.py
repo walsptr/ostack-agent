@@ -46,6 +46,7 @@ from ostack_agent.config import AgentConfig, Config, ConfigError
 from ostack_agent.tui import controller as controller_mod
 from ostack_agent.tui.controller import (
     BUSY_NOTE,
+    COPY_HELP,
     QUESTION_REFUSED,
     RESULT_BUSY,
     RESULT_EXIT,
@@ -200,7 +201,9 @@ def test_help_lines_as_notes() -> None:
     c = _make()
     assert c.submit("/help") == RESULT_HANDLED
     # One note per help line, each through display_line (spaces collapsed).
-    expected = [("class:note", agent_app.display_line(line)) for line in agent_app.CHAT_HELP]
+    # The shared CHAT_HELP (unchanged), then the one /copy line of the TUI.
+    help_lines = agent_app.CHAT_HELP + (COPY_HELP,)
+    expected = [("class:note", agent_app.display_line(line)) for line in help_lines]
     assert c.lines() == expected
 
 

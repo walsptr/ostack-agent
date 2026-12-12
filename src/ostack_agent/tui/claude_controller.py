@@ -28,6 +28,9 @@ Input rules are those of the line-based claude-code chat:
   claude-code chat: ``model: <the model of the first SessionInfo or ->``
   and :data:`~ostack_agent.agent_app.CLAUDE_MODEL_FIXED` (NAME never
   echoed, no turn, no process);
+- ``/copy [FILE.md]`` -> :func:`~ostack_agent.tui.controller.copy_answer`
+  as in :class:`~ostack_agent.tui.controller.ChatController` (clipboard
+  writer injected, set with :meth:`set_clipboard_writer`);
 - any other command -> ``unknown command``;
 - a question -> refused with a static note while a turn runs
   (:data:`RESULT_BUSY`) or when :func:`ostack_agent.cli.question_problem`
@@ -108,6 +111,7 @@ from ostack_agent.agent_app import (
 from ostack_agent.config import AgentConfig, Config
 from ostack_agent.tui.controller import (
     BUSY_NOTE,
+    COPY_HELP,
     QUESTION_REFUSED,
     RESULT_BUSY,
     RESULT_EXIT,
@@ -115,14 +119,18 @@ from ostack_agent.tui.controller import (
     RESULT_IGNORED,
     RESULT_STARTED,
     TURN_FAILED,
+    ClipboardWriter,
     Progress,
+    check_clipboard_writer,
     clock_value,
+    copy_answer,
     finished_turn,
     turn_duration,
     turn_elapsed,
 )
 from ostack_agent.tui.view import (
     CMD_CLEAR,
+    CMD_COPY,
     CMD_EMPTY,
     CMD_EXIT,
     CMD_EXPORT,
@@ -194,12 +202,16 @@ class ClaudeChatController:
         on_change: Optional[Callable[[], None]] = None,
         clock: Callable[[], float] = time.monotonic,
         audit: Optional[AuditSession] = None,
+        clipboard_writer: Optional[ClipboardWriter] = None,
     ) -> None:
         if not callable(getattr(session, "turn", None)) or not callable(
             getattr(session, "reset", None)
         ):
             raise TypeError(SESSION_INVALID)
         _check_on_change(on_change)
+        check_clipboard_writer(clipboard_writer)
+        # /copy without FILE.md: called from the UI thread only (in submit).
+        self._clipboard_writer = clipboard_writer
         if audit is not None and not isinstance(audit, AuditSession):
             raise TypeError("audit must be an AuditSession")
         # The audit session of the whole chat (one id across /clear).
@@ -273,6 +285,11 @@ class ClaudeChatController:
         _check_on_change(on_change)
         self._on_change = on_change
 
+    def set_clipboard_writer(self, writer: Optional[ClipboardWriter]) -> None:
+        """Install (or remove with None) the writer of the ``/copy`` OSC 52 sequence."""
+        check_clipboard_writer(writer)
+        self._clipboard_writer = writer
+
     def add_note(self, text: str) -> None:
         """Add one static note line (cleaned, redacted and scrubbed by the view)."""
         self._notes((text,))
@@ -297,12 +314,15 @@ class ClaudeChatController:
             self.cancel()
             return RESULT_EXIT
         if kind == CMD_HELP:
-            self._notes(CLAUDE_CHAT_HELP)
+            self._notes(CLAUDE_CHAT_HELP + (COPY_HELP,))
             return RESULT_HANDLED
         if kind == CMD_CLEAR:
             return self._clear()
         if kind == CMD_EXPORT:
             self._export(command.argument)
+            return RESULT_HANDLED
+        if kind == CMD_COPY:
+            self._copy(command.argument)
             return RESULT_HANDLED
         if kind == CMD_MODEL:
             # Static: claude chooses its model; nothing is started.
@@ -375,6 +395,12 @@ class ClaudeChatController:
             notes = list(self._export_notes)
             self._export_notes.clear()
         self._notes(notes)
+
+    def _copy(self, path: str) -> None:
+        with self._lock:
+            text = self._view.last_answer_text()
+        # Terminal or file I/O outside the lock (UI thread, like /export).
+        self._notes((copy_answer(text, path, self._clipboard_writer),))
 
     def _question(self, text: str) -> str:
         with self._lock:

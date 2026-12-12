@@ -26,8 +26,9 @@ HISTORY_MAX = 200
 INPUT_MAX_ROWS = 6
 # Fictitious example (no real host name or address); ASCII only.
 INPUT_PLACEHOLDER = 'Ask about your cloud, e.g. "why is server web-01 in ERROR?"'
-# Every command of the chat (both providers), in the order of /help.
-SLASH_COMMANDS = ("/help", "/clear", "/export", "/model", "/exit", "/quit")
+# Every command of the full-screen chat (both providers), in the order of /help
+# (/copy, full-screen only, is its last line).
+SLASH_COMMANDS = ("/help", "/clear", "/export", "/model", "/exit", "/quit", "/copy")
 # The end of a slash hint with candidates; fixed ASCII.
 SLASH_HINT_TAB = "  (Tab completes)"
 # The slash hint without any candidate; fixed, never the typed text.

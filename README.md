@@ -3341,6 +3341,8 @@ to stderr first.
   work as in the line-based chat above; their messages are shown as notes.
   `/model` (with or without a name) shows the model reported by `claude`
   (or `-`) and that it cannot be changed here; no turn is started.
+- `/copy [FILE.md]` works as on the `openai-compat` screen (OSC 52 or a new
+  file; see below).
 - On every way out (`/exit`, Ctrl-C, Ctrl-D, an error, `HUP`/`TERM` with
   exit code 129/143) the session is closed: no new turn can start and a
   running `claude` is ended and reaped with its whole process group.
@@ -3501,6 +3503,25 @@ closes).
   (the conversation is kept, the status bar and the `/export` header
   follow it); it is refused while a turn runs, and a switch is dropped
   (with the same busy note) when a turn starts while it is prepared.
+- `/copy [FILE.md]` (full-screen chat only, both providers; `/help` lists
+  it on one extra line) copies the last finished answer: the same redacted
+  lines that are shown (raw markdown, no styling), never a tool block or
+  the whole conversation, never a partial answer while a turn runs (then
+  `nothing to copy`; the turn goes on). `/copy` alone sends it to the
+  terminal as an OSC 52 clipboard sequence (`ESC ] 52 ; c ; <base64> BEL`,
+  at most 64 KiB of UTF-8, else `use /copy FILE.md`) and shows
+  `copied the last answer via OSC 52; if your terminal does not support it,
+  use /copy FILE.md`. Whether the terminal supports OSC 52 cannot be
+  detected, so it is always sent: many terminals (kitty, WezTerm, iTerm2
+  with clipboard access allowed, Windows Terminal, foot, Alacritty) copy
+  it, others ignore it silently. Inside tmux it may need
+  `set -g set-clipboard on` (tmux then forwards it to the outer terminal);
+  GNU screen and some nested setups drop it: no passthrough wrapper is
+  added. `/copy FILE.md` writes the
+  answer to a new file instead, with the rules of `/export` (`.md` only,
+  `~/` expanded, never overwritten, no symlink followed, mode `0600`); the
+  note never shows the path. The line-based chat has no `/copy` (use the
+  terminal's own selection or `/export`).
 
 **Line-based chat (fallback).** Without a terminal (a pipe, a redirect, a
 script) the chat is line-based and its output is unchanged. On a terminal
