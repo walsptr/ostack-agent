@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser hardening (not wired to `login` yet): a token or
+  login URL that looks wrapped onto the next line is refused, never cut
+  short or joined, also when the next line is indented (spaces or tabs) or
+  the value is drawn inside a box (box-drawing characters U+2500-U+257F
+  around it). A whole value inside a one-line box, followed by an empty
+  line, a closing box line or a sentence with spaces is still found; a
+  one-word line right after the value (for example `Done.`) is refused too,
+  so login will fall back to `--manual`. The check stays linear in the size
+  of the output.
 - `setup_token_runner` process lifecycle (not wired to `login` yet): the
   whole process group of `claude setup-token` is stopped (SIGTERM, then
   SIGKILL) before the program is reaped, also when it already exited on its

@@ -55,6 +55,18 @@ _URL_TRAILING_PUNCT = ".,;:!?"
 # short, so the candidate is refused, never truncated.
 _URL_DELIMITERS = frozenset(" \t\n\r\x0b\x0c\"'<>()`{}|\\^")
 
+# A whole line of URL characters: what the rest of a wrapped URL looks like.
+_URL_LINE_RE = re.compile(rf"[{_URL_CHARS}]+")
+_URL_PREFIX = "https://"
+
+# Box-drawing characters (U+2500..U+257F) a terminal UI may draw around text.
+_BOX_CHARS = "".join(chr(code) for code in range(0x2500, 0x2580))
+# What is stripped from both ends of the line after a candidate before it is
+# compared with the rest of a wrapped value: spaces, tabs and box drawing.
+_EDGE_CHARS = " \t" + _BOX_CHARS
+_GAP_CHARS = frozenset(" \t")
+_BOX_SET = frozenset(_BOX_CHARS)
+
 # Characters of a token, the same set as provider_token.valid_token.
 _TOKEN_CHARS = r"A-Za-z0-9._~+/=\-"  # noqa: S105  # nosec B105  # a character class
 _TOKEN_RE = re.compile(rf"(?<![{_TOKEN_CHARS}]){re.escape(TOKEN_PREFIX)}[{_TOKEN_CHARS}]*")
@@ -181,7 +193,11 @@ def find_login_url(text: object) -> Optional[str]:
     whitespace or at a printable ASCII character that is not a URL character
     (``"'<>()`{}|\\^``); a candidate followed by anything else (a non-ASCII
     or control character) is ignored like any other refused candidate, never
-    cut short. The same URL seen twice counts once; no URL or more than one
+    cut short. A candidate that looks wrapped (see :class:`_WrapCheck`: the
+    next line, stripped of spaces, tabs and box drawing, is made of URL
+    characters only and does not start with ``https://``) is ignored the
+    same way, so a one-word line right after the URL refuses it too (fail
+    closed). The same URL seen twice counts once; no URL or more than one
     different URL gives ``None``.
     """
     if not isinstance(text, str):
@@ -189,9 +205,12 @@ def find_login_url(text: object) -> Optional[str]:
     try:
         found = set()
         size = len(text)
+        wrap = _WrapCheck(text, _URL_LINE_RE, _URL_PREFIX)
         for match in _URL_RE.finditer(text):
             end = match.end()
             if end < size and text[end] not in _URL_DELIMITERS:
+                continue
+            if wrap.wrapped(end):
                 continue
             url = match.group(0).rstrip(_URL_TRAILING_PUNCT)
             if _url_ok(url):
@@ -203,29 +222,57 @@ def find_login_url(text: object) -> Optional[str]:
         return None
 
 
-def _wrapped(text: str, end: int) -> bool:
-    """True when the token candidate ending at ``end`` may continue on the next line.
+class _WrapCheck:
+    """Says whether a candidate ending at a position may go on on the next line.
 
-    That is the case when the candidate is followed (after optional spaces)
-    by ``\\n`` and the next line, without its trailing spaces, is not empty
-    and made of token characters only. A next line that starts with
-    :data:`TOKEN_PREFIX` is a candidate of its own (checked on its own; a
-    different one makes the result ``None``), not the rest of this one. Each
-    line is looked at for at most one candidate (the last one on the line
-    before it), so this stays linear.
+    A candidate is suspect when it is followed, after optional spaces or
+    tabs, by ``\\n`` or by a box-drawing character (U+2500..U+257F, a
+    candidate drawn inside a box). A suspect candidate is wrapped when the
+    next line, with spaces, tabs and box-drawing characters stripped from
+    both ends, is not empty, does not start with ``own_prefix`` (such a line
+    is a candidate of its own, checked on its own) and is made of ``line_re``
+    characters only.
+
+    Candidates must be given in increasing order. The answer for one line
+    is kept, so every line is looked at once as "the next line" and once
+    while its end is searched, however many candidates it holds: linear.
     """
-    size = len(text)
-    pos = end
-    while pos < size and text[pos] == " ":
-        pos += 1
-    if pos >= size or text[pos] != "\n":
-        return False
-    start = pos + 1
-    stop = text.find("\n", start)
-    line = text[start : size if stop == -1 else stop].rstrip(" ")
-    if line.startswith(TOKEN_PREFIX):
-        return False
-    return _TOKEN_LINE_RE.fullmatch(line) is not None
+
+    def __init__(self, text: str, line_re: "re.Pattern[str]", own_prefix: str) -> None:
+        self._text = text
+        self._line_re = line_re
+        self._own_prefix = own_prefix
+        self._newline = -1  # end of the line of the last suspect candidate
+        self._result = False
+
+    def wrapped(self, end: int) -> bool:
+        text = self._text
+        size = len(text)
+        pos = end
+        while pos < size and text[pos] in _GAP_CHARS:
+            pos += 1
+        if pos >= size:
+            return False
+        ch = text[pos]
+        if ch != "\n" and ch not in _BOX_SET:
+            return False
+        if pos <= self._newline:
+            return self._result  # same line as the previous suspect candidate
+        newline = pos if ch == "\n" else text.find("\n", pos)
+        if newline == -1:
+            self._newline = size
+            self._result = False
+            return False
+        start = newline + 1
+        stop = text.find("\n", start)
+        line = text[start : size if stop == -1 else stop].strip(_EDGE_CHARS)
+        self._newline = newline
+        self._result = (
+            bool(line)
+            and not line.startswith(self._own_prefix)
+            and self._line_re.fullmatch(line) is not None
+        )
+        return self._result
 
 
 def find_token(text: object) -> Optional[str]:
@@ -235,16 +282,17 @@ def find_token(text: object) -> Optional[str]:
     by a character that is not a token character (or the start/end of the
     text) and must pass :func:`provider_token.valid_token`. ``None`` when
     there is no candidate, when any candidate is not a valid token, when a
-    candidate looks wrapped (see :func:`_wrapped`), or when two different
+    candidate looks wrapped (see :class:`_WrapCheck`), or when two different
     tokens are found; the same token seen twice counts once.
     """
     if not isinstance(text, str):
         return None
     try:
         found = set()
+        wrap = _WrapCheck(text, _TOKEN_LINE_RE, TOKEN_PREFIX)
         for match in _TOKEN_RE.finditer(text):
             candidate = match.group(0)
-            if not provider_token.valid_token(candidate) or _wrapped(text, match.end()):
+            if not provider_token.valid_token(candidate) or wrap.wrapped(match.end()):
                 return None
             found.add(candidate)
             if len(found) > 1:

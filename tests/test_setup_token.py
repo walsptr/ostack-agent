@@ -201,7 +201,9 @@ def test_url_stops_at_non_url_character():
     assert st.find_login_url(f"<{URL}>") == URL
     assert st.find_login_url(f"({URL})") == URL
     assert st.find_login_url(f"{URL} next") == URL
-    assert st.find_login_url(f"{URL}\nnext") == URL
+    assert st.find_login_url(f"{URL}\nnext line") == URL
+    # A one-word next line looks like the rest of a wrapped URL (R4-a2d).
+    assert st.find_login_url(f"{URL}\nnext") is None
     assert st.find_login_url(URL) == URL
     assert st.find_login_url(f"Open {URL}.") == URL
     # A URL that may continue past a non-URL character is refused, not cut.
@@ -212,7 +214,7 @@ def test_url_stops_at_non_url_character():
 
 @pytest.mark.parametrize("delimiter", list(" \t\n\r\x0b\x0c\"'<>()`{}|\\^"))
 def test_url_every_delimiter_ends_a_url(delimiter):
-    assert st.find_login_url(f"{URL}{delimiter}rest") == URL
+    assert st.find_login_url(f"{URL}{delimiter}rest of it") == URL
 
 
 @pytest.mark.parametrize("follower", ["é", "\ufffd", "\u00a0", "\u2028", "\x00", "\x7f", "\x1b"])
@@ -285,7 +287,7 @@ def test_token_must_be_bounded_on_the_left(text):
     "left,right", [(" ", " "), ("\n", "\n"), ('"', '"'), (":", ","), ("(", ")")]
 )
 def test_token_bounded_by_non_token_characters(left, right):
-    assert st.find_token(f"token{left}{TOKEN}{right} done") == TOKEN
+    assert st.find_token(f"token{left}{TOKEN}{right} all done") == TOKEN
     assert st.find_token(f"{TOKEN}{right}") == TOKEN
 
 
@@ -328,6 +330,180 @@ def test_wrap_check_is_linear():
     assert st.find_token(text) is None
     text = (f"{TOKEN}\n" + "a b" * 50 + "\n") * 2000
     assert st.find_token(text) == TOKEN
+
+
+# --------------------------------------------------------------------------
+# wrapped / boxed tokens and URLs (R4-a2d): refused, never cut or joined
+# --------------------------------------------------------------------------
+
+V = "\u2502"  # box drawing light vertical
+BOX_TOP = "\u250c" + "\u2500" * 60 + "\u2510"
+BOX_BOTTOM = "\u2514" + "\u2500" * 60 + "\u2518"
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t", " \t ", "  "])
+@pytest.mark.parametrize("cut", [20, 40, 100])
+def test_indented_wrapped_token_is_refused(indent, cut):
+    head, rest = LONG_TOKEN[:cut], LONG_TOKEN[cut:]
+    assert provider_token.valid_token(head)
+    assert st.find_token(f"{head}\n{indent}{rest}\n") is None
+    assert st.find_token(f"{indent}{head}\n{indent}{rest}{indent}\n\nDone here.\n") is None
+    # Spaces or tabs after the candidate do not hide the wrap either.
+    assert st.find_token(f"{head}{indent}\n{indent}{rest}") is None
+
+
+def test_indented_next_line_with_its_own_prefix_is_a_candidate():
+    assert st.find_token(f"{TOKEN}\n    {TOKEN}\n") == TOKEN
+    assert st.find_token(f"{TOKEN}\n\t{TOKEN}  \n") == TOKEN
+    assert st.find_token(f"{TOKEN}\n    {TOKEN2}\n") is None
+    assert st.find_token(f"{TOKEN}\n{V} {TOKEN} {V}\n") == TOKEN
+
+
+@pytest.mark.parametrize("pad", ["", " ", "  \t"])
+def test_boxed_wrapped_token_is_refused(pad):
+    head, rest = LONG_TOKEN[:40], LONG_TOKEN[40:]
+    boxed = f"{BOX_TOP}\n{V} {head}{pad}{V}\n{V} {rest}{pad}{V}\n{BOX_BOTTOM}\n"
+    assert st.find_token(boxed) is None
+    assert st.find_token(f"{V} {head} {V}\n{V} {rest} {V}") is None
+    # Box drawing with no space, and heavy/double box characters too.
+    assert st.find_token(f"\u2503{head}\u2503\n\u2503{rest}\u2503\n") is None
+    assert st.find_token(f"\u2551 {head} \u2551\n\u2551 {rest} \u2551\n") is None
+
+
+def test_whole_token_in_a_box_is_kept():
+    assert st.find_token(f"{BOX_TOP}\n{V} {LONG_TOKEN} {V}\n{V}{' ' * 10}{V}\n") == LONG_TOKEN
+    assert st.find_token(f"{V} {LONG_TOKEN} {V}\n{BOX_BOTTOM}\n") == LONG_TOKEN
+    assert st.find_token(f"{V} {LONG_TOKEN} {V}\n{V} Store it safely. {V}\n") == LONG_TOKEN
+    assert st.find_token(f"{V} {LONG_TOKEN} {V}") == LONG_TOKEN
+    assert st.find_token(f"{V} {LONG_TOKEN} {V}\n") == LONG_TOKEN
+
+
+def test_token_followed_by_other_text_is_not_suspect():
+    # Neither a newline nor box drawing right after the candidate: no wrap check.
+    assert st.find_token(f"{TOKEN} (keep it)\nabc\n") == TOKEN
+
+
+URL_HEAD = "https://claude.ai/oauth/authorize?code=true&client_id=fake"
+URL_REST = "-id&state=LEAKMARK"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{URL_HEAD}\n{URL_REST}\n",
+        f"{URL_HEAD}  \n{URL_REST}  \n\nPaste code here if prompted > ",
+        f"{URL_HEAD}\n    {URL_REST}\n",
+        f"{URL_HEAD}\t\n\t{URL_REST}\n",
+        f"  {URL_HEAD}\n  {URL_REST}",
+        f"{BOX_TOP}\n{V} {URL_HEAD} {V}\n{V} {URL_REST} {V}\n{BOX_BOTTOM}\n",
+        f"{V} {URL_HEAD}\t{V}\n{V}{URL_REST}{V}\n",
+    ],
+)
+def test_wrapped_url_is_refused(text):
+    assert st.find_login_url(text) is None
+
+
+def test_wrapped_url_is_ignored_not_cut():
+    # Refused like any other candidate: a whole URL elsewhere still counts.
+    other = "https://claude.com/oauth/authorize?x=1"
+    assert st.find_login_url(f"{URL_HEAD}\n{URL_REST}\n\nor {other} here\n") == other
+    assert st.find_login_url(f"{URL_HEAD}\n{URL_REST}\n") is None
+
+
+@pytest.mark.parametrize(
+    "follow",
+    [
+        "",
+        "\n",
+        "\n\n",
+        "\n   \n",
+        "\n\nPaste code here if prompted > ",
+        "\nPaste code here if prompted > ",
+        "\n    Paste code here if prompted >",
+        f" {V}\n{V}{' ' * 10}{V}\n",
+        f" {V}\n{BOX_BOTTOM}\n",
+        f" {V}\n{V} Paste code here {V}\n",
+    ],
+)
+def test_url_usual_layouts_are_kept(follow):
+    assert st.find_login_url(f"{URL}{follow}") == URL
+    assert st.find_login_url(f"{V} {URL}{follow}") == URL
+
+
+def test_url_next_line_with_its_own_url_is_a_candidate():
+    assert st.find_login_url(f"{URL}\n{URL}\n") == URL
+    assert st.find_login_url(f"{URL}\n    {URL}\n") == URL
+    assert st.find_login_url(f"{URL}\n  https://claude.ai/other\n") is None
+
+
+def test_one_word_line_after_value_is_fail_closed():
+    # Documented false positive (docs/DECISIONS.md): a one-word line right
+    # after the value looks like a wrapped rest, so the result is None and
+    # login falls back to --manual, never a cut or joined value.
+    assert st.find_login_url(f"{URL}\nDone.") is None
+    assert st.find_login_url(f"{URL}\n  Done.\n") is None
+    assert st.find_login_url(f"{V} {URL} {V}\n{V} Done. {V}\n") is None
+    assert st.find_token(f"{LONG_TOKEN}\nDone.") is None
+    assert st.find_token(f"{LONG_TOKEN}\n    Done.\n") is None
+    assert st.find_token(f"{V} {LONG_TOKEN} {V}\n{V} Done. {V}\n") is None
+
+
+def _pathological(unit: str) -> str:
+    # As many whole units as fit in MAX_SCAN_BYTES (~256 KiB of UTF-8).
+    return unit * (st.MAX_SCAN_BYTES // len(unit.encode("utf-8")))
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"{TOKEN}\n    {'a' * 40}\n",
+        f"{V} {TOKEN} {V}\n{V} {'a' * 40} {V}\n",
+        f"{TOKEN} {V} " * 20 + "\n" + "b" * 200 + "\n",
+        f"{V} {TOKEN} {V}\n{V} done here {V}\n",
+        f"{URL}\n    {'a' * 40}\n",
+        f"{V} {URL} {V}\n{V} {'a' * 40} {V}\n",
+        f"https://claude.ai/ {V} " * 20 + "\n" + "c" * 200 + "\n",
+        "sk-ant-\t" * 50 + "\n" + "https://claude.ai/ \t" * 50 + "\n",
+        f"sk-ant-{V}https://claude.ai/ {V}\n",
+    ],
+)
+def test_wrap_checks_are_linear_on_pathological_input(unit):
+    text = _pathological(unit)
+    assert st.MAX_SCAN_BYTES - 2048 < len(text.encode("utf-8")) <= st.MAX_SCAN_BYTES
+    start = time.monotonic()
+    st.find_token(text)
+    st.find_login_url(text)
+    assert time.monotonic() - start < 1.0
+
+
+def test_wrap_check_long_lines_full_of_suspect_candidates_is_linear():
+    # Many suspect candidates on one long line share one look at the next line.
+    line = f"{TOKEN} {V} " * 3000
+    text = line + "\n" + "a" * 60000 + "\n"
+    assert len(text.encode("utf-8")) <= st.MAX_SCAN_BYTES
+    start = time.monotonic()
+    assert st.find_token(text) is None
+    assert time.monotonic() - start < 1.0
+    line = f"{URL} {V} " * 2000
+    text = line + "\n" + "a" * 60000 + "\n"
+    start = time.monotonic()
+    assert st.find_login_url(text) is None
+    assert time.monotonic() - start < 1.0
+
+
+def test_wrapped_values_never_leak_in_exceptions_or_repr():
+    head, rest = LONG_TOKEN[:40], LONG_TOKEN[40:]
+    for text in (
+        f"{V} {head} {V}\n{V} {rest} {V}\n",
+        f"{head}\n    {rest}\n",
+        f"{V} {URL_HEAD} {V}\n{V} {URL_REST} {V}\n",
+    ):
+        for func in (st.find_token, st.find_login_url):
+            result = func(text)
+            assert result is None
+            assert "LEAKMARK" not in repr(result)
+    for name in dir(st):
+        assert "LEAKMARK" not in repr(getattr(st, name))
 
 
 def test_token_after_cleaning_escapes():

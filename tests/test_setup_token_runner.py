@@ -143,6 +143,15 @@ elif mode == "echo":
     line = read_code()
     out("\n" + line + "\n\nStore it safely.\n")
     sys.exit(0)
+elif mode == "boxed_token":
+    # The token drawn in a box and wrapped onto a second box line.
+    show_url()
+    read_code()
+    bar = "\u2502"
+    out("\n" + "\u250c" + "\u2500" * 50 + "\u2510\n")
+    out(bar + " " + TOKEN[:40] + " " + bar + "\n" + bar + " " + TOKEN[40:] + " " + bar + "\n")
+    out("\u2514" + "\u2500" * 50 + "\u2518\n\nStore it safely.\n")
+    sys.exit(0)
 elif mode == "hang":
     time.sleep(60)
 elif mode == "hang_after_code":
@@ -640,6 +649,18 @@ def test_no_token(fake_claude: str, tmp_path: Path) -> None:
     result, calls, spy = _run(fake_claude, tmp_path, "no_token")
     assert result.outcome == NO_TOKEN and result.token is None
     assert calls.urls == [URL]
+    _reaped(spy)
+
+
+def test_boxed_wrapped_token_is_no_token(
+    fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "boxed_token")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert calls.urls == [URL]
+    assert "LEAKMARK" not in repr(result)
+    captured = capfd.readouterr()
+    assert "LEAKMARK" not in captured.out + captured.err
     _reaped(spy)
 
 
