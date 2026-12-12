@@ -6,9 +6,9 @@ operator opens in a browser, and the long-lived token printed at the end.
 This module only turns captured bytes into those two values:
 
 * :func:`clean_output` removes ANSI/VT escape sequences and control
-  characters, so only the visible text is left (a TAB becomes a space and
-  the other line or page separators become a newline, so two words are
-  never joined);
+  characters, so only the visible text is left (a TAB becomes a space; the
+  other line or page separators and every escape that may move the cursor
+  or erase text become a newline, so two words are never joined);
 * :func:`find_login_url` returns the one ``https://`` URL on an allowed host;
 * :func:`find_token` returns the one token with the fixed prefix that passes
   :func:`ostack_agent.provider_token.valid_token`.
@@ -52,6 +52,10 @@ _ESC_STRINGS = frozenset("]PX^_")
 # NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR) become "\n", so a value never
 # runs into the next word; a TAB becomes one space for the same reason.
 _LINE_BREAKS = frozenset("\x0b\x0c\x85\u2028\u2029")
+# Outside an escape: BS and the C1 controls (0x80..0x9F) not handled on
+# their own (NEL, CSI, OSC, the string openers) may move the cursor, like
+# the escapes they stand for (ESC + 0x40..0x5F): a soft line break.
+_SOFT_CONTROLS = frozenset(["\x08"] + [chr(code) for code in range(0x80, 0xA0)])
 
 _NORMAL, _ESC_SEEN, _ESC_INTERMEDIATE, _CSI, _STRING, _STRING_ESC = range(6)
 
@@ -105,7 +109,21 @@ _TOKEN_CHARS = r"A-Za-z0-9._~+/=\-"  # noqa: S105  # nosec B105  # a character c
 _TOKEN_RE = re.compile(rf"(?<![{_TOKEN_CHARS}]){re.escape(TOKEN_PREFIX)}[{_TOKEN_CHARS}]*")
 # A whole line of token characters: what the rest of a wrapped token looks like.
 _TOKEN_LINE_RE = re.compile(rf"[{_TOKEN_CHARS}]+")
-_TOKEN_CHAR_RE = re.compile(rf"[{_TOKEN_CHARS}]")
+# Every token character (printable ASCII only).
+_TOKEN_CHARSET = frozenset(
+    chr(code) for code in range(0x21, 0x7F) if _TOKEN_LINE_RE.fullmatch(chr(code)) is not None
+)
+# Every character that may directly end a token (after optional zero-width
+# characters): ASCII whitespace, printable ASCII that is not a token
+# character, a frame character or a visible gap character. A token
+# character is never an end, even a frame one ("+" after a zero-width
+# character is an invisible split of one token).
+_TOKEN_ENDS = (
+    frozenset(" \t\n\r\x0b\x0c")
+    | frozenset(chr(code) for code in range(0x21, 0x7F))
+    | FRAME_CHARS
+    | (GAP_CHARS - _ZERO_WIDTH)
+) - _TOKEN_CHARSET
 
 
 def _is_control(ch: str) -> bool:
@@ -114,10 +132,42 @@ def _is_control(ch: str) -> bool:
 
 
 def _strip(text: str) -> str:
-    """Visible text of ``text``: one linear pass of a small VT state machine."""
+    """Visible text of ``text``: one linear pass of a small VT state machine.
+
+    Outside a control string, every escape that may move the cursor or
+    erase text (any escape but SGR and the control strings, also a broken
+    one), BS and every C1 control but the string openers is a "soft" line
+    break. A soft break never leaves a blank line: the gap characters and
+    line breaks right before it are dropped, and so are the gap characters
+    and line breaks after it up to the next other character. So two parts
+    of one value are never joined and never more than one line apart.
+    """
     out: List[str] = []
     state = _NORMAL
     skip_lf = False
+    soft = False  # since the last soft break: only gap characters written
+
+    def soft_break() -> None:
+        nonlocal soft
+        # Each pop removes one appended character: still linear.
+        while out and (out[-1] == "\n" or out[-1] in GAP_CHARS):
+            out.pop()
+        out.append("\n")
+        soft = True
+
+    def hard_break() -> None:
+        if soft:
+            while out[-1] != "\n":
+                out.pop()  # gap characters after the soft break
+        else:
+            out.append("\n")
+
+    def visible(ch: str) -> None:
+        nonlocal soft
+        out.append(ch)
+        if ch not in GAP_CHARS:
+            soft = False
+
     i = 0
     n = len(text)
     while i < n:
@@ -126,26 +176,28 @@ def _strip(text: str) -> str:
         if state == _NORMAL:
             if ch == "\n":
                 if not skip_lf:
-                    out.append("\n")
+                    hard_break()
                 skip_lf = False
                 continue
             skip_lf = False
             if ch == "\r":
-                out.append("\n")
+                hard_break()
                 skip_lf = True
             elif ch == "\t":
-                out.append(" ")
+                visible(" ")
             elif ch in _LINE_BREAKS:
-                out.append("\n")
+                hard_break()
             elif ch == _ESC:
                 state = _ESC_SEEN
             elif ch == _C1_CSI:
                 state = _CSI
             elif ch == _C1_OSC or ch in _C1_STRINGS:
                 state = _STRING
+            elif ch in _SOFT_CONTROLS:
+                soft_break()
             elif not _is_control(ch):
-                out.append(ch)
-            # Any other control character (C0, DEL, C1) is dropped.
+                visible(ch)
+            # Any other control character (C0, DEL) is dropped.
         elif state == _ESC_SEEN:
             if ch == "[":
                 state = _CSI
@@ -153,22 +205,25 @@ def _strip(text: str) -> str:
                 state = _STRING
             elif " " <= ch <= "/":
                 state = _ESC_INTERMEDIATE
-            elif "0" <= ch <= "~":
-                state = _NORMAL  # a two-character escape
             else:
-                # Not an escape after all: drop the ESC, read ``ch`` again.
                 state = _NORMAL
-                i -= 1
+                soft_break()  # a two-character escape, or a broken one
+                if not "0" <= ch <= "~":
+                    i -= 1  # not part of the escape: read ``ch`` again
         elif state == _ESC_INTERMEDIATE:
             if " " <= ch <= "/":
                 continue
             state = _NORMAL
+            soft_break()  # an nF escape such as ESC ( B, or a broken one
             if not "0" <= ch <= "~":
                 i -= 1
         elif state == _CSI:
             if "0" <= ch <= "?" or " " <= ch <= "/":
                 continue  # parameter or intermediate character
             state = _NORMAL
+            if ch == "m":
+                continue  # SGR (colour, bold): no effect on the text
+            soft_break()  # cursor move, erase, ...: the line ends here
             if not "@" <= ch <= "~":
                 # A CSI without its final character ends here; read ``ch`` again.
                 i -= 1
@@ -183,6 +238,8 @@ def _strip(text: str) -> str:
                 # ESC that is not ST ends the string and starts a new escape.
                 state = _ESC_SEEN
                 i -= 1
+    if state in (_ESC_SEEN, _ESC_INTERMEDIATE, _CSI):
+        soft_break()  # an escape cut by the end of the text
     return "".join(out)
 
 
@@ -191,14 +248,27 @@ def clean_output(data: object) -> Optional[str]:
 
     ``None`` when ``data`` is not bytes or is larger than
     :data:`MAX_SCAN_BYTES`. Otherwise the bytes are decoded as UTF-8
-    (invalid bytes replaced), every ANSI/VT escape sequence is removed (CSI,
-    also without a final character; OSC ended by BEL or ST, including OSC 8
-    hyperlinks so only their visible text is left; DCS, SOS, PM, APC; two
-    character escapes; their 8-bit C1 forms), ``\\r\\n``, ``\\r``, VT, FF,
-    NEL (U+0085), U+2028 and U+2029 become ``\\n``, TAB becomes one space
-    and every other control character is dropped. Inside an escape sequence
-    these characters are handled by the escape state machine as before
-    (swallowed by a control string).
+    (invalid bytes replaced) and every ANSI/VT escape sequence is removed:
+
+    * SGR (``ESC [ ... m``, colour or bold) leaves nothing, so a coloured
+      part inside a value keeps the value whole;
+    * OSC (ended by BEL or ST; an OSC 8 hyperlink leaves only its visible
+      text), DCS, SOS, PM and APC leave nothing;
+    * every other escape may move the cursor or erase text, so it is a line
+      break: a CSI with any other final character (``K``, ``A``, ``G``,
+      ``H``, ...) or without a final character, a two-character escape
+      (``ESC`` + 0x30..0x7E such as ``ESC E``, ``ESC D``, ``ESC M``,
+      ``ESC 7``, ``ESC 8``), an nF escape (``ESC ( B``), a broken escape
+      (``ESC`` before a character that cannot follow it), the 8-bit CSI
+      (0x9B), BS and every other C1 control. Such a "soft" break never
+      leaves a blank line (the gap characters and line breaks around it
+      are merged into one ``\\n``), so it neither joins nor separates the
+      parts of a value more than one line.
+
+    Outside an escape, ``\\r\\n``, ``\\r``, VT, FF, NEL (U+0085), U+2028 and
+    U+2029 become ``\\n``, TAB becomes one space and every other control
+    character is dropped. Inside an escape sequence these characters are
+    handled by the escape state machine (swallowed by a control string).
     """
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_SCAN_BYTES:
         return None
@@ -240,8 +310,9 @@ def find_login_url(text: object) -> Optional[str]:
     only and does not start with ``https://``; also when a non-delimiter gap
     or frame character such as NBSP or a box-drawing line comes first)
     makes the result ``None``, whatever other URL is found, so a one-word
-    line right after the URL refuses it too (fail closed). The same URL seen twice counts
-    once; no URL or more than one different URL gives ``None``.
+    line right after the URL refuses it too (fail closed). The same URL
+    seen twice counts once; no URL or more than one different URL gives
+    ``None``.
     """
     if not isinstance(text, str):
         return None
@@ -328,13 +399,19 @@ class _WrapCheck:
         )
 
 
-def _split_by_zero_width(text: str, end: int) -> bool:
-    """Whether zero-width characters at ``end`` are followed by a token character."""
+def _token_ends(text: str, end: int) -> bool:
+    """Whether a token candidate ending at ``end`` really ends there.
+
+    Zero-width characters are skipped; then the end of the text or a
+    character of :data:`_TOKEN_ENDS` ends the token. Anything else (a token
+    character after an invisible split, any other non-ASCII or control
+    character) may hide the rest of the token: never cut short.
+    """
     size = len(text)
     pos = end
     while pos < size and text[pos] in _ZERO_WIDTH:
         pos += 1
-    return pos > end and pos < size and _TOKEN_CHAR_RE.match(text, pos) is not None
+    return pos >= size or text[pos] in _TOKEN_ENDS
 
 
 def find_token(text: object) -> Optional[str]:
@@ -344,10 +421,16 @@ def find_token(text: object) -> Optional[str]:
     by a character that is not a token character (or the start/end of the
     text) and must pass :func:`provider_token.valid_token`. ``None`` when
     there is no candidate, when any candidate is not a valid token, when a
-    candidate looks wrapped (see :class:`_WrapCheck`), when a candidate is
-    followed by zero-width characters and then a token character (an
-    invisible split of one token: never cut short), or when two different
-    tokens are found; the same token seen twice counts once.
+    candidate looks wrapped (see :class:`_WrapCheck`), when a candidate does
+    not end cleanly, or when two different tokens are found; the same token
+    seen twice counts once. A candidate ends cleanly when, after optional
+    zero-width characters (U+200B, U+2060, U+FEFF), it is followed by the
+    end of the text, ASCII whitespace, a printable ASCII character that is
+    not a token character, a frame character (:data:`FRAME_CHARS`) or a
+    visible gap character (:data:`GAP_CHARS` but the zero-width ones). Any
+    other character (a token character after zero-width ones, U+200C,
+    U+200D, U+00AD, a letter such as ``é``, a control character) gives
+    ``None`` (fail closed: the token may go on).
     """
     if not isinstance(text, str):
         return None
@@ -357,10 +440,12 @@ def find_token(text: object) -> Optional[str]:
         for match in _TOKEN_RE.finditer(text):
             candidate = match.group(0)
             end = match.end()
+            # Wrap check first, then the end rule: either one refuses the
+            # whole result, never a cut token.
             if (
                 not provider_token.valid_token(candidate)
                 or wrap.wrapped(end)
-                or _split_by_zero_width(text, end)
+                or not _token_ends(text, end)
             ):
                 return None
             found.add(candidate)

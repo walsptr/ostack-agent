@@ -160,6 +160,12 @@ elif mode == "ascii_boxed_token":
     out("| " + TOKEN[:40] + " |\n| " + TOKEN[40:] + " |\n")
     out("+" + "-" * 50 + "+\n\nStore it safely.\n")
     sys.exit(0)
+elif mode == "token_esc_e":
+    # ESC E (next line) between the token and the next word: never joined.
+    show_url()
+    read_code()
+    out("\n" + TOKEN + "\x1bEDone.\n")
+    sys.exit(0)
 elif mode == "hang":
     time.sleep(60)
 elif mode == "hang_after_code":
@@ -657,6 +663,18 @@ def test_no_token(fake_claude: str, tmp_path: Path) -> None:
     result, calls, spy = _run(fake_claude, tmp_path, "no_token")
     assert result.outcome == NO_TOKEN and result.token is None
     assert calls.urls == [URL]
+    _reaped(spy)
+
+
+def test_token_then_esc_e_then_word_is_no_token(
+    fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "token_esc_e")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert calls.urls == [URL]
+    assert "LEAKMARK" not in repr(result)
+    captured = capfd.readouterr()
+    assert "LEAKMARK" not in captured.out + captured.err
     _reaped(spy)
 
 

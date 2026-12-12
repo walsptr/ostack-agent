@@ -58,15 +58,17 @@ def test_clean_invalid_utf8_replaced():
 @pytest.mark.parametrize(
     "raw,expected",
     [
-        # CSI with parameters, private marker, intermediates
+        # SGR leaves nothing; R4-a2g: every other CSI (private marker,
+        # intermediates, cursor move, erase) is a soft line break
         (f"{ESC}[1;31mred{ESC}[0m", "red"),
-        (f"{ESC}[?25lx{ESC}[?25h", "x"),
-        (f"a{ESC}[2Kb{ESC}[1A{ESC}[Gc", "abc"),
-        (f"a{ESC}[1 qb", "ab"),
-        # CSI without a final character, ended by a control or non-ASCII char
+        (f"{ESC}[?25lx{ESC}[?25h", "\nx\n"),
+        (f"a{ESC}[2Kb{ESC}[1A{ESC}[Gc", "a\nb\nc"),
+        (f"a{ESC}[1 qb", "a\nb"),
+        # CSI without a final character, ended by a control or non-ASCII
+        # char or by the end of the text: a soft line break too (R4-a2g)
         (f"a{ESC}[12\nb", "a\nb"),
-        (f"a{ESC}[12é", "aé"),
-        (f"a{ESC}[12", "a"),
+        (f"a{ESC}[12é", "a\né"),
+        (f"a{ESC}[12", "a\n"),
         # OSC ended by BEL and by ST
         (f"{ESC}]0;title{chr(7)}text", "text"),
         (f"{ESC}]0;title{ESC}\\text", "text"),
@@ -78,12 +80,13 @@ def test_clean_invalid_utf8_replaced():
         (f"a{ESC}Xsos{ESC}\\b", "ab"),
         (f"a{ESC}^pm{ESC}\\b", "ab"),
         (f"a{ESC}_apc{ESC}\\b", "ab"),
-        # two character escapes and with intermediates
-        (f"a{ESC}7b{ESC}8c{ESC}=d{ESC}>e{ESC}Mf", "abcdef"),
-        (f"a{ESC}(Bb{ESC})0c{ESC}#8d", "abcd"),
-        # ESC followed by a control character: ESC dropped, the char handled
+        # two character escapes and nF escapes: soft line breaks (R4-a2g)
+        (f"a{ESC}7b{ESC}8c{ESC}=d{ESC}>e{ESC}Mf", "a\nb\nc\nd\ne\nf"),
+        (f"a{ESC}(Bb{ESC})0c{ESC}#8d", "a\nb\nc\nd"),
+        # a broken escape (ESC before a control character or another ESC)
+        # is a soft line break, then the char is handled (R4-a2g)
         (f"a{ESC}\nb", "a\nb"),
-        (f"a{ESC}{ESC}[1mb", "ab"),
+        (f"a{ESC}{ESC}[1mb", "a\nb"),
         # unterminated string swallows the rest (fail closed)
         (f"a{ESC}]0;never ended {TOKEN}", "a"),
         # ESC inside a string that is not ST starts a new escape
@@ -93,12 +96,14 @@ def test_clean_invalid_utf8_replaced():
         ("a\x9d0;title\x07b", "ab"),
         ("a\x9d8;;https://evil.example/\x9cb", "ab"),
         ("a\x90dcs\x9cb\x98sos\x9cc\x9epm\x9cd\x9fapc\x9ce", "abcde"),
-        # NEL (U+0085) is a line break (R4-a2f); other C1 controls are dropped
-        ("a\x85b\x8fc", "a\nbc"),
+        # NEL (U+0085) is a line break (R4-a2f); other C1 controls are soft
+        # line breaks (R4-a2g)
+        ("a\x85b\x8fc", "a\nb\nc"),
         # newlines and other control characters
         ("a\r\nb\rc\n", "a\nb\nc\n"),
         ("a\r\r\nb", "a\n\nb"),
-        ("a\tb\x00c\x08d\x7fe\x07f", "a bcdef"),
+        # BS is a soft line break (R4-a2g); NUL, DEL, BEL are dropped
+        ("a\tb\x00c\x08d\x7fe\x07f", "a bc\ndef"),
         # R4-a2f: TAB is a space; VT, FF, NEL, LS, PS are line breaks
         ("a\tb\x0bc\x0cd\x85e\u2028f\u2029g", "a b\nc\nd\ne\nf\ng"),
         ("a\r\x0bb", "a\n\nb"),
@@ -106,7 +111,7 @@ def test_clean_invalid_utf8_replaced():
         (f"a{ESC}]0;t\tx\x0by\x85z\u2028{chr(7)}b", "ab"),
         ("a\x90d\tc\x0bs\x85\u2029\x9cb", "ab"),
         # ending a CSI or an ESC, they are read again as text
-        (f"a{ESC}[12\tb", "a b"),
+        (f"a{ESC}[12\tb", "a\n b"),
         (f"a{ESC}\x0bb", "a\nb"),
         (f"a{ESC}\x85b", "a\nb"),
     ],
@@ -781,6 +786,12 @@ def test_url_followed_by_plain_non_ascii_is_still_only_ignored():
 
 
 VALUE_ENDS = [" ", "\t", NBSP, IDEO_SPACE, EM_SPACE] + ZERO_WIDTH + SEPARATORS
+# R4-a2g: cursor-move/erase escapes and characters that may not end a token
+ESCAPE_SEPARATORS = [f"{ESC}E", f"{ESC}D", f"{ESC}M", f"{ESC}7", f"{ESC}8", f"{ESC}(B"]
+ESCAPE_SEPARATORS += ["\x9bK", f"{ESC}[2K{ESC}[1A{ESC}[2K{ESC}[G", "\x08", "\x84"]
+ESCAPE_SEPARATORS += [f"{ESC}[{final}" for final in "ABCDEFGHfdKJ"]
+ESCAPE_SEPARATORS += [f"{ESC}[2;7{final}" for final in "ABCDEFGHfdKJ"]
+ODD_SEPARATORS = ["\u200c", "\u200d", "\u00ad", "\u2061", "\u180e", "\u034f", "é"]
 WRAP_GAPS = ["", " ", "\t", NBSP, IDEO_SPACE, EM_SPACE] + ZERO_WIDTH
 WRAP_BREAKS = ["\n", "\r\n", "\r"] + LINE_SEPARATORS
 FRAMES = ["", "|", "+", V, "\u2588", "\u258c", "\u2192", "\u21b5"]
@@ -809,15 +820,21 @@ def _random_layout(rng, value):
     follow = rng.choice(FOLLOWS)
     if rng.random() < 0.3:
         body = value
-        end = rng.choice(VALUE_ENDS) + rng.choice(FRAMES)
+        ends = VALUE_ENDS if rng.random() < 0.6 else ESCAPE_SEPARATORS + ODD_SEPARATORS
+        end = rng.choice(ends) + rng.choice(FRAMES)
     else:
         end = rng.choice(WRAP_GAPS) + rng.choice(FRAMES)
         if follow:
             end += rng.choice(WRAP_BREAKS)
         cut = rng.randint(len(value) // 2, len(value) - 1)
         head, rest = value[:cut], value[cut:]
-        if rng.random() < 0.15:
+        roll = rng.random()
+        if roll < 0.15:
             wrap = rng.choice(ZERO_WIDTH)  # invisible split on one line
+        elif roll < 0.3:
+            wrap = rng.choice(ESCAPE_SEPARATORS)  # a cursor move/erase (R4-a2g)
+        elif roll < 0.4:
+            wrap = rng.choice(ODD_SEPARATORS + ZERO_WIDTH) + rng.choice(ODD_SEPARATORS)
         else:
             wrap = rng.choice(WRAP_GAPS) + rng.choice(FRAMES) + rng.choice(WRAP_BREAKS)
             wrap += rng.choice(FRAMES) + rng.choice(INDENTS)
@@ -840,7 +857,7 @@ def test_random_layouts_never_give_a_cut_or_joined_value():
         candidates = [st.clean_output(_b(text))]
         # find_* read clean_output text (the runner never passes raw output);
         # raw text is checked too when it holds no line break clean_output maps.
-        if not any(ch in text for ch in ["\r"] + SEPARATORS):
+        if not any(ch in text for ch in ["\r", ESC, "\x9b", "\x08", "\x84"] + SEPARATORS):
             candidates.append(text)
         for candidate in candidates:
             result = func(candidate)
@@ -891,6 +908,158 @@ def test_separator_layouts_never_raise_or_leak():
 
 
 # --------------------------------------------------------------------------
+# cursor-move/erase escapes are line breaks; the token end rule (R4-a2g)
+# --------------------------------------------------------------------------
+
+INK_REDRAW = f"{ESC}[2K{ESC}[1A{ESC}[2K{ESC}[G"
+CSI_FINALS = "ABCDEFGHfdKJ"
+BREAK_ESCAPES = (
+    [f"{ESC}E", f"{ESC}D", f"{ESC}M", f"{ESC}7", f"{ESC}8", f"{ESC}(B", "\x9bK", INK_REDRAW]
+    + [f"{ESC}[{final}" for final in CSI_FINALS]
+    + [f"{ESC}[3{final}" for final in CSI_FINALS]
+    + [f"{ESC}[1;2{final}" for final in CSI_FINALS]
+    + [f"\x9b2{final}" for final in CSI_FINALS]
+    # BS, the C1 forms of ESC D / ESC M, a broken escape, an unended CSI
+    + ["\x08", "\x84", "\x8d", f"{ESC}\x01", f"{ESC}[12\x01"]
+)
+VALUES = [(LONG_TOKEN, T_HEAD, T_REST, st.find_token), (URL, URL_HEAD, URL_REST, st.find_login_url)]
+
+
+@pytest.mark.parametrize("esc", BREAK_ESCAPES)
+def test_escape_after_a_value_is_a_line_break(esc):
+    for value, _, _, func in VALUES:
+        # (a) escape then a one-word rest: never joined (None: fail closed)
+        for follow in ("Done.", "Done", "abc", "=", "-id"):
+            text = st.clean_output(_b(f"{value}{esc}{follow}"))
+            assert text == f"{value}\n{follow}"
+            assert func(text) in (None, value)
+        assert func(st.clean_output(_b(f"{value}{esc}Done."))) is None
+        # escape then a sentence: the whole value is found
+        assert func(st.clean_output(_b(f"{value}{esc}Store it safely.\n"))) == value
+        assert func(st.clean_output(_b(f"{value}{esc}\r\n\r\nDone.\n"))) is None
+        assert func(st.clean_output(_b(f"Token: {value}{esc}"))) == value
+
+
+@pytest.mark.parametrize("esc", BREAK_ESCAPES)
+def test_escape_inside_a_value_never_cuts_or_joins_it(esc):
+    for _, head, rest, func in VALUES:
+        for tail in ("", "\n", "\r\n", "\nDone.\n", "\n\nStore it safely.\n", esc):
+            text = st.clean_output(_b(f"{head}{esc}{rest}{tail}"))
+            # one line break, never more (no blank line between the parts)
+            assert text.startswith(f"{head}\n{rest}")
+            assert func(text) is None
+        # gap characters and line breaks around the escape are merged too
+        for around in (" ", "  \n", "\n\n", f"\t{NBSP}\r\n \n"):
+            raw = f"{head}{around}{esc}{around}{rest}\n"
+            text = st.clean_output(_b(raw))
+            assert text.startswith(f"{head}\n")
+            assert func(text) is None
+
+
+def test_sgr_and_control_strings_still_leave_nothing():
+    for value, head, rest, func in VALUES:
+        for esc in (f"{ESC}[1;32m", f"{ESC}[0m", f"{ESC}[m", "\x9b1m", f"{ESC}]0;t{chr(7)}"):
+            assert st.clean_output(_b(f"{head}{esc}{rest}")) == value
+            assert func(st.clean_output(_b(f"{head}{esc}{rest}\n"))) == value
+        # an OSC 8 hyperlink keeps its visible text whole
+        raw = f"{ESC}]8;;https://evil.example/{ESC}\\{value}{ESC}]8;;{ESC}\\ here\n"
+        assert func(st.clean_output(_b(raw))) == value
+        raw = f"{ESC}]8;;x{chr(7)}{head}{ESC}]8;;{chr(7)}{ESC}]8;;y{chr(7)}{rest}{ESC}]8;;{chr(7)}"
+        assert func(st.clean_output(_b(raw + "\n"))) == value
+        # DCS, SOS, PM, APC in the middle of a value leave nothing too
+        for opener in ("P", "X", "^", "_"):
+            raw = f"{head}{ESC}{opener}x{ESC}\\{rest} done\n"
+            assert func(st.clean_output(_b(raw))) == value
+
+
+def test_redrawn_value_is_found_or_refused_never_cut():
+    # An Ink-like repaint: the frame is erased and drawn again.
+    frame = f"Token:\n{LONG_TOKEN}\n\nStore it safely.\n"
+    raw = frame + (INK_REDRAW * 4) + frame
+    assert st.find_token(st.clean_output(_b(raw))) == LONG_TOKEN
+    raw = f"Token:\n{T_HEAD}" + INK_REDRAW + f"{T_REST}\n\nStore it safely.\n"
+    assert st.find_token(st.clean_output(_b(raw))) is None
+
+
+# Characters that must never end a token (R4-a2g end rule).
+NON_ENDS = ["\u200c", "\u200d", "\u00ad", "\u2061", "\u180e", "\u034f", "é", "Ω", "\ufffd"]
+NON_ENDS += ["\x00", "\x07", "\x1b", "\x7f", "\x85", "\x9b", "\x84"]
+
+
+@pytest.mark.parametrize("ch", NON_ENDS)
+def test_token_end_rule_refuses_any_other_character(ch):
+    assert st.find_token(f"{T_HEAD}{ch}{T_REST}") is None
+    assert st.find_token(f"{T_HEAD}{ch}{T_REST}\n") is None
+    assert st.find_token(f"{LONG_TOKEN}{ch} Store it safely.") is None
+    assert st.find_token(f"{LONG_TOKEN}{ch}") is None
+    for zw in ZERO_WIDTH:
+        assert st.find_token(f"{T_HEAD}{zw}{ch}{T_REST}") is None
+        assert st.find_token(f"{LONG_TOKEN}{zw}{zw}{ch} done") is None
+
+
+@pytest.mark.parametrize("zw", ZERO_WIDTH)
+def test_token_character_after_zero_width_is_never_an_end(zw):
+    # "+" is a frame character and a token character: after a zero-width
+    # character it is an invisible split of one token (found by the seeded
+    # generator), never an end.
+    for ch in "+/=-._~aZ9":
+        assert st.find_token(f"{LONG_TOKEN}{zw}{ch} done") is None
+        assert st.find_token(f"{T_HEAD}{zw}{ch}{T_REST}\n") is None
+    assert not st._TOKEN_ENDS & st._TOKEN_CHARSET
+
+
+def test_token_end_rule_keeps_the_usual_ends():
+    for box in (f"{V} {LONG_TOKEN} {V}", f"{V}{LONG_TOKEN}{V}", f"| {LONG_TOKEN} |"):
+        assert st.find_token(f"{box}\n") == LONG_TOKEN
+        assert st.find_token(f"{BOX_TOP}\n{box}\n{BOX_BOTTOM}\n") == LONG_TOKEN
+    for end in [NBSP, IDEO_SPACE, EM_SPACE, "\u202f", "\u1680"] + ZERO_WIDTH:
+        assert st.find_token(f"{LONG_TOKEN}{end} done") == LONG_TOKEN
+        assert st.find_token(f"{LONG_TOKEN}{end}\n\nDone.") == LONG_TOKEN
+    for end in ['"', "'", ")", ">", ",", ":", ";", "!", "?", "]", "}", "\u2588", "\u2192"]:
+        assert st.find_token(f"({LONG_TOKEN}{end} done") == LONG_TOKEN
+    for zw in ZERO_WIDTH:
+        assert st.find_token(f"{LONG_TOKEN}{zw}{V} done") == LONG_TOKEN
+        assert st.find_token(f"{LONG_TOKEN}{zw}{zw}{NBSP}done") == LONG_TOKEN
+        assert st.find_token(f"{LONG_TOKEN}{zw}") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}\r\n") == LONG_TOKEN
+
+
+def test_split_helpers_are_gone():
+    assert not hasattr(st, "_split_by_zero_width")
+    assert not hasattr(st, "_TOKEN_CHAR_RE")
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"{ESC}[2K",
+        "\x9bK",
+        f"{ESC}E",
+        f"{ESC}(B",
+        INK_REDRAW,
+        f"a {ESC}[K",
+        f"{ESC}[K  \n",
+        " " * 200 + f"{ESC}[K",
+        "\n" * 200 + f"{ESC}[K",
+        f"{TOKEN}{ESC}[K{'a' * 40}\n",
+        f"{URL}\x9bK{'a' * 40}\n",
+        TOKEN + "\u200b" * 200 + "\n",
+        TOKEN + "\u200b" * 50 + "\u200c",
+    ],
+)
+def test_escape_breaks_and_end_rule_are_linear(unit):
+    data = _b(_pathological(unit))
+    assert st.MAX_SCAN_BYTES - 2048 < len(data) <= st.MAX_SCAN_BYTES
+    start = time.monotonic()
+    text = st.clean_output(data)
+    assert text is not None
+    for candidate in (text, data.decode("utf-8")):
+        st.find_token(candidate)
+        st.find_login_url(candidate)
+    assert time.monotonic() - start < 1.0
+
+
+# --------------------------------------------------------------------------
 # never raises, never leaks
 # --------------------------------------------------------------------------
 
@@ -901,6 +1070,9 @@ def test_fuzz_never_raises_and_never_leaks_in_repr():
     pieces += ["\x9b", "\x9d", "\xff", "@", ":", "claude.ai", "=", "LEAKMARK", "é"]
     # R4-a2f separators and zero-width characters
     pieces += ["\t", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\u200b", "\u2060", "\ufeff"]
+    # R4-a2g escapes and characters that may not end a token
+    pieces += [f"{ESC}E", f"{ESC}[2K", f"{ESC}[1A", f"{ESC}[G", f"{ESC}(B", "\x9bK", "\x08"]
+    pieces += ["\u200c", "\u200d", "\u00ad", "\u034f", f"{ESC}[1;32m", f"{ESC}]8;;x{chr(7)}"]
     for _ in range(300):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 30)))
         data = text.encode("utf-8", errors="replace") + bytes([rng.randrange(256)])

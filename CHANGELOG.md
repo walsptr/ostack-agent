@@ -9,6 +9,18 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser: cursor-move and erase escapes are line breaks (not
+  wired to `login` yet). In the cleaned output every escape but SGR (colour)
+  and the control strings (OSC, DCS, SOS, PM, APC) is now one line break:
+  CSI such as `ESC[K`, `ESC[1A`, `ESC[G`, `ESC[H`, the two-character
+  escapes (`ESC E`, `ESC D`, `ESC M`, `ESC 7`, `ESC 8`), `ESC ( B`, the
+  8-bit CSI, BS and the other C1 controls. Before, `sk-ant-...<ESC E>Done.`
+  gave a wrong, joined token. Blank lines next to such a break are merged,
+  so a value split by an Ink redraw is refused, never cut short. A token
+  must now end at a clear end (ASCII whitespace or punctuation, a frame
+  character, a visible space, or the end of the text, also after zero-width
+  characters); a token followed by any other character (U+200C, a soft
+  hyphen, a letter such as `é`, a control character) is refused, never cut.
 - `setup_token` parser: separators and zero-width characters (not wired to
   `login` yet). In the cleaned output a TAB is now a space and VT, FF, NEL
   (U+0085), U+2028 and U+2029 are line breaks, so a token is never joined
