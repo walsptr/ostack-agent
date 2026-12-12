@@ -9,6 +9,12 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token_runner` process lifecycle (not wired to `login` yet): the
+  whole process group of `claude setup-token` is stopped (SIGTERM, then
+  SIGKILL) before the program is reaped, also when it already exited on its
+  own, so a helper process it left behind does not survive the run; the
+  wait for its exit status after the end of output is bounded by the time
+  left before the deadline (`timeout` past it).
 - `ostack-agent login --manual`: the existing paste flow (prompt, messages
   and exit codes unchanged; plain `login` still uses it). `--manual` given
   twice or next to any other argument exits 2 with the fixed line, never

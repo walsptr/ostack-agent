@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,31 @@ elif mode == "ignore_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     show_url()
     time.sleep(60)
+elif mode in ("gc_ok", "gc_no_token", "gc_failed"):
+    # A grandchild in the same process group outlives the leader.
+    show_url()
+    read_code()
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        time.sleep(60)
+        os._exit(0)
+    with open(os.environ["FAKE_PIDFILE"], "w") as handle:
+        handle.write(str(pid))
+    if mode == "gc_ok":
+        out("\n" + TOKEN + "\n\nStore it safely.\n")
+        sys.exit(0)
+    if mode == "gc_no_token":
+        out("\nDone, but nothing here.\n")
+        sys.exit(0)
+    out("\nerror\n")
+    sys.exit(4)
+elif mode == "close_pty_hang":
+    # End of output (every slave fd closed) while the process keeps running.
+    os.close(0)
+    os.close(1)
+    os.close(2)
+    time.sleep(60)
 elif mode == "flood":
     show_url()
     read_code()
@@ -198,7 +224,10 @@ class _Spy:
 def _env(tmp_path: Path, mode: str) -> dict:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    return {"FAKE_MODE": mode, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    env = {"FAKE_MODE": mode, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    if mode.startswith("gc_"):
+        env["FAKE_PIDFILE"] = str(tmp_path / "grandchild.pid")
+    return env
 
 
 class _Calls:
@@ -306,15 +335,289 @@ def test_token_found_child_lingering_is_stopped(fake_claude: str, tmp_path: Path
     assert spy.procs[0].returncode == -signal.SIGTERM
 
 
+class _CancelCode(_Calls):
+    def read_code(self) -> object:
+        raise KeyboardInterrupt
+
+
 def test_no_fd_leak_over_all_paths(fake_claude: str, tmp_path: Path) -> None:
     _run(fake_claude, tmp_path, "ok")  # warm up imports and lazy fds
     before = _fd_count()
-    for mode in ("ok", "no_url", "no_token", "hang_after_code"):
-        timeout = 2.0 if mode == "hang_after_code" else 20.0
-        _run(fake_claude, tmp_path, mode, timeout_s=timeout)
-    _run(fake_claude, tmp_path, "ok", calls=_Calls(code="bad code"))
-    run_setup_token(str(tmp_path / "missing"), {}, lambda u: None, lambda: CODE)
+    cases = [
+        ("ok", _Calls(), 20.0, OK),
+        ("no_url", _Calls(), 20.0, NO_URL),
+        ("no_token", _Calls(), 20.0, NO_TOKEN),
+        ("ok", _Calls(code="bad code"), 20.0, INVALID_CODE),
+        ("hang", _Calls(), 0.5, TIMEOUT),  # before the URL
+        ("hang_after_code", _Calls(), 1.0, TIMEOUT),  # after the code
+        ("hang_after_code", _CancelCode(), 20.0, CANCELLED),
+        ("flood", _Calls(), 20.0, TOO_MUCH_OUTPUT),
+        ("fail_early", _Calls(), 20.0, FAILED),  # before the URL
+        ("fail_after_code", _Calls(), 20.0, FAILED),  # after the code
+        ("gc_ok", _Calls(), 20.0, OK),
+    ]
+    seen = set()
+    for mode, calls, timeout, expected in cases:
+        result, _, spy = _run(fake_claude, tmp_path, mode, calls=calls, timeout_s=timeout)
+        assert result.outcome == expected, mode
+        _reaped(spy)
+        seen.add(result.outcome)
+    missing = run_setup_token(str(tmp_path / "missing"), {}, lambda u: None, lambda: CODE)
+    assert missing.outcome == FAILED
+    seen.add(missing.outcome)
+    assert seen == OUTCOMES
     assert _fd_count() == before
+
+
+# --- process group lifecycle -------------------------------------------------
+
+
+def _gone(pid: int, wait_s: float = 3.0) -> bool:
+    """True once ``pid`` no longer runs (no such process, or a zombie
+    waiting for its new parent to reap it)."""
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except OSError:
+            return True
+        if stat.rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("gc_ok", OK), ("gc_no_token", NO_TOKEN), ("gc_failed", FAILED)]
+)
+def test_grandchild_in_the_group_does_not_survive(
+    fake_claude: str, tmp_path: Path, mode: str, expected: str
+) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, mode)
+    pid = int((tmp_path / "grandchild.pid").read_text(encoding="ascii"))
+    try:
+        assert result.outcome == expected
+        assert result.token == (TOKEN if expected == OK else None)
+        _reaped(spy)
+        # The leader ended on its own (not by the runner's signals).
+        assert spy.procs[0].returncode == (4 if mode == "gc_failed" else 0)
+        assert _gone(pid)
+    finally:
+        # Never leave it running when an assertion above failed; a pid that
+        # is already gone (or a zombie) is not signalled.
+        if not _gone(pid, wait_s=0.5):
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+class _OrderSpy(_Spy):
+    """Popen spy whose processes log every reap; ``killpg`` logs to the same list."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list = []
+        spy = self
+
+        class Proc(subprocess.Popen):  # type: ignore[type-arg]
+            def _log_reap(self, before):  # type: ignore[no-untyped-def]
+                if before is None and self.returncode is not None:
+                    spy.events.append(("reap", self.pid))
+
+            def poll(self):  # type: ignore[no-untyped-def]
+                before = self.returncode
+                try:
+                    return super().poll()
+                finally:
+                    self._log_reap(before)
+
+            def wait(self, timeout=None):  # type: ignore[no-untyped-def]
+                before = self.returncode
+                try:
+                    return super().wait(timeout)
+                finally:
+                    self._log_reap(before)
+
+        self.proc_class = Proc
+
+    def __call__(self, argv, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append((list(argv), dict(kwargs)))
+        proc = self.proc_class(argv, **kwargs)
+        self.procs.append(proc)
+        return proc
+
+    def killpg(self, pid: int, sig: int) -> None:
+        # The pid must still be ours, unreaped (running or a zombie).
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        self.events.append(("killpg", pid, sig))
+        os.killpg(pid, sig)
+
+
+@pytest.mark.parametrize("mode", ["ok", "gc_ok", "no_token", "fail_early", "token_linger", "hang"])
+def test_group_is_signalled_before_the_leader_is_reaped(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    spy = _OrderSpy()
+    monkeypatch.setattr(setup_token_runner, "killpg", spy.killpg)
+    timeout = 0.5 if mode == "hang" else 20.0
+    _run(fake_claude, tmp_path, mode, spy=spy, timeout_s=timeout)
+    _reaped(spy)
+    pid = spy.procs[0].pid
+    assert spy.events == [
+        ("killpg", pid, signal.SIGTERM),
+        ("killpg", pid, signal.SIGKILL),
+        ("reap", pid),
+    ]
+
+
+@pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
+@pytest.mark.parametrize("mode,expected", [("hang", TIMEOUT), ("ok", OK), ("ignore_term", TIMEOUT)])
+def test_killpg_errors_are_handled(
+    fake_claude: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type,
+    mode: str,
+    expected: str,
+) -> None:
+    calls = []
+
+    def failing(pid: int, sig: int) -> None:
+        calls.append(sig)
+        raise error()
+
+    monkeypatch.setattr(setup_token_runner, "killpg", failing)
+    timeout = 20.0 if mode == "ok" else 0.5
+    result, _, spy = _run(fake_claude, tmp_path, mode, timeout_s=timeout)
+    assert result.outcome == expected
+    assert calls == [signal.SIGTERM, signal.SIGKILL]
+    # The leader alone was stopped instead, and reaped.
+    _reaped(spy)
+
+
+def test_cancel_during_shutdown_is_cancelled_and_reaped(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def interrupting(pid: int, sig: int) -> None:
+        calls.append(sig)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        os.killpg(pid, sig)
+
+    monkeypatch.setattr(setup_token_runner, "killpg", interrupting)
+    result, _, spy = _run(fake_claude, tmp_path, "token_linger")
+    assert result.outcome == CANCELLED and result.token is None
+    assert calls == [signal.SIGTERM, signal.SIGKILL]
+    _reaped(spy)
+    assert spy.procs[0].returncode == -signal.SIGKILL
+
+
+def test_cancel_while_reaping_is_cancelled_and_reaped(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reap = setup_token_runner._reap
+    calls = []
+
+    def interrupting(proc):  # type: ignore[no-untyped-def]
+        calls.append(proc.pid)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        reap(proc)
+
+    monkeypatch.setattr(setup_token_runner, "_reap", interrupting)
+    result, _, spy = _run(fake_claude, tmp_path, "ok")
+    assert result.outcome == CANCELLED and result.token is None
+    assert len(calls) == 2
+    _reaped(spy)
+
+
+def test_exit_wait_is_bounded_by_the_deadline(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # End of output while the process keeps running: the exit status is not
+    # awaited for KILL_WAIT_S beyond the deadline.
+    monkeypatch.setattr(setup_token_runner, "KILL_WAIT_S", 5.0)
+    started = time.monotonic()
+    result, calls, spy = _run(fake_claude, tmp_path, "close_pty_hang", timeout_s=1.0)
+    elapsed = time.monotonic() - started
+    assert result.outcome == TIMEOUT and result.token is None
+    assert calls.urls == []
+    _reaped(spy)
+    assert elapsed < 1.0 + setup_token_runner.TERMINATE_WAIT_S + 1.0
+    assert elapsed < setup_token_runner.KILL_WAIT_S
+
+
+class _FakeProc:
+    pid = 0x7FFFFFF0  # never signalled: waitid is injected
+    returncode = None
+
+
+def test_exit_outcome_past_deadline_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_token_runner, "waitid", lambda *a: None)  # still running
+    sleeps = []
+    monkeypatch.setattr(setup_token_runner.time, "sleep", lambda s: sleeps.append(s))
+    run = setup_token_runner._Run(_FakeProc(), -1, lambda: 1000.0, 999.0)
+    assert run.exit_outcome(NO_URL) == TIMEOUT
+    assert sleeps == []
+
+
+def test_exit_outcome_waits_only_the_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_token_runner, "waitid", lambda *a: None)
+    monkeypatch.setattr(setup_token_runner, "KILL_WAIT_S", 5.0)
+    run = setup_token_runner._Run(_FakeProc(), -1, lambda: 1000.0, 1000.2)
+    started = time.monotonic()
+    assert run.exit_outcome(NO_TOKEN) == TIMEOUT
+    assert time.monotonic() - started < 1.0
+
+
+class _Exited:
+    def __init__(self, code: int, status: int) -> None:
+        self.si_code = code
+        self.si_status = status
+
+
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        (_Exited(os.CLD_EXITED, 0), NO_URL),
+        (_Exited(os.CLD_EXITED, 3), FAILED),
+        (_Exited(os.CLD_KILLED, signal.SIGTERM), FAILED),
+        (_Exited(os.CLD_DUMPED, signal.SIGSEGV), FAILED),
+    ],
+)
+def test_exit_outcome_reads_status_without_reaping(
+    monkeypatch: pytest.MonkeyPatch, info: object, expected: str
+) -> None:
+    seen = []
+
+    def fake_waitid(idtype, pid, options):  # type: ignore[no-untyped-def]
+        seen.append(options)
+        return info
+
+    monkeypatch.setattr(setup_token_runner, "waitid", fake_waitid)
+    run = setup_token_runner._Run(_FakeProc(), -1, lambda: 1000.0, 2000.0)
+    assert run.exit_outcome(NO_URL) == expected
+    assert seen and all(opt & os.WNOWAIT and opt & os.WNOHANG for opt in seen)
+
+
+def test_unknown_child_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gone(*args):  # type: ignore[no-untyped-def]
+        raise ChildProcessError()
+
+    sent = []
+    monkeypatch.setattr(setup_token_runner, "waitid", gone)
+    monkeypatch.setattr(setup_token_runner, "killpg", lambda pid, sig: sent.append(sig))
+    proc = _FakeProc()
+    setup_token_runner._signal(proc, signal.SIGKILL)
+    assert sent == []
+    run = setup_token_runner._Run(proc, -1, lambda: 1000.0, 2000.0)
+    assert run.exit_outcome(NO_URL) == FAILED
 
 
 # --- unexpected output --------------------------------------------------------

@@ -31,11 +31,18 @@ Security and robustness properties:
 - the pty is fixed at :data:`WINDOW_ROWS` x :data:`WINDOW_COLS` so a long URL
   or token is not wrapped by the program; local echo is off, so the code is
   not echoed back by the terminal driver;
-- ``claude`` runs in a new session (its own process group); every exit path
-  (token, unexpected output, timeout, ``KeyboardInterrupt``, an exception in
-  a callback) signals the whole group (SIGTERM, short wait, SIGKILL) while
-  the leader is not yet reaped, reaps it and closes both pty fds;
-- one total deadline (``timeout_s``, injected ``clock``); output larger than
+- ``claude`` runs in a new session (its own process group); the leader is
+  never reaped while the run is going on: its exit is seen with
+  ``waitid(..., WNOWAIT)``, which leaves it a zombie, so its pid (the
+  process group id) cannot be reused. Every exit path (token, unexpected
+  output, timeout, ``KeyboardInterrupt``, an exception in a callback) then
+  sends SIGTERM to the whole group, waits briefly, sends SIGKILL to the
+  group, and only then reaps the leader and closes both pty fds; the group
+  is signalled also when the leader already exited on its own, so a
+  process it left behind in the group does not survive the run, and never
+  after the leader is reaped;
+- one total deadline (``timeout_s``, injected ``clock``); waiting for the
+  exit status after the end of output is bounded by it too; output larger than
   :data:`ostack_agent.setup_token.MAX_SCAN_BYTES` ends the run
   (``too_much_output``), it is never truncated;
 - the output buffer (a ``bytearray``) is overwritten with zero bytes and
@@ -94,9 +101,15 @@ INVALID_TIMEOUT = "setup-token: invalid timeout"
 INVALID_CALLBACK = "setup-token: on_url, read_code and clock must be callable"
 ENV_REFUSED = "setup-token: OpenStack secret variables must not be passed to claude"
 
-# Injection point for tests; resolved at call time. Only ever called with the
-# pid of a process this module started.
+# Injection points for tests; resolved at call time. Only ever called with the
+# pid of a process this module started and has not reaped.
 killpg: Callable[[int, int], None] = os.killpg
+waitid: Callable[..., Any] = os.waitid
+
+# State of the process group leader, seen without reaping it.
+_RUNNING = "running"
+_EXITED = "exited"  # exited, not reaped yet (a zombie): its pid is still held
+_GONE = "gone"  # reaped (or not ours): its pid must never be signalled
 
 
 class SetupTokenResult:
@@ -200,47 +213,92 @@ def _spawn(popen: Callable[..., Any], claude_path: str, env: dict, slave: int) -
     )
 
 
-def _signal_group(proc: Any, sig: int) -> bool:
-    """Signal the group led by ``proc`` while it is not reaped; ``True`` if sent."""
+def _leader(proc: Any) -> Tuple[str, bool]:
+    """``(state, clean_exit)`` of the leader, without reaping it.
+
+    ``clean_exit`` is ``True`` only for an exit with status 0. An unknown
+    status (a pid that is not ours any more) is never a clean exit.
+    """
     if getattr(proc, "returncode", None) is not None:
-        return False
+        return _GONE, proc.returncode == 0
     pid = getattr(proc, "pid", None)
     if type(pid) is not int or pid <= 1:
-        return False
+        return _GONE, False
     try:
-        killpg(pid, sig)
+        info = waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:  # reaped elsewhere: never signal that pid
+        return _GONE, False
     except OSError:
-        return False
-    return True
+        return _RUNNING, False
+    if info is None:
+        return _RUNNING, False
+    clean = info.si_code == os.CLD_EXITED and info.si_status == 0
+    return _EXITED, clean
 
 
-def _wait(proc: Any, timeout: float) -> None:
-    with suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=timeout)
+def _signal(proc: Any, sig: int) -> None:
+    """Send ``sig`` to the group led by ``proc`` while the leader is not reaped.
+
+    The group is signalled also after the leader exited (it is a zombie
+    then, its pid still held), so processes it left in the group get the
+    signal too. If the group cannot be signalled (``ESRCH``/``EPERM``) and
+    the leader still runs, the leader alone is signalled.
+    """
+    state, _ = _leader(proc)
+    if state == _GONE:
+        return
+    try:
+        killpg(proc.pid, sig)
+        return
+    except OSError:
+        pass
+    if state == _RUNNING:
+        with suppress(OSError):
+            os.kill(proc.pid, sig)
+
+
+def _wait_exit(proc: Any, timeout: float) -> bool:
+    """Wait at most ``timeout`` seconds for the leader to exit, without
+    reaping it; ``True`` once it exited (or is gone)."""
+    end = time.monotonic() + max(0.0, timeout)
+    while True:
+        if _leader(proc)[0] != _RUNNING:
+            return True
+        left = end - time.monotonic()
+        if not left > 0:
+            return False
+        time.sleep(min(POLL_S, left))
+
+
+def _reap(proc: Any) -> None:
+    """Reap the leader once it exited; a leader that still runs after
+    SIGKILL and the kill wait is left (bounded, like before)."""
+    if _leader(proc)[0] == _EXITED:
+        proc.wait()
+    elif proc.returncode is None:
+        with suppress(OSError):
+            proc.poll()
 
 
 def _end_process(proc: Any) -> None:
-    """SIGTERM the group, wait, then SIGKILL and reap.
+    """SIGTERM the group, wait, SIGKILL the group, wait, then reap.
 
-    A ``KeyboardInterrupt`` during the polite part skips straight to the
-    kill; the process is always reaped before this returns.
+    Both signals go to the group before the leader is reaped, also when the
+    leader already exited on its own. A ``KeyboardInterrupt`` during the
+    polite part skips straight to the kill; the process is always reaped
+    (when it exited) before this returns.
     """
     interrupted = False
     try:
-        if proc.poll() is None:
-            if not _signal_group(proc, signal.SIGTERM):
-                with suppress(OSError):
-                    proc.terminate()
-            _wait(proc, TERMINATE_WAIT_S)
+        _signal(proc, signal.SIGTERM)
+        _wait_exit(proc, TERMINATE_WAIT_S)
     except KeyboardInterrupt:
         interrupted = True
     while True:
         try:
-            if proc.poll() is None:
-                if not _signal_group(proc, signal.SIGKILL):
-                    with suppress(OSError):
-                        proc.kill()
-                _wait(proc, KILL_WAIT_S)
+            _signal(proc, signal.SIGKILL)
+            _wait_exit(proc, KILL_WAIT_S)
+            _reap(proc)
             break
         except KeyboardInterrupt:
             interrupted = True
@@ -283,7 +341,7 @@ class _Run:
             return None
         ready, _, _ = select.select([self.master], [], [], min(POLL_S, remaining))
         if not ready:
-            if self.proc.poll() is not None:
+            if _leader(self.proc)[0] != _RUNNING:
                 # Exited and nothing left to read (a leftover holder of the
                 # slave side does not keep the run alive).
                 self.eof = True
@@ -342,10 +400,18 @@ class _Run:
         return not _now(self.clock) < self.deadline
 
     def exit_outcome(self, empty: str) -> str:
-        """``empty`` after a normal exit, ``failed`` after a failed one."""
-        if self.proc.poll() is None:
-            _wait(self.proc, KILL_WAIT_S)
-        return empty if self.proc.returncode == 0 else FAILED
+        """``empty`` after a normal exit, ``failed`` after a failed one.
+
+        Waits (without reaping) at most ``min(KILL_WAIT_S, time left before
+        the deadline)`` for the exit; a leader still running then gives
+        ``timeout``.
+        """
+        left = self.deadline - _now(self.clock)
+        budget = min(KILL_WAIT_S, left) if left > 0 else 0.0
+        if not _wait_exit(self.proc, budget):
+            return TIMEOUT
+        _, clean = _leader(self.proc)
+        return empty if clean else FAILED
 
     def wipe(self) -> None:
         _wipe(self.buf)
