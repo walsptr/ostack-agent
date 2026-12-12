@@ -1269,7 +1269,7 @@ def test_rhosp_since_window_reaches_past_error_time() -> None:
     assert "`... N earlier lines omitted`" in hints
     assert (
         "run it again with `--json` (every record the node returned: at most the last 5000 "
-        "lines of the current log file)"
+        "lines of the current log file and its last plain rotation)"
     ) in hints
     assert "(every record)" not in hints
     assert "a narrower `--since` that still covers the error time" in hints
@@ -1281,7 +1281,10 @@ def test_rhosp_missing_claiming_lport_needs_four_conditions() -> None:
     assert "`--since` covers the boot/spawn time" in rule
     assert "the output is not cut (no `earlier lines omitted` line)" in rule
     assert "the oldest record returned is at or before the boot/spawn time" in rule
-    assert "the node reads only the last 5000 lines of the current log file" in rule
+    assert (
+        "the node reads only the last 5000 lines of the current log file and its last "
+        "plain rotation"
+    ) in rule
     assert "otherwise the port claim is Unknown" in rule
     text = RCA_REFERENCE.read_text(encoding="utf-8")
     section = text.split("## Failure patterns", 1)[1].split("\n## ", 1)[0]

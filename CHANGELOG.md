@@ -118,6 +118,16 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- Node wrapper `tail <service> [N]`: when the current log file has fewer
+  than N lines (a quiet log rotated daily is often empty right after the
+  rotation), the missing lines come from the end of the plain rotation
+  `<file>.1` first (chronological, unchanged lines, a missing final newline
+  added), never more than N lines in total. A current file with N lines or
+  more never reads `<file>.1` (output unchanged). A `<file>.1` that is a
+  symlink, not a regular file or unreadable is ignored; `.gz` and older
+  rotations are never read. Protocol version stays `2`; reinstall the
+  wrapper (or run the playbook again) on every node so
+  `ostack logs <service> --since 3d` finds lines of a just-rotated log.
 - `runtime/setup-runtime-user.sh` rerun on an existing `~/venv` prints the
   `to add the extras` pip hint only when the `[osc,tui]` extras are not all
   installed. A fixed read-only check runs as `ostack-agent`

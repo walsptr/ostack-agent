@@ -11,7 +11,10 @@
 # Protocol (version 2):
 #   version                       print "ostack-node-wrapper 2"
 #   list-services                 print allowlisted service names, one per line
-#   tail <service> [N]            last N lines of the service log (default 500, 1..5000)
+#   tail <service> [N]            last N lines of the service log (default 500, 1..5000);
+#                                 when the current log has fewer than N lines, the
+#                                 rest comes from the rotated <log>.1 (plain, if
+#                                 present), printed first; never more than N in total
 #   grep-req <service> <req-id>   lines containing req-id (case-insensitive) from the
 #                                 rotated <log>.1 (plain, if present) then the current
 #                                 log, max 2000 in total (current log has priority)
@@ -77,8 +80,9 @@ emit() {
     printf '%s' "${1%x}"
 }
 
-# Fixed service -> log file table (current file). grep-req also reads the
-# same path with a fixed ".1" suffix; compressed rotations are never read.
+# Fixed service -> log file table (current file). tail and grep-req also
+# read the same path with a fixed ".1" suffix; compressed or older rotations
+# are never read.
 service_log() {
     case "$1" in
         nova-api) echo "$LOG_ROOT/nova/nova-api.log" ;;
@@ -158,7 +162,32 @@ case "$cmd" in
             lines="${args[2]}"
         fi
         file="$(readable_log "${args[1]}")"
-        tail -n "$lines" -- "$file" || fail "read failed"
+        rotated="$file.1"
+        # Count the lines of the current file's tail first (sed counts an
+        # unterminated last line too and keeps NUL bytes out of bash).
+        count="$(tail -n "$lines" -- "$file" | sed -n '$=')" || fail "read failed"
+        count="${count:-0}"
+        [[ "$count" =~ ^[0-9]+$ ]] || fail "read failed"
+        count=$(( 10#$count ))
+        if (( count >= lines )); then
+            # Enough lines: the rotated file is never read (unchanged output).
+            tail -n "$lines" -- "$file" || fail "read failed"
+        else
+            # Fewer lines (e.g. the file was just rotated): fill the rest from
+            # the plain rotated <log>.1 first (chronological order). An unsafe
+            # or missing rotated file (symlink, not a regular file, unreadable)
+            # is silently skipped. awk 1 adds a missing final newline (and
+            # keeps every other byte) so its last line never joins the first
+            # line of the current file.
+            if [[ ! -L "$rotated" && -f "$rotated" && -r "$rotated" ]]; then
+                tail -n "$(( lines - count ))" -- "$rotated" | awk 1 || fail "read failed"
+            fi
+            # The count taken above caps the current part, so the total stays
+            # within N lines even if the current file grows meanwhile.
+            if (( count > 0 )); then
+                tail -n "$count" -- "$file" || fail "read failed"
+            fi
+        fi
         ;;
     grep-req)
         (( argc == 2 )) || reject "usage: grep-req <service> <req-id>"

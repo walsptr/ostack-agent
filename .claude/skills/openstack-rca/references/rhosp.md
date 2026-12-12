@@ -162,15 +162,16 @@ the commands listed (read-only).
   output keeps the newest 39 lines; after a `... N earlier lines omitted`
   line the error time may be cut off: run it again with `--json` (every
   record the node returned: at most the last 5000 lines of the current log
-  file) or a narrower `--since` that still covers the error time (fewer
-  lines).
+  file and its last plain rotation) or a narrower `--since` that still
+  covers the error time (fewer lines).
 - No `Claiming lport <port-id>` line is evidence that OVN controller did
   not claim the port only when the log answered (not `log not available`),
   `--since` covers the boot/spawn time, the output is not cut (no
   `earlier lines omitted` line) and the oldest record returned is at or
   before the boot/spawn time (the node reads only the last 5000 lines of
-  the current log file, so a busy or rotated log may not reach back that
-  far without any marker); otherwise the port claim is Unknown.
+  the current log file and its last plain rotation, so a busy log or one
+  rotated more than once may not reach back that far without any
+  marker); otherwise the port claim is Unknown.
 - A compute service `down` together with a `nova-compute` log that stopped
   points to the compute node itself: check `ostack node <node> uptime`.
 - Instance HA: `compute-unfence-trigger-clone` is stopped on controllers by

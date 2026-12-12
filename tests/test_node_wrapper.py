@@ -5,6 +5,7 @@ shell string) on a temporary copy whose LOG_ROOT constant points at a
 temporary directory filled with fixture copies.
 """
 
+import datetime
 import os
 import re
 import shutil
@@ -13,6 +14,9 @@ import time
 from pathlib import Path
 
 import pytest
+
+from ostack_agent.config import Config, Node
+from ostack_agent.platform.rhosp import RhospAdapter, RunResult, tail_command
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "node-wrapper" / "ostack-node-wrapper.sh"
@@ -561,13 +565,280 @@ def test_grep_req_current_file_unavailable_even_with_rotated(wrapper, conductor,
     assert str(conductor) not in result.stderr
 
 
-def test_tail_never_reads_rotated_file(wrapper, conductor):
-    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 5))
+# 4a'. tail fills up from the plain rotated file <file>.1
+
+
+def test_tail_fills_from_rotated_when_current_is_short(wrapper, conductor):
+    old = _req_lines("old", 5)
+    new = _req_lines("new", 2)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor 100")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    # Chronological: rotated lines first, unchanged, no file name prefix.
+    assert result.stdout == "".join(line + "\n" for line in old + new)
+
+
+def test_tail_takes_only_missing_lines_from_rotated(wrapper, conductor):
+    old = _req_lines("old", 50)
+    new = _req_lines("new", 3)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor 10")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == old[-7:] + new
+
+
+def test_tail_empty_current_reads_last_lines_of_rotated(wrapper, conductor):
+    old = _req_lines("old", 800)
+    _write_lines(Path(f"{conductor}.1"), old)
+    conductor.write_bytes(b"")
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == old[-500:]
+    result = run(wrapper, "tail nova-conductor 3")
+    assert result.stdout.splitlines() == old[-3:]
+
+
+@pytest.mark.parametrize("extra", [0, 1, 40])
+def test_tail_current_with_enough_lines_never_reads_rotated(wrapper, conductor, extra):
+    _write_lines(Path(f"{conductor}.1"), ["ROTATED-MARKER-LINE"] * 20)
+    new = _req_lines("new", 10 + extra)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor 10")
+    assert result.returncode == 0, result.stderr
+    assert "ROTATED-MARKER" not in result.stdout
+    assert result.stdout == "".join(line + "\n" for line in new[-10:])
+
+
+def test_tail_rotated_without_final_newline_does_not_join(wrapper, conductor):
+    Path(f"{conductor}.1").write_text("old-0\nold-1", "utf-8")
+    _write_lines(conductor, ["new-0", "new-1"])
+    result = run(wrapper, "tail nova-conductor 10")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "old-0\nold-1\nnew-0\nnew-1\n"
+
+
+def test_tail_current_without_final_newline_counts_last_line(wrapper, conductor):
+    _write_lines(Path(f"{conductor}.1"), ["old-0", "old-1", "old-2"])
+    conductor.write_text("new-0\nnew-1", "utf-8")
+    result = run(wrapper, "tail nova-conductor 3")
+    assert result.returncode == 0, result.stderr
+    # The unterminated last line is a line: only one line comes from .1.
+    assert result.stdout == "old-2\nnew-0\nnew-1"
+    result = run(wrapper, "tail nova-conductor 2")
+    assert result.stdout == "new-0\nnew-1"
+
+
+def test_tail_both_empty_is_empty_success(wrapper, conductor):
+    Path(f"{conductor}.1").write_bytes(b"")
+    conductor.write_bytes(b"")
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_tail_keeps_nul_bytes_without_bash_warning(wrapper, conductor):
+    Path(f"{conductor}.1").write_bytes(b"old\x00a\nold-b\n")
+    conductor.write_bytes(b"\x00\x00new\n")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, str(wrapper)],
+        env={"HOME": "/nonexistent", "SSH_ORIGINAL_COMMAND": "tail nova-conductor 3"},
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    assert result.stdout == b"old\x00a\nold-b\n\x00\x00new\n"
+
+
+@pytest.mark.parametrize("suffix", [".1.gz", ".2", ".gz", ".0", ".1.1", "-1", ".10", ".old"])
+def test_tail_other_rotations_never_read(wrapper, conductor, suffix):
+    _write_lines(Path(f"{conductor}{suffix}"), ["ROTATED-MARKER-LINE"] * 3)
     new = _req_lines("new", 2)
     _write_lines(conductor, new)
     result = run(wrapper, "tail nova-conductor 100")
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_tail_symlinked_rotated_file_ignored(wrapper, conductor, tmp_path, target_exists):
+    secret = tmp_path / "secret.txt"
+    if target_exists:
+        _write_lines(secret, ["SECRET-MARKER-LINE"] * 2)
+    Path(f"{conductor}.1").symlink_to(secret)
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+    conductor.write_bytes(b"")
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_tail_rotated_directory_ignored(wrapper, conductor):
+    Path(f"{conductor}.1").mkdir()
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+def test_tail_unreadable_rotated_file_ignored(wrapper, conductor):
+    rotated = Path(f"{conductor}.1")
+    _write_lines(rotated, ["ROTATED-MARKER-LINE"] * 2)
+    new = _req_lines("new", 1)
+    _write_lines(conductor, new)
+    rotated.chmod(0)
+    try:
+        result = run(wrapper, "tail nova-conductor")
+    finally:
+        rotated.chmod(0o644)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == new
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink", "directory"])
+def test_tail_current_file_unavailable_even_with_rotated(wrapper, conductor, tmp_path, kind):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 2))
+    if kind == "symlink":
+        target = tmp_path / "target.log"
+        _write_lines(target, _req_lines("target", 2))
+        conductor.symlink_to(target)
+    elif kind == "directory":
+        conductor.mkdir()
+    result = run(wrapper, "tail nova-conductor")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "ostack-node-wrapper: log not available"
+    assert str(conductor) not in result.stderr
+
+
+def _fake_tool_env(tmp_path, wrapper, tool, fail_on):
+    """Run the wrapper with a fake `tool` that fails (rc 2) for one file."""
+    bindir = tmp_path / f"bin-{tool}"
+    bindir.mkdir()
+    real = shutil.which(tool) or f"/usr/bin/{tool}"
+    fake = bindir / tool
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'for a in "$@"; do case "$a" in *{fail_on}) exit 2 ;; esac; done\n'
+        f'exec {real} "$@"\n',
+        "utf-8",
+    )
+    fake.chmod(0o755)
+    text = wrapper.read_text(encoding="utf-8")
+    line = "export PATH=/usr/sbin:/usr/bin"
+    assert text.count(line) == 1
+    copy = tmp_path / f"wrapper-fake-{tool}.sh"
+    copy.write_text(text.replace(line, f"export PATH='{bindir}':/usr/sbin:/usr/bin"), "utf-8")
+    copy.chmod(0o755)
+    return copy
+
+
+@pytest.mark.parametrize("fail_on", [".log", ".log.1"])
+def test_tail_read_error_in_either_file_fails(wrapper, conductor, tmp_path, fail_on):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 2))
+    _write_lines(conductor, _req_lines("new", 2))
+    script = _fake_tool_env(tmp_path, wrapper, "tail", fail_on)
+    result = run(script, "tail nova-conductor 10")
+    assert result.returncode == 1
+    assert result.stderr.strip().endswith("ostack-node-wrapper: read failed")
+    assert str(conductor) not in result.stderr
+
+
+def test_tail_total_never_exceeds_n_when_current_grows(wrapper, conductor, tmp_path):
+    """The current file grows between the count and the print: still <= N."""
+    old = _req_lines("old", 20)
+    _write_lines(Path(f"{conductor}.1"), old)
+    _write_lines(conductor, ["cur-0", "cur-1"])
+    bindir = tmp_path / "bin-grow"
+    bindir.mkdir()
+    real = shutil.which("tail") or "/usr/bin/tail"
+    state = tmp_path / "grown"
+    fake = bindir / "tail"
+    # After the first (counting) read of the current file, append 30 lines.
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'"{real}" "$@"; rc=$?\n'
+        f'case "${{@: -1}}" in *.log) if [ ! -e "{state}" ]; then : > "{state}"; '
+        f'for i in $(seq 0 29); do echo "grow-$i" >> "{conductor}"; done; fi ;; esac\n'
+        "exit $rc\n",
+        "utf-8",
+    )
+    fake.chmod(0o755)
+    text = wrapper.read_text(encoding="utf-8")
+    line = "export PATH=/usr/sbin:/usr/bin"
+    copy = tmp_path / "wrapper-grow.sh"
+    copy.write_text(text.replace(line, f"export PATH='{bindir}':/usr/sbin:/usr/bin"), "utf-8")
+    copy.chmod(0o755)
+    result = run(copy, "tail nova-conductor 10")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout.splitlines()
+    assert len(out) == 10
+    assert out == old[-8:] + ["grow-28", "grow-29"]
+
+
+def test_tail_rotated_lines_reach_adapter_since_filter(wrapper, conductor):
+    """End to end: wrapper output (.1 + current) through RhospAdapter --since."""
+
+    def line(day, tag):
+        return f"2026-01-{day:02d} 10:00:00.000 1 INFO nova.conductor [-] {tag}"
+
+    _write_lines(
+        Path(f"{conductor}.1"), [line(9, "too-old"), line(13, "rot-in"), line(14, "rot-in2")]
+    )
+    conductor.write_bytes(b"")
+    result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell
+        [BASH, str(wrapper)],
+        env={"HOME": "/nonexistent", "SSH_ORIGINAL_COMMAND": tail_command("nova-conductor")},
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    node = Node(name="controller-0", address="controller-0.example.test")
+    cfg = Config(platform="rhosp", ssh_user="ostack-ro", nodes=(node,))
+    now = datetime.datetime(2026, 1, 15, 10, 30, tzinfo=datetime.timezone.utc)
+    adapter = RhospAdapter(
+        cfg, runner=lambda argv: RunResult(0, result.stdout, b""), now=lambda: now
+    )
+    logs = adapter.fetch_logs("nova-conductor", since=datetime.timedelta(days=3))
+    assert [r.message.rsplit(" ", 1)[-1] for r in logs.records] == ["rot-in", "rot-in2"]
+    assert logs.errors == () and logs.skipped == ()
+
+
+def test_tail_bad_count_still_rejected_with_rotated(wrapper, conductor):
+    _write_lines(Path(f"{conductor}.1"), _req_lines("old", 2))
+    _write_lines(conductor, [])
+    for count in ("0", "5001", "abc", "007x"):
+        result = run(wrapper, f"tail nova-conductor {count}")
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert count not in result.stderr
+
+
+def test_tail_source_uses_fixed_rotated_suffix():
+    code = "\n".join(_code_lines())
+    assert code.count('rotated="$file.1"') == 2
+    tails = re.findall(r"\btail -n .*$", code, re.MULTILINE)
+    assert len(tails) == 4, tails
+    for line in tails:
+        assert re.search(r'-- "\$(file|rotated)"', line), line
 
 
 def test_tail_current_missing_with_rotated_present(wrapper, conductor):
@@ -918,6 +1189,9 @@ def test_bash_syntax_ok():
 
 def test_shellcheck_clean():
     shellcheck = shutil.which("shellcheck")
+    if shellcheck is None:
+        venv = ROOT / ".venv" / "bin" / "shellcheck"
+        shellcheck = str(venv) if venv.exists() else None
     if shellcheck is None:
         pytest.skip("shellcheck not installed")
     result = subprocess.run(  # noqa: S603  # nosec B603 - fixed argv, no shell

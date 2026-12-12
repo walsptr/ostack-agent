@@ -2726,6 +2726,11 @@ At least one node must be configured. ssh runs with `BatchMode=yes` and
   nova-api can log a stale request ID on a later `OPTIONS /` or `GET /`
   (version discovery) line, so such lines may be unrelated to the request.
 - `--since`: `<n>(s|m|h|d)` with n in 1..9999, at most `30d`; default `1h`.
+  Without `--req-id` the node wrapper returns the last 5000 lines of the
+  current log file; when that file has fewer lines (a log that was just
+  rotated, often empty), the rest comes from the end of its plain rotation
+  `<file>.1` (oldest first), so a quiet log rotated daily still answers a
+  `--since 3d`. Compressed (`.gz`) and older rotations are never read.
   With `--req-id`, always pass a `--since` that covers the action's
   `start_time` (from `ostack events server`): the default window is short on
   purpose and misses older requests.
@@ -4243,7 +4248,11 @@ installed on RHOSP nodes for a dedicated read-only user (`ostack-ro`). It
 accepts only a fixed protocol (v2: `version`, `list-services`,
 `tail <service> [N]`, `grep-req <service> <req-id>`, `check <uptime|df|free>`,
 `cp pacemaker`, `cp containers`), validates every input character, maps
-services to fixed log paths and never runs arbitrary commands. The two `cp`
+services to fixed log paths and never runs arbitrary commands. `tail` and
+`grep-req` read the current log file and, only from the same fixed path with
+the suffix `.1`, its plain rotation (`tail` only when the current file has
+fewer than N lines); a node with an older wrapper must get the new script
+(reinstall or run the playbook again). The two `cp`
 checks are the only sudo use, each limited by its own sudoers rule to one
 exact argv: `crm_mon --one-shot --inactive` and
 `podman ps --all --format {{.Names}}|{{.Status}}`. The user is deliberately not

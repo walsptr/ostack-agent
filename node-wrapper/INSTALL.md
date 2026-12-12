@@ -344,7 +344,12 @@ wrapper always answers `log not available` for it. The ACLs in step 5 already
 cover the `placement` directory, so nothing else changes. Since this release
 `grep-req` also searches the plain rotated file `<file>.1`; an older wrapper
 searches the current file only. The default ACLs in step 5 already apply to
-files created by log rotation, so reinstalling the script is enough.
+files created by log rotation, so reinstalling the script is enough. Since
+this release `tail` also reads `<file>.1` when the current file has fewer
+than N lines (a log that was just rotated, often empty); an older wrapper
+returns the current file only, so `ostack logs <service> --since 3d` can
+print `(no matching log lines)` right after a rotation. Reinstall the script
+(or run the playbook again) on every node to get it.
 
 ## 2. Create the read-only user
 
@@ -764,7 +769,7 @@ space, no `..` and no word starting with `-`.
 | --- | --- |
 | `version` | prints `ostack-node-wrapper 2` |
 | `list-services` | allowlisted service names, one per line |
-| `tail <service> [N]` | last N lines of the service log; N defaults to 500, `1..5000`, no leading zeros |
+| `tail <service> [N]` | last N lines of the service log; N defaults to 500, `1..5000`, no leading zeros; when the current file has fewer than N lines, the missing lines come from the end of `<file>.1` first, never more than N in total |
 | `grep-req <service> <req-id>` | lines containing `req-<uuid>` (case-insensitive) from `<file>.1` then the current file, at most 2000 lines in total |
 | `check <uptime\|df\|free>` | `uptime`, `df -hPl` (local file systems, 10 s timeout), `free -m` |
 | `cp pacemaker` | `sudo -n crm_mon --one-shot --inactive`, 15 s timeout |
@@ -775,9 +780,13 @@ discarded, NUL bytes are removed from the output, and only the one-line
 wrapper message is shown. The timeout sends SIGTERM after 15 s and SIGKILL
 5 s later.
 
-Services and log files. `tail` reads the current file only. `grep-req`
-reads the current file and `<file>.1` (plain), no compressed files (`.gz`)
-and no older rotations (`.2`, ...). Symlinks are refused: a missing,
+Services and log files. `tail` and `grep-req` read the current file and
+`<file>.1` (plain), no compressed files (`.gz`) and no older rotations
+(`.2`, ...). `tail` reads `<file>.1` only when the current file has fewer
+than N lines: it prints the last `N - c` lines of `<file>.1` (c = lines of
+the current file), then the current file, unchanged and without a file name
+prefix; a `<file>.1` without a final newline gets one so its last line never
+joins the first line of the current file. Symlinks are refused: a missing,
 symlinked or unreadable current file is `log not available`; a `<file>.1`
 that is missing, a symlink, not a regular file or unreadable is silently
 ignored. Matches from `<file>.1` come first (oldest first), then the
