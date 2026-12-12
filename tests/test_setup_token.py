@@ -93,11 +93,22 @@ def test_clean_invalid_utf8_replaced():
         ("a\x9d0;title\x07b", "ab"),
         ("a\x9d8;;https://evil.example/\x9cb", "ab"),
         ("a\x90dcs\x9cb\x98sos\x9cc\x9epm\x9cd\x9fapc\x9ce", "abcde"),
-        ("a\x85b\x8fc", "abc"),
+        # NEL (U+0085) is a line break (R4-a2f); other C1 controls are dropped
+        ("a\x85b\x8fc", "a\nbc"),
         # newlines and other control characters
         ("a\r\nb\rc\n", "a\nb\nc\n"),
         ("a\r\r\nb", "a\n\nb"),
-        ("a\tb\x00c\x08d\x7fe\x07f", "abcdef"),
+        ("a\tb\x00c\x08d\x7fe\x07f", "a bcdef"),
+        # R4-a2f: TAB is a space; VT, FF, NEL, LS, PS are line breaks
+        ("a\tb\x0bc\x0cd\x85e\u2028f\u2029g", "a b\nc\nd\ne\nf\ng"),
+        ("a\r\x0bb", "a\n\nb"),
+        # inside a control string they are swallowed like before
+        (f"a{ESC}]0;t\tx\x0by\x85z\u2028{chr(7)}b", "ab"),
+        ("a\x90d\tc\x0bs\x85\u2029\x9cb", "ab"),
+        # ending a CSI or an ESC, they are read again as text
+        (f"a{ESC}[12\tb", "a b"),
+        (f"a{ESC}\x0bb", "a\nb"),
+        (f"a{ESC}\x85b", "a\nb"),
     ],
 )
 def test_clean_strips_escapes(raw, expected):
@@ -540,9 +551,11 @@ def test_frame_and_gap_sets_are_locked():
         | {"|", "+"}
     )
     assert st.FRAME_CHARS == expected_frame
-    expected_gap = {" ", "\t", "\u00a0", "\u1680", "\u202f", "\u205f", "\u3000"} | {
-        chr(c) for c in range(0x2000, 0x200B)
-    }
+    expected_gap = (
+        {" ", "\t", "\u00a0", "\u1680", "\u202f", "\u205f", "\u3000"}
+        | {chr(c) for c in range(0x2000, 0x200B)}
+        | {"\u200b", "\u2060", "\ufeff"}
+    )
     assert st.GAP_CHARS == expected_gap
     assert isinstance(st.FRAME_CHARS, frozenset) and isinstance(st.GAP_CHARS, frozenset)
     # "-", "=", "_" and every token/URL character except "+" stay out of the frame.
@@ -685,6 +698,199 @@ def test_token_non_str_is_none(text):
 
 
 # --------------------------------------------------------------------------
+# separators and zero-width characters (R4-a2f): never a joined or cut value
+# --------------------------------------------------------------------------
+
+ZERO_WIDTH = ["\u200b", "\u2060", "\ufeff"]
+LINE_SEPARATORS = ["\x0b", "\x0c", "\x85", "\u2028", "\u2029"]
+SEPARATORS = ["\t"] + LINE_SEPARATORS
+
+
+@pytest.mark.parametrize("sep", SEPARATORS)
+def test_separator_never_joins_a_token_with_the_next_word(sep):
+    for follow in ("Done.", "Done", "abc"):
+        result = st.find_token(st.clean_output(_b(f"{LONG_TOKEN}{sep}{follow}")))
+        assert result in (None, LONG_TOKEN)
+    # NEL as UTF-8 bytes, the way a terminal program writes it
+    if sep == "\x85":
+        assert st.clean_output(_b(LONG_TOKEN) + b"\xc2\x85Done.") == f"{LONG_TOKEN}\nDone."
+
+
+@pytest.mark.parametrize("sep", LINE_SEPARATORS)
+def test_line_separator_ends_the_value_like_a_newline(sep):
+    # followed by a sentence with spaces: the whole value is found
+    for value, func in ((LONG_TOKEN, st.find_token), (URL, st.find_login_url)):
+        text = st.clean_output(_b(f"{value}{sep}Store it safely.\n"))
+        assert func(text) == value
+        # followed by a one-word line of value characters: the wrap rule says None
+        assert func(st.clean_output(_b(f"{value}{sep}Done.\n"))) is None
+        assert func(st.clean_output(_b(f"{value}{sep}abc"))) is None
+
+
+def test_tab_is_a_space_after_cleaning():
+    assert st.find_token(st.clean_output(_b(f"{LONG_TOKEN}\tDone."))) == LONG_TOKEN
+    assert st.find_login_url(st.clean_output(_b(f"{URL}\tDone."))) == URL
+    # a TAB is a gap: TAB then newline then a one-word line is still a wrap
+    assert st.find_token(st.clean_output(_b(f"{T_HEAD}\t\n{T_REST}\n"))) is None
+
+
+@pytest.mark.parametrize("zw", ZERO_WIDTH)
+def test_zero_width_before_newline_or_frame_is_a_gap(zw):
+    for head, rest, func in (
+        (T_HEAD, T_REST, st.find_token),
+        (URL_HEAD, URL_REST, st.find_login_url),
+    ):
+        assert func(f"{head}{zw}\n{rest}\n") is None
+        assert func(f"{head} {zw}{NBSP}\n{rest}\n") is None
+        assert func(f"{V} {head}{zw}{V}\n{V} {rest} {V}\n") is None
+        assert func(f"| {head}{zw}|\n| {rest} |\n") is None
+        # continuation line starting with a zero-width character
+        assert func(f"{head}\n{zw}{rest}{zw}\n") is None
+        # through clean_output too
+        assert func(st.clean_output(_b(f"{head}{zw}\r\n{rest}\r\n"))) is None
+
+
+@pytest.mark.parametrize("zw", ZERO_WIDTH)
+def test_zero_width_inside_a_value_never_cuts_it(zw):
+    # An invisible split of one token on one line: refused, not cut short.
+    assert st.find_token(f"{T_HEAD}{zw}{T_REST}\n") is None
+    assert st.find_token(f"{T_HEAD}{zw}{zw}{T_REST}") is None
+    # A URL candidate followed by a non-delimiter is ignored, never cut.
+    assert st.find_login_url(f"{URL_HEAD}{zw}{URL_REST}\n") is None
+    # A zero-width character followed by a sentence keeps the whole value.
+    assert st.find_token(f"{LONG_TOKEN}{zw} Store it safely.") == LONG_TOKEN
+    assert st.find_token(f"{LONG_TOKEN}{zw}\n\nDone.") == LONG_TOKEN
+
+
+@pytest.mark.parametrize("gap", [NBSP, IDEO_SPACE, "\u200b", "\ufeff", V, f"{NBSP}{V}", "\u2590"])
+def test_wrapped_url_before_a_non_delimiter_refuses_the_result(gap):
+    # Reviewer reproducer: URL A wrapped after a gap/frame that is not a
+    # delimiter, URL B whole on another line: None (before R4-a2f: B).
+    other = "https://claude.com/oauth/authorize?x=1"
+    text = f"{URL_HEAD}{gap}\n{URL_REST}\n\nor open {other} here\n"
+    assert st.find_login_url(text) is None
+    text = f"or open {other} here\n{URL_HEAD}{gap}\n{URL_REST}\n"
+    assert st.find_login_url(text) is None
+
+
+def test_url_followed_by_plain_non_ascii_is_still_only_ignored():
+    other = "https://claude.com/oauth/authorize?x=1"
+    assert st.find_login_url(f"{URL}é {other}") == other
+    assert st.find_login_url(f"{URL}é\n{URL_REST}\n{other} here") == other
+    assert st.find_login_url(f"{URL}{NBSP}é {other}") == other
+
+
+VALUE_ENDS = [" ", "\t", NBSP, IDEO_SPACE, EM_SPACE] + ZERO_WIDTH + SEPARATORS
+WRAP_GAPS = ["", " ", "\t", NBSP, IDEO_SPACE, EM_SPACE] + ZERO_WIDTH
+WRAP_BREAKS = ["\n", "\r\n", "\r"] + LINE_SEPARATORS
+FRAMES = ["", "|", "+", V, "\u2588", "\u258c", "\u2192", "\u21b5"]
+INDENTS = ["", " ", "    ", "\t", NBSP, EM_SPACE, IDEO_SPACE] + ZERO_WIDTH
+FOLLOWS = [
+    "",
+    "Done.",
+    "Store it safely.",
+    "\nStore it safely.",
+    "\n\nPaste code here if prompted > ",
+    "\nDone.",
+    "abc",
+    "=",
+]
+
+
+def _random_layout(rng, value):
+    """Output around ``value``: whole, or wrapped at a random cut point.
+
+    A whole value always ends at a non-value character (gap, separator,
+    zero-width). After a wrapped value only gap and frame characters are
+    left on the continuation line, then a line break before any other text
+    (the R4-a2d contract: the whole next line must look like the rest).
+    """
+    pre = rng.choice(["", "Token: ", "Open ", "| ", f"{V} ", "\u2192 ", "\t"])
+    follow = rng.choice(FOLLOWS)
+    if rng.random() < 0.3:
+        body = value
+        end = rng.choice(VALUE_ENDS) + rng.choice(FRAMES)
+    else:
+        end = rng.choice(WRAP_GAPS) + rng.choice(FRAMES)
+        if follow:
+            end += rng.choice(WRAP_BREAKS)
+        cut = rng.randint(len(value) // 2, len(value) - 1)
+        head, rest = value[:cut], value[cut:]
+        if rng.random() < 0.15:
+            wrap = rng.choice(ZERO_WIDTH)  # invisible split on one line
+        else:
+            wrap = rng.choice(WRAP_GAPS) + rng.choice(FRAMES) + rng.choice(WRAP_BREAKS)
+            wrap += rng.choice(FRAMES) + rng.choice(INDENTS)
+        body = head + wrap + rest
+    return pre + body + end + follow
+
+
+def test_random_layouts_never_give_a_cut_or_joined_value():
+    rng = random.Random(2026)  # noqa: S311 - test data, not crypto
+    values = [
+        (LONG_TOKEN, st.find_token),
+        ("sk-ant-oat01-" + "LEAKMARK" + "Zz9-_~." * 9 + "+/=", st.find_token),  # noqa: S105
+        (URL, st.find_login_url),
+        ("https://claude.com/cai/oauth/authorize?code=true&state=LEAKMARK-0_9", st.find_login_url),
+    ]
+    found = 0
+    for _ in range(3000):
+        value, func = rng.choice(values)
+        text = _random_layout(rng, value)
+        candidates = [st.clean_output(_b(text))]
+        # find_* read clean_output text (the runner never passes raw output);
+        # raw text is checked too when it holds no line break clean_output maps.
+        if not any(ch in text for ch in ["\r"] + SEPARATORS):
+            candidates.append(text)
+        for candidate in candidates:
+            result = func(candidate)
+            assert result in (None, value), repr(text)
+            found += result == value
+    # the test is not vacuous: whole values are still found in many layouts
+    assert found > 300
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"{TOKEN}\u200b\x0b{'a' * 40}\x85",
+        f"{URL}\ufeff\u2028{'a' * 40}\u2029",
+        "sk-ant-\u200b" * 40 + "\x0c",
+        "https://claude.ai/\u2060\t" * 30 + "\x85",
+        f"{TOKEN}\t\x0b\u200b\x0c\u2060\x85\ufeff\u2028\u2029",
+        ("\u200b\u2060\ufeff" * 50) + f"{URL}\n",
+    ],
+)
+def test_separators_and_zero_width_are_linear(unit):
+    data = _b(_pathological(unit))
+    assert st.MAX_SCAN_BYTES - 2048 < len(data) <= st.MAX_SCAN_BYTES
+    start = time.monotonic()
+    text = st.clean_output(data)
+    assert text is not None
+    for candidate in (text, data.decode("utf-8")):
+        st.find_token(candidate)
+        st.find_login_url(candidate)
+    assert time.monotonic() - start < 1.0
+
+
+def test_separator_layouts_never_raise_or_leak():
+    texts = []
+    for sep in ["\t"] + ZERO_WIDTH:
+        texts += [f"{T_HEAD}{sep}\n{T_REST}\n", f"{URL_HEAD}{sep}\n{URL_REST}\n"]
+    for sep in LINE_SEPARATORS:
+        texts += [f"{T_HEAD}{sep}{T_REST}", f"{URL_HEAD}{sep}{URL_REST}"]
+    for zw in ZERO_WIDTH:
+        texts += [f"{T_HEAD}{zw}{T_REST}", f"{URL_HEAD}{zw}{URL_REST}"]
+    for text in texts:
+        for func in (st.find_token, st.find_login_url):
+            result = func(st.clean_output(_b(text)))
+            assert result is None
+            assert "LEAKMARK" not in repr(result)
+    for name in dir(st):
+        assert "LEAKMARK" not in repr(getattr(st, name))
+
+
+# --------------------------------------------------------------------------
 # never raises, never leaks
 # --------------------------------------------------------------------------
 
@@ -693,6 +899,8 @@ def test_fuzz_never_raises_and_never_leaks_in_repr():
     rng = random.Random(7)  # noqa: S311 - test data, not crypto
     pieces = [TOKEN, URL, ESC, "[", "]", "\x07", "\\", "\r", "\n", " ", "https://", "sk-ant-"]
     pieces += ["\x9b", "\x9d", "\xff", "@", ":", "claude.ai", "=", "LEAKMARK", "é"]
+    # R4-a2f separators and zero-width characters
+    pieces += ["\t", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\u200b", "\u2060", "\ufeff"]
     for _ in range(300):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 30)))
         data = text.encode("utf-8", errors="replace") + bytes([rng.randrange(256)])

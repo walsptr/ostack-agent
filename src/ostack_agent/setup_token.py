@@ -6,10 +6,15 @@ operator opens in a browser, and the long-lived token printed at the end.
 This module only turns captured bytes into those two values:
 
 * :func:`clean_output` removes ANSI/VT escape sequences and control
-  characters, so only the visible text is left;
+  characters, so only the visible text is left (a TAB becomes a space and
+  the other line or page separators become a newline, so two words are
+  never joined);
 * :func:`find_login_url` returns the one ``https://`` URL on an allowed host;
 * :func:`find_token` returns the one token with the fixed prefix that passes
   :func:`ostack_agent.provider_token.valid_token`.
+
+The two ``find_*`` functions expect text returned by :func:`clean_output`
+(where every line break is ``\\n``), which is what the runner gives them.
 
 Every function fails closed: when the input is too large, ambiguous (two
 different URLs or tokens) or does not match exactly, the result is ``None``.
@@ -43,6 +48,11 @@ _C1_STRINGS = frozenset("\x90\x98\x9e\x9f")
 # Second character after ESC that opens a control string (OSC, DCS, SOS, PM, APC).
 _ESC_STRINGS = frozenset("]PX^_")
 
+# Outside an escape: characters a terminal shows as a line break (VT, FF,
+# NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR) become "\n", so a value never
+# runs into the next word; a TAB becomes one space for the same reason.
+_LINE_BREAKS = frozenset("\x0b\x0c\x85\u2028\u2029")
+
 _NORMAL, _ESC_SEEN, _ESC_INTERMEDIATE, _CSI, _STRING, _STRING_ESC = range(6)
 
 # RFC 3986 characters of a URL (ASCII, printable, no space or quote).
@@ -70,13 +80,17 @@ FRAME_CHARS = frozenset(
     + [chr(code) for code in range(0x2190, 0x2200)]
     + ["|", "+"]
 )
+# Zero-width characters a terminal UI may print: ZERO WIDTH SPACE, WORD
+# JOINER, ZERO WIDTH NO-BREAK SPACE (BOM). Gap characters too.
+_ZERO_WIDTH = frozenset(["\u200b", "\u2060", "\ufeff"])
 # "Gap" characters between a candidate and a frame or the end of its line:
-# space, tab and the Unicode spaces a terminal UI may print (NBSP, OGHAM
+# space, tab, the Unicode spaces a terminal UI may print (NBSP, OGHAM
 # SPACE MARK, EN QUAD..HAIR SPACE, NARROW NBSP, MEDIUM MATHEMATICAL SPACE,
-# IDEOGRAPHIC SPACE).
+# IDEOGRAPHIC SPACE) and the zero-width characters above.
 GAP_CHARS = frozenset(
     [" ", "\t", "\u00a0", "\u1680", "\u202f", "\u205f", "\u3000"]
     + [chr(code) for code in range(0x2000, 0x200B)]
+    + sorted(_ZERO_WIDTH)
 )
 # What is stripped from both ends of the line after a suspect candidate
 # before it is compared with the rest of a wrapped value: gap and frame.
@@ -91,6 +105,7 @@ _TOKEN_CHARS = r"A-Za-z0-9._~+/=\-"  # noqa: S105  # nosec B105  # a character c
 _TOKEN_RE = re.compile(rf"(?<![{_TOKEN_CHARS}]){re.escape(TOKEN_PREFIX)}[{_TOKEN_CHARS}]*")
 # A whole line of token characters: what the rest of a wrapped token looks like.
 _TOKEN_LINE_RE = re.compile(rf"[{_TOKEN_CHARS}]+")
+_TOKEN_CHAR_RE = re.compile(rf"[{_TOKEN_CHARS}]")
 
 
 def _is_control(ch: str) -> bool:
@@ -118,6 +133,10 @@ def _strip(text: str) -> str:
             if ch == "\r":
                 out.append("\n")
                 skip_lf = True
+            elif ch == "\t":
+                out.append(" ")
+            elif ch in _LINE_BREAKS:
+                out.append("\n")
             elif ch == _ESC:
                 state = _ESC_SEEN
             elif ch == _C1_CSI:
@@ -175,8 +194,11 @@ def clean_output(data: object) -> Optional[str]:
     (invalid bytes replaced), every ANSI/VT escape sequence is removed (CSI,
     also without a final character; OSC ended by BEL or ST, including OSC 8
     hyperlinks so only their visible text is left; DCS, SOS, PM, APC; two
-    character escapes; their 8-bit C1 forms), ``\\r\\n`` and ``\\r`` become
-    ``\\n`` and every other control character is dropped.
+    character escapes; their 8-bit C1 forms), ``\\r\\n``, ``\\r``, VT, FF,
+    NEL (U+0085), U+2028 and U+2029 become ``\\n``, TAB becomes one space
+    and every other control character is dropped. Inside an escape sequence
+    these characters are handled by the escape state machine as before
+    (swallowed by a control string).
     """
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_SCAN_BYTES:
         return None
@@ -212,11 +234,13 @@ def find_login_url(text: object) -> Optional[str]:
     whitespace or at a printable ASCII character that is not a URL character
     (``"'<>()`{}|\\^``); a candidate followed by anything else (a non-ASCII
     or control character) is ignored like any other refused candidate, never
-    cut short. A candidate that looks wrapped (see :class:`_WrapCheck`: the
-    next line, stripped of gap and frame characters, is made of URL
-    characters only and does not start with ``https://``) makes the result
-    ``None``, whatever other URL is found, so a one-word line right after
-    the URL refuses it too (fail closed). The same URL seen twice counts
+    cut short. Every candidate is first checked for a wrap, before that
+    end check: one that looks wrapped (see :class:`_WrapCheck`: the next
+    line, stripped of gap and frame characters, is made of URL characters
+    only and does not start with ``https://``; also when a non-delimiter gap
+    or frame character such as NBSP or a box-drawing line comes first)
+    makes the result ``None``, whatever other URL is found, so a one-word
+    line right after the URL refuses it too (fail closed). The same URL seen twice counts
     once; no URL or more than one different URL gives ``None``.
     """
     if not isinstance(text, str):
@@ -227,10 +251,12 @@ def find_login_url(text: object) -> Optional[str]:
         wrap = _WrapCheck(text, _URL_LINE_RE, _URL_PREFIX)
         for match in _URL_RE.finditer(text):
             end = match.end()
-            if end < size and text[end] not in _URL_DELIMITERS:
-                continue
+            # Wrap check first: a wrapped candidate refuses the whole result
+            # even when the character after it is not a delimiter.
             if wrap.wrapped(end):
                 return None
+            if end < size and text[end] not in _URL_DELIMITERS:
+                continue
             url = match.group(0).rstrip(_URL_TRAILING_PUNCT)
             if _url_ok(url):
                 found.add(url)
@@ -302,6 +328,15 @@ class _WrapCheck:
         )
 
 
+def _split_by_zero_width(text: str, end: int) -> bool:
+    """Whether zero-width characters at ``end`` are followed by a token character."""
+    size = len(text)
+    pos = end
+    while pos < size and text[pos] in _ZERO_WIDTH:
+        pos += 1
+    return pos > end and pos < size and _TOKEN_CHAR_RE.match(text, pos) is not None
+
+
 def find_token(text: object) -> Optional[str]:
     """The one token in ``text``, or ``None``.
 
@@ -309,7 +344,9 @@ def find_token(text: object) -> Optional[str]:
     by a character that is not a token character (or the start/end of the
     text) and must pass :func:`provider_token.valid_token`. ``None`` when
     there is no candidate, when any candidate is not a valid token, when a
-    candidate looks wrapped (see :class:`_WrapCheck`), or when two different
+    candidate looks wrapped (see :class:`_WrapCheck`), when a candidate is
+    followed by zero-width characters and then a token character (an
+    invisible split of one token: never cut short), or when two different
     tokens are found; the same token seen twice counts once.
     """
     if not isinstance(text, str):
@@ -319,7 +356,12 @@ def find_token(text: object) -> Optional[str]:
         wrap = _WrapCheck(text, _TOKEN_LINE_RE, TOKEN_PREFIX)
         for match in _TOKEN_RE.finditer(text):
             candidate = match.group(0)
-            if not provider_token.valid_token(candidate) or wrap.wrapped(match.end()):
+            end = match.end()
+            if (
+                not provider_token.valid_token(candidate)
+                or wrap.wrapped(end)
+                or _split_by_zero_width(text, end)
+            ):
                 return None
             found.add(candidate)
             if len(found) > 1:

@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser: separators and zero-width characters (not wired to
+  `login` yet). In the cleaned output a TAB is now a space and VT, FF, NEL
+  (U+0085), U+2028 and U+2029 are line breaks, so a token is never joined
+  with the word printed after it (before, `sk-ant-...<VT>Done.` gave a
+  wrong, joined token). Zero-width characters (U+200B, U+2060, U+FEFF) count
+  as gap characters; a token split by them on one line is refused. A login
+  URL that looks wrapped is refused even when a non-delimiter character
+  (NBSP, a box-drawing line) comes right after it, so another URL never wins
+  in its place.
 - `setup_token` parser: more frame characters (not wired to `login` yet).
   A token or login URL wrapped inside an ASCII box (`| ... |`, `+----+`
   borders), block elements (U+2580-U+259F) or arrows (U+2190-U+21FF), or
