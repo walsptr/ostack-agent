@@ -86,6 +86,23 @@ MAX_USER_SETTINGS_BYTES = 64 * 1024
 # apiKeyHelper, env, statusLine, plugins, MCP servers, unknown keys, ...)
 # produces the warning.
 HARMLESS_USER_SETTINGS_KEYS = ("$schema", "theme", "permissions")
+
+
+def _is_update_channel(value: object) -> bool:
+    return isinstance(value, str) and value in ("stable", "latest")
+
+
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+# Inert top-level keys the Claude CLI itself writes, accepted only with a
+# value that passes their validator (``autoUpdatesChannel`` has no effect on
+# a session: ``DISABLE_AUTOUPDATER=1`` is always set by :func:`launch_env`).
+INERT_USER_SETTINGS_VALUES: Tuple[Tuple[str, Callable[[object], bool]], ...] = (
+    ("autoUpdatesChannel", _is_update_channel),
+    ("spinnerTipsEnabled", _is_bool),
+)
 # permissions.* subkeys that can only narrow the permissions (values not
 # inspected); any subkey not here or in the checks below produces the warning.
 HARMLESS_PERMISSION_KEYS = ("deny", "ask")
@@ -365,8 +382,9 @@ def user_settings_risky(data: bytes) -> bool:
     """True when user settings bytes could widen the runtime permissions.
 
     Allowlist, fail-safe: only a UTF-8 JSON object without duplicate keys
-    whose top-level keys are all in :data:`HARMLESS_USER_SETTINGS_KEYS` is
-    harmless, and then only when ``permissions`` (if present) is an object
+    whose top-level keys are all in :data:`HARMLESS_USER_SETTINGS_KEYS`, or
+    in :data:`INERT_USER_SETTINGS_VALUES` with a valid value, is harmless,
+    and then only when ``permissions`` (if present) is an object
     whose subkeys are in :data:`HARMLESS_PERMISSION_KEYS`, are an empty list
     for :data:`EMPTY_PERMISSION_LISTS`, or have the exact value of
     :data:`FIXED_PERMISSION_VALUES`. Everything else is risky.
@@ -377,7 +395,12 @@ def user_settings_risky(data: bytes) -> bool:
         return True
     if not isinstance(root, dict):
         return True
-    if any(key not in HARMLESS_USER_SETTINGS_KEYS for key in root):
+    inert = dict(INERT_USER_SETTINGS_VALUES)
+    for key, value in root.items():
+        if key in HARMLESS_USER_SETTINGS_KEYS:
+            continue
+        if key in inert and inert[key](value):
+            continue
         return True
     if "permissions" not in root:
         return False

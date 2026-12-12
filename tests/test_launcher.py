@@ -485,6 +485,88 @@ def test_user_settings_risky_warning_has_no_content(deploy, home):
     assert marker not in warning
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"autoUpdatesChannel":"stable"}',
+        '{"autoUpdatesChannel":"latest"}',
+        '{"spinnerTipsEnabled":false}',
+        '{"spinnerTipsEnabled":true}',
+        '{"autoUpdatesChannel":"stable","spinnerTipsEnabled":false}',
+        '{"$schema":"https://json.schemastore.org/claude-code-settings.json","theme":"dark",'
+        '"autoUpdatesChannel":"stable","permissions":{"deny":[]}}',
+        '{"theme":"auto","spinnerTipsEnabled":true,"permissions":{"allow":[],"ask":[]}}',
+    ],
+)
+def test_user_settings_inert_cli_keys_no_warning(deploy, home, content):
+    assert launcher.user_settings_risky(content.encode("utf-8")) is False
+    _write_user_settings(home, content)
+    assert run(deploy, environ=_env_with_home(home)).warnings == ()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"autoUpdatesChannel":"beta"}',
+        '{"autoUpdatesChannel":""}',
+        '{"autoUpdatesChannel":"Stable"}',
+        '{"autoUpdatesChannel":1}',
+        '{"autoUpdatesChannel":null}',
+        '{"autoUpdatesChannel":true}',
+        '{"autoUpdatesChannel":["stable"]}',
+        '{"autoUpdatesChannel":{"a":1}}',
+        '{"spinnerTipsEnabled":1}',
+        '{"spinnerTipsEnabled":0}',
+        '{"spinnerTipsEnabled":"true"}',
+        '{"spinnerTipsEnabled":null}',
+        '{"autoUpdatesChannel":"stable","autoUpdatesChannel":"stable"}',
+        '{"spinnerTipsEnabled":false,"spinnerTipsEnabled":false}',
+        '{"autoUpdatesChannel":"stable","hooks":{}}',
+        '{"autoUpdatesChannel":"stable","env":{}}',
+        '{"autoUpdatesChannel":"stable","model":"x"}',
+        '{"autoUpdatesChannel":"stable","someUnknownKey":1}',
+        '{"spinnerTipsEnabled":false,"permissions":{"allow":["Bash"]}}',
+    ],
+)
+def test_user_settings_inert_cli_keys_bad_value_warns(deploy, home, content):
+    assert launcher.user_settings_risky(content.encode("utf-8")) is True
+    _write_user_settings(home, content)
+    assert run(deploy, environ=_env_with_home(home)).warnings == (_expected_warning(home),)
+
+
+def test_user_settings_accepted_top_level_keys_locked():
+    accepted = set(launcher.HARMLESS_USER_SETTINGS_KEYS) | {
+        key for key, _ in launcher.INERT_USER_SETTINGS_VALUES
+    }
+    assert accepted == {
+        "$schema",
+        "theme",
+        "permissions",
+        "autoUpdatesChannel",
+        "spinnerTipsEnabled",
+    }
+    for key in (
+        "model",
+        "env",
+        "hooks",
+        "apiKeyHelper",
+        "statusLine",
+        "outputStyle",
+        "enabledPlugins",
+    ):
+        assert key not in accepted
+        content = '{"autoUpdatesChannel":"stable","' + key + '":"x"}'
+        assert launcher.user_settings_risky(content.encode("utf-8")) is True
+
+
+def test_user_settings_invalid_inert_value_warning_has_no_content(deploy, home):
+    marker = "ZZ-user-marker-ZZ"
+    _write_user_settings(home, '{"autoUpdatesChannel":"' + marker + '"}')
+    (warning,) = run(deploy, environ=_env_with_home(home)).warnings
+    assert warning == _expected_warning(home)
+    assert marker not in warning
+
+
 def test_user_settings_unparsable_warning_has_no_content(deploy, home):
     marker = "ZZ-user-marker-ZZ"
     _write_user_settings(home, '{"' + marker + '": ')

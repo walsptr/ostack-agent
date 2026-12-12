@@ -1350,13 +1350,18 @@ ostack ask "is the control plane healthy?"
 when `~/.claude/settings.json` of `ostack-agent` could widen the permissions
 or cannot be checked. The check is an allowlist: the file is harmless only
 when it is a UTF-8 JSON object of at most 64 KiB (a regular file, not a
-symlink, no repeated keys) whose top-level keys are only `$schema`, `theme`
-and `permissions`, and whose `permissions` holds only `deny`, `ask`, an
+symlink, no repeated keys) whose top-level keys are only `$schema`, `theme`,
+`permissions`, `autoUpdatesChannel` (only `"stable"` or `"latest"`) and
+`spinnerTipsEnabled` (only `true` or `false`), and whose `permissions`
+holds only `deny`, `ask`, an
 empty `allow` or `additionalDirectories` list, `defaultMode: "default"` or
 `disableBypassPermissionsMode: "disable"`; any other key (for example
-`hooks`, `env`, `statusLine`, `enabledPlugins`, `model`) gives the warning.
-A file such as `{"theme":"auto"}`, written by the CLI at login, gives no
-warning. The warning names only the
+`hooks`, `env`, `statusLine`, `enabledPlugins`, `model`, `outputStyle`)
+or any other value of those two keys gives the warning.
+Files written by the Claude CLI itself, such as `{"theme":"auto"}` at login
+or `{"autoUpdatesChannel":"stable"}` at install, give no warning
+(`autoUpdatesChannel` has no effect on the session: the launcher always
+sets `DISABLE_AUTOUPDATER=1`). The warning names only the
 path, never the file content. They never pass
 `OS_PASSWORD`, `OS_TOKEN`, `OS_AUTH_TOKEN`,
 `OS_APPLICATION_CREDENTIAL_SECRET` or `OS_CLIENT_SECRET` to Claude Code
@@ -2022,7 +2027,10 @@ to the model endpoint.**
   `.claude/settings.local.json` (and a `.claude/settings.json` that is not
   an exact copy of the profile) in the deploy root, but only warns about a
   user-level `~/.claude/settings.json` that could widen the permissions or
-  cannot be parsed; keep no allow rules there (see
+  cannot be parsed (the keys the Claude CLI writes itself, `theme`,
+  `autoUpdatesChannel` and `spinnerTipsEnabled`, give no warning with the
+  values the CLI writes; any other key or value does); keep no allow rules
+  there (see
   [step 7](#7-run-the-agent)).
 - Every `ostack` command still goes through the `readonly` guard, and ssh
   to the nodes reaches only the node wrapper.

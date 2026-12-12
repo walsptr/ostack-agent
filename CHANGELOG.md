@@ -19,6 +19,15 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- Launcher preflight (`ostack chat`/`ask`, `ostack-agent` claude-code
+  chat and `ask`): `~/.claude/settings.json` holding only the keys the
+  Claude CLI writes itself, `autoUpdatesChannel` (exactly `"stable"` or
+  `"latest"`) and `spinnerTipsEnabled` (a JSON boolean), next to the
+  already accepted `$schema`, `theme` and `permissions`, no longer gives the
+  user settings warning. The check stays an allowlist: any other value of
+  these keys, a repeated key, or any other key (`model`, `env`, `hooks`,
+  `outputStyle`, unknown keys, ...) still gives the same warning, which
+  never shows the file content.
 - `check-control-plane` skill and the RHOSP RCA reference: a `leftover`
   container line is a normal pacemaker bundle artifact and never decides
   the verdict when its bundle is healthy or an optional bundle is not
