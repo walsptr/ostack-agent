@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `setup_token` parser: any visible character after a cursor-move or erase
+  escape inside a token or URL now refuses the value (not wired to `login`
+  yet). Before, only a token or URL character after the escape did, so
+  `sk-ant-...<ESC[K> │ ...rest ok` (a frame character, a non-ASCII
+  letter or ASCII punctuation after the escape) still gave the cut first
+  part. Accepted cost: a whole value followed on the same line by an escape
+  and then any visible character (`sk-ant-...<ESC[K>│`) is refused too
+  (`--manual`); an escape followed by a real line break still keeps it.
 - `setup_token` parser: a cursor-move or erase escape inside a token or URL
   never cuts it (not wired to `login` yet). When the last visible character
   before such a line break and the first one after it are both token or URL

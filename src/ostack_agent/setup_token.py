@@ -152,12 +152,15 @@ def _strip(text: str) -> str:
     and line breaks after it up to the next other character. So two parts
     of one value are never joined and never more than one line apart.
 
-    A soft break that "joins" two value characters (the last visible
-    non-gap character before it and the first one after it are both token
-    or URL characters, with no real line break in between; SGR and control
-    strings are not characters) may cut a value in two: :data:`SPLIT_MARK`
-    is written right before its ``\n``, so neither part is taken as a whole
-    value. Gap characters around the break are ignored (fail closed).
+    A soft break right after a value character (the last visible non-gap
+    character before it is a token or URL character) followed by ANY
+    visible non-gap character before a real line break (another value
+    character, a frame character, a non-ASCII letter, a non-value ASCII
+    character, U+FFFD, ...; SGR and control strings are not characters)
+    may cut a value in two: :data:`SPLIT_MARK` is written right before its
+    ``\n``, so neither part is taken as a whole value. Gap characters around
+    the break are ignored (fail closed). A real line break or the end of the
+    text after the soft break writes no mark.
     """
     out: List[str] = []
     state = _NORMAL
@@ -176,6 +179,9 @@ def _strip(text: str) -> str:
         soft_at = len(out) - 1
 
     def hard_break() -> None:
+        # Invariant: a real line break ends any pending soft break, so a
+        # marked element is never the pending soft "\n" again (``soft_at``
+        # is reset) and no mark is written across a real line break.
         nonlocal last, soft_at
         if soft:
             while out[-1] != "\n":
@@ -190,7 +196,9 @@ def _strip(text: str) -> str:
         if ch in GAP_CHARS:
             out.append(ch)
             return
-        if soft_at >= 0 and last in _VALUE_CHARSET and ch in _VALUE_CHARSET:
+        # R4-a2i: any visible non-gap character after a soft break that
+        # follows a value character may continue a cut value (fail closed).
+        if soft_at >= 0 and last in _VALUE_CHARSET:
             out[soft_at] = SPLIT_MARK + "\n"  # one element: no shift, linear
         out.append(ch)
         soft = False
@@ -293,12 +301,18 @@ def clean_output(data: object) -> Optional[str]:
       leaves a blank line (the gap characters and line breaks around it
       are merged into one ``\\n``), so it neither joins nor separates the
       parts of a value more than one line. When the last visible
-      character before such a break and the first one after it (gap
-      characters skipped, no real line break in between) are both token or
-      URL characters, :data:`SPLIT_MARK` (U+FFFD) is written right before
-      the ``\n``: the break may cut a value, so :func:`find_token` and
-      :func:`find_login_url` refuse the first part instead of returning it
-      cut short.
+      character before such a break is a token or URL character and ANY
+      visible character follows it (gap characters skipped, no real line
+      break in between: a value character, a frame character, ``é``,
+      ``!``, U+FFFD, ...), :data:`SPLIT_MARK` (U+FFFD) is written right
+      before the ``\n``: the break may cut a value, so :func:`find_token`
+      and :func:`find_login_url` refuse the first part instead of
+      returning it cut short. A real line break or the end of the text
+      after the break writes no mark.
+
+    Invalid UTF-8 bytes are decoded as U+FFFD, the same character as
+    :data:`SPLIT_MARK`. This is harmless: U+FFFD is neither a token end nor
+    a URL delimiter, so it can only make a value be refused.
 
     Outside an escape, ``\\r\\n``, ``\\r``, VT, FF, NEL (U+0085), U+2028 and
     U+2029 become ``\\n``, TAB becomes one space and every other control

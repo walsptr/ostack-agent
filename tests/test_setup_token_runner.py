@@ -172,6 +172,12 @@ elif mode == "token_split_esc_k":
     read_code()
     out("\n" + TOKEN[:20] + "\x1b[K" + TOKEN[20:] + " ok\n")
     sys.exit(0)
+elif mode == "token_split_esc_k_frame":
+    # R4-a2i: an erase escape then a frame character inside the token.
+    show_url()
+    read_code()
+    out("\n" + TOKEN[:20] + "\x1b[K \u2502 " + TOKEN[20:] + " ok\n")
+    sys.exit(0)
 elif mode == "hang":
     time.sleep(60)
 elif mode == "hang_after_code":
@@ -688,6 +694,18 @@ def test_token_split_by_erase_escape_is_no_token(
     fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture
 ) -> None:
     result, calls, spy = _run(fake_claude, tmp_path, "token_split_esc_k")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert calls.urls == [URL]
+    assert "LEAKMARK" not in repr(result)
+    captured = capfd.readouterr()
+    assert "LEAKMARK" not in captured.out + captured.err
+    _reaped(spy)
+
+
+def test_token_split_by_erase_escape_and_frame_is_no_token(
+    fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "token_split_esc_k_frame")
     assert result.outcome == NO_TOKEN and result.token is None
     assert calls.urls == [URL]
     assert "LEAKMARK" not in repr(result)
