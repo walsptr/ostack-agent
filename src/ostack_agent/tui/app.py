@@ -66,9 +66,16 @@ Keys (the pure ``*_action`` functions below, testable without
   back to the bottom (following again, the marker gone), only on an empty
   input (else they move the cursor of the input). Reaching the last line
   follows again. Enter with a non-blank input goes back to the bottom;
-  ``/clear`` resets the scroll (:func:`scroll_after_enter`).
+  ``/clear`` resets the scroll (:func:`scroll_after_enter`);
+- F2: turns the selection mode on or off (:class:`SelectionMode`, off when
+  the application opens). While it is on, ``Application.mouse_support``
+  (a filter evaluated at every render) is False, so prompt_toolkit turns
+  the mouse capture of the terminal off and the terminal itself can select
+  and copy text; the status bar starts with :data:`SELECTION_MODE_MARKER`.
+  F2 never calls the controller (a running turn goes on, the input is
+  kept); every other key works as with the mode off.
 
-Mouse (mouse support on): the wheel over the chat pane scrolls it by
+Mouse (mouse support on, selection mode off): the wheel over the chat pane scrolls it by
 :data:`~ostack_agent.tui.scroll.WHEEL_ROWS` lines through the same
 :class:`~ostack_agent.tui.scroll.ChatScroll` (never the built-in scroll of
 the ``Window``); a click on the marker line goes back to the bottom
@@ -179,7 +186,10 @@ STYLE_RULES = {
     "placeholder": "italic ansibrightblack",
 }
 
-TUI_TIPS = "/help for commands, Esc or Ctrl-C cancels a turn, Ctrl-D twice exits"
+# One line of at most 80 columns (the width of the full banner).
+TUI_TIPS = "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or Shift+drag selects text"
+# The start of the status bar while the selection mode is on (F2).
+SELECTION_MODE_MARKER = "selection mode (F2: back to mouse scroll)"
 # The note of the first Ctrl-D on an empty input (ExitConfirm armed).
 EXIT_CONFIRM_NOTE = "press Ctrl-D again to exit"
 NO_COLOR_ENV = "NO_COLOR"
@@ -315,6 +325,27 @@ def toggle_action(controller: ChatController) -> Action:
     """Ctrl-T: expand or collapse the last tool block."""
     controller.toggle_last_tool()
     return Action()
+
+
+class SelectionMode:
+    """The selection mode of F2: pure state, no I/O, no terminal escape.
+
+    Off by default. :meth:`mouse_enabled` is what the application's
+    ``mouse_support`` filter asks at every render; prompt_toolkit itself
+    turns the terminal's mouse capture on or off from it.
+    """
+
+    def __init__(self) -> None:
+        self.active = False
+
+    def toggle(self) -> bool:
+        """Turn the mode on or off; True when it is now on."""
+        self.active = not self.active
+        return self.active
+
+    def mouse_enabled(self) -> bool:
+        """True while the mode is off (the mouse drives the chat pane)."""
+        return not self.active
 
 
 def style_rules(environ: Mapping[str, str]) -> Dict[str, str]:
@@ -458,10 +489,16 @@ def status_source(status: Status) -> Callable[[], str]:
     return current
 
 
-def status_bar_text(controller: Any, status_text: str) -> str:
+def status_bar_text(controller: Any, status_text: str, selection: bool = False) -> str:
     """The status bar: ``status_text``, then the last-turn statistics once known.
 
-    Before any finished turn (or after ``/clear``) this is ``status_text``
+    With ``selection`` (the F2 selection mode is on) the line starts with
+    :data:`SELECTION_MODE_MARKER` + :data:`STATUS_STATS_SEPARATOR` (first,
+    so the cut never hides it), flattened to one line and cut to
+    :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`; without it the text is
+    exactly the one described below.
+
+    Before any finished turn (or after ``/clear``) the text is ``status_text``
     unchanged. Otherwise ``status_text`` + :data:`STATUS_STATS_SEPARATOR` +
     :func:`~ostack_agent.tui.view.turn_stats` of
     ``controller.last_turn``, flattened to one line and cut to
@@ -470,6 +507,18 @@ def status_bar_text(controller: Any, status_text: str) -> str:
     :class:`~ostack_agent.tui.view.LastTurn` or no statistics give
     ``status_text``.
     """
+    text = _status_with_stats(controller, status_text)
+    if selection is not True:
+        return text
+    try:
+        line = f"{SELECTION_MODE_MARKER}{STATUS_STATS_SEPARATOR}{text}"
+        return line.translate(_LINE_BREAKS)[:MAX_LINE_CHARS]
+    except Exception:  # never break the screen: the marker alone
+        return SELECTION_MODE_MARKER
+
+
+def _status_with_stats(controller: Any, status_text: str) -> str:
+    """``status_text`` + the last-turn statistics (see :func:`status_bar_text`)."""
     try:
         last = controller.last_turn
         if not isinstance(last, LastTurn):
@@ -520,6 +569,7 @@ def build_application(
     from prompt_toolkit.styles import Style
 
     status_text = status_source(status)
+    selection = SelectionMode()
     state: Dict[str, Any] = {
         "rows": 0,
         "page": PAGE_ROWS_FALLBACK,
@@ -584,7 +634,7 @@ def build_application(
     chat_window.append(chat)
     status_bar = Window(
         FormattedTextControl(
-            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text()))],
+            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text(), selection.active))],
             focusable=False,
         ),
         height=1,
@@ -719,6 +769,12 @@ def build_application(
     def _toggle(event: Any) -> None:
         apply(event, toggle_action(controller))
 
+    # F2: the selection mode. Only the state changes; the mouse_support
+    # filter below reads it at the next render (the key press redraws).
+    @bindings.add("f2", eager=True)
+    def _selection(event: Any) -> None:
+        selection.toggle()
+
     app = Application(
         layout=Layout(
             HSplit([chat, status_bar, hint_line, input_line]), focused_element=input_line
@@ -726,7 +782,7 @@ def build_application(
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=True,
-        mouse_support=True,
+        mouse_support=Condition(selection.mouse_enabled),
         refresh_interval=REFRESH_INTERVAL_S,
         input=input,
         output=output,

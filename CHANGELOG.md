@@ -9,6 +9,15 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- Full-screen chat (both providers): F2 turns a selection mode on or off.
+  While it is on the mouse capture is off, so the terminal can select and
+  copy text with a plain drag, and the status bar starts with
+  `selection mode (F2: back to mouse scroll)`; the keyboard keys (scroll,
+  Enter, Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab, history) work as before and a
+  running turn is never cancelled. The chat opens with the mode off
+  (mouse wheel scroll as before). The banner tips line now names F2 and
+  Shift+drag: `/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or
+  Shift+drag selects text`.
 - `setup_token` parser: any visible character after a cursor-move or erase
   escape inside a token or URL now refuses the value (not wired to `login`
   yet). Before, only a token or URL character after the escape did, so

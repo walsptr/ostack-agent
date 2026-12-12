@@ -1860,7 +1860,8 @@ version, the status line (platform, cloud, provider, model; redacted, the
 provider key and `base_url` replaced, deploy root and home shown as `.` and
 `~`) and a tips line. In the full-screen chat it stays at the top of the chat
 pane (also after `/clear`) and follows the terminal width; its tips name
-`/help`, Esc or Ctrl-C (cancel the turn) and Ctrl-D twice (exit). The line-based chat
+`/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice (exit) and F2 or
+Shift+drag (select text, see the selection mode below). The line-based chat
 writes it once on stderr before the ready line, never on stdout, with the
 tips `/help` and `/exit`. `ostack-agent ask` and `eval` print no banner. No
 line is wider than the terminal, and with a non-empty `NO_COLOR` environment
@@ -3464,6 +3465,18 @@ closes).
   its text. While mouse support is on, the terminal sends mouse events to
   the application, so selecting text with the mouse usually needs Shift
   held down while dragging (Option/Alt in some terminals, e.g. iTerm2).
+- Selection mode (F2, both providers): F2 turns the mouse capture off so
+  the terminal itself can select and copy text with a plain drag; the
+  status bar then starts with `selection mode (F2: back to mouse scroll)`.
+  F2 again turns the capture back on (wheel scroll and the click on the
+  `v new messages` line work again). The chat opens with the mode off.
+  F2 works while a turn runs: it never cancels the turn and never changes
+  the input. In the selection mode the keyboard keeps working as before:
+  PageUp/PageDown, Shift+Up/Shift+Down, Home/End on an empty input, Enter,
+  Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab and Up/Down. Without the capture some
+  terminals turn the mouse wheel into Up/Down arrow keys on the full
+  screen; that only walks the input history (it never sends anything),
+  so scroll the conversation with the keys while the mode is on.
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,
