@@ -547,6 +547,10 @@ def test_agent_cli_imports_only_typer_cli_and_agent_app():
                 "ostack_agent.normalize",
                 # Build commit of `--version` (M5.4 item 3a).
                 "ostack_agent.version",
+                # One-step `login` (M5.5 R4-a3): the shared claude lookup and
+                # launch env, and the `claude setup-token` pty runner.
+                "ostack_agent.launcher",
+                "ostack_agent.setup_token_runner",
                 # Inside _chat_openai_compat only (see the test below).
                 "ostack_agent.tui",
                 "ostack_agent.tui.run",

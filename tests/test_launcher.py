@@ -1275,6 +1275,8 @@ _LAUNCHER_TYPE_IMPORTS = {
     "agent_app.py": {"ostack_agent.launcher"},
     # `ostack-agent doctor`: the shared profile helpers of preflight (R3-24a).
     "doctor.py": {"ostack_agent.launcher"},
+    # `ostack-agent login`: the shared claude lookup and launch env (R4-a3).
+    "agent_cli.py": {"ostack_agent.launcher"},
 }
 
 

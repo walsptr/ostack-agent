@@ -47,6 +47,10 @@ def home(tmp_path, monkeypatch):
             monkeypatch.setattr(os, name, _fail_hard)
     # Default: not a terminal; getpass must not be used then.
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: False)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: False)
+    # The one-step flow is never reached by these paste-flow tests.
+    monkeypatch.setattr(agent_cli, "find_claude", _fail_hard)
+    monkeypatch.setattr(agent_cli, "setup_token_run", _fail_hard)
     monkeypatch.setattr(agent_cli, "read_hidden", _fail_hard)
     return h
 
@@ -103,8 +107,9 @@ def test_login_tty_uses_getpass_and_prints_fixed_hint(home, monkeypatch):
         return TOKEN
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", fake_getpass)
-    result = runner.invoke(agent_cli.app, ["login"])
+    result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 0, result.output
     assert prompts == [agent_cli.LOGIN_PROMPT]
     assert result.stderr == agent_cli.LOGIN_HINT + "\n"
@@ -126,8 +131,9 @@ def test_login_tty_cancel(home, monkeypatch, exc):
         raise exc
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", cancel)
-    result = runner.invoke(agent_cli.app, ["login"])
+    result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 1
     assert result.stderr.endswith(agent_cli.LOGIN_CANCELLED + "\n")
     assert result.stdout == ""
@@ -278,6 +284,7 @@ class _NoRead:
 @pytest.mark.parametrize("tty", [False, True])
 def test_login_arguments_refused_without_echo(home, monkeypatch, extra, tty):
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: tty)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: tty)
     monkeypatch.setattr(agent_cli, "_read_token_line", _fail_hard)
     monkeypatch.setattr(agent_cli.sys, "stdin", _NoRead())
     result = runner.invoke(agent_cli.app, ["login", *extra])
@@ -324,6 +331,7 @@ def test_login_manual_tty_uses_getpass_and_the_same_hint(home, monkeypatch):
         return TOKEN
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", fake_getpass)
     result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 0, result.output
@@ -339,6 +347,7 @@ def test_login_manual_cancel(home, monkeypatch, exc):
         raise exc()
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", cancel)
     result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 1
@@ -364,6 +373,7 @@ def test_login_manual_cancel(home, monkeypatch, exc):
 @pytest.mark.parametrize("tty", [False, True])
 def test_login_manual_with_other_arguments_refused_without_echo(home, monkeypatch, extra, tty):
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: tty)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: tty)
     monkeypatch.setattr(agent_cli, "_read_token_line", _fail_hard)
     monkeypatch.setattr(agent_cli.sys, "stdin", _NoRead())
     result = runner.invoke(agent_cli.app, ["login", *extra])
@@ -389,6 +399,8 @@ def test_login_help_mentions_manual(home):
     result = runner.invoke(agent_cli.app, ["login", "--help"])
     assert result.exit_code == 0
     assert "--manual" in result.stdout
+    assert "claude setup-token" in result.stdout
+    assert "one step" in result.stdout
     assert _tree(home) == []
 
 
@@ -430,8 +442,9 @@ def test_getpass_warning_is_a_read_failure(home, monkeypatch):
         return TOKEN
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", echoing_getpass)
-    result = runner.invoke(agent_cli.app, ["login"])
+    result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 1
     assert result.stderr == agent_cli.LOGIN_HINT + "\n" + agent_cli.LOGIN_READ_FAILED + "\n"
     assert result.stdout == ""
@@ -450,9 +463,10 @@ def test_other_warnings_do_not_fail_login(home, monkeypatch):
         return TOKEN
 
     monkeypatch.setattr(agent_cli, "stdin_isatty", lambda: True)
+    monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: True)
     monkeypatch.setattr(agent_cli, "read_hidden", noisy_getpass)
     with pytest.warns(RuntimeWarning):
-        result = runner.invoke(agent_cli.app, ["login"])
+        result = runner.invoke(agent_cli.app, ["login", "--manual"])
     assert result.exit_code == 0, result.output
     assert provider_token.load_token(str(home)) == TOKEN
 

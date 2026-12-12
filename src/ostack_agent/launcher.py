@@ -360,6 +360,36 @@ def installed_claude(
     return _installed_claude(passwd_home, lstat_fn, stat_fn, access_fn)
 
 
+def find_claude(
+    passwd_home: str,
+    environ: Mapping[str, str],
+    venv_bin: Optional[str] = None,
+    *,
+    which: Callable[..., Optional[str]] = shutil.which,
+    lstat_fn: Callable[[str], os.stat_result] = os.lstat,
+    stat_fn: Callable[[str], os.stat_result] = os.stat,
+    access_fn: Callable[[str, int], bool] = os.access,
+) -> str:
+    """Absolute path of the ``claude`` to start; raise :class:`LaunchError`.
+
+    The lookup of :func:`preflight`, shared with ``ostack-agent login``: the
+    installed CLI at :data:`CLAUDE_INSTALL_REL` below ``passwd_home`` when
+    that path exists (:func:`installed_claude` rules), else ``claude`` on the
+    ``PATH`` that :func:`launch_env` builds from ``environ`` and
+    ``venv_bin``. A relative result is refused.
+    """
+    claude = _installed_claude(passwd_home, lstat_fn, stat_fn, access_fn)
+    if claude is not None:
+        return claude
+    env = launch_env(environ, venv_bin)
+    found = which(CLAUDE_BIN, path=env["PATH"])
+    if not found:
+        raise LaunchError("claude CLI not found on PATH; install Claude Code for this user")
+    if not os.path.isabs(found):
+        raise LaunchError("claude CLI resolved to a relative path; fix PATH")
+    return found
+
+
 def _check_project_settings(
     path: str,
     lstat_fn: Callable[[str], os.stat_result],
@@ -648,13 +678,13 @@ def preflight(
     if settings_warning:
         warnings.append(settings_warning)
 
-    claude = _installed_claude(passwd_home, lstat_fn, stat_fn, access_fn)
-    if claude is None:
-        env = launch_env(environ, venv_bin)
-        claude = which(CLAUDE_BIN, path=env["PATH"])
-        if not claude:
-            raise LaunchError("claude CLI not found on PATH; install Claude Code for this user")
-        if not os.path.isabs(claude):
-            raise LaunchError("claude CLI resolved to a relative path; fix PATH")
-
+    claude = find_claude(
+        passwd_home,
+        environ,
+        venv_bin,
+        which=which,
+        lstat_fn=lstat_fn,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+    )
     return Preflight(claude=claude, profile=profile, deploy_root=root, warnings=tuple(warnings))

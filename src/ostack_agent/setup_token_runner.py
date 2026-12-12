@@ -1,14 +1,14 @@
 """Run ``claude setup-token`` on a pseudo terminal and return its token.
 
-Second step of the one-step ``ostack-agent login`` (not wired to ``login``
-yet). :func:`run_setup_token` starts ``[claude_path, "setup-token"]`` on a
-pty of its own, waits until the pure parser :mod:`ostack_agent.setup_token`
-finds the login URL in the output, hands the URL to ``on_url``, asks
-``read_code`` for the authorization code the operator pastes, writes that
-code (followed by ``\\r``, the Enter key) to the pty and then waits for the
-parser to find the one token. The token is only returned to the caller in a
-:class:`SetupTokenResult`; it is never printed, logged, written to a file or
-put in an exception.
+Used by the one-step ``ostack-agent login`` (:func:`ostack_agent.agent_cli.login`,
+through its ``setup_token_run`` hook). :func:`run_setup_token` starts
+``[claude_path, "setup-token"]`` on a pty of its own, waits until the pure
+parser :mod:`ostack_agent.setup_token` finds the login URL in the output,
+hands the URL to ``on_url``, asks ``read_code`` for the authorization code
+the operator pastes, writes that code (followed by ``\\r``, the Enter key)
+to the pty and then waits for the parser to find the one token. The token
+is only returned to the caller in a :class:`SetupTokenResult`; it is never
+printed, logged, written to a file or put in an exception.
 
 A token is only accepted when it appears in the output read after the code
 was written (output already waiting on the pty is read first, then the

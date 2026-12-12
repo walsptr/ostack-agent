@@ -101,6 +101,19 @@ the commit it was built from.
   are unchanged.
 
 ### Changed
+- `ostack-agent login` logs in in one step on a terminal: with stdin and
+  stderr on a terminal and no argument it runs `claude setup-token` itself
+  on a pty (the `claude` of the chat preflight, `~/.local/bin/claude` below
+  the passwd home first, OpenStack secret variables removed from its
+  environment), shows one fixed line and the login URL, reads the
+  authorization code without echo and stores the token it prints (never
+  shown), within 10 minutes. Every failure (invalid code, timeout, no URL,
+  no token, `claude` failed, too much output, `claude` not found) is one
+  fixed line naming `ostack-agent login --manual`, exit 1; Ctrl-C is
+  `ostack-agent: login: cancelled`. `ostack-agent login --manual` is the old
+  paste flow; a stdin that is not a terminal is still read as one token
+  line without `--manual`. The `claude` lookup of the preflight is now the
+  shared `launcher.find_claude` (no behaviour change).
 - Launcher preflight (`ostack chat`/`ask`, `ostack-agent` claude-code
   chat and `ask`): `~/.claude/settings.json` holding only the keys the
   Claude CLI writes itself, `autoUpdatesChannel` (exactly `"stable"` or
