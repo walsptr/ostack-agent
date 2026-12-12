@@ -1,0 +1,414 @@
+"""Run ``claude setup-token`` on a pseudo terminal and return its token.
+
+Second step of the one-step ``ostack-agent login`` (not wired to ``login``
+yet). :func:`run_setup_token` starts ``[claude_path, "setup-token"]`` on a
+pty of its own, waits until the pure parser :mod:`ostack_agent.setup_token`
+finds the login URL in the output, hands the URL to ``on_url``, asks
+``read_code`` for the authorization code the operator pastes, writes that
+code (followed by ``\\r``, the Enter key) to the pty and then waits for the
+parser to find the one token. The token is only returned to the caller in a
+:class:`SetupTokenResult`; it is never printed, logged, written to a file or
+put in an exception.
+
+Security and robustness properties:
+
+- argv is exactly ``[claude_path, "setup-token"]`` with an absolute path, no
+  shell, ``close_fds``, ``cwd="/"``; the code is only written to the pty,
+  never an argv element or an environment value;
+- the environment is one checked copy of the caller's
+  (:func:`ostack_agent.launcher.child_env_copy`); any
+  :data:`~ostack_agent.launcher.SECRET_ENV_VARS` entry is refused, the same
+  check as the claude-code process runner;
+- the pty is fixed at :data:`WINDOW_ROWS` x :data:`WINDOW_COLS` so a long URL
+  or token is not wrapped by the program; local echo is off, so the code is
+  not echoed back by the terminal driver;
+- ``claude`` runs in a new session (its own process group); every exit path
+  (token, unexpected output, timeout, ``KeyboardInterrupt``, an exception in
+  a callback) signals the whole group (SIGTERM, short wait, SIGKILL) while
+  the leader is not yet reaped, reaps it and closes both pty fds;
+- one total deadline (``timeout_s``, injected ``clock``); output larger than
+  :data:`ostack_agent.setup_token.MAX_SCAN_BYTES` ends the run
+  (``too_much_output``), it is never truncated;
+- the output buffer (a ``bytearray``) is overwritten with zero bytes and
+  emptied before the function returns.
+
+The function never raises for anything the child or the callbacks do; only
+invalid arguments of the caller raise ``TypeError``/``ValueError`` with a
+fixed message that echoes nothing. Read tool modules never import this
+module.
+"""
+
+import fcntl
+import math
+import os
+import select
+import signal
+import struct
+import subprocess  # nosec B404  # fixed argv list, no shell (see _spawn)
+import termios
+import time
+from contextlib import suppress
+from typing import Any, Callable, Mapping, Optional, Tuple
+
+from ostack_agent import setup_token
+from ostack_agent.launcher import child_env_copy, secret_env_names
+
+OK = "ok"
+NO_URL = "no_url"
+NO_TOKEN = "no_token"  # noqa: S105  # nosec B105  # an outcome name, not a secret
+INVALID_CODE = "invalid_code"
+TIMEOUT = "timeout"
+CANCELLED = "cancelled"
+FAILED = "failed"
+TOO_MUCH_OUTPUT = "too_much_output"
+OUTCOMES = frozenset(
+    {OK, NO_URL, NO_TOKEN, INVALID_CODE, TIMEOUT, CANCELLED, FAILED, TOO_MUCH_OUTPUT}
+)
+
+DEFAULT_TIMEOUT_S = 600.0
+MAX_TIMEOUT_S = 1800.0
+MAX_CODE_CHARS = 512
+# Fixed pty size: wide enough that a URL or token is never wrapped.
+WINDOW_ROWS = 50
+WINDOW_COLS = 1000
+READ_CHUNK = 4096
+# select() poll interval, in seconds.
+POLL_S = 0.05
+# After the token: time the child gets to exit on its own.
+EXIT_GRACE_S = 3.0
+# Process shutdown waits, in seconds.
+TERMINATE_WAIT_S = 2.0
+KILL_WAIT_S = 5.0
+
+INVALID_PATH = "setup-token: claude path must be an absolute path"
+INVALID_TIMEOUT = "setup-token: invalid timeout"
+INVALID_CALLBACK = "setup-token: on_url, read_code and clock must be callable"
+ENV_REFUSED = "setup-token: OpenStack secret variables must not be passed to claude"
+
+# Injection point for tests; resolved at call time. Only ever called with the
+# pid of a process this module started.
+killpg: Callable[[int, int], None] = os.killpg
+
+
+class SetupTokenResult:
+    """Outcome of one run; ``token`` is set only when ``outcome`` is ``ok``.
+
+    ``repr``/``str`` show the outcome only, never the token.
+    """
+
+    __slots__ = ("_outcome", "_token")
+
+    def __init__(self, outcome: str, token: Optional[str] = None) -> None:
+        if outcome not in OUTCOMES:
+            raise ValueError("setup-token: unknown outcome")
+        self._outcome = outcome
+        self._token = token if outcome == OK else None
+
+    @property
+    def outcome(self) -> str:
+        return self._outcome
+
+    @property
+    def token(self) -> Optional[str]:
+        return self._token
+
+    def __repr__(self) -> str:
+        return f"SetupTokenResult(outcome={self._outcome!r})"
+
+    __str__ = __repr__
+
+
+class _Cancelled(Exception):
+    """Internal: the run was interrupted (``KeyboardInterrupt``)."""
+
+
+def _now(clock: Callable[[], float]) -> float:
+    """``clock()``, or ``inf`` (deadline passed) if it raises or is not finite."""
+    try:
+        value = clock()
+    except KeyboardInterrupt:
+        raise
+    except Exception:  # an injected clock must never break the run
+        return math.inf
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return math.inf
+    return float(value)
+
+
+def _validate(claude_path: Any, timeout_s: Any, callbacks: tuple) -> float:
+    if type(claude_path) is not str or "\0" in claude_path or not os.path.isabs(claude_path):
+        raise ValueError(INVALID_PATH)
+    if type(timeout_s) not in (int, float):
+        raise ValueError(INVALID_TIMEOUT)
+    value = float(timeout_s)
+    if not math.isfinite(value) or not 0 < value <= MAX_TIMEOUT_S:
+        raise ValueError(INVALID_TIMEOUT)
+    if not all(callable(cb) for cb in callbacks):
+        raise TypeError(INVALID_CALLBACK)
+    return value
+
+
+def _valid_code(code: object) -> bool:
+    """A code is 1..MAX_CODE_CHARS printable ASCII characters, no space."""
+    return (
+        type(code) is str
+        and 0 < len(code) <= MAX_CODE_CHARS
+        and all("!" <= ch <= "~" for ch in code)
+    )
+
+
+def _prepare_slave(slave: int) -> None:
+    """Fixed window size and no local echo on the pty."""
+    size = struct.pack("HHHH", WINDOW_ROWS, WINDOW_COLS, 0, 0)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+    attrs = termios.tcgetattr(slave)
+    attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+
+def _spawn(popen: Callable[..., Any], claude_path: str, env: dict, slave: int) -> Any:
+    # Fixed two-element argv with an absolute path, no shell.
+    return popen(  # fixed argv list, shell=False
+        [claude_path, "setup-token"],
+        cwd="/",
+        env=env,
+        shell=False,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
+def _signal_group(proc: Any, sig: int) -> bool:
+    """Signal the group led by ``proc`` while it is not reaped; ``True`` if sent."""
+    if getattr(proc, "returncode", None) is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        killpg(pid, sig)
+    except OSError:
+        return False
+    return True
+
+
+def _wait(proc: Any, timeout: float) -> None:
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=timeout)
+
+
+def _end_process(proc: Any) -> None:
+    """SIGTERM the group, wait, then SIGKILL and reap.
+
+    A ``KeyboardInterrupt`` during the polite part skips straight to the
+    kill; the process is always reaped before this returns.
+    """
+    interrupted = False
+    try:
+        if proc.poll() is None:
+            if not _signal_group(proc, signal.SIGTERM):
+                with suppress(OSError):
+                    proc.terminate()
+            _wait(proc, TERMINATE_WAIT_S)
+    except KeyboardInterrupt:
+        interrupted = True
+    while True:
+        try:
+            if proc.poll() is None:
+                if not _signal_group(proc, signal.SIGKILL):
+                    with suppress(OSError):
+                        proc.kill()
+                _wait(proc, KILL_WAIT_S)
+            break
+        except KeyboardInterrupt:
+            interrupted = True
+    if interrupted:
+        raise _Cancelled()
+
+
+def _write_all(fd: int, data: bytes) -> bool:
+    view = memoryview(data)
+    try:
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    except OSError:
+        return False
+    return True
+
+
+class _Run:
+    """State of one run; all child output stays in ``buf``."""
+
+    def __init__(self, proc: Any, master: int, clock: Callable[[], float], deadline: float):
+        self.proc = proc
+        self.master = master
+        self.clock = clock
+        self.deadline = deadline
+        self.buf = bytearray()
+        self.eof = False
+
+    def read(self, until: float) -> Optional[str]:
+        """Read what is available before ``until``.
+
+        Returns ``TOO_MUCH_OUTPUT`` when the buffer passes the scan limit,
+        else ``None``. Sets ``eof`` when the pty is closed on the child side.
+        """
+        remaining = until - _now(self.clock)
+        if not remaining > 0:
+            return None
+        ready, _, _ = select.select([self.master], [], [], min(POLL_S, remaining))
+        if not ready:
+            if self.proc.poll() is not None:
+                # Exited and nothing left to read (a leftover holder of the
+                # slave side does not keep the run alive).
+                self.eof = True
+            return None
+        try:
+            data = os.read(self.master, READ_CHUNK)
+        except OSError:  # EIO: every slave fd is closed
+            data = b""
+        if not data:
+            self.eof = True
+            return None
+        self.buf += data
+        if len(self.buf) > setup_token.MAX_SCAN_BYTES:
+            return TOO_MUCH_OUTPUT
+        return None
+
+    def text(self) -> Optional[str]:
+        return setup_token.clean_output(self.buf)
+
+    def expired(self) -> bool:
+        return not _now(self.clock) < self.deadline
+
+    def exit_outcome(self, empty: str) -> str:
+        """``empty`` after a normal exit, ``failed`` after a failed one."""
+        if self.proc.poll() is None:
+            _wait(self.proc, KILL_WAIT_S)
+        return empty if self.proc.returncode == 0 else FAILED
+
+    def wipe(self) -> None:
+        self.buf[:] = bytes(len(self.buf))
+        del self.buf[:]
+
+
+def _wait_url(run: _Run) -> Tuple[Optional[str], Optional[str]]:
+    while True:
+        if run.expired():
+            return TIMEOUT, None
+        problem = run.read(run.deadline)
+        if problem:
+            return problem, None
+        url = setup_token.find_login_url(run.text())
+        if url is not None:
+            return None, url
+        if run.eof:
+            return run.exit_outcome(NO_URL), None
+
+
+def _wait_token(run: _Run) -> Tuple[Optional[str], Optional[str]]:
+    while True:
+        if run.expired():
+            return TIMEOUT, None
+        problem = run.read(run.deadline)
+        if problem:
+            return problem, None
+        if setup_token.find_token(run.text()) is not None:
+            break
+        if run.eof:
+            return run.exit_outcome(NO_TOKEN), None
+    # Token seen: let the child finish (bounded), keep reading so that a
+    # second, different token printed later still fails closed.
+    grace_end = min(_now(run.clock) + EXIT_GRACE_S, run.deadline)
+    while not run.eof and _now(run.clock) < grace_end:
+        problem = run.read(grace_end)
+        if problem:
+            return problem, None
+    token = setup_token.find_token(run.text())
+    if token is None:
+        return NO_TOKEN, None
+    return OK, token
+
+
+def _session(
+    run: _Run, on_url: Callable[[str], Any], read_code: Callable[[], Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    outcome, url = _wait_url(run)
+    if outcome is not None:
+        return outcome, None
+    on_url(url)
+    code = read_code()
+    if not _valid_code(code):
+        return INVALID_CODE, None
+    if run.expired():
+        return TIMEOUT, None
+    _write_all(run.master, code.encode("ascii") + b"\r")
+    # A failed write (child gone) shows up as EOF in _wait_token.
+    return _wait_token(run)
+
+
+def run_setup_token(
+    claude_path: str,
+    env: Mapping[str, str],
+    on_url: Callable[[str], Any],
+    read_code: Callable[[], Any],
+    *,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+    popen: Callable[..., Any] = subprocess.Popen,
+) -> SetupTokenResult:
+    """Run ``claude setup-token`` on a pty; see the module docstring.
+
+    ``on_url(url)`` is called exactly once with the login URL; ``read_code()``
+    is then called once in the calling thread and must return the code. The
+    total deadline is checked again when ``read_code`` returns, so a code
+    read after the deadline is never written. ``KeyboardInterrupt`` anywhere
+    (also inside a callback) gives ``cancelled``; any other exception of a
+    callback gives ``failed``.
+    """
+    timeout = _validate(claude_path, timeout_s, (on_url, read_code, clock, popen))
+    clean_env = child_env_copy(env)
+    if secret_env_names(clean_env):
+        raise ValueError(ENV_REFUSED)
+
+    outcome = FAILED
+    token: Optional[str] = None
+    master = slave = -1
+    proc: Any = None
+    run: Optional[_Run] = None
+    try:
+        try:
+            start = _now(clock)
+            if start == math.inf:
+                return SetupTokenResult(TIMEOUT)
+            master, slave = os.openpty()
+            _prepare_slave(slave)
+            proc = _spawn(popen, claude_path, clean_env, slave)
+            os.close(slave)
+            slave = -1
+            run = _Run(proc, master, clock, start + timeout)
+            outcome, token = _session(run, on_url, read_code)
+        except KeyboardInterrupt:
+            outcome, token = CANCELLED, None
+        except Exception:  # spawn/callback failure: fixed outcome
+            outcome, token = FAILED, None
+        finally:
+            try:
+                if proc is not None:
+                    _end_process(proc)
+            finally:
+                for fd in (slave, master):
+                    if fd >= 0:
+                        with suppress(OSError):
+                            os.close(fd)
+                if run is not None:
+                    run.wipe()
+    except _Cancelled:
+        outcome, token = CANCELLED, None
+    except KeyboardInterrupt:
+        outcome, token = CANCELLED, None
+    return SetupTokenResult(outcome, token)

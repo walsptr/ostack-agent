@@ -339,6 +339,7 @@ FORBIDDEN_PACKAGE_MODULES = (
     "export",
     "provider_token",
     "setup_token",
+    "setup_token_runner",
     "config_writer",
     "ssh_writer",
     "doctor",

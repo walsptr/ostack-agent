@@ -17,6 +17,12 @@ the commit it was built from.
   token in captured `claude setup-token` output after stripping terminal
   escapes; fails closed (no result) on oversized, ambiguous or unexpected
   output. Not wired to `login` yet.
+- Internal module `setup_token_runner`: runs `claude setup-token` on a
+  pseudo terminal of its own, hands the login URL to the caller, writes the
+  pasted code to the program and returns the token only to the caller
+  (fixed outcomes: ok, no URL, no token, invalid code, timeout, cancelled,
+  failed, too much output). Nothing is printed, logged or written; the
+  program is always stopped and reaped. Not wired to `login` yet.
 - Full-screen chat (both providers): while the input is a `/` word, one
   grey hint line between the status bar and the input lists the matching
   slash commands (`/` all of them, `/e` -> `/export /exit`) followed by

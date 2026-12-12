@@ -166,6 +166,24 @@ def secret_env_names(environ: Mapping[str, str]) -> List[str]:
     return [name for name in SECRET_ENV_VARS if name in environ]
 
 
+def child_env_copy(env: object) -> Dict[str, str]:
+    """Copy of ``env`` for a child process, checked to map ``str`` to ``str``.
+
+    Shared by every runner that starts ``claude`` (the claude-code process
+    runner and the ``claude setup-token`` pty runner): the copy is made once and only the copy is
+    checked and used, so a Mapping that answers differently on a later access
+    cannot slip a value past the check. ``TypeError`` with a fixed message
+    (never a key or value) when ``env`` is not such a mapping. The caller
+    refuses the copy when :func:`secret_env_names` of it is not empty.
+    """
+    if not isinstance(env, Mapping):
+        raise TypeError("env must be a mapping")
+    clean = dict(env)
+    if not all(type(k) is str and type(v) is str for k, v in clean.items()):
+        raise TypeError("env must map str to str")
+    return clean
+
+
 def nested_session_problem(environ: Mapping[str, str]) -> Optional[str]:
     """Fixed refusal message when ``environ`` is inside an agent session, else None.
 

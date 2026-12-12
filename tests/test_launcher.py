@@ -1261,7 +1261,15 @@ _LAUNCHER_TYPE_IMPORTS = {
     "claude_runner.py": {
         "ostack_agent.launcher",
         "ostack_agent.launcher.Preflight",
-        "ostack_agent.launcher.SECRET_ENV_VARS",
+        "ostack_agent.launcher.child_env_copy",
+        "ostack_agent.launcher.secret_env_names",
+    },
+    # The `claude setup-token` pty runner: the same checked env copy and
+    # secret variable check as the claude-code process runner.
+    "setup_token_runner.py": {
+        "ostack_agent.launcher",
+        "ostack_agent.launcher.child_env_copy",
+        "ostack_agent.launcher.secret_env_names",
     },
     # `ostack-agent ask` with openai-compat: the lighter agent preflight only.
     "agent_app.py": {"ostack_agent.launcher"},

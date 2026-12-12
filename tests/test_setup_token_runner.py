@@ -1,0 +1,596 @@
+"""Tests of setup_token_runner: `claude setup-token` on a pty, fake `claude`."""
+
+import ast
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ostack_agent import launcher, setup_token, setup_token_runner
+from ostack_agent.setup_token_runner import (
+    CANCELLED,
+    ENV_REFUSED,
+    FAILED,
+    INVALID_CALLBACK,
+    INVALID_CODE,
+    INVALID_PATH,
+    INVALID_TIMEOUT,
+    NO_TOKEN,
+    NO_URL,
+    OK,
+    OUTCOMES,
+    TIMEOUT,
+    TOO_MUCH_OUTPUT,
+    SetupTokenResult,
+    run_setup_token,
+)
+
+PKG = Path(setup_token_runner.__file__).resolve().parent
+MODULE = PKG / "setup_token_runner.py"
+
+TOKEN = "sk-ant-oat01-LEAKMARK0123456789abcdefABCDEF_-xyz"  # noqa: S105 - fake value
+TOKEN2 = "sk-ant-oat01-OTHERMARK0123456789abcdefABCDEF-xyz"  # noqa: S105 - fake value
+URL = "https://claude.ai/oauth/authorize?code=true&client_id=fake-id&state=LEAKSTATE"
+CODE = "CODEMARK-abc123#state-XYZ"
+
+FAKE = r"""#!{python}
+import os, signal, sys, termios, time
+
+TOKEN = {token!r}
+TOKEN2 = {token2!r}
+URL = {url!r}
+CODE = {code!r}
+ESC = "\x1b"
+mode = os.environ.get("FAKE_MODE", "ok")
+
+
+def out(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def show_url():
+    link = ESC + "]8;;" + URL + ESC + "\\" + URL + ESC + "]8;;" + ESC + "\\"
+    out(ESC + "[2J" + ESC + "[1;34mBrowser didn't open? Use the url below:" + ESC + "[0m\n")
+    out(link + "\n\n" + ESC + "[?25lPaste code here if prompted > ")
+
+
+def read_code():
+    return sys.stdin.readline().rstrip("\n")
+
+
+if mode == "ok":
+    show_url()
+    line = read_code()
+    attrs = termios.tcgetattr(0)
+    good = (
+        line == CODE
+        and sys.argv[1:] == ["setup-token"]
+        and os.isatty(0)
+        and os.get_terminal_size(1).columns == 1000
+        and not attrs[3] & termios.ECHO
+        and os.getcwd() == "/"
+        and os.getsid(0) == os.getpid()
+    )
+    if not good:
+        out("unexpected\n")
+        sys.exit(5)
+    out("\n" + ESC + "[32mLong-lived token:" + ESC + "[0m\n\n" + TOKEN + "\n\nStore it safely.\n")
+    sys.exit(0)
+elif mode == "no_url":
+    out("Something unexpected happened\n")
+    sys.exit(0)
+elif mode == "fail_early":
+    out("error\n")
+    sys.exit(3)
+elif mode == "no_token":
+    show_url()
+    read_code()
+    out("\nDone, but nothing here.\n")
+    sys.exit(0)
+elif mode == "fail_after_code":
+    show_url()
+    read_code()
+    out("\nerror\n")
+    sys.exit(4)
+elif mode == "two_tokens":
+    show_url()
+    read_code()
+    out(TOKEN + "\n")
+    time.sleep(0.2)
+    out(TOKEN2 + "\n")
+    sys.exit(0)
+elif mode == "token_linger":
+    show_url()
+    read_code()
+    out(TOKEN + "\n")
+    time.sleep(60)
+elif mode == "exit_on_line":
+    show_url()
+    read_code()
+    sys.exit(7)
+elif mode == "hang":
+    time.sleep(60)
+elif mode == "hang_after_code":
+    show_url()
+    read_code()
+    time.sleep(60)
+elif mode == "ignore_term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    show_url()
+    time.sleep(60)
+elif mode == "flood":
+    show_url()
+    read_code()
+    chunk = "x" * 1023 + "\n"
+    for _ in range(400):
+        out(chunk)
+    time.sleep(60)
+"""
+
+
+@pytest.fixture
+def fake_claude(tmp_path: Path) -> str:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    path = bindir / "claude"
+    path.write_text(
+        FAKE.format(python=sys.executable, token=TOKEN, token2=TOKEN2, url=URL, code=CODE),
+        encoding="utf-8",
+    )
+    path.chmod(0o700)
+    return str(path)
+
+
+@pytest.fixture(autouse=True)
+def _short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_token_runner, "TERMINATE_WAIT_S", 0.5)
+    monkeypatch.setattr(setup_token_runner, "EXIT_GRACE_S", 0.5)
+
+
+class _Spy:
+    """Records every Popen call and process of the runner."""
+
+    def __init__(self) -> None:
+        self.calls: list = []
+        self.procs: list = []
+
+    def __call__(self, argv, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append((list(argv), dict(kwargs)))
+        proc = subprocess.Popen(argv, **kwargs)  # noqa: S603 - test spy around the runner
+        self.procs.append(proc)
+        return proc
+
+
+def _env(tmp_path: Path, mode: str) -> dict:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    return {"FAKE_MODE": mode, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+
+class _Calls:
+    def __init__(self, code: object = CODE) -> None:
+        self.code = code
+        self.urls: list = []
+        self.reads = 0
+
+    def on_url(self, url: str) -> None:
+        self.urls.append(url)
+
+    def read_code(self) -> object:
+        self.reads += 1
+        return self.code
+
+
+def _run(fake: str, tmp_path: Path, mode: str, calls: _Calls = None, spy: _Spy = None, **kw):  # type: ignore[no-untyped-def,assignment]
+    calls = calls or _Calls()
+    spy = spy or _Spy()
+    kw.setdefault("timeout_s", 20.0)
+    result = run_setup_token(
+        fake, _env(tmp_path, mode), calls.on_url, calls.read_code, popen=spy, **kw
+    )
+    return result, calls, spy
+
+
+def _reaped(spy: _Spy) -> None:
+    assert spy.procs
+    for proc in spy.procs:
+        assert proc.returncode is not None
+
+
+def _fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+# --- success ----------------------------------------------------------------
+
+
+def test_success_returns_token_and_calls_back_once(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "ok")
+    assert result.outcome == OK
+    assert result.token == TOKEN
+    assert calls.urls == [URL]
+    assert calls.reads == 1
+    _reaped(spy)
+    assert spy.procs[0].returncode == 0
+
+
+def test_spawn_argv_and_options(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "ok")
+    assert result.outcome == OK
+    assert len(spy.calls) == 1
+    argv, kwargs = spy.calls[0]
+    assert argv == [fake_claude, "setup-token"]
+    assert kwargs["shell"] is False
+    assert kwargs["close_fds"] is True
+    assert kwargs["start_new_session"] is True
+    assert kwargs["cwd"] == "/"
+    assert kwargs["env"] == _env(tmp_path, "ok")
+    for arg in argv:
+        assert CODE not in arg and TOKEN not in arg
+    for value in kwargs["env"].values():
+        assert CODE not in value and TOKEN not in value
+
+
+def test_no_leak_to_streams_files_or_repr(
+    fake_claude: str, tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    result, _, _ = _run(fake_claude, tmp_path, "ok")
+    assert result.outcome == OK
+    out, err = capfd.readouterr()
+    for secret in (TOKEN, CODE, "LEAKMARK", "CODEMARK", "LEAKSTATE"):
+        assert secret not in out and secret not in err
+    for text in (repr(result), str(result)):
+        assert "LEAKMARK" not in text and "sk-ant" not in text
+        assert OK in text
+    # Only the home directory of _env() is new; nothing written inside it.
+    after = sorted(str(p) for p in tmp_path.rglob("*"))
+    assert set(after) - set(before) == {str(tmp_path / "home")}
+    assert list((tmp_path / "home").iterdir()) == []
+
+
+def test_buffer_is_wiped(fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = []
+
+    class Recorder(setup_token_runner._Run):
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            super().__init__(*args, **kwargs)
+            runs.append(self)
+
+    monkeypatch.setattr(setup_token_runner, "_Run", Recorder)
+    result, _, _ = _run(fake_claude, tmp_path, "ok")
+    assert result.outcome == OK
+    assert len(runs) == 1
+    assert len(runs[0].buf) == 0
+
+
+def test_token_found_child_lingering_is_stopped(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "token_linger")
+    assert result.outcome == OK
+    assert result.token == TOKEN
+    _reaped(spy)
+    assert spy.procs[0].returncode == -signal.SIGTERM
+
+
+def test_no_fd_leak_over_all_paths(fake_claude: str, tmp_path: Path) -> None:
+    _run(fake_claude, tmp_path, "ok")  # warm up imports and lazy fds
+    before = _fd_count()
+    for mode in ("ok", "no_url", "no_token", "hang_after_code"):
+        timeout = 2.0 if mode == "hang_after_code" else 20.0
+        _run(fake_claude, tmp_path, mode, timeout_s=timeout)
+    _run(fake_claude, tmp_path, "ok", calls=_Calls(code="bad code"))
+    run_setup_token(str(tmp_path / "missing"), {}, lambda u: None, lambda: CODE)
+    assert _fd_count() == before
+
+
+# --- unexpected output --------------------------------------------------------
+
+
+def test_no_url(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "no_url")
+    assert result.outcome == NO_URL and result.token is None
+    assert calls.urls == [] and calls.reads == 0
+    _reaped(spy)
+
+
+def test_failed_exit_before_url(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, _ = _run(fake_claude, tmp_path, "fail_early")
+    assert result.outcome == FAILED and result.token is None
+    assert calls.urls == []
+
+
+def test_no_token(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "no_token")
+    assert result.outcome == NO_TOKEN and result.token is None
+    assert calls.urls == [URL]
+    _reaped(spy)
+
+
+def test_failed_exit_after_code(fake_claude: str, tmp_path: Path) -> None:
+    result, _, _ = _run(fake_claude, tmp_path, "fail_after_code")
+    assert result.outcome == FAILED and result.token is None
+
+
+def test_two_different_tokens(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "two_tokens")
+    assert result.outcome == NO_TOKEN and result.token is None
+    _reaped(spy)
+
+
+def test_too_much_output(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "flood")
+    assert result.outcome == TOO_MUCH_OUTPUT and result.token is None
+    _reaped(spy)
+    assert spy.procs[0].returncode < 0
+
+
+# --- invalid code ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["", "has space", "tab\there", "new\nline", "\x1b[0m", "é", "x" * 513, None, b"bytes", 7],
+)
+def test_invalid_code_writes_nothing(fake_claude: str, tmp_path: Path, code: object) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "exit_on_line", calls=_Calls(code=code))
+    assert result.outcome == INVALID_CODE and result.token is None
+    assert calls.reads == 1
+    _reaped(spy)
+    # A written line would end the fake with status 7; it was stopped instead.
+    assert spy.procs[0].returncode == -signal.SIGTERM
+
+
+def test_longest_valid_code_is_accepted() -> None:
+    assert setup_token_runner._valid_code("~" * 512)
+    assert setup_token_runner._valid_code("!")
+    assert not setup_token_runner._valid_code("~" * 513)
+
+
+# --- deadline and cancel -----------------------------------------------------------
+
+
+def test_timeout_before_url(fake_claude: str, tmp_path: Path) -> None:
+    result, calls, spy = _run(fake_claude, tmp_path, "hang", timeout_s=0.5)
+    assert result.outcome == TIMEOUT and result.token is None
+    assert calls.urls == []
+    _reaped(spy)
+
+
+def test_timeout_after_code(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "hang_after_code", timeout_s=1.0)
+    assert result.outcome == TIMEOUT
+    _reaped(spy)
+
+
+def test_deadline_passed_while_reading_code(fake_claude: str, tmp_path: Path) -> None:
+    now = [1000.0]
+
+    def clock() -> float:
+        return now[0]
+
+    class Slow(_Calls):
+        def read_code(self) -> object:
+            now[0] += 601.0
+            return super().read_code()
+
+    result, _, spy = _run(
+        fake_claude, tmp_path, "exit_on_line", calls=Slow(), timeout_s=600.0, clock=clock
+    )
+    assert result.outcome == TIMEOUT
+    # The code was not written: the fake was stopped, not ended by the line.
+    assert spy.procs[0].returncode == -signal.SIGTERM
+
+
+def test_broken_clock_times_out(fake_claude: str, tmp_path: Path) -> None:
+    def clock() -> float:
+        raise RuntimeError("boom")
+
+    calls = _Calls()
+    result = run_setup_token(fake_claude, {}, calls.on_url, calls.read_code, clock=clock)
+    assert result.outcome == TIMEOUT
+    assert calls.urls == []
+
+
+def test_cancel_in_read_code(fake_claude: str, tmp_path: Path) -> None:
+    class Cancel(_Calls):
+        def read_code(self) -> object:
+            raise KeyboardInterrupt
+
+    result, _, spy = _run(fake_claude, tmp_path, "hang_after_code", calls=Cancel())
+    assert result.outcome == CANCELLED and result.token is None
+    _reaped(spy)
+
+
+def test_cancel_in_on_url(fake_claude: str, tmp_path: Path) -> None:
+    class Cancel(_Calls):
+        def on_url(self, url: str) -> None:
+            raise KeyboardInterrupt
+
+    result, calls, spy = _run(fake_claude, tmp_path, "hang_after_code", calls=Cancel())
+    assert result.outcome == CANCELLED
+    assert calls.reads == 0
+    _reaped(spy)
+
+
+def test_callback_error_is_failed_without_echo(fake_claude: str, tmp_path: Path) -> None:
+    class Broken(_Calls):
+        def on_url(self, url: str) -> None:
+            raise RuntimeError(url)
+
+    result, _, spy = _run(fake_claude, tmp_path, "hang_after_code", calls=Broken())
+    assert result.outcome == FAILED
+    assert "LEAKSTATE" not in repr(result)
+    _reaped(spy)
+
+
+def test_child_ignoring_sigterm_is_killed(fake_claude: str, tmp_path: Path) -> None:
+    class Cancel(_Calls):
+        def read_code(self) -> object:
+            raise KeyboardInterrupt
+
+    result, _, spy = _run(fake_claude, tmp_path, "ignore_term", calls=Cancel())
+    assert result.outcome == CANCELLED
+    _reaped(spy)
+    assert spy.procs[0].returncode == -signal.SIGKILL
+
+
+def test_spawn_failure_is_failed(tmp_path: Path) -> None:
+    result = run_setup_token(str(tmp_path / "missing"), {}, lambda u: None, lambda: CODE)
+    assert result.outcome == FAILED and result.token is None
+
+
+# --- caller errors ---------------------------------------------------------------
+
+
+def _noop(*args: object) -> None:
+    return None
+
+
+@pytest.mark.parametrize("path", ["claude", "./claude", "", b"/usr/bin/claude", None, "/a\0b"])
+def test_invalid_path_raises_fixed_message(path: object) -> None:
+    with pytest.raises(ValueError) as info:
+        run_setup_token(path, {}, _noop, _noop)  # type: ignore[arg-type]
+    assert str(info.value) == INVALID_PATH
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 0.0, float("nan"), float("inf"), 1800.5, True, "5"])
+def test_invalid_timeout_raises_fixed_message(timeout: object) -> None:
+    with pytest.raises(ValueError) as info:
+        run_setup_token("/usr/bin/claude", {}, _noop, _noop, timeout_s=timeout)  # type: ignore[arg-type]
+    assert str(info.value) == INVALID_TIMEOUT
+
+
+def test_non_callable_callbacks_raise() -> None:
+    with pytest.raises(TypeError) as info:
+        run_setup_token("/usr/bin/claude", {}, None, _noop)  # type: ignore[arg-type]
+    assert str(info.value) == INVALID_CALLBACK
+
+
+@pytest.mark.parametrize("name", launcher.SECRET_ENV_VARS)
+def test_secret_env_is_refused_before_spawn(name: str) -> None:
+    spy = _Spy()
+    with pytest.raises(ValueError) as info:
+        run_setup_token("/usr/bin/claude", {name: "SECRETMARK"}, _noop, _noop, popen=spy)
+    assert str(info.value) == ENV_REFUSED
+    assert "SECRETMARK" not in str(info.value)
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize("env", [None, [("A", "b")], {"A": 1}, {1: "b"}])
+def test_bad_env_type_raises(env: object) -> None:
+    with pytest.raises(TypeError):
+        run_setup_token("/usr/bin/claude", env, _noop, _noop)  # type: ignore[arg-type]
+
+
+def test_result_object() -> None:
+    assert OUTCOMES == {
+        "ok",
+        "no_url",
+        "no_token",
+        "invalid_code",
+        "timeout",
+        "cancelled",
+        "failed",
+        "too_much_output",
+    }
+    ok = SetupTokenResult(OK, TOKEN)
+    assert ok.token == TOKEN and "LEAKMARK" not in repr(ok) and "LEAKMARK" not in str(ok)
+    assert SetupTokenResult(NO_TOKEN, TOKEN).token is None
+    with pytest.raises(ValueError):
+        SetupTokenResult("other")
+    with pytest.raises(AttributeError):
+        ok.extra = 1  # type: ignore[attr-defined]
+
+
+def test_scan_limit_is_the_parser_limit() -> None:
+    # The runner refuses output with the same limit the parser uses.
+    assert "setup_token.MAX_SCAN_BYTES" in MODULE.read_text(encoding="utf-8")
+    assert setup_token.MAX_SCAN_BYTES == 256 * 1024
+
+
+# --- module boundaries --------------------------------------------------------------
+
+
+def _imports(path: Path) -> set:  # type: ignore[type-arg]
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return names
+
+
+def test_module_imports_stdlib_setup_token_and_env_helper_only() -> None:
+    allowed_stdlib = {
+        "contextlib",
+        "fcntl",
+        "math",
+        "os",
+        "select",
+        "signal",
+        "struct",
+        "subprocess",
+        "termios",
+        "time",
+        "typing",
+    }
+    for name in _imports(MODULE):
+        top = name.split(".")[0]
+        if top == "ostack_agent":
+            assert name in (
+                "ostack_agent.setup_token",
+                "ostack_agent.launcher.child_env_copy",
+                "ostack_agent.launcher.secret_env_names",
+            ), name
+        else:
+            assert top in allowed_stdlib, name
+
+
+def test_no_shell_and_no_output_calls() -> None:
+    source = MODULE.read_text(encoding="utf-8")
+    assert "shell=True" not in source
+    assert "os.system" not in source and "os.popen" not in source
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            assert name not in ("print", "open", "getLogger"), name
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in ("stdout", "stderr"), node.attr
+
+
+READ_TOOL_PATHS = [
+    "cli.py",
+    "readonly.py",
+    "normalize.py",
+    "detect.py",
+    "osc.py",
+    "api",
+    "platform",
+]
+
+
+def test_read_tool_modules_do_not_import_runner() -> None:
+    files = []
+    for rel in READ_TOOL_PATHS:
+        path = PKG / rel
+        files.extend(sorted(path.rglob("*.py")) if path.is_dir() else [path])
+    assert len(files) > len(READ_TOOL_PATHS)
+    for path in files:
+        assert "setup_token_runner" not in path.read_text(encoding="utf-8"), path
+
+
+def test_child_env_copy_is_a_checked_copy() -> None:
+    source = {"A": "b"}
+    copy = launcher.child_env_copy(source)
+    assert copy == source and copy is not source
+    with pytest.raises(TypeError) as info:
+        launcher.child_env_copy({"A": "SECRETMARK", "B": 1})
+    assert "SECRETMARK" not in str(info.value)

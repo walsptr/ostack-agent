@@ -56,7 +56,7 @@ from contextlib import suppress
 from typing import Any, Callable, Iterator, List, Mapping, Optional
 
 from ostack_agent.agent.provider import ProviderError
-from ostack_agent.launcher import SECRET_ENV_VARS, Preflight
+from ostack_agent.launcher import Preflight, child_env_copy, secret_env_names
 from ostack_agent.providers.claude_code import (
     MAX_LINE_BYTES,
     ClaudeStreamState,
@@ -219,14 +219,10 @@ def _validate_timeout(timeout_s: Any) -> float:
 
 
 def _validate_env(env: Any) -> dict:
-    if not isinstance(env, Mapping):
-        raise TypeError("env must be a mapping")
-    # Copy once, then check only the copy: a Mapping that answers
-    # differently on a later access cannot slip a secret past the check.
-    clean = dict(env)
-    if not all(type(k) is str and type(v) is str for k, v in clean.items()):
-        raise TypeError("env must map str to str")
-    if any(name in clean for name in SECRET_ENV_VARS):
+    # One checked copy (launcher.child_env_copy, shared with
+    # setup_token_runner); only the copy is checked and used.
+    clean = child_env_copy(env)
+    if secret_env_names(clean):
         raise ValueError(ENV_REFUSED)
     return clean
 
