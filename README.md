@@ -2003,8 +2003,9 @@ inside your network).
    `--claude-version stable|latest|X.Y.Z`, or offline with
    `sudo runtime/setup-runtime-user.sh --claude-binary /absolute/path/to/claude`,
    see [step 1](#1-install-on-the-director-or-bastion)) and sign it in
-   with `ostack-agent login` (one step: it runs `claude setup-token` for
-   you; `ostack-agent login --manual` pastes a token made by hand). The preflight uses
+   with `ostack-agent login` (it runs the Claude CLI's own `claude auth
+   login`; `ostack-agent login --manual` pastes a token of `claude
+   setup-token` instead). The preflight uses
    `~/.local/bin/claude` below the passwd home directory of the running
    user (not `$HOME`), whatever `PATH` is after `runuser -l` or `sudo -iu`;
    only when that path does not exist is `claude` looked up on `PATH`.
@@ -2180,8 +2181,8 @@ invalid ID, API failures) print one short line to stderr and exit with code 1.
 | `ostack-agent [chat] [--allow-user NAME]` | start the agent interactively; the same as `ostack chat` (`--allow-user` only after `chat`); with `agent: provider: openai-compat` a line-based chat with the in-process agent instead; with `agent: provider: claude-code` a chat of resumed `claude` stream-json runs (full-screen on a terminal with the `[tui]` extra, else line-based) |
 | `ostack-agent ask [--json] [--allow-user NAME] QUESTION` | the same as `ostack ask`; with `agent: provider: openai-compat` one turn of the in-process agent instead; with `agent: provider: claude-code` one `claude` stream-json run with rendered tool calls and a redacted answer |
 | `ostack-agent eval [NAME ...] [--dir DIR] [--json] [--report]` | score the agent (`openai-compat` only) on recorded fixture scenarios: tool calls are answered from the recordings (never run), the RCA report is scored; exit 0 when all pass |
-| `ostack-agent login [--manual]` / `ostack-agent logout` | store (one step on a terminal: runs `claude setup-token`, shows the login URL, reads the code without echo; `--manual` or a non-terminal stdin: pasted, never echoed) / remove the provider token in `~/.config/ostack-agent/provider-token`; no `config.yaml` needed; used by the `claude-code` provider (env `CLAUDE_CODE_OAUTH_TOKEN` of `claude` only) |
-| `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml` and the token file only, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
+| `ostack-agent login [--manual]` / `ostack-agent logout` | log in (on a terminal: hands the terminal to `claude auth login`, the Claude CLI stores its own login, checked with `claude auth status`; `--manual` or a non-terminal stdin: a pasted token, never echoed, stored in `~/.config/ostack-agent/provider-token` and passed to `claude` as `CLAUDE_CODE_OAUTH_TOKEN`) / remove that token and run `claude auth logout`; no `config.yaml` needed |
+| `ostack-agent status` | provider, model and login state (plus the name of `agent.api_key_env` and `set`/`not set` for `openai-compat`); reads `config.yaml`, the token file and whether the Claude CLI login file exists, runs no process; never prints a token, key, `base_url` or path; exit 1 when `config.yaml` or the stored token cannot be used |
 | `ostack-agent doctor [--json]` | read-only installation checks (config, `clouds.yaml` private with the `cloud` entry, the reader credential authenticates through `ostack info quota`, its expiry and role class through one `ostack info credential --json`, runtime profile, RHOSP nodes answer the wrapper `version` over ssh, Claude CLI version and login, `overcloudrc` and sudo isolation, optional extras, `C.UTF-8` locale for the install scripts): one `PASS`/`WARN`/`FAIL` line each plus a summary; only `ostack info quota`, `ostack info credential --json`, `ssh <node> version`, `sudo -n true`, `claude --version` and `LC_ALL=C.UTF-8 /usr/bin/locale charmap` are started, no write; exit 1 when a check fails |
 | `ostack-agent audit [--since AGE] [--limit N] [--json]` | the audit log `~/.local/state/ostack-agent/audit.jsonl` (questions and tool calls, never tool output), oldest first, one redacted line per record; read-only, no process; default `--limit 100` |
 | `ostack-agent --version` | package version, plus `(commit <hash>)` when the build wrote `src/ostack_agent/BUILD_COMMIT`; no process, no network, no write |
@@ -3761,39 +3762,33 @@ and the recorded outputs the model asks for, redacted again) and the
 skill files the model loads; nothing from your cloud. The scenarios in this
 repository are scrubbed fixtures.
 
-### `ostack-agent login` / `ostack-agent logout` (provider token)
+### `ostack-agent login` / `ostack-agent logout` (provider login)
 
-`ostack-agent login` stores a provider token for this user; `ostack-agent
-logout` removes it.
+`ostack-agent login` signs this user in to the Claude provider;
+`ostack-agent logout` signs it out.
 
-**One-step login (default on a terminal).** Run `ostack-agent login` as
-the agent user with stdin and stderr on a terminal. It runs `claude
-setup-token` itself on a pseudo terminal of its own: the same `claude` as
-the chat preflight (`~/.local/bin/claude` below the passwd home first, else
-`claude` on `PATH`), argv exactly `[<absolute claude path>,
-"setup-token"]`, the OpenStack secret variables (`OS_PASSWORD`, ...)
-removed from its environment. Nothing `claude` prints is shown; you see
-one fixed line `ostack-agent: open this URL in a browser, log in, then
-paste the authorization code here:` and the login URL on the next line.
-Open the URL, log in, and paste the code at the `authorization code: `
-prompt (read without echo). After the code, `ostack-agent: finishing
-sign-in (up to 2 minutes) ...` is printed while `claude` exchanges it. The
-token that `claude setup-token` prints is stored directly, never shown. The
-whole run is limited to 10 minutes, and to 2 minutes after the code.
-The output of `claude` is replayed on a small virtual terminal (the
-Claude CLI draws its screen with cursor moves instead of plain lines), and
-the URL and the token are taken from that screen text: the token must be
-the last word of its row and must not differ from any token piece seen in
-the raw output, else nothing is stored (fail closed). When `claude` shows
-that it refused the code (`OAuth error ...`, `Press Enter to retry`: an
-expired or incomplete code, or one from an earlier login URL) `login`
-stops at once with `ostack-agent: login: claude did not accept the
-authorization code ...; run 'ostack-agent login' again and use the new
-URL`. When it does not work otherwise (invalid code, timeout, no URL, no
-token, `claude` failed or printed too much, `claude` not found) `login`
-prints one fixed line that names `ostack-agent login --manual` and exits
-1, nothing is stored; Ctrl-C prints `ostack-agent: login: cancelled`
-(exit 1). Always paste the code of the URL shown by the current run.
+**Login with the Claude CLI (default on a terminal).** Run `ostack-agent
+login` as the agent user with stdin and stderr on a terminal. It prints one
+line, `ostack-agent: starting 'claude auth login': open the URL it shows in
+a browser, log in, then paste the code where it asks`, and hands the
+terminal to the Claude CLI's own sign-in, `claude auth login`: the same
+`claude` as the chat preflight (`~/.local/bin/claude` below the passwd
+home first, else `claude` on `PATH`), argv exactly `[<absolute claude
+path>, "auth", "login"]`, no shell, `cwd /`, the OpenStack secret variables
+(`OS_PASSWORD`, ...) and `CLAUDE_CODE_OAUTH_TOKEN` removed from its
+environment. Follow what `claude` shows: open its URL, log in, paste the
+code at its prompt. The Claude CLI stores its own login
+(`~/.claude/.credentials.json` of this user, renewed by the CLI);
+`ostack-agent` never reads what `claude` prints and never sees the code or
+a token. Afterwards `ostack-agent` asks `claude auth status` (its JSON
+`loggedIn`, nothing else is kept) and prints `ostack-agent: login saved
+(Claude CLI login)`. A token stored earlier with `login --manual` is then
+removed (one line says so), because a stored token would take precedence
+over the CLI login. When `claude auth login` exits non-zero, the CLI is not
+logged in afterwards, `claude auth login` runs longer than 15 minutes (it is stopped) or `claude` cannot be
+found, `login` prints one fixed line that names `ostack-agent login
+--manual` and exits 1, and nothing is changed; Ctrl-C prints
+`ostack-agent: login: cancelled` (exit 1).
 
 **Paste flow (`--manual`, and without a terminal).** Run `claude
 setup-token` as the same user, then `ostack-agent login --manual` and paste
@@ -3802,31 +3797,40 @@ stderr), otherwise one line is read from stdin (at most 4096 bytes).
 Without `--manual`, a stdin that is not a terminal (a pipe, a script) is
 read the same way, so `echo "$TOKEN" | ostack-agent login` keeps working;
 when stdin is a terminal but stderr is not, the hidden paste prompt is used.
+The token is kept in `~/.config/ostack-agent/provider-token` and passed to
+`claude` as `CLAUDE_CODE_OAUTH_TOKEN` (below).
 
-On success `login` prints `ostack-agent: login saved`;
-`logout` prints `ostack-agent: logged out` or `ostack-agent: not logged in`
-(both exit 0). Errors print one fixed line on stderr and exit 1. The token
-is never printed, and neither command reads `config.yaml`, so they work
-before the config exists; `logout` and the paste flow start no process,
-the one-step flow starts only `claude setup-token`. Inside an agent session
-both refuse to start (exit 1). Apart from `login --manual`,
-neither takes an argument: `ostack-agent login <anything>` exits 2 with one
-fixed line and never echoes the argument (paste the token at the prompt or
-on stdin instead). On a terminal where echo cannot be turned off, `login`
-fails with `ostack-agent: login: cannot read the token` instead of reading
-the token or the code with echo. `--manual` is the only option `login`
-accepts, at most once, and any other argument next to it is refused the
-same way.
+**Logout.** `ostack-agent logout` removes the stored token and, when the
+Claude CLI login file exists, runs `claude auth logout` (no input, output
+discarded). It prints `ostack-agent: logged out`, or `ostack-agent: not
+logged in` when there was nothing to remove (no process is started then);
+a failing `claude auth logout` exits 1 with one fixed line.
 
-**Whose login this is.** The token belongs to the Claude account of the
-operator who runs `claude setup-token`; every `claude-code` session started
-by this OS user (`ostack-agent`) runs on that account. The token is stored
-per OS user, only for the `ostack-agent` user, in
+On success the paste flow prints `ostack-agent: login saved`. Errors print
+one fixed line on stderr and exit 1. A token is never printed, and neither
+command reads `config.yaml`, so they work before the config exists; the
+paste flow starts no process, the terminal login starts only `claude auth
+login` and `claude auth status`, `logout` only `claude auth logout`. Inside
+an agent session both refuse to start (exit 1). Apart from `login
+--manual`, neither takes an argument: `ostack-agent login <anything>`
+exits 2 with one fixed line and never echoes the argument (paste the token
+at the prompt or on stdin instead). On a terminal where echo cannot be
+turned off, `login --manual` fails with `ostack-agent: login: cannot read
+the token` instead of reading the token with echo. `--manual` is the only
+option `login` accepts, at most once, and any other argument next to it is
+refused the same way.
+
+**Whose login this is.** The login belongs to the Claude account of the
+operator who logs in (`claude auth login`, or `claude setup-token` for
+`--manual`); every `claude-code` session started
+by this OS user (`ostack-agent`) runs on that account. The login is
+stored per OS user, only for the `ostack-agent` user: by the Claude CLI in
+`~/.claude/.credentials.json`, or (`--manual`) in
 `~/.config/ostack-agent/provider-token` with mode `600`. Where your data
 goes is always visible: the provider and the model are shown in the start
 banner, in the status bar of the full-screen chat and by `ostack-agent
 status`. When several operators share the `ostack-agent` user, they all use
-the account of that one token: shared use needs a plan or account whose
+the account of that one login: shared use needs a plan or account whose
 terms allow it (for example a team or organization account), not a
 personal subscription.
 
@@ -3913,11 +3917,14 @@ login: not logged in (run 'ostack-agent login')
   whether it is set and not empty; its value is never printed. `base_url`
   is not printed either (it is treated as a secret everywhere in the
   output of `ostack-agent`).
-- `login:` is `logged in`, `not logged in (run 'ostack-agent login')` or
+- `login:` is `logged in` (a token of `login --manual` is stored),
+  `logged in (Claude CLI login)` (no stored token, and
+  `~/.claude/.credentials.json` of the Claude CLI is a regular file; only
+  `lstat`, never read), `not logged in (run 'ostack-agent login')` or
   `stored token unusable (run 'ostack-agent logout' and 'ostack-agent
   login')`. It is shown for every provider, although only `claude-code`
-  uses the token. `status` only reads the local file; it does not ask
-  `claude` whether the token still works.
+  uses it. `status` only looks at local files; it does not ask `claude`
+  whether the login still works.
 - An invalid or unreadable `config.yaml` is one fixed line `config: not
   usable (...)` (the error itself is shown by `ostack detect`); the login
   line still follows.
@@ -4059,10 +4066,10 @@ The checks, always in this order:
   `runtime/setup-runtime-user.sh`); not executable, a dangling symlink,
   a failing or timed-out `--version` or output that is not a version:
   `FAIL` with a fixed hint (the output is never shown). Then the login
-  state, in this order. First the token stored by `ostack-agent login`
+  state, in this order. First the token stored by `ostack-agent login --manual`
   (`~/.config/ostack-agent/provider-token`, read and validated exactly as
   `ostack-agent status` and chat/ask do; the token is never shown): a
-  stored token is `PASS` ("logged in with 'ostack-agent login'", the
+  stored token is `PASS` ("logged in with a token of 'ostack-agent login --manual'", the
   Claude login file is then not looked at); an unusable token file is
   `FAIL` (run `ostack-agent logout` and `ostack-agent login`), whatever the
   Claude login file says, because chat and ask refuse to start with it and
@@ -4070,7 +4077,7 @@ The checks, always in this order:
   `~/.claude/.credentials.json` must exist as a regular file. It is only
   looked up (`lstat`), never opened or read. When it is missing the line
   is `WARN` ("not logged in": run `ostack-agent login` as the agent user,
-  or run `claude` once and log in); a symlink or anything other than a
+  which runs `claude auth login`); a symlink or anything other than a
   regular file is also `WARN`. A `WARN` here does not change the exit
   code. So `ostack-agent status` "logged in" and this `PASS` agree, as do
   "stored token unusable" and this `FAIL`. With the `openai-compat`

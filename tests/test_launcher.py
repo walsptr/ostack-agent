@@ -1264,13 +1264,8 @@ _LAUNCHER_TYPE_IMPORTS = {
         "ostack_agent.launcher.child_env_copy",
         "ostack_agent.launcher.secret_env_names",
     },
-    # The `claude setup-token` pty runner: the same checked env copy and
-    # secret variable check as the claude-code process runner.
-    "setup_token_runner.py": {
-        "ostack_agent.launcher",
-        "ostack_agent.launcher.child_env_copy",
-        "ostack_agent.launcher.secret_env_names",
-    },
+    # `claude auth login/status/logout` (R5-1c): the launch env only.
+    "claude_auth.py": {"ostack_agent.launcher", "ostack_agent.launcher.launch_env"},
     # `ostack-agent ask` with openai-compat: the lighter agent preflight only.
     "agent_app.py": {"ostack_agent.launcher"},
     # `ostack-agent doctor`: the shared profile helpers of preflight (R3-24a).

@@ -219,8 +219,8 @@ def _validate_timeout(timeout_s: Any) -> float:
 
 
 def _validate_env(env: Any) -> dict:
-    # One checked copy (launcher.child_env_copy, shared with
-    # setup_token_runner); only the copy is checked and used.
+    # One checked copy (launcher.child_env_copy); only the copy is
+    # checked and used.
     clean = child_env_copy(env)
     if secret_env_names(clean):
         raise ValueError(ENV_REFUSED)

@@ -34,88 +34,10 @@ the commit it was built from.
   (mouse wheel scroll as before). The banner tips line now names F2 and
   Shift+drag: `/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or
   Shift+drag selects text`.
-- `setup_token` parser: any visible character after a cursor-move or erase
-  escape inside a token or URL now refuses the value (not wired to `login`
-  yet). Before, only a token or URL character after the escape did, so
-  `sk-ant-...<ESC[K> │ ...rest ok` (a frame character, a non-ASCII
-  letter or ASCII punctuation after the escape) still gave the cut first
-  part. Accepted cost: a whole value followed on the same line by an escape
-  and then any visible character (`sk-ant-...<ESC[K>│`) is refused too
-  (`--manual`); an escape followed by a real line break still keeps it.
-- `setup_token` parser: a cursor-move or erase escape inside a token or URL
-  never cuts it (not wired to `login` yet). When the last visible character
-  before such a line break and the first one after it are both token or URL
-  characters (spaces around it ignored, no real line break in between), the
-  cleaned output gets a fixed mark (U+FFFD) before the break, so
-  `sk-ant-...<ESC[K>...rest ok` is refused instead of giving the cut first
-  part. Accepted cost: a value followed on the same line by an escape and
-  then a word (`sk-ant-... <ESC[K>Done.`) is refused too (`--manual`).
-- `setup_token` parser: cursor-move and erase escapes are line breaks (not
-  wired to `login` yet). In the cleaned output every escape but SGR (colour)
-  and the control strings (OSC, DCS, SOS, PM, APC) is now one line break:
-  CSI such as `ESC[K`, `ESC[1A`, `ESC[G`, `ESC[H`, the two-character
-  escapes (`ESC E`, `ESC D`, `ESC M`, `ESC 7`, `ESC 8`), `ESC ( B`, the
-  8-bit CSI, BS and the other C1 controls. Before, `sk-ant-...<ESC E>Done.`
-  gave a wrong, joined token. Blank lines next to such a break are merged,
-  so a value split by an Ink redraw is refused, never cut short. A token
-  must now end at a clear end (ASCII whitespace or punctuation, a frame
-  character, a visible space, or the end of the text, also after zero-width
-  characters); a token followed by any other character (U+200C, a soft
-  hyphen, a letter such as `é`, a control character) is refused, never cut.
-- `setup_token` parser: separators and zero-width characters (not wired to
-  `login` yet). In the cleaned output a TAB is now a space and VT, FF, NEL
-  (U+0085), U+2028 and U+2029 are line breaks, so a token is never joined
-  with the word printed after it (before, `sk-ant-...<VT>Done.` gave a
-  wrong, joined token). Zero-width characters (U+200B, U+2060, U+FEFF) count
-  as gap characters; a token split by them on one line is refused. A login
-  URL that looks wrapped is refused even when a non-delimiter character
-  (NBSP, a box-drawing line) comes right after it, so another URL never wins
-  in its place.
-- `setup_token` parser: more frame characters (not wired to `login` yet).
-  A token or login URL wrapped inside an ASCII box (`| ... |`, `+----+`
-  borders), block elements (U+2580-U+259F) or arrows (U+2190-U+21FF), or
-  followed by a Unicode space (NBSP, U+2000-U+200A, U+3000, ...) before the
-  line end, or continued on a line that starts with one, is now refused,
-  never cut short. A whole value in a one-line ASCII box followed by a
-  `+----+` border is refused too (login will fall back to `--manual`);
-  nothing refused before is accepted now. A wrapped login URL now makes
-  the whole result empty even when another valid URL is printed.
-- `setup_token` parser hardening (not wired to `login` yet): a token or
-  login URL that looks wrapped onto the next line is refused, never cut
-  short or joined, also when the next line is indented (spaces or tabs) or
-  the value is drawn inside a box (box-drawing characters U+2500-U+257F
-  around it). A whole value inside a one-line box, followed by an empty
-  line, a closing box line or a sentence with spaces is still found; a
-  one-word line right after the value (for example `Done.`) is refused too,
-  so login will fall back to `--manual`. The check stays linear in the size
-  of the output.
-- `setup_token_runner` process lifecycle (not wired to `login` yet): the
-  whole process group of `claude setup-token` is stopped (SIGTERM, then
-  SIGKILL) before the program is reaped, also when it already exited on its
-  own, so a helper process it left behind does not survive the run; the
-  wait for its exit status after the end of output is bounded by the time
-  left before the deadline (`timeout` past it).
 - `ostack-agent login --manual`: the existing paste flow (prompt, messages
   and exit codes unchanged; plain `login` still uses it). `--manual` given
   twice or next to any other argument exits 2 with the fixed line, never
   echoing the argument.
-- Internal module `setup_token` (pure, no I/O): finds the login URL and the
-  token in captured `claude setup-token` output after stripping terminal
-  escapes; fails closed (no result) on oversized, ambiguous or unexpected
-  output. Not wired to `login` yet.
-- Internal module `setup_token_runner`: runs `claude setup-token` on a
-  pseudo terminal of its own, hands the login URL to the caller, writes the
-  pasted code to the program and returns the token only to the caller
-  (fixed outcomes: ok, no URL, no token, invalid code, timeout, cancelled,
-  failed, too much output). Nothing is printed, logged or written; the
-  program is always stopped and reaped. Not wired to `login` yet.
-- `setup_token` / `setup_token_runner` hardening (not wired to `login`
-  yet): a token that looks wrapped onto the next line, or a login URL
-  directly followed by a non-ASCII or other non-delimiter character, is
-  refused instead of returned cut short; a token is only accepted when it
-  is printed after the code was written (and is the one token of the whole
-  output); a code containing `sk-ant-` is refused before anything is
-  written; the output is parsed again only when new bytes arrived.
 - Full-screen chat (both providers): while the input is a `/` word, one
   grey hint line between the status bar and the input lists the matching
   slash commands (`/` all of them, `/e` -> `/export /exit`) followed by
@@ -176,19 +98,25 @@ the commit it was built from.
   line chat, after a model change, `/model`, `/export` and later audit
   `question` records carry the latest reported model. The full-screen chat,
   `ask` and `eval` are unchanged.
-- `ostack-agent login` logs in in one step on a terminal: with stdin and
-  stderr on a terminal and no argument it runs `claude setup-token` itself
-  on a pty (the `claude` of the chat preflight, `~/.local/bin/claude` below
-  the passwd home first, OpenStack secret variables removed from its
-  environment), shows one fixed line and the login URL, reads the
-  authorization code without echo and stores the token it prints (never
-  shown), within 10 minutes. Every failure (invalid code, timeout, no URL,
-  no token, `claude` failed, too much output, `claude` not found) is one
+- `ostack-agent login` on a terminal (stdin and stderr, no argument) now
+  hands the terminal to the Claude CLI's own sign-in, `claude auth login`
+  (the `claude` of the chat preflight, OpenStack secret variables and
+  `CLAUDE_CODE_OAUTH_TOKEN` removed from its environment): follow the URL
+  and paste the code where `claude` asks. `ostack-agent` never reads its
+  output and never sees the code or a token; the Claude CLI keeps its own
+  login. Success is checked with `claude auth status` and printed as
+  `ostack-agent: login saved (Claude CLI login)`; a token stored earlier
+  with `--manual` is removed then (it would take precedence). Failures
+  (still not logged in, more than 15 minutes, `claude` not found) are one
   fixed line naming `ostack-agent login --manual`, exit 1; Ctrl-C is
-  `ostack-agent: login: cancelled`. `ostack-agent login --manual` is the old
-  paste flow; a stdin that is not a terminal is still read as one token
-  line without `--manual`. The `claude` lookup of the preflight is now the
-  shared `launcher.find_claude` (no behaviour change).
+  `ostack-agent: login: cancelled`. `ostack-agent login --manual` is the
+  paste flow for a `claude setup-token` token; a stdin that is not a
+  terminal is still read as one token line without `--manual`.
+  `ostack-agent logout` also runs `claude auth logout` when the CLI login
+  file exists, and `ostack-agent status` shows `login: logged in (Claude
+  CLI login)` when only the CLI login file exists (`lstat`, no process).
+  The `claude` lookup of the preflight is now the shared
+  `launcher.find_claude` (no behaviour change).
 - Launcher preflight (`ostack chat`/`ask`, `ostack-agent` claude-code
   chat and `ask`): `~/.claude/settings.json` holding only the keys the
   Claude CLI writes itself, `autoUpdatesChannel` (exactly `"stable"` or
@@ -235,11 +163,12 @@ the commit it was built from.
   identical bytes reports `unchanged` (exit 0, no backup, not rewritten)
   instead of "already exists".
 - `ostack-agent doctor` `provider-cli` now counts the token stored by
-  `ostack-agent login` as a login: a stored token is `PASS` ("logged in
-  with 'ostack-agent login'") even without `~/.claude/.credentials.json`,
+  `ostack-agent login --manual` as a login: a stored token is `PASS`
+  ("logged in with a token of 'ostack-agent login --manual'") even without `~/.claude/.credentials.json`,
   an unusable token file is `FAIL` (run `ostack-agent logout` and
   `ostack-agent login`), matching `ostack-agent status` and chat/ask. The
-  "not logged in" `WARN` now suggests `ostack-agent login`. The token is
+  "not logged in" `WARN` now suggests `ostack-agent login` (which runs
+  `claude auth login`). The token is
   never shown; the `openai-compat` provider does not look at it.
 
 ### Added

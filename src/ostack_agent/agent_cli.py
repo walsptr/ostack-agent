@@ -25,18 +25,19 @@ config) they call ``ostack chat`` / ``ostack ask`` unchanged (same
 preflight, argv, cwd, environment and exit codes). ``eval`` replays the fixture scenarios
 (``tests/fixtures/eval/<NAME>/scenario.json``) through the agent loop with
 ``openai-compat`` only (:func:`ostack_agent.agent_app.run_eval_command`);
-it never runs an ``ostack`` command. ``login`` stores the provider token
-(:mod:`ostack_agent.provider_token`): on a terminal it runs ``claude
-setup-token`` on a pty (:mod:`ostack_agent.setup_token_runner`, the only
-process it starts) and stores the token it prints; ``login --manual`` and a
-non-terminal stdin read the token pasted by the operator. ``logout`` removes
-it; both work without ``config.yaml``; ``logout`` runs no process.
+it never runs an ``ostack`` command. ``login`` on a terminal hands the
+terminal to ``claude auth login`` (:mod:`ostack_agent.claude_auth`: the
+Claude CLI signs in and stores its own credentials; ``ostack-agent`` never
+reads its output) and then checks ``claude auth status``; ``login
+--manual`` and a non-terminal stdin store a pasted token
+(:mod:`ostack_agent.provider_token`). ``logout`` removes that token and
+runs ``claude auth logout``; both work without ``config.yaml``.
 ``status`` prints the provider, the model and the login state (fixed,
-redacted lines; it reads ``config.yaml`` and the token file, runs no
-process and writes no file). ``doctor [--json]`` runs the local,
-read-only installation checks of :mod:`ostack_agent.doctor` (no process,
-no socket, no write; exit 1 when a check fails). ``audit [--since]
-[--limit] [--json]`` reads the audit log back
+redacted lines; it reads ``config.yaml``, the token file and the presence
+of the Claude CLI login file, runs no process and writes no file).
+``doctor [--json]`` runs the local, read-only installation checks of
+:mod:`ostack_agent.doctor` (no process, no socket, no write; exit 1 when a
+check fails). ``audit [--since] [--limit] [--json]`` reads the audit log back
 (:func:`ostack_agent.audit.read_records`, read-only: it creates, writes or
 locks nothing, reads neither ``config.yaml`` nor the token file and runs no
 process) and prints one cleaned, redacted line per record. Any other
@@ -56,7 +57,7 @@ Import direction: this module imports :mod:`ostack_agent.cli`,
 :mod:`ostack_agent.agent_app`, :mod:`ostack_agent.exit_signals`,
 :mod:`ostack_agent.provider_token`, :mod:`ostack_agent.doctor`,
 :mod:`ostack_agent.launcher` (``find_claude``, ``launch_env``, ``passwd_home``),
-:mod:`ostack_agent.setup_token_runner`,
+:mod:`ostack_agent.claude_auth`,
 :mod:`ostack_agent.audit` (the reader and renderers only),
 :mod:`ostack_agent.normalize` (``parse_since``) (and
 :mod:`ostack_agent.tui.run` inside :func:`_full_screen_or_line` only); no
@@ -65,6 +66,7 @@ read tool module may import this one.
 
 import getpass
 import os
+import stat
 import sys
 import warnings
 from typing import Any, Callable, List, Mapping, NoReturn, Optional, Sequence, Tuple
@@ -76,12 +78,12 @@ from ostack_agent import (
     __version__,
     agent_app,
     audit,
+    claude_auth,
     cli,
     doctor,
     launcher,
     normalize,
     provider_token,
-    setup_token_runner,
 )
 from ostack_agent import version as version_info
 from ostack_agent.config import Config, ConfigError, load_config
@@ -428,42 +430,26 @@ LOGIN_NO_ARGUMENTS = (
     f"{PROG}: login: the token is read from the terminal or stdin, not from arguments"
 )
 LOGIN_MANUAL_OPTION = "--manual"
-# One-step login (`claude setup-token` on a pty, setup_token_runner).
-_MANUAL_HINT = f"run '{PROG} login --manual' to paste a token instead"
-LOGIN_OPEN_URL = (
-    f"{PROG}: open this URL in a browser, log in, then paste the authorization code here:"
+# Login with the Claude CLI's own sign-in (`claude auth login`, R5-1c).
+_MANUAL_HINT = f"or run '{PROG} login --manual' to paste a token instead"
+LOGIN_START = (
+    f"{PROG}: starting 'claude auth login': open the URL it shows in a browser, log in,"
+    " then paste the code where it asks"
 )
-LOGIN_CODE_PROMPT = "authorization code: "
-LOGIN_FINISHING = (
-    f"{PROG}: finishing sign-in (up to"
-    f" {int(setup_token_runner.AFTER_CODE_TIMEOUT_S // 60)} minutes) ..."
-)
-LOGIN_TIMEOUT_S = 600.0
+LOGIN_CLI_SAVED = f"{PROG}: login saved (Claude CLI login)"
+LOGIN_TOKEN_REPLACED = f"{PROG}: the token stored earlier by '{PROG} login --manual' was removed"
 LOGIN_NO_CLAUDE = f"{PROG}: login: claude CLI not found or not usable; {_MANUAL_HINT}"
-LOGIN_RUN_ERROR = f"{PROG}: login: cannot start 'claude setup-token'; {_MANUAL_HINT}"
-LOGIN_OUTCOME_MESSAGES = {
-    setup_token_runner.INVALID_CODE: (
-        f"{PROG}: login: the authorization code is not valid; {_MANUAL_HINT}"
-    ),
-    setup_token_runner.CODE_REFUSED: (
-        f"{PROG}: login: claude did not accept the authorization code (expired, incomplete"
-        f" or from an earlier login URL); run '{PROG} login' again and use the new URL"
-    ),
-    setup_token_runner.TIMEOUT: (
-        f"{PROG}: login: timed out waiting for 'claude setup-token'; {_MANUAL_HINT}"
-    ),
-    setup_token_runner.NO_URL: (
-        f"{PROG}: login: 'claude setup-token' showed no login URL; {_MANUAL_HINT}"
-    ),
-    setup_token_runner.NO_TOKEN: (
-        f"{PROG}: login: 'claude setup-token' gave no usable token; {_MANUAL_HINT}"
-    ),
-    setup_token_runner.FAILED: f"{PROG}: login: 'claude setup-token' failed; {_MANUAL_HINT}",
-    setup_token_runner.TOO_MUCH_OUTPUT: (
-        f"{PROG}: login: 'claude setup-token' printed too much output; {_MANUAL_HINT}"
-    ),
-}
+LOGIN_TIMED_OUT = (
+    f"{PROG}: login: 'claude auth login' took too long and was stopped; {_MANUAL_HINT}"
+)
+LOGIN_NOT_LOGGED_IN = (
+    f"{PROG}: login: the Claude CLI is not logged in after 'claude auth login'; try again,"
+    f" {_MANUAL_HINT}"
+)
 LOGOUT_NO_ARGUMENTS = f"{PROG}: logout: takes no arguments"
+LOGOUT_CLI_FAILED = (
+    f"{PROG}: logout: 'claude auth logout' failed; run 'claude auth logout' as this user"
+)
 LOGGED_OUT = f"{PROG}: logged out"
 NOT_LOGGED_IN = f"{PROG}: not logged in"
 MAX_LOGIN_LINE_BYTES = 4096
@@ -495,9 +481,25 @@ stdin_isatty: Callable[[], bool] = _stdin_isatty
 stderr_isatty: Callable[[], bool] = _stderr_isatty
 read_hidden: Callable[[str], str] = getpass.getpass
 find_claude: Callable[[], str] = _find_claude
-setup_token_run: Callable[..., setup_token_runner.SetupTokenResult] = (
-    setup_token_runner.run_setup_token
-)
+claude_auth_login: Callable[..., Any] = claude_auth.login
+claude_logged_in: Callable[..., Optional[bool]] = claude_auth.logged_in
+claude_auth_logout: Callable[..., bool] = claude_auth.logout
+
+
+def _cli_login_present() -> bool:
+    """True when the Claude CLI login file of this user (passwd home) is a
+    regular file (``lstat`` only: never opened, never read; no process)."""
+    try:
+        home = launcher.passwd_home(os.geteuid())
+        if not os.path.isabs(home):
+            return False
+        mode = os.lstat(os.path.join(home, doctor.CLAUDE_CREDENTIALS_REL)).st_mode
+    except (OSError, KeyError, TypeError, ValueError, launcher.LaunchError):
+        return False
+    return stat.S_ISREG(mode)
+
+
+cli_login_present: Callable[[], bool] = _cli_login_present
 
 
 def _fail(message: str) -> None:
@@ -545,14 +547,6 @@ def _read_token_line() -> str:
 _NO_ARGS_SETTINGS = {"allow_extra_args": True, "ignore_unknown_options": True}
 
 
-class _CodeReadError(Exception):
-    """The authorization code could not be read (``cancelled``: EOF)."""
-
-    def __init__(self, cancelled: bool) -> None:
-        super().__init__("code not read")
-        self.cancelled = cancelled
-
-
 def _save(token: str) -> None:
     try:
         provider_token.save_token(token)
@@ -561,72 +555,70 @@ def _save(token: str) -> None:
     typer.echo(LOGIN_SAVED, color=False)
 
 
-def _login_one_step() -> None:
-    """Run ``claude setup-token`` on a pty and store the token it prints.
-
-    Only the fixed :data:`LOGIN_OPEN_URL` line and the login URL found by the
-    parser are shown; nothing else ``claude`` prints is ever shown. The code
-    is read without echo; the token is only handed to the token store.
-    """
+def _claude_or_none() -> Optional[str]:
+    """The ``claude`` of :data:`find_claude` when it is an absolute path, else None."""
     try:
         claude = find_claude()
     except (launcher.LaunchError, OSError):
-        _fail(LOGIN_NO_CLAUDE)
+        return None
     if not isinstance(claude, str) or not os.path.isabs(claude):
+        return None
+    return claude
+
+
+def _login_cli() -> None:
+    """Hand the terminal to ``claude auth login``, then check the result.
+
+    ``ostack-agent`` shows one fixed line, never reads what ``claude``
+    prints and never sees the code or a token: the Claude CLI stores its own
+    login. Success needs exit status 0 of ``claude auth login`` and
+    ``loggedIn`` true from ``claude auth status`` afterwards;
+    then a token stored earlier by ``login --manual`` (which would take
+    precedence over the CLI login) is removed.
+    """
+    claude = _claude_or_none()
+    if claude is None:
         _fail(LOGIN_NO_CLAUDE)
-    read_error: List[_CodeReadError] = []
-
-    def on_url(url: str) -> None:
-        typer.echo(LOGIN_OPEN_URL, err=True, color=False)
-        typer.echo(url, err=True, color=False)
-
-    def read_code() -> str:
-        try:
-            code = _read_hidden_strict(LOGIN_CODE_PROMPT).strip()
-            typer.echo(LOGIN_FINISHING, err=True, color=False)
-            return code
-        except EOFError:
-            read_error.append(_CodeReadError(cancelled=True))
-        except (OSError, ValueError, UnicodeError, getpass.GetPassWarning):
-            read_error.append(_CodeReadError(cancelled=False))
-        raise read_error[-1]
-
+    env = claude_auth.auth_env(os.environ)
+    typer.echo(LOGIN_START, err=True, color=False)
     try:
-        result = setup_token_run(
-            claude,
-            launcher.launch_env(os.environ),
-            on_url,
-            read_code,
-            timeout_s=LOGIN_TIMEOUT_S,
-        )
+        result = claude_auth_login(claude, env)
     except KeyboardInterrupt:
-        _fail(LOGIN_CANCELLED)
+        result = claude_auth.CANCELLED
     except (TypeError, ValueError):
-        _fail(LOGIN_RUN_ERROR)
-    outcome = result.outcome
-    if outcome == setup_token_runner.OK:
-        token = result.token
-        if token is None:
-            _fail(LOGIN_OUTCOME_MESSAGES[setup_token_runner.NO_TOKEN])
-        _save(token)
-        return
-    if read_error:
-        _fail(LOGIN_CANCELLED if read_error[-1].cancelled else LOGIN_READ_FAILED)
-    if outcome == setup_token_runner.CANCELLED:
+        _fail(LOGIN_NO_CLAUDE)
+    if result == claude_auth.CANCELLED:
         _fail(LOGIN_CANCELLED)
-    _fail(LOGIN_OUTCOME_MESSAGES.get(outcome, LOGIN_OUTCOME_MESSAGES[setup_token_runner.FAILED]))
+    if result == claude_auth.TIMED_OUT:
+        _fail(LOGIN_TIMED_OUT)
+    if result != 0:
+        _fail(LOGIN_NOT_LOGGED_IN)
+    try:
+        state = claude_logged_in(claude, env)
+    except (TypeError, ValueError):
+        state = None
+    if state is not True:
+        _fail(LOGIN_NOT_LOGGED_IN)
+    try:
+        removed = provider_token.remove_token()
+    except provider_token.TokenError as exc:
+        _fail(f"{PROG}: {exc}")
+    if removed:
+        typer.echo(LOGIN_TOKEN_REPLACED, err=True, color=False)
+    typer.echo(LOGIN_CLI_SAVED, color=False)
 
 
 @app.command("login", context_settings=_NO_ARGS_SETTINGS)
 def login(ctx: typer.Context) -> None:
-    """Log in to the Claude provider in one step and store the token.
+    """Log in to the Claude provider.
 
-    With stdin and stderr on a terminal it runs 'claude setup-token', shows
-    the login URL, asks for the authorization code without echo (up to 10
-    minutes in total) and stores the token that 'claude setup-token' prints.
-    Otherwise (pipe, script) it reads one token line from stdin. The token is
-    kept in ~/.config/ostack-agent/provider-token (mode 0600) and is never
-    printed. Needs no config.yaml.
+    With stdin and stderr on a terminal it hands the terminal to 'claude
+    auth login' (the Claude CLI shows its sign-in URL, asks for the code and
+    stores its own login; up to 15 minutes), then checks 'claude auth
+    status'. A token stored earlier with --manual is removed then, so the
+    CLI login is used. Otherwise (pipe, script) it reads one token line from
+    stdin and keeps it in ~/.config/ostack-agent/provider-token (mode 0600),
+    never printed. Needs no config.yaml.
 
     --manual: paste a token made by 'claude setup-token' by hand (hidden on
     a terminal, else one stdin line). Takes no other argument (a token given
@@ -639,7 +631,7 @@ def login(ctx: typer.Context) -> None:
         raise typer.Exit(code=cli.USAGE_EXIT)
     cli.refuse_nested_session(PROG)
     if not ctx.args and stdin_isatty() and stderr_isatty():
-        _login_one_step()
+        _login_cli()
         return
     try:
         if stdin_isatty():
@@ -659,14 +651,22 @@ def login(ctx: typer.Context) -> None:
 
 @app.command("logout", context_settings=_NO_ARGS_SETTINGS)
 def logout(ctx: typer.Context) -> None:
-    """Remove the stored provider token. Needs no config.yaml. Takes no arguments."""
+    """Remove the stored provider token and log the Claude CLI out
+    ('claude auth logout'). Needs no config.yaml. Takes no arguments."""
     _refuse_arguments(ctx, LOGOUT_NO_ARGUMENTS)
     cli.refuse_nested_session(PROG)
     try:
         removed = provider_token.remove_token()
     except provider_token.TokenError as exc:
         _fail(f"{PROG}: {exc}")
-    typer.echo(LOGGED_OUT if removed else NOT_LOGGED_IN, color=False)
+    cli_out = False
+    claude = _claude_or_none() if cli_login_present() else None
+    if claude is not None:
+        env = claude_auth.auth_env(os.environ)
+        if not claude_auth_logout(claude, env):
+            _fail(LOGOUT_CLI_FAILED)
+        cli_out = True
+    typer.echo(LOGGED_OUT if removed or cli_out else NOT_LOGGED_IN, color=False)
 
 
 STATUS_NO_ARGUMENTS = f"{PROG}: status: takes no arguments"
@@ -681,6 +681,7 @@ STATUS_MODEL_NONE = "model: -"
 STATUS_KEY_ENV = "api_key_env: {name} ({state})"
 STATUS_KEY_ENV_NONE = "api_key_env: - (not configured)"
 STATUS_LOGGED_IN = "login: logged in"
+STATUS_LOGGED_IN_CLI = "login: logged in (Claude CLI login)"
 STATUS_NOT_LOGGED_IN = f"login: not logged in (run '{PROG} login')"
 STATUS_TOKEN_UNUSABLE = f"login: stored token unusable (run '{PROG} logout' and '{PROG} login')"
 
@@ -735,7 +736,12 @@ def status_lines(environ: Mapping[str, str]) -> Tuple[int, List[str]]:
     else:
         if token is not None and len(token) >= agent_app.MIN_SCRUB_CHARS:
             secrets.append(token)
-        lines.append(STATUS_NOT_LOGGED_IN if token is None else STATUS_LOGGED_IN)
+        if token is not None:
+            lines.append(STATUS_LOGGED_IN)
+        elif cli_login_present():
+            lines.append(STATUS_LOGGED_IN_CLI)
+        else:
+            lines.append(STATUS_NOT_LOGGED_IN)
     secrets.sort(key=len, reverse=True)
     return code, shown_lines(lines, secrets)
 
@@ -756,8 +762,9 @@ def shown_lines(lines: Sequence[str], secrets: Sequence[str] = ()) -> List[str]:
 def status(ctx: typer.Context) -> None:
     """Show the provider, the model and the login state.
 
-    Reads config.yaml and the stored token file only: it runs no process
-    (claude is not asked whether the token still works) and writes nothing.
+    Reads config.yaml, the stored token file and whether the Claude CLI
+    login file exists (lstat only): it runs no process (claude is not asked
+    whether the login still works) and writes nothing.
     The token, the provider key, base_url and file paths are never printed;
     for openai-compat only the name of agent.api_key_env and whether it is
     set. Exit code 0, or 1 when config.yaml or the stored token cannot be

@@ -50,7 +50,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_cli, "stderr_isatty", lambda: False)
     # The one-step flow is never reached by these paste-flow tests.
     monkeypatch.setattr(agent_cli, "find_claude", _fail_hard)
-    monkeypatch.setattr(agent_cli, "setup_token_run", _fail_hard)
+    monkeypatch.setattr(agent_cli, "claude_auth_login", _fail_hard)
     monkeypatch.setattr(agent_cli, "read_hidden", _fail_hard)
     return h
 
@@ -399,8 +399,9 @@ def test_login_help_mentions_manual(home):
     result = runner.invoke(agent_cli.app, ["login", "--help"])
     assert result.exit_code == 0
     assert "--manual" in result.stdout
-    assert "claude setup-token" in result.stdout
-    assert "one step" in result.stdout
+    flat = " ".join(result.stdout.split())
+    assert "claude auth login" in flat
+    assert "claude setup-token" in flat
     assert _tree(home) == []
 
 

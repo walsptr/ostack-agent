@@ -169,8 +169,8 @@ def secret_env_names(environ: Mapping[str, str]) -> List[str]:
 def child_env_copy(env: object) -> Dict[str, str]:
     """Copy of ``env`` for a child process, checked to map ``str`` to ``str``.
 
-    Shared by every runner that starts ``claude`` (the claude-code process
-    runner and the ``claude setup-token`` pty runner): the copy is made once and only the copy is
+    Used by the runner that starts ``claude`` (the claude-code process
+    runner): the copy is made once and only the copy is
     checked and used, so a Mapping that answers differently on a later access
     cannot slip a value past the check. ``TypeError`` with a fixed message
     (never a key or value) when ``env`` is not such a mapping. The caller

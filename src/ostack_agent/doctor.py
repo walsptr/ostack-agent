@@ -333,14 +333,15 @@ PROVIDER_CLI_BAD = (
 )
 PROVIDER_CLI_BROKEN = "Claude CLI --version failed, timed out or printed no version; reinstall it"
 PROVIDER_CLI_STORED_LOGIN = (
-    "provider CLI: installed (version {version}); logged in with 'ostack-agent login'"
+    "provider CLI: installed (version {version}); logged in with a token of"
+    " 'ostack-agent login --manual'"
 )
 PROVIDER_CLI_STORED_UNUSABLE = (
     "the stored provider token is unusable; run 'ostack-agent logout' and 'ostack-agent login'"
 )
 PROVIDER_CLI_NO_LOGIN = (
     "Claude CLI {version} is not logged in; run 'ostack-agent login' as the agent user "
-    "(or run 'claude' once and log in)"
+    "(it runs 'claude auth login')"
 )
 PROVIDER_CLI_LOGIN_ODD = (
     "Claude CLI {version}: its login file is a symlink, not a regular file "

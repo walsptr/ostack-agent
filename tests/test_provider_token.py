@@ -701,14 +701,12 @@ def test_only_agent_cli_and_agent_app_import_the_store():
     # ssh_writer: shares only the passwd home lookup (R3-22b).
     # audit: shares only the passwd home lookup (M5.4 item 1a).
     # doctor: only load_token for the provider-cli login state (R4-4).
-    # setup_token: only valid_token for the parsed token (M5.5 R4-a1).
     assert sorted(importers) == [
         "agent_app.py",
         "agent_cli.py",
         "audit.py",
         "config_writer.py",
         "doctor.py",
-        "setup_token.py",
         "ssh_writer.py",
     ]
 

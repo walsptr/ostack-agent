@@ -39,8 +39,7 @@ src/ostack_agent/          Python package, two entry points (below)
   claude_runner.py         runs `claude -p` stream-json (fixed argv, stdin question, deadline/cancel watchdog, always reaped)
   export.py                file writer of `/export` and TUI `/copy FILE.md`: new .md, O_EXCL|O_NOFOLLOW, mode 0600
   provider_token.py        the other file writer: provider token in ~/.config/ostack-agent (passwd home, 0700/0600, atomic, stdlib)
-  setup_token.py           pure parser of `claude setup-token` output: `render_screen`/`screen_text` (R5-1b: replay the bytes on a bounded virtual terminal (CSI cursor moves/erases, ESC 7/8/M/D/E/c, wide chars, <= `MAX_SCREEN_ROWS`, else None) and return the visible screen text; the runner searches only that text), `find_screen_token` (`find_token` + every `sk-ant-` line ends with the token as its last word), `stream_agrees` (every `sk-ant-` run of `clean_output` of the raw stream is a prefix of the screen token), `clean_output` (bytes <= 256 KiB, SGR and OSC (OSC 8 keeps its visible text)/DCS/SOS/PM/APC leave nothing; every other escape (CSI with a final other than `m` or none, two-char `ESC` 0x30-0x7E, nF like `ESC ( B`, broken `ESC`, 8-bit CSI), BS and other C1 controls = one soft `\n` that merges adjacent gap chars and line breaks (never a blank line inside a value); a soft break after a value char (last visible non-gap char before it an ASCII token/URL char) followed by ANY visible non-gap char (value char, frame, `é`, `!`, U+FFFD, ...; gaps ignored, no real line break between, SGR/strings not counted) gets the fixed `SPLIT_MARK` U+FFFD before its `\n`, so a value cut by an escape is refused (not a token end/URL delimiter); a real line break or text end after it = no mark; invalid UTF-8 also decodes to U+FFFD (harmless: only refuses); outside escapes TAB -> space and VT/FF/NEL/U+2028/U+2029 -> `\n` so words never join, linear), `find_login_url` (one https URL on an exact `LOGIN_URL_HOSTS` host, every candidate wrap-checked first (wrapped = None), then ending at text end/ASCII whitespace/non-URL printable ASCII, else ignored, never cut), `find_token` (one `sk-ant-` token passing `provider_token.valid_token`; a wrapped candidate = None, then the end rule: after optional zero-width chars the next char must be text end, ASCII whitespace, non-token printable ASCII, a `FRAME_CHARS` char or a visible `GAP_CHARS` char, never a token char; anything else (U+200C, U+00AD, `é`, controls, ...) = None); wrapped = followed by optional `GAP_CHARS` (space, tab, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000, zero-width U+200B, U+2060, U+FEFF) then `\n` or a `FRAME_CHARS` char (box drawing U+2500-U+257F, block elements U+2580-U+259F, arrows U+2190-U+21FF, ASCII `|` `+`; never `-`/`=`/`_`), and the next line, stripped of gap+frame chars at both ends (or of spaces/tabs/box drawing only: either match refuses), is non-empty, all token (resp. URL) characters and does not start with `sk-ant-` (resp. `https://`), a one-word next line included (fail closed), each line looked at once (linear); fail closed to None, never raises, no I/O/process/socket
-  setup_token_runner.py    runs `claude setup-token` on its own pty (R5-1b: URL/token from `setup_token.screen_text` of the whole buffer; token = `find_screen_token`, not on the screen before the code, not in the code, `stream_agrees`; a `CODE_REFUSED_TEXTS` text appearing after the code = outcome `code_refused` at once; deadline cut to `AFTER_CODE_TIMEOUT_S` 120 s after the code) (stdlib `os.openpty`, fixed 50x1000 window, echo off, argv exactly `[<abs claude path>, "setup-token"]`, no shell, `cwd /`, new session, env = one `launcher.child_env_copy` with `SECRET_ENV_VARS` refused like `claude_runner`): `setup_token.find_login_url` -> `on_url` once -> `read_code` -> code (1..512 printable ASCII, no space, no `sk-ant-`) + `\r` written to the pty (pending output drained first, screen before the code kept) -> token by the R5-1b rules above (rescan only on new bytes, at EOF and after the grace time); `SetupTokenResult` (`outcome` ok/no_url/no_token/invalid_code/code_refused/timeout/cancelled/failed/too_much_output, `token` only for ok, never in repr); total deadline (also checked after `read_code`; exit-status wait after EOF <= min(`KILL_WAIT_S`, time left), past it = timeout), output > `MAX_SCAN_BYTES` refused, `KeyboardInterrupt` = cancelled (also during shutdown); leader exit seen without reaping (`os.waitid` `WNOWAIT`), then group SIGTERM then group SIGKILL (also when the leader exited on its own; `killpg` ESRCH/EPERM -> leader only), only then reaped, never `killpg` after reap, pty fds closed, buffer zeroed; never prints/logs/writes; used by `ostack-agent login` (one-step flow, hook `agent_cli.setup_token_run`)
+  claude_auth.py           R5-1c: the Claude CLI's own login for `ostack-agent login`/`logout`: `login` = `[<abs claude>, "auth", "login"]` on the caller's terminal (stdio inherited, output never read, no shell, `cwd /`, env `auth_env` = `launch_env` minus `CLAUDE_CODE_OAUTH_TOKEN`, 900 s, Ctrl-C/timeout -> child ended and waited for), `logged_in` = `claude auth status` JSON `loggedIn` bool (stdin /dev/null, stderr discarded, <= 64 KiB, 30 s, else None = fail closed), `logout` = `claude auth logout` rc 0; never raises for the child (claude setup-token pty scraping removed: the CLI's Ink screen could not be parsed reliably)
   tripleo_inventory.py     pure: TripleO `ansible-inventory --list` JSON -> config.yaml text (no I/O)
   config_writer.py         third file writer: `python -I -m ostack_agent.config_writer preview|write|check` (stdin inventory, ~/.config/ostack-agent/config.yaml, passwd home, 0600, atomic, --force backup, identical bytes = `unchanged` (no write); `check` read-only prints absent/unchanged/differs; not a console script)
   ssh_trust.py             pure: node ed25519 host keys -> known_hosts merge + managed ~/.ssh/config block (no I/O)
@@ -76,19 +75,21 @@ tests/fixtures/<platform>/ captured sample outputs/logs, scrubbed
 Entry points: `ostack-agent` is the agent application (no arguments or
 `chat` = interactive session, `ask` = one question, `eval` = score the agent
 on recorded fixture scenarios without running any tool, `login`/`logout` =
-store/remove the provider token without reading `config.yaml` (`login` with
-stdin and stderr on a terminal and no argument = one step: the claude of
-`launcher.find_claude` (shared with `preflight`: passwd-home
-`~/.local/bin/claude`, else `PATH` of `launch_env`) runs `setup-token`
-through `setup_token_runner.run_setup_token` (env `launch_env(os.environ)`,
-600 s), only a fixed line + the parsed URL shown, code read without echo,
-each non-ok outcome one fixed line naming `login --manual`, exit 1;
-`login --manual` or a non-terminal stdin = the paste flow, no process;
-`logout` runs no process), `status` = provider, model and login
-state from `config.yaml` and the token file, no process, no write, never a
+provider login without reading `config.yaml` (`login` with stdin and stderr
+on a terminal and no argument = the claude of `launcher.find_claude`
+(shared with `preflight`: passwd-home `~/.local/bin/claude`, else `PATH`)
+runs `claude auth login` on the terminal through `claude_auth.login` (one
+fixed line first, its output never read), success only when `claude auth
+status` says `loggedIn` true, then a `--manual` token file is removed;
+failures one fixed line naming `login --manual`, exit 1; `login --manual`
+or a non-terminal stdin = the paste flow into the token file, no process;
+`logout` removes the token file and, when the CLI login file exists, runs
+`claude auth logout`), `status` = provider, model and login
+state from `config.yaml`, the token file and an `lstat` of
+`~/.claude/.credentials.json`, no process, no write, never a
 secret or path, `doctor` = installation checks (config, `clouds.yaml`,
 cloud authentication, reader credential expiry and role class, runtime profile, RHOSP
-nodes answer the wrapper `version` over ssh, Claude CLI version and login (the `ostack-agent login` token first),
+nodes answer the wrapper `version` over ssh, Claude CLI version and login (the `login --manual` token first, else the CLI login file),
 `overcloudrc` and sudo isolation, extras, `C.UTF-8` locale for the install
 scripts; PASS/WARN/FAIL lines or `--json`,
 exit 1 on FAIL), only the fixed `<venv bin>/ostack info quota` and
@@ -115,7 +116,7 @@ entry point (`ostack chat`/`ask`, `ostack-agent` with or without
 exits 1 before reading the config when `OSTACK_AGENT_SESSION` or `CLAUDECODE`
 is set; the tool commands are not affected. Read
 tool modules must never import `agent_cli`, `agent_app`, `agent/`,
-`providers/`, `tui/`, `export`, `provider_token`, `setup_token`, `setup_token_runner`, `config_writer`,
+`providers/`, `tui/`, `export`, `provider_token`, `claude_auth`, `config_writer`,
 `ssh_writer`, `doctor` nor `audit`.
 
 `ostack` CLI surface (skills only ever call these):

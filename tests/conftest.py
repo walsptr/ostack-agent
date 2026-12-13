@@ -9,9 +9,11 @@ also replaced by one that finds nothing, so a test calling ``detect`` without
 
 The ``ostack chat`` / ``ostack ask`` launch hooks are replaced by ones that
 fail hard, so no test can ever start a real ``claude``; tests that need a
-launch install recording fakes. The same holds for the ``claude
-setup-token`` runner of ``ostack-agent login`` (``agent_cli.setup_token_run``);
-only the explicit fake-claude login tests install the real runner.
+launch install recording fakes. The same holds for the ``claude auth``
+hooks of ``ostack-agent login``/``logout`` (``agent_cli.claude_auth_login``,
+``claude_logged_in``, ``claude_auth_logout``); only the explicit
+fake-claude tests of ``claude_auth`` start a (fake) claude. The Claude CLI
+login file is reported absent (``agent_cli.cli_login_present``).
 
 The ``ostack os`` runners (in-process python-openstackclient and
 subprocess) and binary resolver are replaced by ones that fail hard, so no
@@ -54,7 +56,7 @@ from typing import Dict, Optional, Tuple
 
 import pytest
 
-from ostack_agent import agent_app, agent_cli, cli, launcher, provider_token
+from ostack_agent import agent_app, agent_cli, claude_auth, cli, launcher, provider_token
 from ostack_agent import detect as platform_detect
 from ostack_agent.audit import AuditLog
 from ostack_agent.detect import Detection
@@ -81,7 +83,11 @@ def _no_claude_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "launcher_exec", _no_real_claude)
     monkeypatch.setattr(cli, "launcher_run", _no_real_claude)
     monkeypatch.setattr(agent_app, "claude_popen", _no_real_claude)
-    monkeypatch.setattr(agent_cli, "setup_token_run", _no_real_claude)
+    monkeypatch.setattr(agent_cli, "claude_auth_login", _no_real_claude)
+    monkeypatch.setattr(agent_cli, "claude_logged_in", _no_real_claude)
+    monkeypatch.setattr(agent_cli, "claude_auth_logout", _no_real_claude)
+    monkeypatch.setattr(claude_auth, "popen", _no_real_claude)
+    monkeypatch.setattr(agent_cli, "cli_login_present", lambda: False)
 
 
 @pytest.fixture(autouse=True)

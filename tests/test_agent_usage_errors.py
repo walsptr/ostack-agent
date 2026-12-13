@@ -349,7 +349,7 @@ def test_valid_call_inside_session_hits_the_guard(recorded, monkeypatch, marker,
 
 def _login_section() -> str:
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    start = text.index("### `ostack-agent login` / `ostack-agent logout` (provider token)")
+    start = text.index("### `ostack-agent login` / `ostack-agent logout` (provider login)")
     end = text.index("\n### ", start + 1)
     return " ".join(text[start:end].split())
 
@@ -357,7 +357,7 @@ def _login_section() -> str:
 def test_readme_login_owner_and_storage():
     section = _login_section()
     assert "**Whose login this is.**" in section
-    assert "Claude account of the operator who runs `claude setup-token`" in section
+    assert "Claude account of the operator who logs in (`claude auth login`" in section
     assert "per OS user, only for the `ostack-agent` user" in section
     assert "`~/.config/ostack-agent/provider-token` with mode `600`" in section
 
