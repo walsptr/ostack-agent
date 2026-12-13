@@ -40,7 +40,7 @@ from ostack_agent.osc_inprocess import BAD_REGION_MESSAGE, UNEXPECTED_MESSAGE, r
 from ostack_agent.output import MAX_CELL_LEN, MAX_VALUE_LEN
 from ostack_agent.readonly import HTTP_GUARD_REFUSED, OPENSTACK_COMMANDS, ReadOnlyViolation
 from tests.osc_pin import use_clouds_home
-from tests.test_http_guard import NOVA, TOKEN_URL, FakeTransport
+from tests.test_http_guard import KEYSTONE, NOVA, TOKEN_URL, FakeTransport
 from tests.test_osc_inprocess import SERVERS_JSON, make_base
 from tests.test_osc_inprocess import Recorder as InprocRecorder
 
@@ -744,3 +744,301 @@ def test_help_403_line_is_role_neutral() -> None:
     assert "A 403 means the cloud policy denies this to the current credential;" in tail
     assert "it is not retried." in tail
     assert "reader role" not in " ".join(os_commands_help().split())
+
+
+# --------------------------------------------------------------------------
+# endpoint list / catalog list (R4-13): map an API VIP to its service
+# --------------------------------------------------------------------------
+
+_ENDPOINTS = (FIXTURES / "endpoint_list.json").read_bytes()
+_CATALOG = (FIXTURES / "catalog_list.json").read_bytes()
+_EP_SECRETS = ("FakeEpPass7", "FakeEpTok8", "FakeEpPass9")
+_LONG_URL = (
+    "http://overcloud.internalapi.example.test:8776/v3/%(tenant_id)s/with/a/long/path/segment"
+)
+
+
+def _assert_no_ep_secret(result: Any) -> None:
+    for secret in _EP_SECRETS:
+        assert secret not in result.output, secret
+
+
+@pytest.mark.parametrize("config", [CONFIG, CONFIG_DEFAULT], ids=["openstack_cli", "inprocess"])
+def test_endpoint_list_text_shows_urls_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, _ENDPOINTS, config=config)
+    result = _invoke("endpoint", "list")
+    assert result.exit_code == 0, result.output
+    if config == CONFIG:
+        assert fake.calls[0][0] == [BIN, "endpoint", "list", "-f", "json"]
+    else:
+        assert fake.inproc_calls[0][0] == ["endpoint", "list"]
+    lines = result.stdout.splitlines()
+    assert lines[0].split() == [
+        "ID",
+        "Region",
+        "Service",
+        "Name",
+        "Service",
+        "Type",
+        "Enabled",
+        "Interface",
+        "URL",
+    ]
+    assert len(lines) == 6
+    assert "http://192.0.2.10:8774/v2.1" in lines[1]
+    assert "https://overcloud.example.test:13774/v2.1" in lines[2]
+    # A URL longer than the cell limit is shown whole (URL is a full column).
+    assert len(_LONG_URL) > MAX_CELL_LEN
+    assert _LONG_URL in lines[3]
+    assert "http://ops:***@192.0.2.11:8080/v1" in lines[4]
+    assert "?token=***&password=***" in lines[5]
+    _assert_no_ep_secret(result)
+
+
+def test_endpoint_list_json_redacted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path, monkeypatch, _ENDPOINTS)
+    result = _invoke("endpoint", "list", "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert [row["URL"] for row in data] == [
+        "http://192.0.2.10:8774/v2.1",
+        "https://overcloud.example.test:13774/v2.1",
+        _LONG_URL,
+        "http://ops:***@192.0.2.11:8080/v1",
+        "https://overcloud.example.test:13004/v1?token=***&password=***",
+    ]
+    assert data[0]["Service Type"] == "compute"
+    _assert_no_ep_secret(result)
+
+
+@pytest.mark.parametrize("config", [CONFIG, CONFIG_DEFAULT], ids=["openstack_cli", "inprocess"])
+def test_catalog_list_text_one_row_per_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str
+) -> None:
+    fake = _setup(tmp_path, monkeypatch, _CATALOG, config=config)
+    result = _invoke("catalog", "list")
+    assert result.exit_code == 0, result.output
+    if config == CONFIG:
+        assert fake.calls[0][0] == [BIN, "catalog", "list", "-f", "json"]
+    else:
+        assert fake.inproc_calls[0][0] == ["catalog", "list"]
+    lines = result.stdout.splitlines()
+    assert lines[0].split() == ["Name", "Type", "Endpoints"]
+    assert lines[1].split() == [
+        "nova",
+        "compute",
+        "public=https://overcloud.example.test:13774/v2.1",
+        "internal=http://192.0.2.10:8774/v2.1",
+        "admin=http://192.0.2.12:8774/v2.1",
+    ]
+    assert lines[2].split() == ["swift", "object-store", "admin=http://ops:***@192.0.2.11:8080/v1"]
+    assert lines[3].split() == [
+        "heat",
+        "orchestration",
+        "public=https://overcloud.example.test:13004/v1?token=***&password=***",
+    ]
+    assert len(lines) == 4
+    # The endpoint and region IDs are only in --json.
+    assert "0a1b2c3d4e5f40718293a4b5c6d7e8f0" not in result.stdout
+    _assert_no_ep_secret(result)
+
+
+def test_catalog_list_json_keeps_every_field_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, monkeypatch, _CATALOG)
+    result = _invoke("catalog", "list", "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert [item["Name"] for item in data] == ["nova", "swift", "heat"]
+    nova = data[0]["Endpoints"]
+    assert {e["interface"]: e["url"] for e in nova} == {
+        "internal": "http://192.0.2.10:8774/v2.1",
+        "admin": "http://192.0.2.12:8774/v2.1",
+        "public": "https://overcloud.example.test:13774/v2.1",
+    }
+    assert set(nova[0]) == {"id", "interface", "region", "region_id", "url"}
+    assert data[1]["Endpoints"][0]["url"] == "http://ops:***@192.0.2.11:8080/v1"
+    assert data[2]["Endpoints"][0]["url"].endswith("?token=***&password=***")
+    _assert_no_ep_secret(result)
+
+
+def test_catalog_list_other_interface_names_sorted_after_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoints = [
+        {"interface": name, "url": f"https://{name}.example.test"}
+        for name in ("zeta", "admin", "alpha", "public", "internal")
+    ]
+    _setup(tmp_path, monkeypatch, [{"Name": "x", "Type": "y", "Endpoints": endpoints}])
+    row = _invoke("catalog", "list").stdout.splitlines()[1]
+    assert [cell.split("=", 1)[0] for cell in row.split()[2:]] == [
+        "public",
+        "internal",
+        "admin",
+        "alpha",
+        "zeta",
+    ]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [{"Name": "nova", "Type": "compute", "Endpoints": "not-a-list"}],
+        [{"Name": "nova", "Type": "compute", "Endpoints": [{"interface": "public"}]}],
+        [{"Name": "nova", "Type": "compute", "Endpoints": [{"interface": 1, "url": "u"}]}],
+        [{"Name": "nova", "Type": "compute", "Endpoints": ["x"]}],
+        [{"Name": "nova", "Type": "compute"}],
+    ],
+)
+def test_catalog_list_unexpected_endpoints_use_generic_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: Any
+) -> None:
+    _setup(tmp_path, monkeypatch, data)
+    result = _invoke("catalog", "list")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0].split() == list(data[0])
+
+
+def test_catalog_flattening_only_for_catalog_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, monkeypatch, _CATALOG)
+    lines = _invoke("server", "list").stdout.splitlines()
+    assert lines[0].split() == ["Name", "Type", "Endpoints"]
+    assert "id=0a1b2c3d4e5f40718293a4b5c6d7e8f0" in lines[1]
+
+
+def test_endpoint_and_catalog_lists_stay_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [{"ID": f"e{i:03d}", "URL": f"https://192.0.2.{i % 250}:13000/v3"} for i in range(100)]
+    _setup(tmp_path, monkeypatch, rows)
+    lines = _invoke("endpoint", "list").stdout.splitlines()
+    assert len(lines) == OS_MAX_ROWS + 1
+    assert lines[-1] == f"... {100 - (OS_MAX_ROWS - 1)} more"
+    services = [
+        {"Name": f"s{i:03d}", "Type": "t", "Endpoints": [{"interface": "public", "url": "u"}]}
+        for i in range(600)
+    ]
+    _setup(tmp_path, monkeypatch, services)
+    lines = _invoke("catalog", "list").stdout.splitlines()
+    assert lines[0].split() == ["Name", "Type", "Endpoints"]
+    assert lines[-1] == cli.OS_LIST_NOT_READ_LINE
+    data = json.loads(_invoke("catalog", "list", "--json").stdout)
+    assert data["truncated"] is True and len(data["items"]) == 500
+    url = "https://overcloud.example.test:13000/" + "p" * 1000
+    _setup(tmp_path, monkeypatch, [{"ID": "e1", "URL": url}])
+    row = _invoke("endpoint", "list").stdout.splitlines()[1]
+    assert row.endswith("...")
+    assert len(row.split()[1]) == MAX_VALUE_LEN
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["endpoint", "show", "EchoMarkerZq7"],
+        ["catalog", "show", "EchoMarkerZq7"],
+        ["endpoint", "delete", "EchoMarkerZq7"],
+        ["endpoint", "set", "--url", "https://x.example.test", "EchoMarkerZq7"],
+        ["endpoint", "create", "EchoMarkerZq7", "public", "https://x.example.test"],
+        ["service", "list"],
+        ["region", "list"],
+        ["catalog", "list", "--os-token", "EchoMarkerZq7"],
+    ],
+)
+def test_endpoint_catalog_other_actions_refused_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: List[str]
+) -> None:
+    fake = _setup_default(tmp_path, monkeypatch, [])
+    result = _invoke(*args)
+    assert result.exit_code == ERROR_EXIT
+    assert fake.inproc_calls == [] and fake.calls == []
+    assert "EchoMarkerZq7" not in _single_stderr_line(result)
+
+
+ENDPOINTS_URL = KEYSTONE + "/v3/endpoints"
+SERVICE_URL = KEYSTONE + "/v3/services/s1"
+
+
+def _reading_shell(
+    transport: FakeTransport, rec: InprocRecorder, urls: Tuple[str, ...], output: bytes
+) -> type:
+    """Fake OpenStackShell: GET each of ``urls`` on its session, print ``output``."""
+
+    class Shell(make_base(transport, rec)):  # type: ignore[misc]
+        def take_action(self, argv: List[str]) -> int:
+            rec.took_action = True
+            for url in urls:
+                self.client_manager.session.request(url, "GET")
+            self.stdout.write(output.decode("utf-8"))
+            return 0
+
+    return Shell
+
+
+@E2E_WARNINGS
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_e2e_real_inprocess_endpoint_list_reads_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: List[str]
+) -> None:
+    fake = _setup_default(tmp_path, monkeypatch)
+    transport, rec = FakeTransport(), InprocRecorder()
+    base = _reading_shell(transport, rec, (ENDPOINTS_URL, SERVICE_URL), _ENDPOINTS)
+    _real_inprocess(monkeypatch, base)
+    result = _invoke("endpoint", "list", *extra)
+    assert result.exit_code == 0, result.output
+    assert rec.argv == [
+        "--os-cloud",
+        "lab-reader",
+        "--os-region-name",
+        "regionOne",
+        "endpoint",
+        "list",
+        "-f",
+        "json",
+    ]
+    assert transport.seen[0] == ("POST", TOKEN_URL)
+    assert ("GET", ENDPOINTS_URL) in transport.seen
+    assert ("GET", SERVICE_URL) in transport.seen
+    assert {method for method, _url in transport.seen} <= {"GET", "HEAD", "POST"}
+    assert transport.writes() == [("POST", TOKEN_URL)]
+    assert "http://192.0.2.10:8774/v2.1" in result.stdout
+    _assert_no_ep_secret(result)
+    assert fake.calls == [] and fake.resolves == 0
+
+
+@E2E_WARNINGS
+def test_e2e_real_inprocess_catalog_list_needs_only_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_default(tmp_path, monkeypatch)
+    transport, rec = FakeTransport(), InprocRecorder()
+    base = _reading_shell(transport, rec, (), _CATALOG)
+    _real_inprocess(monkeypatch, base)
+    result = _invoke("catalog", "list")
+    assert result.exit_code == 0, result.output
+    assert transport.writes() == [("POST", TOKEN_URL)]
+    assert all(method in ("GET", "HEAD") for method, url in transport.seen if url != TOKEN_URL)
+    assert "public=https://overcloud.example.test:13774/v2.1" in result.stdout
+    _assert_no_ep_secret(result)
+
+
+@E2E_WARNINGS
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+def test_e2e_real_inprocess_endpoint_write_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    _setup_default(tmp_path, monkeypatch)
+    transport, rec = FakeTransport(), InprocRecorder()
+    url = ENDPOINTS_URL + ("" if method == "POST" else "/e1")
+    base = make_base(transport, rec, requests=(("GET", ENDPOINTS_URL), (method, url)))
+    _real_inprocess(monkeypatch, base)
+    result = _invoke("endpoint", "list")
+    assert result.exit_code == ERROR_EXIT
+    assert result.stdout == ""
+    assert _single_stderr_line(result) == f"ostack: {HTTP_GUARD_REFUSED}"
+    assert transport.writes() == [("POST", TOKEN_URL)]
+    assert all(u != url for m, u in transport.seen if m == method)

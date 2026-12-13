@@ -1425,3 +1425,47 @@ def test_check_control_plane_answer_quotes_deciding_lines_first() -> None:
     _, _, inline = extract_code(answer)
     assert "stopped: ip-192.0.2.10" in inline
     assert code_errors(CP_SKILL.read_text(encoding="utf-8")) == []
+
+
+# R4-13: a stopped VIP is mapped to services with catalog list / endpoint list.
+_WRITE_ADVICE_WORDS = ("cleanup", "clean up", "restart", "enable", "pcs ", "move", "ban")
+
+
+def test_rhosp_vip_hint_maps_to_catalog_then_endpoint_list() -> None:
+    bullet = _rhosp_hint_bullet(_rhosp_hints_raw(), "A VIP is the pacemaker resource")
+    assert "`ip-<address>`" in bullet
+    catalog = bullet.index("`ostack os catalog list`")
+    endpoint = bullet.index("`ostack os endpoint list`")
+    assert catalog < endpoint
+    assert "a 403 there is a gap, not evidence" in bullet
+    assert "the match is Unknown unless the operator confirms" in bullet
+    assert "do not guess a service" in bullet
+    assert "bringing the VIP back is the operator's decision" in bullet
+    lowered = bullet.lower()
+    for word in _WRITE_ADVICE_WORDS:
+        assert word not in lowered, word
+    for span in ("ostack os catalog list", "ostack os endpoint list"):
+        assert validate_ostack_command(span) is None, span
+
+
+def test_rhosp_vip_failure_pattern_row() -> None:
+    text = RCA_REFERENCE.read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if line.startswith("| `stopped: ip-<address>`")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert "`ostack os catalog list`" in row and "`ostack os endpoint list`" in row
+    for word in _WRITE_ADVICE_WORDS:
+        assert word not in row.lower(), word
+
+
+def test_check_control_plane_points_vip_to_catalog_list() -> None:
+    text = CP_SKILL.read_text(encoding="utf-8")
+    blocks, _, _ = extract_code(text)
+    assert "ostack os catalog list" in [line.strip() for line in blocks]
+    flat = " ".join(text.split())
+    line = (
+        "A `stopped: ip-<address>` VIP: map it to services as in the openstack-rca rhosp reference"
+    )
+    assert line in flat
+    for word in _WRITE_ADVICE_WORDS:
+        assert word not in line.lower(), word

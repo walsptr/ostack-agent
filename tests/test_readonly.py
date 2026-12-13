@@ -426,6 +426,8 @@ ROADMAP_COMMANDS = (
     ("project", ("list", "show")),
     ("quota", ("show",)),
     ("limits", ("show",)),
+    ("endpoint", ("list",)),
+    ("catalog", ("list",)),
     ("resource provider", ("list", "show")),
     ("resource provider inventory", ("list", "show")),
     ("resource provider usage", ("show",)),
@@ -508,11 +510,9 @@ def test_openstack_every_table_pair_allowed(pair, extra) -> None:  # type: ignor
         # pairs removed from the old allowlist
         f"server migration list {SID}",
         "server migration show x y",
-        "endpoint list",
         "endpoint show e1",
         "service list",
         "service show s1",
-        "catalog list",
         "catalog show compute",
         # action outside the table for list-only / show-only resources
         "compute service show c1",
@@ -528,6 +528,62 @@ def test_openstack_every_table_pair_allowed(pair, extra) -> None:  # type: ignor
 def test_openstack_explicitly_denied_commands(cmd: str) -> None:
     with pytest.raises(ReadOnlyViolation):
         check_openstack_argv(_argv(cmd))
+
+
+# R4-13: endpoint list / catalog list map an API VIP to its service; only
+# list is allowed (no show), and nothing else of the identity catalog.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "endpoint list",
+        "endpoint list --long",
+        "endpoint list -f json",
+        "endpoint list --interface internal",
+        "endpoint list --service compute",
+        "catalog list",
+        "catalog list --long",
+        "catalog list -f json",
+    ],
+)
+def test_openstack_endpoint_and_catalog_list_allowed(cmd: str) -> None:
+    check_openstack_argv(_argv(cmd))
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "endpoint show EchoMarkerZq7",
+        "catalog show EchoMarkerZq7",
+        "endpoint create --region EchoMarkerZq7 compute public https://x.example.test",
+        "endpoint set --url https://x.example.test EchoMarkerZq7",
+        "endpoint delete EchoMarkerZq7",
+        "endpoint add project EchoMarkerZq7 p1",
+        "endpoint remove project EchoMarkerZq7 p1",
+        "endpoint group list",
+        "service list",
+        "service show EchoMarkerZq7",
+        "region list",
+        "region show EchoMarkerZq7",
+        "catalog list --os-token EchoMarkerZq7",
+        "catalog list --os-token=EchoMarkerZq7",
+        "endpoint list --os-auth-url https://EchoMarkerZq7.example.test",
+        "endpoint list --debug",
+        "--os-cloud EchoMarkerZq7 catalog list",
+        "catalog EchoMarkerZq7 list",
+    ],
+)
+def test_openstack_endpoint_and_catalog_others_denied_without_echo(cmd: str) -> None:
+    with pytest.raises(ReadOnlyViolation) as exc:
+        check_openstack_argv(_argv(cmd))
+    assert "EchoMarkerZq7" not in str(exc.value)
+
+
+def test_openstack_endpoint_and_catalog_are_list_only() -> None:
+    table = dict(readonly.OPENSTACK_COMMANDS)
+    assert table["endpoint"] == ("list",)
+    assert table["catalog"] == ("list",)
+    for absent in ("service", "region", "endpoint group"):
+        assert absent not in table
 
 
 @pytest.mark.parametrize("verb", sorted(readonly.OPENSTACK_FORBIDDEN_VERBS))

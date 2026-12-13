@@ -124,6 +124,14 @@ def test_core_commands_have_no_plugin(argv: List[str]) -> None:
     assert plugin_for(argv) is None
 
 
+@pytest.mark.parametrize("argv", [["endpoint", "list"], ["catalog", "list"]])
+def test_endpoint_and_catalog_list_are_core_commands(argv: List[str]) -> None:
+    # R4-13: python-openstackclient core (identity v3), no plugin probe.
+    assert argv in CORE_COMMANDS
+    assert plugin_for(argv) is None
+    assert plugin_for([*argv, "--long"]) is None
+
+
 @pytest.mark.parametrize(
     "argv",
     [[], ["resource"], ["resource", "list"], ["stacks", "list"], ["server", "stack"], ["Stack"]],

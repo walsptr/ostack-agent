@@ -122,7 +122,10 @@ ostack node <node> free
 ostack node <node> uptime
 ostack logs <service> --since 1h
 ostack logs <service> --since 30m --node <node>
+ostack os catalog list
 ```
+
+A `stopped: ip-<address>` VIP: map it to services as in the openstack-rca rhosp reference (Hints).
 
 - Compute services down or network agents not alive: the API view of the same problem; list the
   affected hosts.

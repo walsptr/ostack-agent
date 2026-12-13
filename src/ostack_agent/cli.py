@@ -1583,6 +1583,11 @@ OS_LIST_NOT_READ_LINE = (
     "(--limit, --marker, filters) or show one by ID or name"
 )
 _OS_RAW_ARGS = "ostack_os_raw_args"
+# List columns cut at MAX_VALUE_LEN instead of the shorter cell limit, so an
+# endpoint URL (scheme, host and port of an API VIP) is shown whole.
+OS_FULL_COLUMNS = ("URL", "Endpoints")
+# `catalog list` text: interfaces in this order, any other name after them.
+_CATALOG_INTERFACES = ("public", "internal", "admin")
 
 
 class _RawArgsCommand(TyperCommand):
@@ -1609,7 +1614,8 @@ def os_commands_help() -> str:
         "--json prints that JSON; otherwise a show result is printed as",
         f"key: value lines (at most {OS_MAX_RECORD_LINES}) and a list result as a table",
         f"(at most {OS_MAX_ROWS} rows). Global options (--os-*, --debug, ...) and",
-        "-f/--format are refused.",
+        "-f/--format are refused. The text of catalog list shows the endpoints of",
+        "each service as interface=url pairs.",
         "",
         f"A list returns at most {osc.OS_LIST_LIMIT} items; when more were read, --json",
         f'prints {{"items": [...], "truncated": true, "limit": {osc.OS_LIST_LIMIT}}} and the text',
@@ -1644,8 +1650,56 @@ def _os_key(key: Any) -> str:
     return truncate(one_line(str(key)), OS_MAX_KEY_LEN) or EMPTY
 
 
-def _os_text(data: Any) -> str:
-    """Compact text of an ``openstack -f json`` result; ValueError if unexpected."""
+def _catalog_endpoints(endpoints: Any) -> Optional[str]:
+    """``interface=url`` pairs of one ``catalog list`` service, or None.
+
+    None when the value is not a list of mappings with a string
+    ``interface`` and ``url`` (the generic table is used then).
+    """
+    if not isinstance(endpoints, list):
+        return None
+    pairs = []
+    for endpoint in endpoints:
+        if not isinstance(endpoint, Mapping):
+            return None
+        interface, url = endpoint.get("interface"), endpoint.get("url")
+        if not isinstance(interface, str) or not isinstance(url, str):
+            return None
+        pairs.append((interface, url))
+
+    def _rank(pair: Tuple[str, str]) -> Tuple[int, str]:
+        name = pair[0]
+        if name in _CATALOG_INTERFACES:
+            return (_CATALOG_INTERFACES.index(name), "")
+        return (len(_CATALOG_INTERFACES), name)
+
+    return " ".join(f"{interface}={url}" for interface, url in sorted(pairs, key=_rank))
+
+
+def _catalog_rows(data: List[Any]) -> Optional[List[Dict[str, Any]]]:
+    """``catalog list`` rows with the endpoints as one ``interface=url`` cell.
+
+    The JSON of ``catalog list`` has one item per service whose
+    ``Endpoints`` is a list of ``{id, interface, region, region_id, url}``;
+    as a generic cell the URLs would be cut away. None (generic table) for
+    any other shape; ``--json`` keeps every field.
+    """
+    rows = []
+    for item in data:
+        if not isinstance(item, Mapping):
+            return None
+        endpoints = _catalog_endpoints(item.get("Endpoints"))
+        if endpoints is None:
+            return None
+        rows.append({"Name": item.get("Name"), "Type": item.get("Type"), "Endpoints": endpoints})
+    return rows
+
+
+def _os_text(data: Any, catalog: bool = False) -> str:
+    """Compact text of an ``openstack -f json`` result; ValueError if unexpected.
+
+    ``catalog``: the result of ``catalog list`` (see :func:`_catalog_rows`).
+    """
     if isinstance(data, Mapping):
         if not data:
             return "(none)"
@@ -1656,15 +1710,18 @@ def _os_text(data: Any) -> str:
             return "(none)"
         if not all(isinstance(item, Mapping) for item in data):
             raise ValueError(OS_UNEXPECTED_OUTPUT)
+        flat = _catalog_rows(data) if catalog else None
+        if flat is not None:
+            data = flat
         rows = [{_os_key(key): value for key, value in item.items()} for item in data]
         columns = list(rows[0])
         if not columns:
             raise ValueError(OS_UNEXPECTED_OUTPUT)
-        return render_list(rows, columns, max_lines=OS_MAX_ROWS + 1)
+        return render_list(rows, columns, max_lines=OS_MAX_ROWS + 1, full_columns=OS_FULL_COLUMNS)
     raise ValueError(OS_UNEXPECTED_OUTPUT)
 
 
-def _os_output(data: Any, json_out: bool) -> str:
+def _os_output(data: Any, json_out: bool, catalog: bool = False) -> str:
     """Output of ``ostack os``; a list over ``osc.OS_LIST_LIMIT`` items is cut.
 
     Not cut: the JSON array or the table, unchanged. Cut (both paths): the
@@ -1674,11 +1731,11 @@ def _os_output(data: Any, json_out: bool) -> str:
     """
     limit = osc.OS_LIST_LIMIT
     if not isinstance(data, list) or len(data) <= limit:
-        return render_json(data) if json_out else _os_text(data)
+        return render_json(data) if json_out else _os_text(data, catalog)
     items = data[:limit]
     if json_out:
         return render_json({"items": items, "truncated": True, "limit": limit})
-    return _os_text(items) + "\n" + OS_LIST_NOT_READ_LINE
+    return _os_text(items, catalog) + "\n" + OS_LIST_NOT_READ_LINE
 
 
 @app.command(
@@ -1708,7 +1765,7 @@ def os_command(ctx: typer.Context) -> None:
             inprocess=osc_inprocess_runner,
             role_check=osc_role_check,
         )
-        text = _os_output(data, json_out)
+        text = _os_output(data, json_out, catalog=args[:2] == ["catalog", "list"])
     except (ConfigError, ReadOnlyViolation, osc.OscError, ValueError) as exc:
         _fail(str(exc))
     _emit(text)

@@ -2847,12 +2847,22 @@ ostack os <resource> <list|show> [args] [--json] [--long]
 
 Only the `<resource> <action>` pairs of the read-only guard table are
 accepted (`server list`, `server show`, `hypervisor list`, `volume show`,
-`resource provider usage show`, `stack event list`, ...). `ostack os --help`
+`resource provider usage show`, `stack event list`, `endpoint list`,
+`catalog list`, ...). `ostack os --help`
 prints the complete list, generated from the same table the guard uses;
 `ostack os` without arguments prints it too and exits 2. The command words
 must come first; per-command options and arguments follow
 (`ostack os server list --long --all-projects`,
 `ostack os port list --server <id>`).
+
+`endpoint list` and `catalog list` (list only: `endpoint show`, `catalog
+show`, `service list/show` and `region list` are refused) map an API VIP,
+for example a stopped pacemaker `ip-<address>` from `ostack cp-health`, to
+the services whose endpoint URLs use it. `catalog list` reads the service
+catalog of the reader token (no extra API request); `endpoint list` reads
+the Keystone endpoint API and may be refused (403) to a project reader by
+the cloud policy. Endpoint URLs are redacted like any other output
+(`https://user:***@...`, `?token=***`).
 
 Lists are bounded. A `list` result over 500 items is cut to the first 500
 (both paths): `--json` then prints `{"items": [...], "truncated": true,
@@ -2910,7 +2920,11 @@ paths the JSON is parsed strictly and redacted, and errors are classified the
 same way. Text output: a
 `show` result as `key: value` lines (all keys, at most 80 lines), a `list`
 result as a table whose columns are the keys of the first item (at most 40
-rows), `(none)` when empty; long values are cut. Any other shape prints
+rows), `(none)` when empty; long values are cut (a `URL` or `Endpoints`
+column at 300 characters, other cells at 60). The text of `catalog list`
+has one row per service with the columns `Name`, `Type` and `Endpoints`,
+the endpoints as `interface=url` pairs (`public`, `internal`, `admin`
+first); its `--json` keeps every field (endpoint and region IDs). Any other shape prints
 `unexpected openstack output` and exits 1. `--json` prints the redacted
 JSON.
 
@@ -4402,7 +4416,8 @@ rule. It is default-deny and has no bypass switch:
   pairs in the ordered table `readonly.OPENSTACK_COMMANDS`, actions `list` or
   `show` only (e.g. `server show`, `server event list`, `compute service
   list`, `resource provider usage show`; `quota`/`limits` show only, `stack`,
-  `stack resource` and `stack event` list only). Write verbs, `token issue`,
+  `stack resource`, `stack event`, `endpoint` and `catalog` list only).
+  Write verbs, `token issue`,
   credentials, consoles, `server password`, barbican secrets, `configuration
   show`, `stack show/environment/template/output`, `--private-key` and
   secret-bearing options such as `--os-password` are rejected. The command

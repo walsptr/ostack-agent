@@ -114,6 +114,7 @@ the commands listed (read-only).
 | 401 / 403 on every call | keystone or token problem | `ostack logs keystone --since <window>`, `ostack cp-health` |
 | Image not found or download failed | glance or backend error | `ostack logs glance-api --since <window>` |
 | Many APIs fail at once, 503 | haproxy, galera or rabbitmq down, quorum lost | `ostack cp-health` |
+| `stopped: ip-<address>` in `cp-health` (a pacemaker VIP is down) | the API endpoints on that VIP are unreachable | `ostack os catalog list` (endpoint URLs of every service), `ostack os endpoint list` (the same with region; may answer 403, see Hints) |
 
 ## Hints
 
@@ -179,3 +180,13 @@ the commands listed (read-only).
   it is stopped on a compute node (or disabled/failed): unfencing of that
   compute may have failed, a real lead for instances not recovering after a
   compute failure.
+- A VIP is the pacemaker resource `ip-<address>`. To name the services
+  behind a stopped VIP, run `ostack os catalog list` (the catalog of the
+  token, no extra API read; `--json` for region and endpoint IDs) and look
+  for endpoint URLs with that address, then `ostack os endpoint list` for
+  the same with region and interface; a 403 there is a gap, not evidence.
+  When the URLs carry host names instead of addresses, the match is
+  Unknown unless the operator confirms which name resolves to the VIP. A
+  VIP on no endpoint URL may serve the OVN DBs, redis or a network without
+  API endpoints: say so, do not guess a service. Report the affected
+  services; bringing the VIP back is the operator's decision.

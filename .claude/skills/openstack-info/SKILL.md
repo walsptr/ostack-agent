@@ -82,7 +82,7 @@ are allowed (some resources have only one). `--long` adds list columns,
 | Network | Security groups and rules, network agents | `ostack os security group show <id>`, `ostack os security group rule list <id>`, `ostack os network agent list` |
 | Block storage | Volumes, types, snapshots, backups, services | `ostack os volume list --long`, `ostack os volume type list`, `ostack os volume snapshot list`, `ostack os volume backup list`, `ostack os volume service list` |
 | Placement | Resource providers, inventory, usage, traits | `ostack os resource provider list`, `ostack os resource provider inventory list <id>`, `ostack os resource provider usage show <id>`, `ostack os resource provider trait list <id>`, `ostack os trait list` |
-| Identity / quota | Projects, raw quota, absolute limits | `ostack os project list`, `ostack os quota show <project-id>`, `ostack os limits show --absolute` |
+| Identity / quota | Projects, raw quota, absolute limits, service endpoints (which service an API VIP serves) | `ostack os project list`, `ostack os quota show <project-id>`, `ostack os limits show --absolute`, `ostack os catalog list`, `ostack os endpoint list` |
 | Load balancer | Load balancers, listeners, pools, members, health monitors | `ostack os loadbalancer list`, `ostack os loadbalancer listener list`, `ostack os loadbalancer pool list`, `ostack os loadbalancer member list <pool-id>`, `ostack os loadbalancer healthmonitor list` |
 | Orchestration | Heat stacks, their resources and events | `ostack os stack list`, `ostack os stack resource list <stack>`, `ostack os stack event list <stack>` |
 

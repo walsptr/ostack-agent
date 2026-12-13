@@ -61,6 +61,11 @@ OPENSTACK_COMMANDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("project", _LIST_SHOW),
     ("quota", _SHOW),
     ("limits", _SHOW),
+    # Service endpoints (R4-13): list only, to map an API VIP to its service.
+    # catalog list reads the token's catalog; endpoint list may be denied (403)
+    # to a project reader by the Keystone policy.
+    ("endpoint", _LIST),
+    ("catalog", _LIST),
     ("resource provider", _LIST_SHOW),
     ("resource provider inventory", _LIST_SHOW),
     ("resource provider usage", _SHOW),

@@ -9,6 +9,14 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- `ostack os endpoint list` and `ostack os catalog list` (list only) to map
+  an API VIP, such as a stopped pacemaker `ip-<address>` in `cp-health`, to
+  its services. The text of `catalog list` shows one row per service with
+  its endpoints as `interface=url` pairs; `--json` keeps every field.
+  `URL`/`Endpoints` cells of `ostack os` text are cut at 300 characters
+  instead of 60. `endpoint show`, `catalog show`, `service` and `region`
+  stay refused. The openstack-rca RHOSP reference, check-control-plane and
+  openstack-info skills point to them for a stopped VIP.
 - Full-screen chat (both providers): `/copy [FILE.md]` copies the last
   finished answer (its redacted display lines, never a partial answer).
   `/copy` sends it to the terminal clipboard as an OSC 52 sequence (base64,
