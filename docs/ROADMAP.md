@@ -960,7 +960,8 @@ the core security guarantees (read-only enforced in code, root never runs the
 agent, secrets never printed or logged, node changes always `--check --diff`
 first). Design decisions: DECISIONS 2026-12-14 "M5.6 interactive installer".
 Order: prompt framework → answers/dry-run → runtime user → credential →
-nodes → provider and other options → resume/summary/log → README → lab plan.
+LLM provider → provider command → nodes → other options → resume →
+summary/log → README → lab plan.
 Every task keeps the usual DoD (bash: `shellcheck` clean).
 
 - 1 (prompt framework): shared bash functions for install.sh: step header
@@ -976,11 +977,11 @@ Every task keeps the usual DoD (bash: `shellcheck` clean).
   schema by a Python helper `python -I -m ostack_agent.install_answers
   validate`: unknown keys, wrong types and secret-looking keys such as
   `password`, `secret`, `token`, `api_key` are refused with one fixed line that
-  never echoes values). `--dry-run` prints the plan (the summary of task 10)
+  never echoes values). `--dry-run` prints the plan (the summary of task 12)
   and changes nothing (no user, file, credential, node or package change; a
   test compares the file tree and the recorded commands before and after).
   No TTY and no answers file = stop with one clear line. `--yes` accepts the
-  summary but never the node apply (task 7).
+  summary but never the node apply (task 9).
 - 3 (runtime user, Python side): config key `runtime_user` (default
   `ostack-agent`); launcher/preflight, doctor and the sudoers example use it.
   `root` (uid 0) is refused everywhere as the runtime user. doctor: permanent
@@ -1015,34 +1016,81 @@ Every task keeps the usual DoD (bash: `shellcheck` clean).
   set). Acceptance: tests that no secret value appears on stdout, stderr or in
   the install log for every branch (planted secret strings), names-only
   listing, file mode 0600, refusal of malformed clouds.yaml.
-- 7 (nodes step): all / per role (controller, compute) / manual choice from
+- 7 (LLM step, after the credential step): a provider menu, default [1]:
+  1) Claude (Claude CLI, subscription login) = `claude-code`; 2)
+  OpenAI-compatible with presets that fill a default `base_url` the operator
+  can change: OpenAI (`https://api.openai.com/v1`), Ollama local
+  (`http://127.0.0.1:11434/v1`), vLLM local (`http://127.0.0.1:8000/v1`), LM
+  Studio local (`http://127.0.0.1:1234/v1`), Gemini OpenAI-compatible endpoint
+  (`https://generativelanguage.googleapis.com/v1beta/openai`), other (own
+  `base_url`). The existing `base_url` rule stays (https, http only for a
+  loopback host): a LAN endpoint without TLS is refused with a hint (https or
+  an ssh tunnel). Model: typed, or picked from `GET <base_url>/models` when the
+  endpoint answers (names validated with the `agent.model` rule, at most 50
+  shown). API key only for providers that need it: either the fixed file
+  `~/.config/ostack-agent/provider-key` of the runtime user (0600, read with
+  no echo by a Python writer running as the runtime user — the key never
+  passes through bash variables, argv, the environment of other processes,
+  the log or the screen; temp file in the same directory + fsync +
+  `os.replace`, symlink and non-regular files refused, like
+  `provider_token`) or only the NAME of an environment variable
+  (`api_key_env`). Never in config.yaml, the install log or the audit log.
+  Connection test before saving, through the openai-compat provider (verified
+  TLS, no redirects, timeouts): one small completion and one simple tool call
+  with a dummy tool (no `ostack` tool runs); a failure shows a short fixed
+  reason (unreachable, TLS, 401/403, model not found, no tool calls) and
+  offers retry / change / skip. Data warning shown and in the summary: cloud
+  providers (OpenAI, Gemini, Claude) "logs and cloud data are sent to an
+  external provider"; local providers "data stays in your network; RCA
+  quality depends on the model, run `ostack-agent eval` to compare". Result
+  written to the `agent:` section (provider, base_url, model, and either
+  `api_key_env` or `api_key_file: true` meaning the fixed file; the path is
+  never configurable). Answers file: an `llm:` section without any key (in
+  non-interactive mode the key comes from the key file already in place or
+  the named env var). Acceptance: every preset gives the expected config;
+  key never in stdout/stderr/log/config (planted key); connection test
+  pass/fail against a fake server; refusal of symlinked key file.
+- 8 (change the provider after install, show it everywhere): `ostack-agent
+  provider` runs the same flow interactively as the runtime user (same
+  writer, same connection test, same warnings) and rewrites only the
+  `agent:` section through `config_writer` (backup, atomic); `/model` in the
+  TUI keeps switching models within the same provider (`agent.models`). The
+  banner, `ostack-agent status` and doctor always show the active provider
+  and model; doctor checks the key source (file present 0600 / env var set,
+  never the value) and connectivity (one small request, fixed reasons) and is
+  a WARN when the provider is unreachable. Acceptance: provider command tests
+  with a fake server and a pty, doctor tests, status/banner tests.
+- 9 (nodes step): all / per role (controller, compute) / manual choice from
   the inventory; the node step always runs `--check --diff` first and then
   asks y/N on a TTY; `--yes` and the answers file never skip that question
   (without a TTY the node apply is skipped with one line telling how to run
   it). Acceptance: tests that `--yes` does not apply, per-role selection.
-- 8 (provider and other options): provider claude-code (install the CLI
-  online / from an offline path / already installed) or openai-compat
-  (`base_url`, model, the NAME of the API key environment variable, never the
-  key); login now (`ostack-agent login` at the end) or later; extras
-  `[tui]`/`[osc]`; `log_timezone` detected from a node and confirmed; package
-  source online or wheelhouse. Acceptance: config written with these values,
-  no key value ever asked or stored.
-- 9 (resume and idempotency): detect what is installed (runtime user,
-  wrapper version, credential, config, ssh trust) and offer per step
-  skip / redo / change; a second run with the same answers changes nothing.
-- 10 (summary, log, doctor): a SUMMARY screen of every choice (user and its
-  isolation status, credential source and detected role, nodes, provider,
-  extras, timezone, package source) then one confirmation before anything is
-  applied; an install log file (mode 0600, no secrets, path shown at the end);
-  at the end doctor runs and the next steps are shown. Acceptance: log scrub
-  test, summary content test.
-- 11 (README): the install section rewritten along the interactive flow, an
-  example answers file (no secrets), the existing-user warning and the
-  credential choices explained; doc tests bound to the real flags.
-- 12 (lab plan items): added to `prompts/lab-test-6.md` (written in M5.7 task
+- 10 (other options): Claude CLI install source when provider 1 is chosen
+  (online / offline path / already installed), login now (`ostack-agent
+  login` at the end) or later; extras `[tui]`/`[osc]`; `log_timezone`
+  detected from a node and confirmed; package source online or wheelhouse.
+  Acceptance: config written with these values.
+- 11 (resume and idempotency): detect what is installed (runtime user,
+  wrapper version, credential, provider and key source, config, ssh trust)
+  and offer per step skip / redo / change; a second run with the same answers
+  changes nothing.
+- 12 (summary, log, doctor): a SUMMARY screen of every choice (user and its
+  isolation status, credential source and detected role, LLM provider, model,
+  key source and the data warning, nodes, extras, timezone, package source)
+  then one confirmation before anything is applied; an install log file
+  (mode 0600, no secrets, path shown at the end); at the end doctor runs and
+  the next steps are shown. Acceptance: log scrub test, summary content test.
+- 13 (README): the install section rewritten along the interactive flow, an
+  example answers file (no secrets, with an `llm:` section), the
+  existing-user warning, the credential and LLM choices (presets, key file vs
+  env var, data warning, `ostack-agent provider`) explained; doc tests bound
+  to the real flags.
+- 14 (lab plan items): added to `prompts/lab-test-6.md` (written in M5.7 task
   18): interactive install with (a) a dedicated user and a new credential, and
   (b) an existing user with an existing clouds.yaml credential; doctor WARNs
-  match the choices; `--dry-run` on the lab changes nothing.
+  match the choices; `--dry-run` on the lab changes nothing; switch the
+  provider with `ostack-agent provider` (Claude ↔ an OpenAI-compatible
+  endpoint when one is available) and compare with `ostack-agent eval`.
 
 ## M5.7 — Linux node diagnostics (linux-admin skill) (operator request, 2026-12-14)
 Goal: many incidents start in the Linux layer of a node (disk, inodes, memory,
@@ -1234,7 +1282,7 @@ Common rules for every check (locked by tests):
   (e.g. exclusions for `/var/lib/nova`, `/var/lib/libvirt`, `/var/lib/mysql`,
   disk images); never changes the agent's configuration.
 - 18 (lab plan, docs only): `prompts/lab-test-6.md` (also holds the M5.6
-  interactive installer cases, M5.6 task 12): every check on the 5
+  interactive installer cases, M5.6 task 14): every check on the 5
   nodes (binary/path present on RHEL 9 / 17.1, `systemd-journal` group works,
   sudoers rules and the log helper work), safe scenarios with the operator's
   approval: fill a test file on one compute disk to ≥80% → health WARN and RCA
