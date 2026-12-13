@@ -428,6 +428,14 @@ the commit it was built from.
   and OVN logs stay Unknown).
 
 ### Fixed
+- `make wheelhouse` (`runtime/build-wheelhouse.sh`) no longer leaves
+  `src/ostack_agent.egg-info/` in the checkout: pip now reads the project
+  from a temporary copy of `pyproject.toml`, `README.md` and `src/` in a
+  new `mktemp -d` directory under `/tmp` (mode 0700, never inside the
+  repository), removed on every exit (a failed removal prints one warning
+  line and keeps the exit code). The pip arguments are otherwise unchanged.
+  An egg-info left by an earlier run is not removed; delete it once by hand.
+  The test scanners that walk `src/` skip `*.egg-info` directories.
 - `runtime/create-reader-credential.sh --dedicated-user` (also with
   `--role admin --accept-admin-risk`) with an existing credential
   `ostack-agent-reader` prints one error line only (`... already exists;

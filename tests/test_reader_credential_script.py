@@ -1548,16 +1548,46 @@ def test_writer_shape():
     compile(WRITER_PART, "writer", "exec")
 
 
-def test_no_agent_path_references_script():
-    targets = [ROOT / "src", ROOT / ".claude" / "skills", ROOT / "runtime" / "claude-settings.json"]
+def _scanned_files(target):
+    """Files under ``target``, without git-ignored build metadata (``*.egg-info``)."""
+    if target.is_file():
+        return [target]
+    return [
+        p
+        for p in target.rglob("*")
+        if p.is_file()
+        and not any(part.endswith(".egg-info") for part in p.relative_to(target).parts)
+    ]
+
+
+def _agent_path_offenders(targets):
+    offenders = []
     for target in targets:
-        files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
-        for path in files:
+        for path in _scanned_files(target):
             try:
                 text = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
-            assert "create-reader-credential" not in text, path
+            if "create-reader-credential" in text:
+                offenders.append(path)
+    return offenders
+
+
+def test_agent_path_scan_skips_egg_info_only(tmp_path):
+    src = tmp_path / "src"
+    egg = src / "x.egg-info"
+    egg.mkdir(parents=True)
+    (egg / "PKG-INFO").write_text("see runtime/create-reader-credential.sh\n", encoding="utf-8")
+    assert _agent_path_offenders([src]) == []
+    module = src / "pkg" / "mod.py"
+    module.parent.mkdir()
+    module.write_text("# create-reader-credential\n", encoding="utf-8")
+    assert _agent_path_offenders([src]) == [module]
+
+
+def test_no_agent_path_references_script():
+    targets = [ROOT / "src", ROOT / ".claude" / "skills", ROOT / "runtime" / "claude-settings.json"]
+    assert _agent_path_offenders(targets) == []
     profile = json.loads((ROOT / "runtime" / "claude-settings.json").read_text(encoding="utf-8"))
     deny = profile["permissions"]["deny"]
     assert "Bash(openstack:*)" in deny

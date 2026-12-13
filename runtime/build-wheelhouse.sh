@@ -11,19 +11,28 @@
 #      parent directory of this script, not the current directory) must not
 #      exist in any form (directory, empty directory, file or symlink): a
 #      bundle is never overwritten or merged. It is created with mode 0755.
-#   2. one "python -m pip download" (argument list, no shell) with
+#   2. a new staging directory (mktemp -d under /tmp, mode 0700, never
+#      inside <repo>) receives a copy of pyproject.toml, README.md and src/
+#      of <repo> (symlinks copied as symlinks). pip prepares the project
+#      metadata in that copy, so no build file (src/*.egg-info, build/) is
+#      ever written to the checkout.
+#   3. one "python -m pip download" (argument list, no shell) with
 #      --only-binary=:all: and the target tags (cp, 3.9, cp39, manylinux
-#      x86_64 up to glibc 2.34) for "<repo>[osc,tui]" plus the build
+#      x86_64 up to glibc 2.34) for "<staging>[osc,tui]" plus the build
 #      requirements setuptools>=61 and wheel, so that a later
 #      "pip install --no-index" of the deploy copy needs no network. The
 #      dev extra is not included. The interpreter is <repo>/.venv/bin/python
 #      when present (the same venv as the Makefile), otherwise
 #      /usr/bin/python3; no option or variable selects another one.
-#   3. SHA256SUMS (sha256sum format, the *.whl files in name order) is
+#   4. SHA256SUMS (sha256sum format, the *.whl files in name order) is
 #      written in the output directory; the bundle must hold a wheel of
 #      openstacksdk, PyYAML, typer, setuptools and wheel.
 # Any failure after step 1 removes the directory this run created (only
-# that directory) and exits 1. The pip output is shown as it is.
+# that directory) and exits 1. The staging directory of step 2 is always
+# removed on exit (success, failure, INT/TERM/HUP), only when this run
+# created it and it is not a symlink; when that removal fails, one fixed
+# warning line is printed and the exit code is unchanged. The pip output
+# is shown as it is.
 #
 # Options: --output DIR, -h|--help. No argument value is ever echoed except
 # the output path printed after success.
@@ -38,6 +47,8 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly REPO
 readonly VENV_PYTHON="$REPO/.venv/bin/python"
 readonly SYSTEM_PYTHON=/usr/bin/python3
+# Parent of the staging copy of the project; TMPDIR is not used.
+readonly STAGING_PARENT=/tmp
 # Target tags: RHEL 9 has glibc 2.34; manylinux2014 also covers
 # manylinux2010 and manylinux1 in pip.
 readonly PLATFORMS=(
@@ -53,6 +64,8 @@ readonly CORE=(openstacksdk pyyaml typer setuptools wheel)
 OUTPUT=
 CREATED=0
 DONE=0
+STAGING=
+STAGED=0
 
 say() {
     printf '%s\n' "$*"
@@ -118,6 +131,10 @@ pick_python() {
 }
 
 cleanup() {
+    if [ "$STAGED" = 1 ] && [ -d "$STAGING" ] && [ ! -L "$STAGING" ]; then
+        rm -rf -- "$STAGING" ||
+            printf 'build-wheelhouse: cannot remove the temporary copy of the project; remove it manually\n' >&2
+    fi
     if [ "$CREATED" = 1 ] && [ "$DONE" = 0 ] && [ -d "$OUTPUT" ] && [ ! -L "$OUTPUT" ]; then
         rm -rf -- "$OUTPUT" ||
             printf 'build-wheelhouse: cannot remove the partial bundle; remove it manually\n' >&2
@@ -131,6 +148,22 @@ create_output() {
     mkdir -m 0755 -- "$OUTPUT" 2>/dev/null ||
         fail 1 "cannot create the output directory (does its parent exist?)"
     CREATED=1
+}
+
+stage_project() {
+    local real
+    STAGING=$(mktemp -d -- "$STAGING_PARENT/build-wheelhouse.XXXXXXXXXX" 2>/dev/null) ||
+        fail 1 "cannot create a staging directory; the partial bundle was removed"
+    STAGED=1
+    real=$(cd -- "$STAGING" && pwd -P) ||
+        fail 1 "cannot use the staging directory; the partial bundle was removed"
+    case "$real/" in
+        "${REPO%/}"/*) fail 1 "the staging directory is inside the repository; the partial bundle was removed" ;;
+    esac
+    chmod 0700 -- "$STAGING" ||
+        fail 1 "cannot use the staging directory; the partial bundle was removed"
+    cp -R -P -- "$REPO/pyproject.toml" "$REPO/README.md" "$REPO/src" "$STAGING/" ||
+        fail 1 "cannot copy the project to the staging directory; the partial bundle was removed"
 }
 
 download() {
@@ -147,7 +180,7 @@ download() {
     for platform in "${PLATFORMS[@]}"; do
         args+=(--platform "$platform")
     done
-    args+=(--dest "$OUTPUT" -- "${REPO}[osc,tui]" "setuptools>=61" wheel)
+    args+=(--dest "$OUTPUT" -- "${STAGING}[osc,tui]" "setuptools>=61" wheel)
     "$PYTHON" "${args[@]}" || fail 1 "pip download failed; the partial bundle was removed"
 }
 
@@ -188,6 +221,7 @@ main() {
     trap cleanup EXIT
     trap 'exit 1' INT TERM HUP
     create_output
+    stage_project
     download
     write_sums
     DONE=1

@@ -556,6 +556,17 @@ bundle: the deploy copy is still built from the checkout. The script uses
 `/usr/bin/python3`; pip settings such as `PIP_INDEX_URL` (a mirror) still
 apply.
 
+pip reads the project from a temporary copy, never from the checkout: the
+script copies `pyproject.toml`, `README.md` and `src/` into a new staging
+directory under `/tmp` (`mktemp -d`, mode 0700, never inside the
+repository; `TMPDIR` is not used) and downloads `<staging>[osc,tui]`, so the
+build metadata pip prepares (`src/ostack_agent.egg-info/`, `build/`) stays
+in that copy. The staging directory is removed on every exit (success,
+failure, Ctrl-C or another signal); if that removal fails the script prints
+one warning line and keeps its exit code. A `src/ostack_agent.egg-info/`
+left in a checkout by an earlier version of the script is not removed
+automatically: delete it once by hand (`rm -rf src/ostack_agent.egg-info`).
+
 The output directory (default `wheelhouse/` in the repository, ignored by
 git) must not exist yet: a bundle is never overwritten or merged, so remove
 an old one first. It is created with mode 0755. When pip fails, or the

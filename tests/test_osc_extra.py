@@ -168,7 +168,7 @@ def _code_lines(path: Path) -> List[str]:
 @pytest.mark.parametrize(
     "path,needle",
     [
-        (WHEELHOUSE_SCRIPT, '"${REPO}[osc,tui]"'),
+        (WHEELHOUSE_SCRIPT, '"${STAGING}[osc,tui]"'),
         (SETUP_SCRIPT, "readonly PIP_EXTRAS='[osc,tui]'"),
     ],
 )

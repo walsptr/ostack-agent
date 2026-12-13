@@ -1,10 +1,14 @@
 """Tests for ``runtime/build-wheelhouse.sh`` (offline dependency bundle).
 
 No network: a probe copy of the script lives in ``tmp_path/runtime`` (so its
-repository is ``tmp_path``) and only its ``SYSTEM_PYTHON`` constant is
-replaced by a fake interpreter script that records its argv and writes the
-wheel files named in ``FAKE_WHEELS`` into the ``--dest`` directory. The
-real script has no option or variable that selects the interpreter. The
+repository is ``tmp_path``, with a small ``pyproject.toml``, ``README.md``
+and ``src/``) and only its ``SYSTEM_PYTHON`` and ``STAGING_PARENT``
+constants are replaced: the first by a fake interpreter script that records
+its argv, writes build metadata into the project directory it was given
+(as pip does) and writes the wheel files named in ``FAKE_WHEELS`` into the
+``--dest`` directory; the second by a directory next to (not inside)
+``tmp_path``. The real script has no option or variable that selects the
+interpreter or the staging parent. The
 root refusal uses a fake ``id`` function in the probe; usage errors and
 ``--help`` run the real script, which stops before any change.
 """
@@ -23,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "runtime" / "build-wheelhouse.sh"
 BASH = shutil.which("bash") or "/bin/bash"
 PYTHON_LINE = "readonly SYSTEM_PYTHON=/usr/bin/python3\n"
+STAGING_LINE = "readonly STAGING_PARENT=/tmp\n"
 MARKER = "m4rker-value"
 
 CORE_WHEELS = [
@@ -38,10 +43,23 @@ FAKE_PYTHON = r"""#!/bin/bash
 printf '%s\037' "$@" >>"$FAKE_LOG"
 printf '\n' >>"$FAKE_LOG"
 dest=
+proj=
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --dest ]; then dest=$2; fi
+    case "$1" in *'[osc,tui]') proj=${1%\[osc,tui\]} ;; esac
     shift
 done
+{
+    stat -c '%a' -- "$proj"
+    (cd -- "$proj" && find . -mindepth 1 | LC_ALL=C sort)
+} >"$FAKE_LOG.stage"
+mkdir -p -- "$proj/src/ostack_agent.egg-info" "$proj/build"
+echo "PKG-INFO" >"$proj/src/ostack_agent.egg-info/PKG-INFO"
+if [ -n "${FAKE_LOCK:-}" ]; then
+    mkdir -- "$proj/locked"
+    echo x >"$proj/locked/file"
+    chmod 0500 -- "$proj/locked"
+fi
 echo "fake pip output"
 for w in $FAKE_WHEELS; do
     printf 'wheel %s\n' "$w" >"$dest/$w"
@@ -70,9 +88,22 @@ def _code_lines():
 CODE = _code_lines()
 
 
-def _probe(tmp_path, fake_id=False):
+def _staging_parent(tmp_path):
+    return tmp_path.parent / f"{tmp_path.name}-staging"
+
+
+def _probe(tmp_path, fake_id=False, staging_parent=None):
     text = SCRIPT.read_text(encoding="utf-8")
     assert text.count(PYTHON_LINE) == 1
+    assert text.count(STAGING_LINE) == 1
+    if staging_parent is None:
+        staging_parent = _staging_parent(tmp_path)
+    staging_parent.mkdir(exist_ok=True)
+    text = text.replace(STAGING_LINE, f"readonly STAGING_PARENT={staging_parent}\n")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'probe'\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("probe\n", encoding="utf-8")
+    (tmp_path / "src" / "ostack_agent").mkdir(parents=True)
+    (tmp_path / "src" / "ostack_agent" / "__init__.py").write_text("", encoding="utf-8")
     fake = tmp_path / "fakebin" / "python"
     fake.parent.mkdir()
     fake.write_text(FAKE_PYTHON, encoding="utf-8")
@@ -87,11 +118,12 @@ def _probe(tmp_path, fake_id=False):
     return probe
 
 
-def _run(tmp_path, args=(), wheels=None, rc=0, euid=None, script=None, cwd=None):
+def _run(tmp_path, args=(), wheels=None, rc=0, euid=None, script=None, cwd=None, lock=False):
     if script is None:
         script = _probe(tmp_path, fake_id=euid is not None)
     log = tmp_path / "pip.log"
     env = {
+        "FAKE_LOCK": "1" if lock else "",
         "PATH": "/usr/bin:/bin",
         "FAKE_LOG": str(log),
         "FAKE_WHEELS": " ".join(CORE_WHEELS + EXTRA_WHEELS if wheels is None else wheels),
@@ -114,7 +146,7 @@ def _run(tmp_path, args=(), wheels=None, rc=0, euid=None, script=None, cwd=None)
     return result, calls
 
 
-def _expected_argv(repo, dest):
+def _expected_argv(project, dest):
     return [
         "-m",
         "pip",
@@ -141,7 +173,7 @@ def _expected_argv(repo, dest):
         "--dest",
         str(dest),
         "--",
-        f"{repo}[osc,tui]",
+        f"{project}[osc,tui]",
         "setuptools>=61",
         "wheel",
     ]
@@ -181,7 +213,9 @@ def test_no_eval_shell_or_interpreter_override():
     for bad in ("eval ", "sh -c", "bash -c", "$PIP", "${PIP", "PYTHON=${", "dev]"):
         assert bad not in text, bad
     assert "dev" not in re.findall(r"\[([a-z,]+)\]", text)
-    assert '"${REPO}[osc,tui]"' in text
+    assert '"${STAGING}[osc,tui]"' in text
+    assert '"${REPO}[' not in text
+    assert "TMPDIR" not in text
 
 
 # 2. usage errors, help, root
@@ -239,7 +273,11 @@ def test_success_default_output_in_repo(tmp_path):
     result, calls = _run(tmp_path, cwd=other)
     out = tmp_path / "wheelhouse"
     assert result.returncode == 0, result.stderr
-    assert calls == [_expected_argv(tmp_path, out)]
+    assert len(calls) == 1
+    project = Path(calls[0][-3][: -len("[osc,tui]")])
+    assert calls == [_expected_argv(project, out)]
+    assert project.parent == _staging_parent(tmp_path)
+    assert project.name.startswith("build-wheelhouse.")
     assert not (other / "wheelhouse").exists()
     assert stat.S_IMODE(out.stat().st_mode) == 0o755
     assert "fake pip output" in result.stdout
@@ -435,3 +473,151 @@ def test_changelog_mentions_wheelhouse():
     unreleased = text[text.index("## [Unreleased]") : text.index("## [0.1.0]")]
     assert "make wheelhouse" in unreleased
     assert "runtime/build-wheelhouse.sh" in unreleased
+
+
+# 6. staging copy of the project (no build metadata in the checkout)
+
+
+def _stage_record(tmp_path):
+    lines = (tmp_path / "pip.log.stage").read_text(encoding="utf-8").splitlines()
+    return lines[0], lines[1:]
+
+
+def _project_arg(calls):
+    assert len(calls) == 1
+    arg = calls[0][-3]
+    assert arg.endswith("[osc,tui]")
+    return Path(arg[: -len("[osc,tui]")])
+
+
+def _egg_infos(root):
+    return sorted(str(p) for p in Path(root).rglob("*.egg-info"))
+
+
+def test_staging_copy_outside_repo_holds_only_project_files(tmp_path):
+    (tmp_path / "notes.txt").write_text("not copied", encoding="utf-8")
+    result, calls = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    project = _project_arg(calls)
+    assert tmp_path not in project.parents
+    assert project.parent == _staging_parent(tmp_path)
+    mode, entries = _stage_record(tmp_path)
+    assert mode == "700"
+    assert entries == [
+        "./README.md",
+        "./pyproject.toml",
+        "./src",
+        "./src/ostack_agent",
+        "./src/ostack_agent/__init__.py",
+    ]
+    assert not project.exists()
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_build_metadata_never_written_to_checkout(tmp_path, rc):
+    result, calls = _run(tmp_path, rc=rc)
+    assert result.returncode == rc, result.stderr
+    assert len(calls) == 1
+    assert _egg_infos(tmp_path) == []
+    assert not (tmp_path / "build").exists()
+    assert not (tmp_path / "src" / "build").exists()
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+
+
+def test_staging_removed_when_core_wheel_missing(tmp_path):
+    wheels = [w for w in CORE_WHEELS if not w.startswith("typer-")]
+    result, calls = _run(tmp_path, wheels=wheels)
+    assert result.returncode == 1
+    assert len(calls) == 1
+    assert not _project_arg(calls).exists()
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+    assert _egg_infos(tmp_path) == []
+
+
+@pytest.mark.parametrize("args", [["--help"], ["--bogus"], ["--output"]])
+def test_help_and_usage_create_no_staging(tmp_path, args):
+    result, calls = _run(tmp_path, args=args)
+    assert result.returncode in (0, 2)
+    assert calls == []
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+
+
+def test_root_and_existing_output_create_no_staging(tmp_path):
+    result, calls = _run(tmp_path, euid=0)
+    assert result.returncode == 1
+    (tmp_path / "wheelhouse").mkdir()
+    probe = tmp_path / "runtime" / "build-wheelhouse.sh"
+    result, calls = _run(tmp_path, script=probe)
+    assert result.returncode == 1
+    assert calls == []
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+
+
+def test_staging_inside_repo_refused(tmp_path):
+    inside = tmp_path / "inside"
+    probe = _probe(tmp_path, staging_parent=inside)
+    result, calls = _run(tmp_path, script=probe)
+    assert result.returncode == 1
+    assert "staging directory is inside the repository" in result.stderr
+    assert calls == []
+    assert list(inside.iterdir()) == []
+    assert not (tmp_path / "wheelhouse").exists()
+
+
+def test_missing_project_file_fails_and_cleans_up(tmp_path):
+    probe = _probe(tmp_path)
+    (tmp_path / "README.md").unlink()
+    result, calls = _run(tmp_path, script=probe)
+    assert result.returncode == 1
+    assert "cannot copy the project to the staging directory" in result.stderr
+    assert calls == []
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+    assert not (tmp_path / "wheelhouse").exists()
+
+
+def test_staging_removal_failure_warns_exit_unchanged(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can remove a read-only directory")
+    result, calls = _run(tmp_path, lock=True)
+    project = _project_arg(calls)
+    try:
+        assert result.returncode == 0, result.stderr
+        warning = (
+            "build-wheelhouse: cannot remove the temporary copy of the project; "
+            "remove it manually\n"
+        )
+        assert result.stderr.endswith(warning)
+        assert result.stderr.count("build-wheelhouse:") == 1
+        assert (tmp_path / "wheelhouse" / "SHA256SUMS").is_file()
+        assert _egg_infos(tmp_path) == []
+    finally:
+        if (project / "locked").exists():
+            (project / "locked").chmod(0o700)
+        shutil.rmtree(project, ignore_errors=True)
+
+
+def test_staging_removed_on_signal(tmp_path):
+    probe = _probe(tmp_path)
+    fake = tmp_path / "fakebin" / "python"
+    fake.write_text(
+        FAKE_PYTHON.replace(
+            'echo "fake pip output"\n',
+            'echo "fake pip output"\nkill -TERM "$PPID"\nexit 0\n',
+        ),
+        encoding="utf-8",
+    )
+    result, calls = _run(tmp_path, script=probe)
+    assert result.returncode != 0
+    assert len(calls) == 1
+    assert list(_staging_parent(tmp_path).iterdir()) == []
+    assert not (tmp_path / "wheelhouse").exists()
+    assert _egg_infos(tmp_path) == []
+
+
+def test_staging_symlink_never_followed_by_cleanup():
+    lines = [line for line in CODE if "rm -rf" in line]
+    assert lines == ['rm -rf -- "$STAGING" ||', 'rm -rf -- "$OUTPUT" ||']
+    joined = "\n".join(CODE)
+    assert '[ "$STAGED" = 1 ] && [ -d "$STAGING" ] && [ ! -L "$STAGING" ]' in joined
+    assert 'STAGING=$(mktemp -d -- "$STAGING_PARENT/build-wheelhouse.XXXXXXXXXX"' in joined

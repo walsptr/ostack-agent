@@ -141,7 +141,10 @@ def test_dropped_glob_rule_not_referenced() -> None:
         path
         for name in GLOB_SCAN_DIRS
         for path in sorted((ROOT / name).rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        # Git-ignored build metadata (PKG-INFO copies the README), not code.
+        and not any(part.endswith(".egg-info") for part in path.parts)
     ]
     offenders = [
         str(path.relative_to(ROOT))
