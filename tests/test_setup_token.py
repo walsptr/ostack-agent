@@ -1369,6 +1369,7 @@ def test_module_imports_only_re_typing_and_provider_token():
     names = _imports(MODULE)
     assert names == {
         "re",
+        "unicodedata",
         "typing",
         "typing.List",
         "typing.Optional",
@@ -1436,3 +1437,105 @@ def test_read_tool_modules_do_not_import_setup_token():
     assert len(files) > len(READ_TOOL_PATHS)
     for path in files:
         assert "setup_token" not in path.read_text(encoding="utf-8"), path
+
+
+# --------------------------------------------------------------------------
+# R5-1b: virtual screen, find_screen_token, stream_agrees
+# --------------------------------------------------------------------------
+
+SCREEN_TOKEN = "sk-ant-oat01-" + "Ab3_" * 22 + "xyzAA"  # noqa: S105 - fake value
+OTHER_TOKEN = "sk-ant-oat01-" + "Zz9-" * 22 + "qrsAA"  # noqa: S105 - fake value
+E = "\x1b"
+
+
+def _screen(text):
+    return st.screen_text(text.encode("utf-8"))
+
+
+def _accepted(raw):
+    """The runner's rule: screen token that the raw stream agrees with."""
+    data = raw.encode("utf-8")
+    token = st.find_screen_token(st.screen_text(data))
+    if token is None:
+        return None
+    return token if st.stream_agrees(st.clean_output(data), token) else None
+
+
+def test_render_screen_cursor_moves_instead_of_spaces():
+    raw = "✘" + E + "[4GOAuth error: That code" + E + "[27Gwasn't" + E + "[34Gaccepted.\r\n"
+    assert st.render_screen(raw.encode()) == "✘  OAuth error: That code wasn't accepted.\n"
+
+
+def test_render_screen_overwrite_and_erase():
+    raw = "abcdef\r" + "XY" + E + "[K\r\n" + "123" + E + "[1A" + E + "[2G" + "z"
+    assert st.render_screen(raw.encode()).split("\n")[0] == "Xz"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Your OAuth token:\r\n\r\n" + SCREEN_TOKEN + "\r\n\r\nStore this token securely.\r\n",
+        "Your" + E + "[6GOAuth" + E + "[12Gtoken:\r\n" + E + "[3G" + SCREEN_TOKEN + "\r\n",
+        "Token: " + SCREEN_TOKEN + "\r\n",  # after a label on the same row
+        "│ " + SCREEN_TOKEN + " │\r\n",  # inside a box
+        "中文 " + SCREEN_TOKEN + "\r\n",  # after wide characters
+        # Diff-written row: part of the token was already on the screen.
+        SCREEN_TOKEN[:10] + "\r\n" + E + "[1A" + E + "[11G" + SCREEN_TOKEN[10:] + "\r\n",
+    ],
+)
+def test_screen_token_accepted(raw):
+    assert _accepted(raw) == SCREEN_TOKEN
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        SCREEN_TOKEN + " done\r\n",  # a word after the token on its row
+        SCREEN_TOKEN[:50] + "\r\n" + SCREEN_TOKEN[50:] + "\r\n",  # cut across rows
+        SCREEN_TOKEN + " " + OTHER_TOKEN + "\r\n",  # two on one row
+        SCREEN_TOKEN + "\r\n" + OTHER_TOKEN + "\r\n",  # two on separate rows
+        # Tail of the token overwritten on the screen.
+        SCREEN_TOKEN + "\r" + E + "[60G" + "QQQQ" + "\r\n",
+        # A different token printed, then erased from the screen.
+        OTHER_TOKEN + "\r" + E + "[2K" + SCREEN_TOKEN + "\r\n",
+        # A frame character inside the token.
+        SCREEN_TOKEN[:30] + E + "[K │ " + SCREEN_TOKEN[30:] + " ok\r\n",
+    ],
+)
+def test_screen_token_refused(raw):
+    assert _accepted(raw) is None
+
+
+def test_stream_agrees_rules():
+    assert st.stream_agrees("x " + SCREEN_TOKEN[:12] + "\n" + SCREEN_TOKEN, SCREEN_TOKEN)
+    assert not st.stream_agrees(OTHER_TOKEN, SCREEN_TOKEN)
+    assert not st.stream_agrees(None, SCREEN_TOKEN)
+    assert not st.stream_agrees("x", None)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("text",),
+        (b"x" * (st.MAX_SCAN_BYTES + 1),),
+        (b"x", 0, 1000),
+        (b"x", 50, 1),
+        (b"x", 50.0, 1000),
+        ((E + "[30000B").encode(),),
+        (("\n" * (st.MAX_SCREEN_ROWS + 1)).encode(),),
+    ],
+)
+def test_render_screen_bounds_fail_closed(args):
+    assert st.render_screen(*args) is None
+
+
+def test_render_screen_huge_parameters_clamp():
+    raw = (E + "[" + "9" * 60 + "C" + "Z" + E + "[" + "9" * 60 + "A" + "Y").encode()
+    text = st.render_screen(raw, 50, 1000)
+    assert text is not None and text.rstrip().endswith("Y")
+    assert len(text.split("\n")[0]) <= 1000
+
+
+def test_render_screen_insert_delete_bounded():
+    raw = ("abc" + E + "[1G" + E + "[99999@" + "x" + E + "[99999P").encode()
+    assert st.render_screen(raw, 50, 1000) == "x"

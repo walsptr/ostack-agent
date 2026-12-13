@@ -14,6 +14,7 @@ import pytest
 from ostack_agent import launcher, setup_token, setup_token_runner
 from ostack_agent.setup_token_runner import (
     CANCELLED,
+    CODE_REFUSED,
     ENV_REFUSED,
     FAILED,
     INVALID_CALLBACK,
@@ -81,6 +82,35 @@ if mode == "ok":
         out("unexpected\n")
         sys.exit(5)
     out("\n" + ESC + "[32mLong-lived token:" + ESC + "[0m\n\n" + TOKEN + "\n\nStore it safely.\n")
+    sys.exit(0)
+elif mode == "ink":
+    # R5-1b: like the Ink renderer of the Claude CLI 2.1.3xx: cursor moves
+    # instead of spaces, a spinner frame redrawn in place, and the token row
+    # written as a diff of an earlier frame that already held part of it.
+    show_url()
+    read_code()
+    out(ESC + "[?2004h" + ESC + "[?25l" + ESC + "[2K" + ESC + "[G")
+    out("\u2722 Finishing sign-i" + ESC + "[21G\u2026" + ESC + "[K\r\n")
+    out(TOKEN[:10] + "\r\n")
+    out(ESC + "[2A\r" + "\u2713" + ESC + "[3GLong-lived" + ESC + "[14Gtoken" + ESC + "[K\r\n")
+    out(ESC + "[11G" + TOKEN[10:20] + ESC + "[5C" + TOKEN[25:] + ESC + "[K\r\n")
+    out(ESC + "[1A" + ESC + "[21G" + TOKEN[20:25] + "\r\n\r\n")
+    out("Store" + ESC + "[7Gthis" + ESC + "[12Gtoken" + ESC + "[18Gsecurely.\r\n")
+    time.sleep(60)
+elif mode == "refuse_code":
+    # R5-1b: the CLI refuses the code and waits for Enter instead of exiting.
+    show_url()
+    read_code()
+    out("\r\n\u2718" + ESC + "[4GOAuth error: That code" + ESC + "[27Gwasn't")
+    out(ESC + "[34Gaccepted.\r\n")
+    out("\r\n" + ESC + "[2GPress" + ESC + "[8GEnter" + ESC + "[14Gto" + ESC + "[17Gretry\r\n")
+    time.sleep(60)
+elif mode == "refused_text_before_code":
+    # A refusal text already on the screen before the code never counts.
+    out("OAuth error: an earlier attempt. Press Enter to retry\r\n")
+    show_url()
+    read_code()
+    out("\r\nYour OAuth token:\r\n\r\n" + TOKEN + "\r\n")
     sys.exit(0)
 elif mode == "no_url":
     out("Something unexpected happened\n")
@@ -390,6 +420,7 @@ def test_no_fd_leak_over_all_paths(fake_claude: str, tmp_path: Path) -> None:
         ("fail_early", _Calls(), 20.0, FAILED),  # before the URL
         ("fail_after_code", _Calls(), 20.0, FAILED),  # after the code
         ("gc_ok", _Calls(), 20.0, OK),
+        ("refuse_code", _Calls(), 20.0, CODE_REFUSED),
     ]
     seen = set()
     for mode, calls, timeout, expected in cases:
@@ -1058,6 +1089,7 @@ def test_result_object() -> None:
         "no_url",
         "no_token",
         "invalid_code",
+        "code_refused",
         "timeout",
         "cancelled",
         "failed",
@@ -1160,3 +1192,45 @@ def test_child_env_copy_is_a_checked_copy() -> None:
     with pytest.raises(TypeError) as info:
         launcher.child_env_copy({"A": "SECRETMARK", "B": 1})
     assert "SECRETMARK" not in str(info.value)
+
+
+def test_ink_style_screen_gives_the_token(fake_claude: str, tmp_path: Path) -> None:
+    """R5-1b: cursor moves instead of spaces and a diff-written token row
+    (the Ink renderer of the Claude CLI) still give the one token."""
+    result, _, spy = _run(fake_claude, tmp_path, "ink", timeout_s=20.0)
+    assert result.outcome == OK
+    assert result.token == TOKEN
+    _reaped(spy)
+
+
+def test_refused_code_ends_at_once(fake_claude: str, tmp_path: Path) -> None:
+    """R5-1b: the CLI shows "OAuth error ... Press Enter to retry" and waits;
+    the run ends with code_refused instead of waiting for the deadline."""
+    start = time.monotonic()
+    result, _, spy = _run(fake_claude, tmp_path, "refuse_code", timeout_s=60.0)
+    assert result.outcome == CODE_REFUSED
+    assert result.token is None
+    assert time.monotonic() - start < 15.0
+    _reaped(spy)
+
+
+def test_after_code_timeout_is_bounded() -> None:
+    assert 0 < setup_token_runner.AFTER_CODE_TIMEOUT_S <= setup_token_runner.DEFAULT_TIMEOUT_S
+
+
+def test_refusal_text_before_the_code_does_not_count(fake_claude: str, tmp_path: Path) -> None:
+    result, _, spy = _run(fake_claude, tmp_path, "refused_text_before_code", timeout_s=20.0)
+    assert result.outcome == OK
+    assert result.token == TOKEN
+    _reaped(spy)
+
+
+def test_deadline_is_cut_after_the_code(
+    fake_claude: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(setup_token_runner, "AFTER_CODE_TIMEOUT_S", 1.0)
+    start = time.monotonic()
+    result, _, spy = _run(fake_claude, tmp_path, "hang_after_code", timeout_s=600.0)
+    assert result.outcome == TIMEOUT
+    assert time.monotonic() - start < 15.0
+    _reaped(spy)

@@ -25,6 +25,7 @@ must never be imported by a read tool module.
 """
 
 import re
+import unicodedata
 from typing import List, Optional
 
 from ostack_agent import provider_token
@@ -507,3 +508,317 @@ def find_token(text: object) -> Optional[str]:
         return found.pop() if len(found) == 1 else None
     except Exception:  # fail closed, never raise
         return None
+
+
+# --- Screen rendering (R5: `claude setup-token` of the Claude CLI 2.1.3xx) ---
+#
+# The Ink renderer of the Claude CLI does not print plain lines: it moves the
+# cursor (``CSI n G``, ``CSI n C``, ``CSI n A``, ...) instead of writing
+# spaces and only rewrites the cells that changed since the previous frame.
+# Turning every cursor move into a line break (``clean_output``) then cuts
+# words and can cut the token, so the stream parser alone never finds it.
+# ``render_screen`` replays the output on a small virtual terminal instead
+# and returns the text a person would see on the screen; the ``find_*``
+# functions then run on that text (it holds no escape or control character).
+
+# Rows of the virtual terminal kept at most (scrollback included); past it
+# the result is None (fail closed).
+MAX_SCREEN_ROWS = 20000
+# Largest count of one cursor-move parameter that is honoured; larger ones
+# are clamped (the cursor never leaves the screen).
+_MAX_PARAM = 100000
+_TAB = 8
+
+
+def _params(raw: str) -> List[int]:
+    values: List[int] = []
+    for part in raw.split(";"):
+        digits = "".join(ch for ch in part if "0" <= ch <= "9")
+        values.append(min(int(digits), _MAX_PARAM) if digits else 0)
+    return values
+
+
+def _cell_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+class _Screen:
+    """A minimal VT100 screen: enough for the Ink renderer of the CLI."""
+
+    def __init__(self, rows: int, cols: int) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.lines: List[List[str]] = [[]]
+        self.row = 0
+        self.col = 0
+        self.saved = (0, 0)
+        self.overflow = False
+
+    # Rows -----------------------------------------------------------------
+    def top(self) -> int:
+        """First row of the visible screen (rows above it are scrollback)."""
+        return max(0, len(self.lines) - self.rows)
+
+    def goto_row(self, row: int) -> None:
+        row = max(0, row)
+        if row >= MAX_SCREEN_ROWS:
+            self.overflow = True
+            row = MAX_SCREEN_ROWS - 1
+        while len(self.lines) <= row:
+            self.lines.append([])
+        self.row = row
+
+    def up(self, n: int) -> None:
+        self.row = max(self.top(), self.row - max(1, n))
+
+    def down(self, n: int) -> None:
+        self.goto_row(self.row + max(1, n))
+
+    # Cells ----------------------------------------------------------------
+    def line(self) -> List[str]:
+        return self.lines[self.row]
+
+    def put(self, ch: str) -> None:
+        width = _cell_width(ch)
+        if width == 0:
+            return
+        if self.col + width > self.cols:
+            self.col = 0
+            self.down(1)
+        line = self.line()
+        while len(line) < self.col + width:
+            line.append(" ")
+        line[self.col] = ch
+        if width == 2:
+            line[self.col + 1] = ""
+        self.col += width
+
+    def erase_line(self, mode: int) -> None:
+        line = self.line()
+        if mode == 0:
+            del line[self.col :]
+        elif mode == 1:
+            for i in range(min(self.col + 1, len(line))):
+                line[i] = " "
+        else:
+            line.clear()
+
+    def erase_display(self, mode: int) -> None:
+        if mode == 0:
+            self.erase_line(0)
+            for line in self.lines[self.row + 1 :]:
+                line.clear()
+        elif mode == 1:
+            for line in self.lines[self.top() : self.row]:
+                line.clear()
+            self.erase_line(1)
+        else:
+            for line in self.lines[self.top() :]:
+                line.clear()
+
+    def csi(self, raw: str, final: str) -> None:
+        if raw[:1] in ("?", ">", "<", "="):
+            return  # private modes and queries: no effect on the text
+        params = _params(raw)
+        first = params[0]
+        if final == "A":
+            self.up(first)
+        elif final in ("B", "e"):
+            self.down(first)
+        elif final in ("C", "a"):
+            self.col = min(self.cols - 1, self.col + max(1, first))
+        elif final == "D":
+            self.col = max(0, self.col - max(1, first))
+        elif final == "E":
+            self.down(first)
+            self.col = 0
+        elif final == "F":
+            self.up(first)
+            self.col = 0
+        elif final in ("G", "`"):
+            self.col = min(self.cols - 1, max(1, first) - 1)
+        elif final in ("H", "f"):
+            row = max(1, first)
+            col = max(1, params[1]) if len(params) > 1 else 1
+            self.goto_row(self.top() + min(row, self.rows) - 1)
+            self.col = min(self.cols - 1, col - 1)
+        elif final == "d":
+            self.goto_row(self.top() + min(max(1, first), self.rows) - 1)
+        elif final == "K":
+            self.erase_line(first)
+        elif final == "J":
+            self.erase_display(first)
+        elif final == "X":
+            line = self.line()
+            for i in range(self.col, min(len(line), self.col + max(1, first))):
+                line[i] = " "
+        elif final == "P":
+            del self.line()[self.col : self.col + max(1, first)]
+        elif final == "@":
+            line = self.line()
+            if self.col < len(line):
+                line[self.col : self.col] = [" "] * min(max(1, first), self.cols)
+                del line[self.cols :]
+        elif final == "s":
+            self.saved = (self.row, self.col)
+        elif final == "u":
+            self.goto_row(self.saved[0])
+            self.col = self.saved[1]
+        # Everything else (SGR "m", scroll regions, device queries ...) does
+        # not change the text of the screen.
+
+    def text(self) -> str:
+        return "\n".join("".join(line).rstrip(" ") for line in self.lines)
+
+
+def render_screen(data: object, rows: int = 50, cols: int = 1000) -> Optional[str]:
+    """Text of the screen after replaying ``data`` on a ``rows`` x ``cols``
+    virtual terminal, or ``None``.
+
+    ``None`` when ``data`` is not bytes, is larger than
+    :data:`MAX_SCAN_BYTES` or would need more than :data:`MAX_SCREEN_ROWS`
+    rows. Printable characters are written at the cursor (wide characters
+    take two cells, combining ones none; a character past the last column
+    goes to the next row); ``\\r``, ``\\n``, BS, TAB, the cursor movements
+    and erases of CSI (``A B C D E F G H f d K J X P @ s u``), ``ESC 7``/
+    ``ESC 8``, ``ESC M``/``ESC D``/``ESC E`` and ``ESC c`` act like on a
+    terminal; SGR, private modes, OSC (an OSC 8 link keeps its visible
+    text), DCS, SOS, PM and APC leave nothing; every other control
+    character is dropped. Cursor movements never leave the visible screen
+    (the last ``rows`` rows); rows above it are kept as scrollback. The
+    result has one ``\\n`` per row, no trailing spaces and no control
+    characters. Never raises.
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_SCAN_BYTES:
+        return None
+    if type(rows) is not int or type(cols) is not int or rows < 1 or cols < 2:
+        return None
+    try:
+        return _render(data.decode("utf-8", errors="replace"), rows, cols)
+    except Exception:  # fail closed, never raise
+        return None
+
+
+def _render(text: str, rows: int, cols: int) -> Optional[str]:
+    screen = _Screen(rows, cols)
+    state = _NORMAL
+    raw: List[str] = []
+    for ch in text:
+        if state == _NORMAL:
+            if ch == "\n" or ch in "\x0b\x0c":
+                screen.down(1)
+            elif ch == "\r":
+                screen.col = 0
+            elif ch == "\x08":
+                screen.col = max(0, screen.col - 1)
+            elif ch == "\t":
+                screen.col = min(cols - 1, (screen.col // _TAB + 1) * _TAB)
+            elif ch == _ESC:
+                state = _ESC_SEEN
+            elif ch == _C1_CSI:
+                state, raw = _CSI, []
+            elif ch == _C1_OSC or ch in _C1_STRINGS:
+                state = _STRING
+            elif not _is_control(ch):
+                screen.put(ch)
+        elif state == _ESC_SEEN:
+            state = _NORMAL
+            if ch == "[":
+                state, raw = _CSI, []
+            elif ch in _ESC_STRINGS:
+                state = _STRING
+            elif " " <= ch <= "/":
+                state = _ESC_INTERMEDIATE
+            elif ch == "7":
+                screen.saved = (screen.row, screen.col)
+            elif ch == "8":
+                screen.goto_row(screen.saved[0])
+                screen.col = screen.saved[1]
+            elif ch == "M":
+                screen.up(1)
+            elif ch == "D":
+                screen.down(1)
+            elif ch == "E":
+                screen.down(1)
+                screen.col = 0
+            elif ch == "c":
+                screen.erase_display(2)
+                screen.goto_row(screen.top())
+                screen.col = 0
+        elif state == _ESC_INTERMEDIATE:
+            if not " " <= ch <= "/":
+                state = _NORMAL  # nF escape such as ESC ( B: no effect on the text
+        elif state == _CSI:
+            if "0" <= ch <= "?" or " " <= ch <= "/":
+                if len(raw) < 64:
+                    raw.append(ch)
+                continue
+            state = _NORMAL
+            if "@" <= ch <= "~":
+                screen.csi("".join(raw), ch)
+        elif state == _STRING:
+            if ch == _BEL or ch == _C1_ST:
+                state = _NORMAL
+            elif ch == _ESC:
+                state = _STRING_ESC
+        else:  # _STRING_ESC
+            state = _NORMAL if ch == "\\" else _STRING
+        if screen.overflow:
+            return None
+    return screen.text()
+
+
+def screen_text(data: object, rows: int = 50, cols: int = 1000) -> Optional[str]:
+    """:func:`render_screen`, then :func:`clean_output` of that text (the
+    form the ``find_*`` functions expect), or ``None``."""
+    rendered = render_screen(data, rows, cols)
+    if rendered is None:
+        return None
+    return clean_output(rendered.encode("utf-8"))
+
+
+def stream_agrees(stream: object, token: str) -> bool:
+    """True when every :data:`TOKEN_PREFIX` run in ``stream`` (text of
+    :func:`clean_output`, where a cursor move cuts a run) is a prefix of
+    ``token`` or ``token`` itself after the prefix: a different token
+    printed at any time, also one erased from the screen later, refuses."""
+    if not isinstance(stream, str) or not isinstance(token, str):
+        return False
+    try:
+        for match in _TOKEN_RE.finditer(stream):
+            if not token.startswith(match.group(0)):
+                return False
+    except Exception:  # fail closed, never raise
+        return False
+    return True
+
+
+def find_screen_token(text: object) -> Optional[str]:
+    """:func:`find_token` on rendered screen text, stricter: every line that
+    holds :data:`TOKEN_PREFIX` holds it once, and ends with the token once
+    gap and frame characters are stripped from its end, with the start of
+    the line, a gap or a frame character right before the token (the token
+    is the last word of its row, maybe after a label or inside a box).
+    Anything after it on that line (another word, a second part after a
+    frame character) gives ``None`` (fail closed: a token cut or covered
+    on the screen is never taken)."""
+    token = find_token(text)
+    if token is None or not isinstance(text, str):
+        return None
+    try:
+        for line in text.split("\n"):
+            if TOKEN_PREFIX not in line:
+                continue
+            body = line.rstrip(_EDGE_CHARS)
+            head = body[: len(body) - len(token)]
+            if (
+                line.count(TOKEN_PREFIX) != 1
+                or not body.endswith(token)
+                or (head and head[-1] not in _EDGE_CHARS)
+            ):
+                return None
+    except Exception:  # fail closed, never raise
+        return None
+    return token

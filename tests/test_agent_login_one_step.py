@@ -138,6 +138,8 @@ def _install(monkeypatch, fake, claude="/opt/fake/bin/claude", code=CODE):
 
 
 URL_LINES = agent_cli.LOGIN_OPEN_URL + "\n" + URL + "\n"
+# After a code was read: the fixed "finishing sign-in" line (R5-1b).
+CODE_LINES = URL_LINES + agent_cli.LOGIN_FINISHING + "\n"
 
 
 # --------------------------------------------------------------------------
@@ -152,7 +154,7 @@ def test_ok_saves_token(home, monkeypatch):
     result = runner.invoke(agent_cli.app, ["login"])
     assert result.exit_code == 0, result.output
     assert result.stdout == agent_cli.LOGIN_SAVED + "\n"
-    assert result.stderr == URL_LINES
+    assert result.stderr == CODE_LINES
     _no_leak(result)
     assert prompts == [agent_cli.LOGIN_CODE_PROMPT]
     assert fake.code == CODE
@@ -178,6 +180,7 @@ def test_code_is_stripped(home, monkeypatch):
     "outcome",
     [
         setup_token_runner.INVALID_CODE,
+        setup_token_runner.CODE_REFUSED,
         setup_token_runner.TIMEOUT,
         setup_token_runner.NO_URL,
         setup_token_runner.NO_TOKEN,
@@ -193,8 +196,8 @@ def test_non_ok_outcomes(home, monkeypatch, outcome):
     assert result.exit_code == 1
     assert result.stdout == ""
     message = agent_cli.LOGIN_OUTCOME_MESSAGES[outcome]
-    assert result.stderr == (URL_LINES if call else "") + message + "\n"
-    assert "ostack-agent login --manual" in message
+    assert result.stderr == (CODE_LINES if call else "") + message + "\n"
+    assert "ostack-agent login" in message
     assert message.startswith("ostack-agent: login: ")
     _no_leak(result)
     assert _tree(home) == []
@@ -205,7 +208,9 @@ def test_every_non_ok_outcome_has_a_distinct_fixed_message():
     assert set(agent_cli.LOGIN_OUTCOME_MESSAGES) == expected
     messages = list(agent_cli.LOGIN_OUTCOME_MESSAGES.values())
     assert len(set(messages)) == len(messages)
-    assert "10 minutes" in agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.TIMEOUT]
+    assert "timed out" in agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.TIMEOUT]
+    refused = agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.CODE_REFUSED]
+    assert "did not accept the authorization code" in refused
 
 
 def test_cancelled_outcome(home, monkeypatch):
@@ -307,7 +312,7 @@ def test_save_error(home, monkeypatch):
     finally:
         os.chmod(app_dir, 0o700)
     assert result.exit_code == 1
-    assert result.stderr == URL_LINES + f"ostack-agent: {provider_token.ERR_DIR}\n"
+    assert result.stderr == CODE_LINES + f"ostack-agent: {provider_token.ERR_DIR}\n"
     _no_leak(result)
     assert list(app_dir.iterdir()) == []
 
@@ -494,7 +499,7 @@ def test_fake_claude_one_step_login(home, fake_claude, monkeypatch, tmp_path):
     result = runner.invoke(agent_cli.app, ["login"])
     assert result.exit_code == 0, result.output
     assert result.stdout == agent_cli.LOGIN_SAVED + "\n"
-    assert result.stderr == URL_LINES
+    assert result.stderr == CODE_LINES
     assert "NOISEMARK" not in result.output
     _no_leak(result)
     assert prompts == [agent_cli.LOGIN_CODE_PROMPT]
@@ -520,8 +525,8 @@ def test_fake_claude_bad_code_fails_closed(home, fake_claude, monkeypatch, tmp_p
     assert result.exit_code == 1
     assert result.stdout == ""
     assert result.stderr in (
-        URL_LINES + agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.FAILED] + "\n",
-        URL_LINES + agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.NO_TOKEN] + "\n",
+        CODE_LINES + agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.FAILED] + "\n",
+        CODE_LINES + agent_cli.LOGIN_OUTCOME_MESSAGES[setup_token_runner.NO_TOKEN] + "\n",
     )
     assert "NOISEMARK" not in result.output
     _no_leak(result)
@@ -539,3 +544,8 @@ def test_fake_claude_ctrl_c_while_reading_code(home, fake_claude, monkeypatch, t
     assert result.stderr == URL_LINES + agent_cli.LOGIN_CANCELLED + "\n"
     assert not _token_file(home).exists()
     _scan_files(tmp_path, fake_claude[0])
+
+
+def test_finishing_line_matches_the_after_code_timeout():
+    minutes = int(setup_token_runner.AFTER_CODE_TIMEOUT_S // 60)
+    assert f"(up to {minutes} minutes)" in agent_cli.LOGIN_FINISHING

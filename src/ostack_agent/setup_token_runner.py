@@ -10,10 +10,20 @@ to the pty and then waits for the parser to find the one token. The token
 is only returned to the caller in a :class:`SetupTokenResult`; it is never
 printed, logged, written to a file or put in an exception.
 
-A token is only accepted when it appears in the output read after the code
-was written (output already waiting on the pty is read first, then the
-offset is taken) AND the whole output still holds exactly that one token; a
-code that contains :data:`ostack_agent.setup_token.TOKEN_PREFIX` is refused
+The output is replayed on a virtual terminal of the pty size
+(:func:`ostack_agent.setup_token.screen_text`: the Claude CLI draws its
+screen with cursor moves, not plain lines) and the URL and the token are
+taken from that screen text. A token is only accepted when it is the one
+token on the screen and the last word of its row
+(:func:`~ostack_agent.setup_token.find_screen_token`), was not on the
+screen before the code was written (output already waiting on the pty is
+read first), is not part of the code, and every token piece of the raw
+output is a prefix of it (:func:`~ostack_agent.setup_token.stream_agrees`:
+a different token printed and erased again still refuses). When a fixed
+refusal text of the CLI (:data:`CODE_REFUSED_TEXTS`) appears after the
+code, the run ends at once with ``code_refused``; after the code the CLI
+has at most :data:`AFTER_CODE_TIMEOUT_S` seconds. A code that contains
+:data:`ostack_agent.setup_token.TOKEN_PREFIX` is refused
 before anything is written, and a token that is part of the code is never
 returned, so an echo of a pasted token is not taken for the program's
 token. The output is scanned again only when new bytes arrived (plus once
@@ -77,8 +87,9 @@ TIMEOUT = "timeout"
 CANCELLED = "cancelled"
 FAILED = "failed"
 TOO_MUCH_OUTPUT = "too_much_output"
+CODE_REFUSED = "code_refused"
 OUTCOMES = frozenset(
-    {OK, NO_URL, NO_TOKEN, INVALID_CODE, TIMEOUT, CANCELLED, FAILED, TOO_MUCH_OUTPUT}
+    {OK, NO_URL, NO_TOKEN, INVALID_CODE, CODE_REFUSED, TIMEOUT, CANCELLED, FAILED, TOO_MUCH_OUTPUT}
 )
 
 DEFAULT_TIMEOUT_S = 600.0
@@ -92,6 +103,19 @@ READ_CHUNK = 4096
 POLL_S = 0.05
 # After the token: time the child gets to exit on its own.
 EXIT_GRACE_S = 3.0
+# After the code was written: time the CLI gets to print the token (it only
+# exchanges the code once; a few seconds is normal). Bounded by the total
+# deadline too.
+AFTER_CODE_TIMEOUT_S = 120.0
+# Fixed texts the CLI shows when it refuses the code; it then waits for
+# Enter ("Press Enter to retry") instead of exiting, so the run ends at once
+# with ``code_refused`` when one of them appears after the code.
+CODE_REFUSED_TEXTS = (
+    "OAuth error",
+    "Press Enter to retry",
+    "Couldn't finish signing in",
+    "Sign-in request failed",
+)
 # Process shutdown waits, in seconds.
 TERMINATE_WAIT_S = 2.0
 KILL_WAIT_S = 5.0
@@ -373,7 +397,16 @@ class _Run:
         return None
 
     def text(self) -> Optional[str]:
-        return setup_token.clean_output(self.buf)
+        """Visible text of the virtual screen after all output so far."""
+        return setup_token.screen_text(self.buf, WINDOW_ROWS, WINDOW_COLS)
+
+    def text_before(self, offset: int) -> Optional[str]:
+        """Visible text of the screen after the first ``offset`` bytes."""
+        head = self.buf[:offset]
+        try:
+            return setup_token.screen_text(head, WINDOW_ROWS, WINDOW_COLS)
+        finally:
+            _wipe(head)
 
     def should_scan(self) -> bool:
         """True when bytes arrived since the last scan, or at end of output."""
@@ -382,19 +415,25 @@ class _Run:
         self.scanned = len(self.buf)
         return True
 
-    def token_after(self, offset: int, code: str) -> Optional[str]:
-        """The token printed after ``offset`` that is also the one token of
-        the whole output and not part of ``code``, else ``None``."""
-        tail = self.buf[offset:]
-        try:
-            token = setup_token.find_token(setup_token.clean_output(tail))
-        finally:
-            _wipe(tail)
-        if token is None or token in code:
+    def token_after(self, before: Optional[str], code: str, screen: Optional[str]) -> Optional[str]:
+        """The one token on ``screen`` (the screen text now), when it was not
+        on the screen before the code was written (``before``) and is not
+        part of ``code``, else ``None``."""
+        if before is None or screen is None:
             return None
-        if setup_token.find_token(self.text()) != token:
+        token = setup_token.find_screen_token(screen)
+        if token is None or token in code or token in before:
+            return None
+        if not setup_token.stream_agrees(setup_token.clean_output(self.buf), token):
             return None
         return token
+
+    def code_refused(self, before: Optional[str], text: Optional[str]) -> bool:
+        """True when a :data:`CODE_REFUSED_TEXTS` text appears on the screen
+        ``text`` more often than before the code was written."""
+        if text is None or before is None:
+            return False
+        return any(text.count(item) > before.count(item) for item in CODE_REFUSED_TEXTS)
 
     def expired(self) -> bool:
         return not _now(self.clock) < self.deadline
@@ -432,15 +471,19 @@ def _wait_url(run: _Run) -> Tuple[Optional[str], Optional[str]]:
             return run.exit_outcome(NO_URL), None
 
 
-def _wait_token(run: _Run, offset: int, code: str) -> Tuple[Optional[str], Optional[str]]:
+def _wait_token(run: _Run, before: Optional[str], code: str) -> Tuple[Optional[str], Optional[str]]:
     while True:
         if run.expired():
             return TIMEOUT, None
         problem = run.read(run.deadline)
         if problem:
             return problem, None
-        if run.should_scan() and run.token_after(offset, code) is not None:
-            break
+        if run.should_scan():
+            screen = run.text()  # rendered once per scan
+            if run.token_after(before, code, screen) is not None:
+                break
+            if run.code_refused(before, screen):
+                return CODE_REFUSED, None
         if run.eof:
             return run.exit_outcome(NO_TOKEN), None
     # Token seen: let the child finish (bounded), keep reading so that a
@@ -450,7 +493,7 @@ def _wait_token(run: _Run, offset: int, code: str) -> Tuple[Optional[str], Optio
         problem = run.read(grace_end)
         if problem:
             return problem, None
-    token = run.token_after(offset, code)
+    token = run.token_after(before, code, run.text())
     if token is None:
         return NO_TOKEN, None
     return OK, token
@@ -473,10 +516,12 @@ def _session(
     problem = run.drain()
     if problem:
         return problem, None
-    offset = len(run.buf)
+    before = run.text_before(len(run.buf))
     _write_all(run.master, code.encode("ascii") + b"\r")
+    # The token must follow soon; the total deadline still applies.
+    run.deadline = min(run.deadline, _now(run.clock) + AFTER_CODE_TIMEOUT_S)
     # A failed write (child gone) shows up as EOF in _wait_token.
-    return _wait_token(run, offset, code)
+    return _wait_token(run, before, code)
 
 
 def run_setup_token(

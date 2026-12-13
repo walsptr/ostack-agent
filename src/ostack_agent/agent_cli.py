@@ -434,6 +434,10 @@ LOGIN_OPEN_URL = (
     f"{PROG}: open this URL in a browser, log in, then paste the authorization code here:"
 )
 LOGIN_CODE_PROMPT = "authorization code: "
+LOGIN_FINISHING = (
+    f"{PROG}: finishing sign-in (up to"
+    f" {int(setup_token_runner.AFTER_CODE_TIMEOUT_S // 60)} minutes) ..."
+)
 LOGIN_TIMEOUT_S = 600.0
 LOGIN_NO_CLAUDE = f"{PROG}: login: claude CLI not found or not usable; {_MANUAL_HINT}"
 LOGIN_RUN_ERROR = f"{PROG}: login: cannot start 'claude setup-token'; {_MANUAL_HINT}"
@@ -441,7 +445,13 @@ LOGIN_OUTCOME_MESSAGES = {
     setup_token_runner.INVALID_CODE: (
         f"{PROG}: login: the authorization code is not valid; {_MANUAL_HINT}"
     ),
-    setup_token_runner.TIMEOUT: f"{PROG}: login: timed out after 10 minutes; {_MANUAL_HINT}",
+    setup_token_runner.CODE_REFUSED: (
+        f"{PROG}: login: claude did not accept the authorization code (expired, incomplete"
+        f" or from an earlier login URL); run '{PROG} login' again and use the new URL"
+    ),
+    setup_token_runner.TIMEOUT: (
+        f"{PROG}: login: timed out waiting for 'claude setup-token'; {_MANUAL_HINT}"
+    ),
     setup_token_runner.NO_URL: (
         f"{PROG}: login: 'claude setup-token' showed no login URL; {_MANUAL_HINT}"
     ),
@@ -572,7 +582,9 @@ def _login_one_step() -> None:
 
     def read_code() -> str:
         try:
-            return _read_hidden_strict(LOGIN_CODE_PROMPT).strip()
+            code = _read_hidden_strict(LOGIN_CODE_PROMPT).strip()
+            typer.echo(LOGIN_FINISHING, err=True, color=False)
+            return code
         except EOFError:
             read_error.append(_CodeReadError(cancelled=True))
         except (OSError, ValueError, UnicodeError, getpass.GetPassWarning):

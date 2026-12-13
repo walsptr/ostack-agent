@@ -3776,12 +3776,24 @@ removed from its environment. Nothing `claude` prints is shown; you see
 one fixed line `ostack-agent: open this URL in a browser, log in, then
 paste the authorization code here:` and the login URL on the next line.
 Open the URL, log in, and paste the code at the `authorization code: `
-prompt (read without echo). The token that `claude setup-token` prints
-is stored directly, never shown. The whole run is limited to 10 minutes.
-When it does not work (invalid code, timeout, no URL, no token, `claude`
-failed or printed too much, `claude` not found) `login` prints one fixed
-line that names `ostack-agent login --manual` and exits 1, nothing is
-stored; Ctrl-C prints `ostack-agent: login: cancelled` (exit 1).
+prompt (read without echo). After the code, `ostack-agent: finishing
+sign-in (up to 2 minutes) ...` is printed while `claude` exchanges it. The
+token that `claude setup-token` prints is stored directly, never shown. The
+whole run is limited to 10 minutes, and to 2 minutes after the code.
+The output of `claude` is replayed on a small virtual terminal (the
+Claude CLI draws its screen with cursor moves instead of plain lines), and
+the URL and the token are taken from that screen text: the token must be
+the last word of its row and must not differ from any token piece seen in
+the raw output, else nothing is stored (fail closed). When `claude` shows
+that it refused the code (`OAuth error ...`, `Press Enter to retry`: an
+expired or incomplete code, or one from an earlier login URL) `login`
+stops at once with `ostack-agent: login: claude did not accept the
+authorization code ...; run 'ostack-agent login' again and use the new
+URL`. When it does not work otherwise (invalid code, timeout, no URL, no
+token, `claude` failed or printed too much, `claude` not found) `login`
+prints one fixed line that names `ostack-agent login --manual` and exits
+1, nothing is stored; Ctrl-C prints `ostack-agent: login: cancelled`
+(exit 1). Always paste the code of the URL shown by the current run.
 
 **Paste flow (`--manual`, and without a terminal).** Run `claude
 setup-token` as the same user, then `ostack-agent login --manual` and paste
