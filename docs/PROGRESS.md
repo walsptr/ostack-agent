@@ -1,4 +1,4 @@
-STATUS: IN PROGRESS
+STATUS: DONE
 TARGET: M5.5
 
 ## Ringkasan
@@ -847,7 +847,7 @@ Follow-up M5.5 R4-13 (reviewer LOW/Info): (LOW) lebar 300 karakter berlaku untuk
 Follow-up M5.5 R4-14 (reviewer LOW/Info): (LOW) `cp -R -P` ikut menyalin `__pycache__/` dan egg-info lama dari `src/` ke staging (tidak berbahaya, setuptools membangun ulang) — kecualikan saat menyalin atau dokumentasikan; (LOW) sinyal tepat di antara `mktemp` dan `STAGED=1` meninggalkan direktori kosong 0700 di `/tmp`; (Info) `make wheelhouse` nyata (pip dengan build isolation) belum dijalankan di mesin ber-jaringan — jalankan sekali dan pastikan `git status` bersih; (Info) shellcheck tidak terpasang di lingkungan tester/reviewer, `test_shellcheck_clean` di-skip pada run ini.
 
 ## Next task
-(kosong — planner memilih tugas berikutnya)
+(kosong — semua milestone sampai TARGET M5.5 selesai dan terverifikasi; naikkan TARGET untuk melanjutkan ke M6)
 
 ## Selesai
 2026-12-13 | M5.5 R4-14: `make wheelhouse` menjalankan `pip download` dari salinan staging `/tmp` (hanya `pyproject.toml`/`README.md`/`src/`, 0700, selalu dihapus lewat trap) sehingga `src/ostack_agent.egg-info/` tidak tertinggal di checkout; pemindai test melewati `*.egg-info`; README/CHANGELOG/DECISIONS
@@ -1461,3 +1461,4 @@ Follow-up M4 bagian 2 (reviewer Info): cek `ssh tripleo-admin@<node>` bisa gagal
 2026-12-13 | M5.5: R4-12 — wrapper `tail` melengkapi dari `<log>.1` | sukses dengan 1 putaran perbaikan (tester FAIL: regresi shellcheck SC1003 `sed '$a\\'` → `awk 1` + fallback shellcheck venv; reviewer APPROVE dengan 2 LOW + 2 Info, semua follow-up), 19753 test (17 skip), ruff/bandit bersih | M5.5: R4-12 — node wrapper tail fills from <log>.1 when the current log is short
 2026-12-13 | M5.5: R4-13 — `ostack os endpoint list` dan `catalog list` untuk pemetaan VIP | sukses tanpa putaran perbaikan (tester PASS, reviewer APPROVE dengan 2 LOW + 1 Info, semua follow-up), 19902 test (16 skip), ruff/bandit bersih | M5.5: R4-13 — ostack os endpoint list and catalog list for VIP to service mapping
 2026-12-13 | M5.5: R4-14 — `make wheelhouse` tanpa egg-info di checkout | sukses tanpa putaran perbaikan (coder memperbaiki sendiri regresi `test_osc_extra.py`; tester PASS, shellcheck tidak terpasang sehingga test-nya di-skip; reviewer APPROVE dengan 2 LOW + 2 Info, semua follow-up), 19916 test (16 skip), ruff/bandit bersih | M5.5: R4-14 — make wheelhouse leaves no egg-info in the checkout
+2026-12-13 | planner: verifikasi M5.5 terhadap ROADMAP (R4-1 locale `C.UTF-8` Ansible + cek install.sh/doctor; R4-e1..e7 guard HTTP, `ostack os` in-process + penolakan `openstack_cli` untuk admin, `--role admin`/`--accept-admin-risk`, `--all-projects` + `--limit`, role credential di doctor/banner, contoh sudoers operator, 403 netral role + role di audit log; R4-2 vlog `name(thread)`; R4-3 plugin `[osc]` + pesan plugin tidak terpasang; R4-4 doctor token login; R4-5 rerun install.sh `unchanged`/lewati y/N; R4-6 petunjuk slash; R4-7 `leftover` di skill; R4-a login satu langkah; R4-b kunci settings inert; R4-c F2 + `/copy`; R4-d chat baris; R4-8..R4-14) cocok dengan kode dan test; tidak ada perbaikan yang harus didahulukan; follow-up LOW/Info tetap tercatat dan tidak memblokir | M5.5 selesai → STATUS: DONE (TARGET M5.5) | -
