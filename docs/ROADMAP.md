@@ -954,6 +954,54 @@ Medium items, then Low.
   dev VM afterwards. Build metadata outside the source tree (temporary copy)
   or remove it after the download; test.
 
+## M5.6 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
+Report: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md` (section 9). Already done
+during the round (operator request): R5-1b/R5-1c (login = `claude auth login`),
+R5-4..R5-7 (Claude Code style TUI, full screen with wheel scroll and drag-to-copy).
+Not started; the operator raises TARGET to start it. Suggested order: R5-1, R5-9,
+then the Low items.
+- R5-1 (Medium): `create-reader-credential.sh --role admin` (dedicated user): the
+  first application credential create fails with Keystone 401 right after the
+  role grant and password reset (likely a revocation event with one-second
+  resolution); the role is already granted but no credential exists, and the
+  same command succeeds a few seconds later. Acceptance: the create waits and
+  retries a bounded number of times (e.g. 3 x 2 s) on 401 right after the grant
+  or reset, or authenticates after the next second; a failure still prints the
+  one fixed line and leaves no half-created credential; tests with a fake
+  `openstack` that answers 401 once.
+- R5-9 (Medium): container stdout logs are not reachable: `ostack logs` has no
+  service for `/var/log/containers/stdouts/` (rabbitmq, haproxy, galera/mysql,
+  ovn_controller, nova_libvirt). Acceptance: wrapper protocol entries for a
+  fixed allowlist of stdout log files (no globbing of arbitrary names), the
+  podman k8s-file / json format parsed into the normalized line, redaction
+  tests, `cp-health`-related skills point to them; installed through
+  `install.yml` with the usual check/diff.
+- R5-2 (Low): `ostack-agent status` shows no credential role (R4-e5 said
+  "banner/status"). Either show the role class from a cached doctor/probe
+  result without a network call, or change the docs to say status never
+  shows it.
+- R5-3 (Low): doctor `credential-expiry` says "reader credential" for an admin
+  credential; use a neutral word ("credential") or the role class.
+- R5-7a (Low): full-screen drag selection: a drag released outside the chat
+  pane (input box, status bar) is never copied and its highlight stays until
+  the next click; a tool block toggle with the same row count or a terminal
+  resize can leave the highlight over other text (copy is always from the
+  current render). End the drag from any window's mouse release; clear the
+  selection when the rows under it change.
+- R5-8 (Low): the full-screen banner/status shows `model: -` before the first
+  turn while the line chat shows `chosen by the Claude CLI` for claude-code
+  without `agent.model`; use the same text.
+- R5-10 (Low): rsa/ecdsa host keys added by `UpdateHostKeys` in round 4 stay in
+  `known_hosts` (the writer only adds). Document a cleanup step or let the
+  ssh trust writer offer to remove non-ed25519 keys of managed nodes.
+- R5-11 (Low): `ostack-agent audit` text view does not show `sudo_user` (JSON
+  does); show it when set.
+- R5-12 (Info, optional): `ostack os` API error lines show the full endpoint
+  URL; consider showing only the service and status.
+- R5-13 (Low): `ostack os resource provider trait list` text output is cut
+  (`... N more`); the trait list is short and needed whole for RCA (raise the
+  cap for this pair or never cut it).
+
 ## M6 — Upstream kolla-ansible adapter
 - platform/kolla.py, /var/log/kolla, sudoers whitelist doc, references/kolla.md
 
