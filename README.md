@@ -3387,7 +3387,8 @@ terminal and the optional extra is installed
 (`pip install 'ostack-agent[tui]'`), the claude-code chat opens the same
 full-screen screen as the
 [`openai-compat` chat](#ostack-agent-chat-with-openai-compat): the
-conversation (tool uses and results as collapsed blocks), a status bar
+conversation (tool uses and results as collapsed blocks), a grey status
+line under the input box
 (`platform: ... | cloud: ... | provider: claude-code | model: ...`, the
 configured model or `-` until `claude` reports its model, then that model;
 the deploy root and `$HOME` shown as `.` and `~`)
@@ -3408,8 +3409,8 @@ to stderr first.
   in their own style); there is no separate "refused" style here.
 - The input works as on the `openai-compat` screen: Alt+Enter for a line
   break, Up/Down for the in-memory input history (kept by `/clear`, never
-  written to a file), the same slash hint line while typing `/`, Tab to
-  complete a slash command, and a grey example question on an empty input.
+  written to a file), the same input box and slash menu, and a grey
+  example question on an empty input.
 - While a turn runs, the last line shows the same progress line as the
   `openai-compat` screen (spinner, elapsed time, `thinking...`,
   `running: <redacted command>` or `writing the answer...`).
@@ -3451,11 +3452,15 @@ optional extra is installed, the chat opens full-screen:
 pip install 'ostack-agent[tui]'    # adds prompt_toolkit
 ```
 
-The screen has the conversation (your questions, the answers while they
-stream, one collapsed block per tool call), a status bar
+The screen has the conversation (your questions, shown after a `> `
+prompt, the answers while they stream, one collapsed block per tool call),
+the input box (a `> ` prompt between two grey lines, one line, more with
+Alt+Enter) and under it a grey status line
 (`platform: ... | cloud: ... | provider: openai-compat | model: ...`, the
-active model, never the `base_url` or the key) and the input (one line, more
-with Alt+Enter). The banner at the top has the `credential:` line (see
+active model, never the `base_url` or the key). As in Claude Code, the
+input box follows the conversation: right under the banner at the start,
+moving down as the conversation grows, and at the bottom of the screen
+once the conversation fills it (the conversation then scrolls above it). The banner at the top has the `credential:` line (see
 **Credential line** above). The same preflight runs
 before the screen opens; a setup error prints the same fixed message as the
 line-based chat and exits 1 without opening the screen. Preflight warnings
@@ -3470,14 +3475,22 @@ closes).
   (newest first; Down ends on what you were typing). The input history is
   kept in memory only (never written to a file, at most 200 entries,
   blank and repeated inputs skipped) and `/clear` keeps it. Typing `/`
-  shows one grey hint line above the input with the commands that match
-  what you typed (`/` lists all of them, `/e` shows `/export /exit`), ending
-  with `(Tab completes)`; with no match it reads `no matching command;
-  /help lists commands`. The line goes away as soon as the input has a
-  space, is empty again, is sent, or is a plain question. Tab completes a
-  slash command (`/he` -> `/help`; when several match, e.g. `/ex`, it
-  lists them as a note). An empty input shows a grey example question
-  that is never sent.
+  opens the slash menu under the input box: one row per command that
+  matches what you typed (`/` lists all of them, `/e` shows `/export` and
+  `/exit`), each with a short description, the selected row marked `> `
+  and highlighted (the first one at the start). Up/Down move the selection
+  (wrapping around) while the menu is open; Tab puts the selected command
+  in the input; Enter runs the selected command when it is the only match
+  or was chosen with Up/Down (`/he` + Enter runs `/help`), otherwise it
+  only puts it in the input (`/e` + Enter gives `/export`, a second Enter
+  runs it); Esc closes the menu and clears the input (a running turn is
+  cancelled as usual). Up/Down on a recalled history entry keep walking the
+  history, also when the entry is a slash command. With no match the
+  menu reads `no matching command; /help lists commands`. The menu goes
+  away as soon as the input has a space, is empty again, is sent, or is a
+  plain question (`/copy notes.md` and `/export FILE.md` are typed with
+  their argument and sent as typed). An empty input shows a grey example
+  question that is never sent.
 - Esc or Ctrl-C cancels the running turn (the conversation stays as before
   the question); the turn ends with one note, `cancelled - back to the
   input` (the same for both providers), and the next question can be sent

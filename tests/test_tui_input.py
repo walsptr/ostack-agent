@@ -14,14 +14,17 @@ from ostack_agent.tui.input import (
     HISTORY_MAX,
     INPUT_MAX_ROWS,
     INPUT_PLACEHOLDER,
+    MENU_MARK,
+    MENU_PAD,
     SLASH_COMMANDS,
+    SLASH_DESCRIPTIONS,
     SLASH_HINT_NONE,
-    SLASH_HINT_TAB,
     InputHistory,
     input_rows,
+    menu_choice,
+    menu_move,
     slash_completions,
-    slash_hint,
-    tab_completion,
+    slash_menu,
 )
 from ostack_agent.tui.view import (
     CLEAR_COMMAND,
@@ -194,92 +197,106 @@ def test_slash_completions_non_text() -> None:
     assert slash_completions(None) == []  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    "text, completed, candidates",
-    [
-        ("/he", "/help", ["/help"]),
-        ("/c", None, ["/clear", "/copy"]),
-        ("/cl", "/clear", ["/clear"]),
-        ("/co", "/copy", ["/copy"]),
-        ("/e", "/ex", ["/export", "/exit"]),
-        ("/ex", None, ["/export", "/exit"]),
-        ("/exp", "/export", ["/export"]),
-        ("/", None, list(SLASH_COMMANDS)),
-        ("/help", None, ["/help"]),
-        ("/nope", None, []),
-        ("question", None, []),
-        ("", None, []),
-    ],
-)
-def test_tab_completion(text: str, completed: object, candidates: List[str]) -> None:
-    assert tab_completion(text) == (completed, candidates)
+# --------------------------------------------------------------------------
+# slash menu
+# --------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------
-# slash hint line
-# --------------------------------------------------------------------------
+def _commands(rows):
+    return [line[len(MENU_MARK) :].split()[0] for _, line in rows]
 
 
 @pytest.mark.parametrize(
     "text, expected",
     [
-        ("/", "/help /clear /export /model /exit /quit /copy  (Tab completes)"),
-        ("/c", "/clear /copy  (Tab completes)"),
-        ("/copy", "/copy  (Tab completes)"),
-        ("/copy x.md", None),
-        ("/e", "/export /exit  (Tab completes)"),
-        ("/ex", "/export /exit  (Tab completes)"),
-        ("/exit", "/exit  (Tab completes)"),
-        ("/zz", "no matching command; /help lists commands"),
-        ("/HELP", "no matching command; /help lists commands"),
-        ("/help x", None),
-        ("/help ", None),
-        ("/\n", None),
-        ("/he\t", None),
-        ("why is server web-01 in ERROR?", None),
-        ("why /he", None),
-        ("", None),
+        ("/", list(SLASH_COMMANDS)),
+        ("/c", ["/clear", "/copy"]),
+        ("/copy", ["/copy"]),
+        ("/e", ["/export", "/exit"]),
+        ("/ex", ["/export", "/exit"]),
+        ("/exit", ["/exit"]),
     ],
 )
-def test_slash_hint(text: str, expected: object) -> None:
-    assert slash_hint(text, 200) == expected
+def test_slash_menu_rows(text: str, expected: List[str]) -> None:
+    rows = slash_menu(text, 200)
+    assert rows is not None
+    assert _commands(rows) == expected
+    assert [chosen for chosen, _ in rows] == [True] + [False] * (len(expected) - 1)
+    assert rows[0][1].startswith(MENU_MARK)
+    assert all(line.startswith(MENU_PAD) for _, line in rows[1:])
+    for (_, line), command in zip(rows, expected):
+        assert line.endswith("  " + SLASH_DESCRIPTIONS[command])
 
 
-def test_slash_hint_fixed_texts() -> None:
-    assert SLASH_HINT_TAB == "  (Tab completes)"
+def test_slash_menu_layout_is_aligned() -> None:
+    rows = slash_menu("/", 200)
+    assert rows is not None
+    starts = {line.index(SLASH_DESCRIPTIONS[cmd]) for (_, line), cmd in zip(rows, SLASH_COMMANDS)}
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["/copy x.md", "/help x", "/help ", "/\n", "/he\t", "why is server web-01?", "why /he", ""],
+)
+def test_slash_menu_none(text: str) -> None:
+    assert slash_menu(text, 200) is None
+    assert menu_choice(text) is None
+    assert menu_move(text, 3, 1) == 0
+
+
+@pytest.mark.parametrize("text", ["/zz", "/HELP", "/LEAKMARK", "/zz-LEAKMARK\x1b[31m"])
+def test_slash_menu_no_match_never_echoes(text: str) -> None:
+    assert slash_menu(text, 500) == [(False, SLASH_HINT_NONE)]
+    assert menu_choice(text) is None
     assert SLASH_HINT_NONE == "no matching command; /help lists commands"
 
 
+def test_slash_menu_selection_wraps() -> None:
+    rows = slash_menu("/e", 200, 1)
+    assert rows is not None and [c for c, _ in rows] == [False, True]
+    assert slash_menu("/e", 200, 3) == rows
+    assert slash_menu("/e", 200, -1) == rows
+    assert menu_choice("/e", 0) == "/export"
+    assert menu_choice("/e", 1) == "/exit"
+    assert menu_choice("/e", 2) == "/export"
+    assert menu_move("/e", 0, 1) == 1
+    assert menu_move("/e", 1, 1) == 0
+    assert menu_move("/e", 0, -1) == 1
+    assert menu_move("/", 0, -1) == len(SLASH_COMMANDS) - 1
+
+
+@pytest.mark.parametrize("selected", [True, None, "1", 1.5])
+def test_slash_menu_odd_selection_is_the_first(selected: object) -> None:
+    assert menu_choice("/e", selected) == "/export"  # type: ignore[arg-type]
+    assert menu_move("/e", selected, 1) == 1  # type: ignore[arg-type]
+    assert menu_move("/e", 0, True) == 0  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("text", [None, 1, b"/", ["/"]])
-def test_slash_hint_non_text(text: object) -> None:
-    assert slash_hint(text, 80) is None  # type: ignore[arg-type]
+def test_slash_menu_non_text(text: object) -> None:
+    assert slash_menu(text, 80) is None  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("columns", [0, -1, True, False, 1.5, "80", None])
-def test_slash_hint_odd_columns(columns: object) -> None:
-    assert slash_hint("/", columns) is None  # type: ignore[arg-type]
+def test_slash_menu_odd_columns(columns: object) -> None:
+    assert slash_menu("/", columns) is None  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("columns", [1, 5, 13, 30])
-def test_slash_hint_cut_to_columns(columns: int) -> None:
-    full = slash_hint("/", 1000)
-    assert full is not None
-    cut = slash_hint("/", columns)
-    assert cut == full[:columns] and len(cut) == columns
-    assert slash_hint("/zz", 7) == SLASH_HINT_NONE[:7]
+def test_slash_menu_cut_to_columns(columns: int) -> None:
+    full = slash_menu("/", 1000)
+    cut = slash_menu("/", columns)
+    assert full is not None and cut is not None
+    assert [line for _, line in cut] == [line[:columns] for _, line in full]
+    assert slash_menu("/zz", 7) == [(False, SLASH_HINT_NONE[:7])]
 
 
-@pytest.mark.parametrize("text", ["/LEAKMARK", "/eLEAKMARK", "/zz-LEAKMARK\x1b[31m"])
-def test_slash_hint_never_echoes_the_input(text: str) -> None:
-    hint = slash_hint(text, 500)
-    assert hint == SLASH_HINT_NONE
-    assert "LEAKMARK" not in hint
-
-
-@pytest.mark.parametrize("text", ["/", "/e", "/q", "/zz", "/exit"])
-def test_slash_hint_printable_ascii(text: str) -> None:
-    hint = slash_hint(text, 500)
-    assert hint and hint.isascii() and hint.isprintable()
+def test_slash_menu_printable_ascii() -> None:
+    for text in ("/", "/e", "/q", "/zz", "/exit"):
+        for _, line in slash_menu(text, 500) or []:
+            assert line.isascii() and line.isprintable()
+    assert set(SLASH_DESCRIPTIONS) == set(SLASH_COMMANDS)
 
 
 # --------------------------------------------------------------------------

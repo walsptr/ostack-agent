@@ -43,7 +43,7 @@ from ostack_agent.tui.app import (
 )
 from ostack_agent.tui.banner import ASCII_ART, banner_lines
 from ostack_agent.tui.controller import THREAD_NAME, TURN_FAILED, ChatController
-from ostack_agent.tui.input import INPUT_MAX_ROWS, INPUT_PLACEHOLDER, InputHistory
+from ostack_agent.tui.input import INPUT_MAX_ROWS, INPUT_PLACEHOLDER, SLASH_COMMANDS, InputHistory
 from ostack_agent.tui.scroll import PAGE_ROWS_FALLBACK, WHEEL_ROWS, ChatScroll, marker_line
 from ostack_agent.tui.view import (
     STYLE_ANSWER,
@@ -467,6 +467,7 @@ def test_chat_fragments_plain_text_and_known_styles() -> None:
         (STYLE_NOTE, "a\nb\rc"),
     ]
     assert chat_fragments(lines) == [
+        (app_mod.STYLE_PROMPT, "> "),
         (STYLE_USER, "q"),
         ("", "\n"),
         (STYLE_ANSWER, "<b>x</b>"),
@@ -489,8 +490,10 @@ def test_every_view_style_has_a_rule() -> None:
         STYLE_NOTE,
     ):
         assert style.split(":", 1)[1] in app_mod.STYLE_RULES
-        # Every view style is passed through by chat_fragments.
-        assert chat_fragments([(style, "x")]) == [(style, "x")]
+        # Every view style is passed through by chat_fragments (a
+        # question line after the "> " prompt).
+        prompt = [(app_mod.STYLE_PROMPT, "> ")] if style == STYLE_USER else []
+        assert chat_fragments([(style, "x")]) == prompt + [(style, "x")]
     # The separate status line of a tool block is gone (M5.2 item 4).
     assert "tool-status" not in app_mod.STYLE_RULES
     assert "status" in app_mod.STYLE_RULES
@@ -534,6 +537,7 @@ def test_chat_fragments_with_banner_then_empty_line() -> None:
         ("", "\n"),
         ("", ""),
         ("", "\n"),
+        (app_mod.STYLE_PROMPT, "> "),
         (STYLE_USER, "q"),
         ("", "\n"),
         (STYLE_ANSWER, "a"),
@@ -574,7 +578,7 @@ def test_style_rules_no_color(value) -> None:
             assert not word.startswith(("ansi", "fg:", "bg:", "#")), rule
     assert rules["banner"] == "bold"
     assert rules["tool"] == ""
-    assert rules["status"] == "reverse"
+    assert rules["status"] == ""
     assert rules["note"] == "italic"
     # The three tool states stay apart without color.
     assert rules["tool-failed"] == "bold"
@@ -1158,17 +1162,30 @@ def test_clear_keeps_the_input_history() -> None:
     assert history.previous("/clear") == "q1"
 
 
-def test_complete_action() -> None:
-    fake = RecordingController()
-    assert app_mod.complete_action(fake, "/he") == "/help"  # type: ignore[arg-type]
-    assert app_mod.complete_action(fake, "/e") == "/ex"  # type: ignore[arg-type]
-    assert fake.notes == []
-    assert app_mod.complete_action(fake, "/ex") is None  # type: ignore[arg-type]
-    assert fake.notes == ["commands: /export /exit"]
-    assert app_mod.complete_action(fake, "why") is None  # type: ignore[arg-type]
-    assert app_mod.complete_action(fake, "/help") is None  # type: ignore[arg-type]
-    assert app_mod.complete_action(fake, "/he lo") is None  # type: ignore[arg-type]
-    assert fake.notes == ["commands: /export /exit"]
+def test_menu_text() -> None:
+    assert app_mod.menu_text("/he", 0) == "/help"
+    assert app_mod.menu_text("/e", 0) == "/export"
+    assert app_mod.menu_text("/e", 1) == "/exit"
+    assert app_mod.menu_text("/e", 2) == "/export"
+    assert app_mod.menu_text("/help", 0) == "/help"
+    assert app_mod.menu_text("/zz", 0) is None
+    assert app_mod.menu_text("why", 0) is None
+    assert app_mod.menu_text("/he lo", 0) is None
+    assert app_mod.menu_text("", 0) is None
+
+
+def test_chat_fragments_question_lines_prompt_then_indent() -> None:
+    lines = [(STYLE_USER, "a"), (STYLE_USER, "b"), (STYLE_ANSWER, "c"), (STYLE_USER, "d")]
+    assert [t for _, t in chat_fragments(lines) if t != "\n"] == [
+        "> ",
+        "a",
+        "  ",
+        "b",
+        "c",
+        "> ",
+        "d",
+    ]
+    assert app_mod.chat_rows(lines) == 4
 
 
 def test_placeholder_style_rule_and_no_color() -> None:
@@ -1178,7 +1195,12 @@ def test_placeholder_style_rule_and_no_color() -> None:
 
 
 def _input_window(application: Any) -> Any:
-    return list(application.layout.find_all_windows())[3]
+    from prompt_toolkit.layout.controls import BufferControl
+
+    (window,) = [
+        w for w in application.layout.find_all_windows() if isinstance(w.content, BufferControl)
+    ]
+    return window
 
 
 def test_input_window_placeholder_and_height() -> None:
@@ -1349,10 +1371,17 @@ def test_build_application_layout_and_fragments() -> None:
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
     assert application.full_screen is True
     windows = list(application.layout.find_all_windows())
-    assert len(windows) == 4
-    chat, status_bar, hint, input_line = (w.content for w in windows)
-    assert isinstance(hint, FormattedTextControl)
+    # Chat, the input box (rule, input, rule), slash menu, status, filler.
+    assert len(windows) == 7
+    chat, top, input_line, bottom, menu, status_bar, filler = (w.content for w in windows)
+    assert isinstance(menu, FormattedTextControl)
     assert isinstance(chat, FormattedTextControl)
+    assert windows[0].dont_extend_height()
+    for rule in (windows[1], windows[3]):
+        assert rule.char == app_mod.INPUT_RULE_CHAR and rule.style == app_mod.STYLE_INPUT_RULE
+        assert rule.preferred_height(80, 100).preferred == 1
+    assert windows[5].style == app_mod.STYLE_STATUS
+    assert not windows[6].dont_extend_height()
     assert isinstance(input_line, BufferControl)
     assert application.layout.current_control is input_line
     fragments = to_formatted_text(chat.text)
@@ -1360,7 +1389,7 @@ def test_build_application_layout_and_fragments() -> None:
     assert "<b>x</b>" in texts and "password=***" in texts
     assert all("\x1b" not in t and "hunter2" not in t for t in texts)
     styles = {style for style, _ in fragments}
-    assert styles <= set(app_mod._KNOWN_STYLES) | {"", app_mod.STYLE_BANNER}
+    assert styles <= set(app_mod._KNOWN_STYLES) | {"", app_mod.STYLE_BANNER, app_mod.STYLE_PROMPT}
     # After the turn: the status, then the duration (usage() is zero: no tokens).
     assert [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)] == [
         ("class:status", f"{STATUS}  |  last: 1.5s")
@@ -1388,7 +1417,7 @@ def test_build_application_callable_status_follows_each_render() -> None:
     c = _make(FakeTurns())
     with _pipe_input() as inp:
         application = app_mod.build_application(c, status, input=inp, output=DummyOutput())
-    status_bar = list(application.layout.find_all_windows())[1].content
+    status_bar = _status_window(application)
 
     def shown() -> List[Tuple[str, str]]:
         return [(s, t) for s, t, *_ in to_formatted_text(status_bar.text)]
@@ -1624,7 +1653,7 @@ def test_status_bar_window_callable_status_and_no_color() -> None:
     texts = [t for _, t, *_ in to_formatted_text(_status_window(application).text)]
     assert texts == ["line1 line2  |  last: 1.0s | tokens: 1 in / 1 out"]
     attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_STATUS)
-    assert attrs.reverse and attrs.color in (None, "")
+    assert not attrs.reverse and attrs.color in (None, "")
 
 
 # --------------------------------------------------------------------------
@@ -1703,8 +1732,9 @@ def test_scroll_bindings_exist() -> None:
     keys = [tuple(b.keys) for b in application.key_bindings.bindings]
     for key in (Keys.PageUp, Keys.PageDown, Keys.ShiftUp, Keys.ShiftDown, Keys.Home, Keys.End):
         assert keys.count((key,)) == 1, key
-    # Up/Down without Shift stay the input keys (one binding each).
-    assert keys.count((Keys.Up,)) == 1 and keys.count((Keys.Down,)) == 1
+    # Up/Down without Shift stay the input keys: one binding each for the
+    # input/history and one for the slash menu (filtered, never both).
+    assert keys.count((Keys.Up,)) == 2 and keys.count((Keys.Down,)) == 2
 
 
 class _Stream:
@@ -1807,9 +1837,9 @@ def test_e2e_page_up_keeps_position_while_streaming_then_end() -> None:
     code, _ = _drive_app(c, script, holder, scroll=scroll)
     assert code == EXIT_OK
     position, total = seen["page_up"]
-    # One page: the 40 rows of DummyOutput less the status bar, the input
-    # and the progress line.
-    assert position == total - 1 - (40 - 2 - 1)
+    # One page: the 40 rows of DummyOutput less the two lines of the input
+    # box, the input, the status bar and the progress line.
+    assert position == total - 1 - (40 - 4 - 1)
     assert seen["end"] >= total - 1
     texts = "\n".join(_texts(c))
     assert "more 19" in texts
@@ -2087,25 +2117,25 @@ def test_run_app_passes_the_credential_line(monkeypatch) -> None:
 
 
 # --------------------------------------------------------------------------
-# slash hint line (both providers share build_application)
+# slash menu under the input box (both providers share build_application)
 # --------------------------------------------------------------------------
 
 
-def _hint_window(application: Any) -> Any:
+def _menu_window(application: Any) -> Any:
     windows = list(application.layout.find_all_windows())
-    assert windows[2].style == app_mod.STYLE_PLACEHOLDER
-    return windows[2]
+    assert windows[4].style == app_mod.STYLE_MENU
+    return windows[4]
 
 
-def _hint_state(application: Any) -> Tuple[bool, str]:
-    """Whether the last render showed the hint line, and its text."""
+def _menu_state(application: Any) -> Tuple[bool, List[Tuple[str, str]]]:
+    """Whether the last render showed the menu, and its (style, text) rows."""
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.formatted_text import to_formatted_text
 
-    window = _hint_window(application)
+    window = _menu_window(application)
     shown = window in application.layout.visible_windows
-    text = "".join(t for _, t, *_ in to_formatted_text(window.content.text))
-    return shown, text
+    rows = [(st, t) for st, t, *_ in to_formatted_text(window.content.text) if t != "\n"]
+    return shown, rows
 
 
 def _claude_controller() -> Any:
@@ -2115,56 +2145,71 @@ def _claude_controller() -> Any:
     return make_claude(FakeSession())
 
 
+DOWN = "\x1b[B"
+UP = "\x1b[A"
+
+
 @pytest.mark.parametrize("provider", ["openai-compat", "claude-code"])
-def test_e2e_slash_hint_line(provider: str) -> None:
+def test_e2e_slash_menu(provider: str) -> None:
     c = _make(FakeTurns()) if provider == "openai-compat" else _claude_controller()
-    seen: List[Tuple[bool, str]] = []
+    seen: List[Tuple[bool, List[Tuple[str, str]]]] = []
+    inputs: List[str] = []
 
     def look() -> None:
         time.sleep(0.3)  # let the redraw of the last key run
-        seen.append(_hint_state(application_holder[0]))
+        seen.append(_menu_state(application_holder[0]))
+        inputs.append(_input_window(application_holder[0]).content.buffer.text)
 
     def script(send: Callable[[str], None]) -> None:
-        look()  # empty input: no hint
+        look()  # 0: empty input, no menu
         send("/")
-        look()
-        send("ex")
-        look()
-        send("\x7f\x7f\x7f")  # Backspace to an empty input
-        look()
-        send("/he")
-        look()
-        send("\r")  # Enter: /help runs, the input is cleared
-        assert _until(lambda: len(c.lines()) > 0)
-        look()
-        send("why is /help LEAKMARK")
-        look()
+        look()  # 1: every command, the first selected
+        send(DOWN)
+        look()  # 2: the second selected
+        send(UP + UP)
+        look()  # 3: wrapped to the last
         send("\x15")  # Ctrl-U
-        send("/help x")
-        look()
+        send("/e")
+        look()  # 4: /export /exit, selection back to the first
+        send(DOWN + "\t")
+        look()  # 5: Tab took /exit, one row left
+        send("\x15")
+        send("/he\r")  # Enter runs the selected /help
+        assert _until(lambda: len(c.lines()) > 0)
+        look()  # 6: input cleared, no menu
+        send("why is /help LEAKMARK")
+        look()  # 7: a question: no menu
         send("\x15")
         send("/zzLEAKMARK")
-        look()
-        send("\x15")
+        look()  # 8: no match
+        send("\x1b")  # Esc closes the menu (clears the input)
+        look()  # 9
         send("\x03")  # idle Ctrl-C exits 130
 
     application_holder: List[Any] = []
     code, application = _drive_app(c, script, application_holder)
     assert code == EXIT_INTERRUPTED
-    tab = "  (Tab completes)"
+    sel, plain = app_mod.STYLE_MENU_SELECTED, app_mod.STYLE_MENU
+
+    def names(rows: List[Tuple[str, str]]) -> List[str]:
+        return [t.split()[1] if t.startswith("> ") else t.split()[0] for _, t in rows]
+
     assert seen[0][0] is False
-    assert seen[1] == (True, "/help /clear /export /model /exit /quit /copy" + tab)
-    assert seen[2] == (True, "/export /exit" + tab)
-    assert seen[3][0] is False
-    assert seen[4] == (True, "/help" + tab)
-    assert seen[5][0] is False
-    assert seen[6][0] is False
+    assert seen[1][0] is True and names(seen[1][1]) == list(SLASH_COMMANDS)
+    assert [st for st, _ in seen[1][1]] == [sel] + [plain] * (len(SLASH_COMMANDS) - 1)
+    assert seen[2][1][1][0] == sel and seen[2][1][1][1].startswith("> /clear")
+    assert seen[3][1][-1][0] == sel and seen[3][1][-1][1].startswith("> /copy")
+    assert names(seen[4][1]) == ["/export", "/exit"] and seen[4][1][0][0] == sel
+    assert inputs[5] == "/exit" and names(seen[5][1]) == ["/exit"]
+    assert _texts(c)[0] == agent_app.CHAT_HELP[0] or "/help" in " ".join(_texts(c))
+    assert seen[6][0] is False and inputs[6] == ""
     assert seen[7][0] is False
-    assert seen[8] == (True, "no matching command; /help lists commands")
-    assert all("LEAKMARK" not in text for _, text in seen)
+    assert seen[8] == (True, [(plain, "no matching command; /help lists commands")])
+    assert seen[9][0] is False and inputs[9] == ""
+    assert all("LEAKMARK" not in t for _, rows in seen for _, t in rows)
 
 
-def test_slash_hint_line_style_and_no_color() -> None:
+def test_slash_menu_window_style_and_no_color() -> None:
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.layout import ConditionalContainer
     from prompt_toolkit.output import DummyOutput
@@ -2175,28 +2220,61 @@ def test_slash_hint_line_style_and_no_color() -> None:
             c, STATUS, input=inp, output=DummyOutput(), environ={"NO_COLOR": "1"}
         )
     children = application.layout.container.get_children()
-    assert len(children) == 4
-    hint = children[2]
-    assert isinstance(hint, ConditionalContainer)
-    window = _hint_window(application)
-    height = window.preferred_height(80, 100)
-    assert (height.preferred, height.max) == (1, 1)
+    assert len(children) == 7
+    menu = children[4]
+    assert isinstance(menu, ConditionalContainer)
+    window = _menu_window(application)
     buffer = _input_window(application).content.buffer
-    assert hint.filter() is False
+    assert menu.filter() is False
     buffer.text = "/e"
-    assert hint.filter() is True
+    assert menu.filter() is True
+    height = window.preferred_height(80, 100)
+    assert (height.preferred, height.max) == (2, 2)
+    buffer.text = "/"
+    assert window.preferred_height(80, 100).preferred == len(SLASH_COMMANDS)
     buffer.text = "/e "
-    assert hint.filter() is False
-    attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_PLACEHOLDER)
-    assert attrs.color in (None, "") and attrs.italic
+    assert menu.filter() is False
+    attrs = application.style.get_attrs_for_style_str(app_mod.STYLE_MENU_SELECTED)
+    assert attrs.color in (None, "") and attrs.bold
+    prompt = application.style.get_attrs_for_style_str(app_mod.STYLE_PROMPT)
+    assert prompt.color in (None, "") and prompt.bold
 
 
-def test_tab_and_completions_note_unchanged_with_hint() -> None:
-    assert app_mod.COMPLETIONS_NOTE == "commands: {names}"
+def test_input_line_prompt_prefix() -> None:
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.output import DummyOutput
+
     c = _make(FakeTurns())
-    assert app_mod.complete_action(c, "/he") == "/help"
-    assert app_mod.complete_action(c, "/ex") is None
-    assert _texts(c) == ["commands: /export /exit"]
+    with _pipe_input() as inp:
+        application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
+    window = _input_window(application)
+    assert window.get_line_prefix(0, 0) == [(app_mod.STYLE_PROMPT, "> ")]
+    assert window.get_line_prefix(1, 0) == [(app_mod.STYLE_PROMPT, "  ")]
+    assert window.get_line_prefix(0, 1) == [(app_mod.STYLE_PROMPT, "  ")]
+
+
+def test_e2e_input_box_follows_the_conversation() -> None:
+    c = _make(FakeTurns())
+    holder: List[Any] = []
+    rows: List[int] = []
+
+    def chat_height() -> int:
+        return holder[0].layout.container.get_children()[0].render_info.window_height
+
+    def script(send: Callable[[str], None]) -> None:
+        time.sleep(0.3)
+        rows.append(chat_height())
+        send("q\r")
+        assert _until(lambda: len(c.lines()) >= 2)
+        time.sleep(0.3)
+        rows.append(chat_height())
+        send("\x03")
+
+    _drive_app(c, script, holder)
+    banner = banner_lines(__version__, STATUS, 80, app_mod.TUI_TIPS)
+    # Only as high as the banner, its empty line and the conversation.
+    assert rows[0] == len(banner) + 1
+    assert rows[1] == len(banner) + 1 + len(c.lines())
 
 
 # --------------------------------------------------------------------------
@@ -2374,3 +2452,65 @@ def test_selection_toggle_has_no_io_process_or_escape() -> None:
     segment = ast.get_source_segment(source, cls) or ""
     for word in ("open(", "write", "subprocess", "\\x1b", "\\033", "print(", "os."):
         assert word not in segment, word
+
+
+def test_menu_enter() -> None:
+    assert app_mod.menu_enter("why", 0, False) == (None, True)
+    assert app_mod.menu_enter("/zz", 0, False) == (None, True)
+    assert app_mod.menu_enter("/he", 0, False) == ("/help", True)
+    assert app_mod.menu_enter("/exit", 0, False) == ("/exit", True)
+    # Several candidates, the selection untouched: only completes.
+    assert app_mod.menu_enter("/e", 0, False) == ("/export", False)
+    assert app_mod.menu_enter("/ex", 0, False) == ("/export", False)
+    # Chosen with Up/Down: runs.
+    assert app_mod.menu_enter("/e", 1, True) == ("/exit", True)
+    assert app_mod.menu_enter("/e", 0, 1) == ("/export", False)  # type: ignore[arg-type]
+
+
+def test_e2e_enter_on_ambiguous_prefix_only_completes() -> None:
+    c = _make(FakeTurns())
+    holder: List[Any] = []
+    seen: List[Tuple[str, int]] = []
+
+    def look() -> None:
+        time.sleep(0.3)
+        seen.append((_input_window(holder[0]).content.buffer.text, len(c.lines())))
+
+    def script(send: Callable[[str], None]) -> None:
+        send("/e\r")
+        look()  # /export in the input, nothing ran
+        send("\x15/e" + DOWN + "\r")
+        look()  # /exit chosen with Down: runs (the application exits)
+
+    code, _ = _drive_app(c, script, holder)
+    assert code == EXIT_OK
+    assert seen[0] == ("/export", 0)
+
+
+def test_e2e_history_walks_past_slash_commands() -> None:
+    c = _make(FakeTurns())
+    holder: List[Any] = []
+    seen: List[str] = []
+
+    def look() -> None:
+        time.sleep(0.3)
+        seen.append(_input_window(holder[0]).content.buffer.text)
+
+    def script(send: Callable[[str], None]) -> None:
+        send("first question\r")
+        assert _until(lambda: not c.busy and len(c.lines()) >= 2)
+        send("/help\r")
+        assert _until(lambda: any("commands:" in t for t in _texts(c)))
+        send("draft")
+        send(UP)
+        look()
+        send(UP)
+        look()
+        send(DOWN)
+        look()
+        send(DOWN)
+        look()
+        send("\x15\x03")
+
+    _drive_app(c, script, holder)
+    assert seen == ["/help", "first question", "/help", "draft"]

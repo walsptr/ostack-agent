@@ -9,6 +9,18 @@ the commit it was built from.
 ## [Unreleased]
 
 ### Added
+- Full-screen chat (both providers) looks like Claude Code: the input is
+  a box (`> ` prompt between two grey lines) that follows the
+  conversation (right under the banner at the start, at the bottom only
+  once the conversation fills the screen), questions in the conversation
+  start with `> `, and the status line under the input box is grey
+  instead of a reverse-video bar. Typing `/` opens a slash menu under the
+  input box (one row per matching command with a short description, the
+  selected row highlighted, fixed text only, never the typed input):
+  Up/Down select, Tab puts the selected command in the input, Enter runs
+  it when it is the only match or was chosen with Up/Down (else it only
+  completes), Esc closes the menu. The line chat, `ask` and `eval` are
+  unchanged.
 - `ostack os endpoint list` and `ostack os catalog list` (list only) to map
   an API VIP, such as a stopped pacemaker `ip-<address>` in `cp-health`, to
   its services. The text of `catalog list` shows one row per service with
@@ -38,14 +50,6 @@ the commit it was built from.
   and exit codes unchanged; plain `login` still uses it). `--manual` given
   twice or next to any other argument exits 2 with the fixed line, never
   echoing the argument.
-- Full-screen chat (both providers): while the input is a `/` word, one
-  grey hint line between the status bar and the input lists the matching
-  slash commands (`/` all of them, `/e` -> `/export /exit`) followed by
-  `(Tab completes)`, or `no matching command; /help lists commands`. It is
-  built from fixed text only (the typed input is never echoed), cut to the
-  screen width, follows `NO_COLOR`, and disappears on a space, an empty
-  input, Enter or a plain question. Tab, the line chat, `ask` and `eval`
-  are unchanged.
 
 ### Changed
 - Node wrapper `tail <service> [N]`: when the current log file has fewer

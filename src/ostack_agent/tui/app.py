@@ -20,15 +20,25 @@ one :func:`~ostack_agent.tui.scroll.marker_line` styled
 the pane ends with one progress line styled :data:`STYLE_PROGRESS`:
 :func:`ostack_agent.tui.progress.progress_line` of
 :meth:`ChatController.progress`, spinner frame, elapsed time and phase, cut
-to the width), one status bar
-line, the slash hint line (only while the input is a ``/`` word:
-:func:`~ostack_agent.tui.input.slash_hint` for the width, styled
-:data:`STYLE_PLACEHOLDER`; gone on any other input) and the input window (one row per line, at most
-:data:`~ostack_agent.tui.input.INPUT_MAX_ROWS`; on an empty input the
-example question :data:`~ostack_agent.tui.input.INPUT_PLACEHOLDER` styled
-:data:`STYLE_PLACEHOLDER`, never sent). With a non-empty ``NO_COLOR`` environment variable
-the style has no colors (:func:`style_rules`). The status is a string
-(shown as is) or a callable without arguments evaluated at every redraw
+to the width; a question line starts with :data:`INPUT_PROMPT`), then the
+input box: a line of :data:`INPUT_RULE_CHAR` (styled
+:data:`STYLE_INPUT_RULE`), the input window (:data:`INPUT_PROMPT` before
+its first line, :data:`INPUT_INDENT` before the others; one row per line,
+at most :data:`~ostack_agent.tui.input.INPUT_MAX_ROWS`; on an empty input
+the example question :data:`~ostack_agent.tui.input.INPUT_PLACEHOLDER`
+styled :data:`STYLE_PLACEHOLDER`, never sent) and another line; then the
+slash menu (only while the input is a ``/`` word:
+:func:`~ostack_agent.tui.input.slash_menu` for the width, one row per
+matching command, the selected one styled :data:`STYLE_MENU_SELECTED`, the
+others :data:`STYLE_MENU`; gone on any other input), the status line and
+an empty filler. The chat pane is only as high as its lines
+(``dont_extend_height``), so the input box follows the conversation like
+Claude Code's and sits at the bottom only once the conversation fills the
+screen; the page of the scroll keys is the screen height less the input
+box, the menu and the status line (:data:`FIXED_ROWS`). With a non-empty
+``NO_COLOR`` environment variable the style has no colors
+(:func:`style_rules`). The status is a string (shown as is) or a
+callable without arguments evaluated at every redraw
 (:func:`status_source`: line breaks flattened; when it raises, the last
 text it gave, ``-`` before any, never a traceback). Once a turn has
 finished, the status bar (never the banner) adds the duration and token
@@ -44,15 +54,21 @@ Keys (the pure ``*_action`` functions below, testable without
   session's :class:`~ostack_agent.tui.input.InputHistory` (memory only,
   ``/clear`` keeps it);
 - Alt+Enter (``escape`` then ``enter``): inserts a line break;
-- Up/Down: move between the lines of a multi-line input; on its first
-  (Up) or last (Down) line walk the input history, newest first, Down
-  ending on the draft that was being typed;
-- Tab: completes a slash command (:func:`complete_action`); typing a ``/``
-  word shows the matching commands on the hint line above the input;
+- Up/Down: while the slash menu has a candidate, move its selection
+  (:func:`~ostack_agent.tui.input.menu_move`, wrapping; reset to the first
+  row on every change of the input); otherwise move between the lines of a
+  multi-line input; on its first (Up) or last (Down) line walk the input
+  history, newest first, Down ending on the draft that was being typed;
+- Tab: puts the selected command of the slash menu in the input
+  (:func:`menu_text`); Enter with the menu open runs the selected command
+  when it is the only one or was chosen with Up/Down, else only puts it in
+  the input (:func:`menu_enter`). While the input shows a history entry,
+  Up/Down keep walking the history (also for a slash command);
 - Ctrl-C: cancels the running turn (the application stays open); when idle
   exits 130, like Ctrl-C at the prompt of the line-based chat;
 - Esc: cancels the running turn; when idle does nothing (never exits, the
-  input is kept). Not eager, so the ``escape`` ``enter`` sequence
+  input is kept); an open slash menu is closed (the input is cleared),
+  and a running turn is cancelled as well. Not eager, so the ``escape`` ``enter`` sequence
   (Alt+Enter) is still recognised;
 - Ctrl-D on an empty input: the first press adds the note
   :data:`EXIT_CONFIRM_NOTE` and arms :class:`ExitConfirm`; a second Ctrl-D
@@ -107,8 +123,10 @@ from ostack_agent.tui.input import (
     INPUT_PLACEHOLDER,
     InputHistory,
     input_rows,
-    slash_hint,
-    tab_completion,
+    menu_choice,
+    menu_move,
+    slash_completions,
+    slash_menu,
 )
 from ostack_agent.tui.progress import progress_line
 from ostack_agent.tui.scroll import (
@@ -146,6 +164,18 @@ STYLE_INPUT = "class:input"
 STYLE_PROGRESS = "class:progress"
 STYLE_PLACEHOLDER = "class:placeholder"
 STYLE_SCROLL_MARKER = "class:scroll-marker"
+STYLE_INPUT_RULE = "class:input-rule"
+STYLE_PROMPT = "class:prompt"
+STYLE_MENU = "class:menu"
+STYLE_MENU_SELECTED = "class:menu-selected"
+# The prompt before the first input line, and the indent of the others.
+INPUT_PROMPT = "> "
+INPUT_INDENT = "  "
+# The rows under the chat pane besides the input and the slash menu: the
+# two lines of the input box and the status bar.
+FIXED_ROWS = 3
+# The character of the lines above and below the input.
+INPUT_RULE_CHAR = "\u2500"
 STYLE_PLAIN = ""
 
 # Fixed style per view class; anything else is shown unstyled.
@@ -186,9 +216,17 @@ STYLE_RULES = {
     "progress": "bold ansigreen",
     # Bold also without color: the marker stands out from the conversation.
     "scroll-marker": "bold ansiyellow",
-    "status": "reverse",
+    # The footer under the input box: dim, no bar.
+    "status": "ansibrightblack",
     "input": "",
     "placeholder": "italic ansibrightblack",
+    # The lines above and below the input and the "> " prompt.
+    "input-rule": "ansibrightblack",
+    "prompt": "bold ansicyan",
+    # The slash menu under the input box: the selected row stands out
+    # (bold also without color).
+    "menu": "ansibrightblack",
+    "menu-selected": "bold ansicyan",
 }
 
 # One line of at most 80 columns (the width of the full banner).
@@ -234,10 +272,6 @@ def finish(controller: ChatController, timeout: float = EXIT_WAIT_S) -> bool:
     """Cancel the active turn and wait for it (bounded); True when done."""
     controller.cancel()
     return controller.wait(timeout)
-
-
-# The note of a Tab with several slash commands and nothing to add.
-COMPLETIONS_NOTE = "commands: {names}"
 
 
 def enter_action(
@@ -314,16 +348,32 @@ def eof_action(controller: ChatController, text: str, confirm: ExitConfirm) -> O
     return Action(exit_code=EXIT_OK)
 
 
-def complete_action(controller: ChatController, text: str) -> Optional[str]:
-    """Tab: the completed slash command, or None (input unchanged).
+def menu_text(text: str, selected: int) -> Optional[str]:
+    """Tab/Enter on the slash menu: the selected command, or None (no menu).
 
-    Several candidates with nothing more in common add one
-    :data:`COMPLETIONS_NOTE` listing them.
+    Only while the input is a ``/`` word with at least one matching
+    command (:func:`~ostack_agent.tui.input.menu_choice`); any other input
+    gives None and is used as typed.
     """
-    completed, candidates = tab_completion(text)
-    if completed is None and len(candidates) > 1:
-        controller.add_note(COMPLETIONS_NOTE.format(names=" ".join(candidates)))
-    return completed
+    if slash_menu(text, DEFAULT_COLUMNS) is None:
+        return None
+    return menu_choice(text, selected)
+
+
+def menu_enter(text: str, selected: int, moved: bool) -> Tuple[Optional[str], bool]:
+    """Enter on the slash menu: ``(command, run)``; ``(None, True)`` without a menu.
+
+    The selected command runs when it is the only candidate or the
+    selection was moved with Up/Down; with several candidates and an
+    untouched selection (``/e``) it is only put in the input (``run``
+    False), so Enter never runs a command that was not chosen.
+    """
+    chosen = menu_text(text, selected)
+    if chosen is None:
+        return None, True
+    if moved is True or len(slash_completions(text)) == 1:
+        return chosen, True
+    return chosen, False
 
 
 def toggle_action(controller: ChatController) -> Action:
@@ -405,7 +455,10 @@ def chat_fragments(
     """Plain ``(style, text)`` fragments of the chat pane, one line each.
 
     ``banner`` lines (styled :data:`STYLE_BANNER`) and one empty line come
-    first when given, then ``lines``; with ``last_row`` only these rows up
+    first when given, then ``lines`` (a question line, :data:`STYLE_USER`,
+    starts with :data:`INPUT_PROMPT` styled :data:`STYLE_PROMPT`, or
+    :data:`INPUT_INDENT` when it follows another question line; the row
+    count stays the same); with ``last_row`` only these rows up
     to that index are kept (the view of a scrolled-up pane). A ``marker``
     line (styled :data:`STYLE_SCROLL_MARKER`) and then a ``progress`` line
     (styled :data:`STYLE_PROGRESS`) come last when not None;
@@ -423,10 +476,17 @@ def chat_fragments(
     if progress is not None:
         rows.append((STYLE_PROGRESS, str(progress)))
     out: List[Tuple[str, str]] = []
+    previous = None
     for index, (style, text) in enumerate(rows):
         if index:
             out.append((STYLE_PLAIN, "\n"))
+        if style == STYLE_USER:
+            # A question reads like the input it was typed in: "> " on its
+            # first line, the indent on the next ones.
+            prefix = INPUT_INDENT if previous == STYLE_USER else INPUT_PROMPT
+            out.append((STYLE_PROMPT, prefix))
         out.append((style, text.translate(_LINE_BREAKS)))
+        previous = style
     return out
 
 
@@ -606,13 +666,26 @@ def build_application(
         scroll = ChatScroll()
     chat_window: List[Any] = []
 
+    def pane_budget() -> int:
+        # The rows the chat pane can get: the screen less the input box, the
+        # slash menu and the status bar (exact even before the pane grew to
+        # it); the last rendered height when the screen size is unknown.
+        try:
+            rows = holder[0].output.get_size().rows
+            if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+                raise ValueError(rows)
+        except Exception:  # no application yet or a broken output
+            return pane_rows(chat_window[0] if chat_window else None)
+        menu_height = len(menu_rows() or [])
+        return max(rows - FIXED_ROWS - input_rows(buffer.text) - menu_height, 1)
+
     def chat_text() -> List[Tuple[str, str]]:
         lines = controller.lines()
         columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
         banner = banner_lines(__version__, status_text(), columns, TUI_TIPS, credential)
         progress = progress_text(controller, columns)
         total = chat_rows(lines, banner)
-        free = pane_rows(chat_window[0] if chat_window else None)
+        free = pane_budget()
         free -= 1 if progress is not None else 0
         scroll.update(total, max(free, 1))
         if scroll.has_new:
@@ -648,10 +721,14 @@ def build_application(
                 return NotImplemented
             return None  # handled: redraw
 
+    # Only as high as its lines: the input box follows the conversation
+    # (the empty filler at the bottom takes the rest) until the screen is
+    # full, then the pane takes every free row and scrolls as before.
     chat = Window(
         ChatControl(chat_text, focusable=False, get_cursor_position=chat_cursor),
         wrap_lines=True,
         always_hide_cursor=True,
+        dont_extend_height=True,
     )
     chat_window.append(chat)
     status_bar = Window(
@@ -674,24 +751,52 @@ def build_application(
         BufferControl(buffer=buffer, input_processors=[placeholder]),
         height=lambda: Dimension.exact(input_rows(buffer.text)),
         style=STYLE_INPUT,
+        get_line_prefix=lambda line, wrap: [
+            (STYLE_PROMPT, INPUT_PROMPT if line == 0 and not wrap else INPUT_INDENT)
+        ],
     )
 
-    def hint_text() -> Optional[str]:
+    # index: the selected row; moved: Up/Down moved it; browsing: the input
+    # shows a history entry (Up/Down then keep walking the history).
+    menu_state: Dict[str, Any] = {"index": 0, "moved": False, "browsing": False}
+
+    def _menu_reset(_buffer: Any) -> None:
+        menu_state["index"] = 0
+        menu_state["moved"] = False
+        menu_state["browsing"] = False
+
+    buffer.on_text_changed += _menu_reset
+
+    def menu_rows() -> Optional[List[Tuple[bool, str]]]:
         columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
-        return slash_hint(buffer.text, columns)
+        return slash_menu(buffer.text, columns, menu_state["index"])
 
-    # Shown only while the input is a "/" word; built from fixed text only.
-    hint_line = ConditionalContainer(
-        Window(
-            FormattedTextControl(
-                lambda: [(STYLE_PLACEHOLDER, hint_text() or "")],
-                focusable=False,
-            ),
-            height=1,
-            style=STYLE_PLACEHOLDER,
-        ),
-        filter=Condition(lambda: hint_text() is not None),
+    def menu_fragments() -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        for index, (chosen, line) in enumerate(menu_rows() or []):
+            if index:
+                out.append((STYLE_PLAIN, "\n"))
+            out.append((STYLE_MENU_SELECTED if chosen else STYLE_MENU, line))
+        return out
+
+    menu_open = Condition(lambda: menu_rows() is not None)
+    menu_choosing = Condition(
+        lambda: (
+            not menu_state["browsing"] and menu_text(buffer.text, menu_state["index"]) is not None
+        )
     )
+    # Shown only while the input is a "/" word; built from fixed text only.
+    menu = ConditionalContainer(
+        Window(
+            FormattedTextControl(menu_fragments, focusable=False),
+            height=lambda: Dimension.exact(max(len(menu_rows() or []), 1)),
+            style=STYLE_MENU,
+        ),
+        filter=menu_open,
+    )
+
+    def rule() -> Any:
+        return Window(char=INPUT_RULE_CHAR, height=1, style=STYLE_INPUT_RULE)
 
     bindings = KeyBindings()
 
@@ -703,7 +808,11 @@ def build_application(
 
     @bindings.add("enter", eager=True)
     def _enter(event: Any) -> None:
-        text = buffer.text
+        chosen, run = menu_enter(buffer.text, menu_state["index"], menu_state["moved"])
+        if not run and chosen is not None:
+            show(chosen)  # several candidates, none chosen: complete only
+            return
+        text = buffer.text if chosen is None else chosen
         buffer.reset()  # cleared even if submit raises
         action = enter_action(controller, text, history)
         scroll_after_enter(scroll, text)
@@ -716,23 +825,39 @@ def build_application(
     def show(text: str) -> None:
         buffer.document = Document(text, cursor_position=len(text))
 
-    @bindings.add("up")
+    def show_history(text: str) -> None:
+        show(text)
+        # After the reset of the text change: Up/Down keep walking the
+        # history even when the entry is a slash command.
+        menu_state["browsing"] = True
+
+    @bindings.add("up", filter=menu_choosing)
+    def _menu_up(event: Any) -> None:
+        menu_state["index"] = menu_move(buffer.text, menu_state["index"], -1)
+        menu_state["moved"] = True
+
+    @bindings.add("down", filter=menu_choosing)
+    def _menu_down(event: Any) -> None:
+        menu_state["index"] = menu_move(buffer.text, menu_state["index"], 1)
+        menu_state["moved"] = True
+
+    @bindings.add("up", filter=~menu_choosing)
     def _up(event: Any) -> None:
         if buffer.document.cursor_position_row > 0:
             buffer.cursor_up()
             return
         text = history.previous(buffer.text)
         if text is not None:
-            show(text)
+            show_history(text)
 
-    @bindings.add("down")
+    @bindings.add("down", filter=~menu_choosing)
     def _down(event: Any) -> None:
         if buffer.document.cursor_position_row < buffer.document.line_count - 1:
             buffer.cursor_down()
             return
         text = history.following()
         if text is not None:
-            show(text)
+            show_history(text)
 
     # Scroll of the chat pane. Up/Down without Shift stay the input keys.
     @bindings.add("pageup")
@@ -765,7 +890,7 @@ def build_application(
 
     @bindings.add("tab")
     def _complete(event: Any) -> None:
-        text = complete_action(controller, buffer.text)
+        text = menu_text(buffer.text, menu_state["index"])
         if text is not None:
             show(text)
 
@@ -777,6 +902,8 @@ def build_application(
     # Not eager: an ``escape`` sequence (Alt+Enter) can still be bound later.
     @bindings.add("escape")
     def _escape(event: Any) -> None:
+        if menu_open():
+            buffer.reset()  # closes the slash menu
         apply(event, escape_action(controller))
 
     @bindings.add("c-d", eager=True)
@@ -799,7 +926,8 @@ def build_application(
 
     app = Application(
         layout=Layout(
-            HSplit([chat, status_bar, hint_line, input_line]), focused_element=input_line
+            HSplit([chat, rule(), input_line, rule(), menu, status_bar, Window()]),
+            focused_element=input_line,
         ),
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),

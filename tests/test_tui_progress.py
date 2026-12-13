@@ -465,6 +465,7 @@ def test_progress_uses_the_view_lock() -> None:
 def test_chat_fragments_and_rows_with_progress() -> None:
     lines = [("class:user", "q")]
     assert app_mod.chat_fragments(lines, (), "| 1s  thinking...") == [
+        (app_mod.STYLE_PROMPT, "> "),
         ("class:user", "q"),
         ("", "\n"),
         (app_mod.STYLE_PROGRESS, "| 1s  thinking..."),
@@ -472,7 +473,7 @@ def test_chat_fragments_and_rows_with_progress() -> None:
     assert app_mod.chat_rows(lines, (), "| 1s") == 2
     assert app_mod.chat_rows(lines, ["b"], "| 1s") == 4
     assert app_mod.chat_rows(lines, ["b"], None) == 3
-    assert app_mod.chat_fragments(lines) == [("class:user", "q")]
+    assert app_mod.chat_fragments(lines) == [(app_mod.STYLE_PROMPT, "> "), ("class:user", "q")]
     assert app_mod.chat_fragments([], (), "p\nq") == [(app_mod.STYLE_PROGRESS, "p q")]
 
 
