@@ -1910,10 +1910,12 @@ as one fixed `--append-system-prompt` argument. It cannot be changed through
 "ostack-agent" logo (only when the terminal has at least 80 columns), the
 version, the status line (platform, cloud, provider, model; redacted, the
 provider key and `base_url` replaced, deploy root and home shown as `.` and
-`~`) and a tips line. In the full-screen chat it stays at the top of the chat
-pane (also after `/clear`) and follows the terminal width; its tips name
-`/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice (exit), PgUp/PgDn
-(scroll) and F2 (mouse scroll, see the selection mode below). The line-based chat
+`~`) and a tips line. The inline chat (the default) prints it once at the
+start, for the terminal width at that time, with the tips `/help`, Esc or
+Ctrl-C (cancel the turn) and Ctrl-D twice (exit). The full-screen mode
+(`OSTACK_AGENT_TUI=fullscreen`) keeps it at the top of the chat pane (also
+after `/clear`), follows the terminal width and adds PgUp/PgDn (scroll) and
+F2 (mouse scroll) to the tips. The line-based chat
 writes it once on stderr before the first `> ` prompt, never on stdout, with
 the tips line `/help for commands, /exit to leave` (the only time the tips
 are shown; there is no second ready line). Its status line shows
@@ -3385,7 +3387,8 @@ printed. As on that path, the tools are run by the Claude CLI itself under
 **Full-screen claude-code chat.** When stdin and stdout are both a
 terminal and the optional extra is installed
 (`pip install 'ostack-agent[tui]'`), the claude-code chat opens the same
-full-screen screen as the
+screen (inline by default, `OSTACK_AGENT_TUI=fullscreen` for the
+full-screen mode) as the
 [`openai-compat` chat](#ostack-agent-chat-with-openai-compat): the
 conversation (tool uses and results as collapsed blocks), a grey status
 line under the input box
@@ -3446,11 +3449,30 @@ one turn; the conversation (questions, answers and tool results) is carried
 to the next turn.
 
 **Full-screen chat.** When stdin and stdout are both a terminal and the
-optional extra is installed, the chat opens full-screen:
+optional extra is installed, the chat opens on the terminal (inline by
+default, see below):
 
 ```
 pip install 'ostack-agent[tui]'    # adds prompt_toolkit
 ```
+
+Inline by default (R5-6), like Claude Code: the chat does not switch to
+the terminal's alternate screen and never captures the mouse. The banner
+and every finished part of the conversation are printed once into the
+terminal's own scrollback, so the mouse wheel, the scroll bar and
+Shift+PageUp scroll the conversation and a plain drag selects and copies
+its text, both at the same time and without any key first. Only the live
+part under it is redrawn: the lines of the running turn not printed yet
+(its last lines when they do not fit on the screen), the progress line,
+the input box, the slash menu and the status line. The lines of a turn are
+printed once the turn has finished (until then they can still change).
+Ctrl-T prints the output of the last tool block below the conversation
+(closing it again prints nothing); `/clear` starts a new conversation
+under the old one, which stays in the scrollback; notes such as `press
+Ctrl-D again to exit` are printed too. On exit the input box is erased
+and the conversation stays on the terminal. `OSTACK_AGENT_TUI=fullscreen`
+opens the older full-screen mode instead (alternate screen, its own scroll
+keys and F2 mouse scroll, see the items marked "full-screen mode" below).
 
 The screen has the conversation (your questions, shown after a `> `
 prompt, the answers while they stream, one collapsed block per tool call),
@@ -3539,7 +3561,8 @@ closes).
   `` `code` ``, links) is not rendered yet (planned next).
 - Ctrl-T opens or closes the last tool block (its redacted output, at most
   200 lines, below the compact line).
-- Scrolling the conversation: PageUp/PageDown move one page (the height of
+- Scrolling the conversation (full-screen mode only; the inline chat
+  leaves scrolling to the terminal): PageUp/PageDown move one page (the height of
   the chat pane; 10 lines before the first draw), Shift+Up/Shift+Down one
   line, Home goes to the top of the conversation and End back to the
   bottom. Home and End scroll only when the input is empty; while you are
@@ -3552,14 +3575,14 @@ closes).
   down to the last line, follows again and removes it. Sending a question
   or command (Enter on a non-empty input) also jumps back to the bottom,
   and `/clear` resets the scroll.
-- Selection mode (both providers, on when the chat opens): like Claude
-  Code, the mouse capture is off, so the terminal itself selects and
+- Selection mode (full-screen mode only, both providers, on when the chat
+  opens): like Claude Code, the mouse capture is off, so the terminal itself selects and
   copies text with a plain drag (no Shift, no key first). Scroll the
   conversation with the keys above. Without the capture some terminals
   turn the mouse wheel into Up/Down arrow keys on the full screen; that
   only walks the input history (it never sends anything, Down brings the
   draft back).
-- Mouse scroll (F2, both providers): F2 turns the mouse capture on; the
+- Mouse scroll (full-screen mode only, F2, both providers): F2 turns the mouse capture on; the
   status bar then starts with `mouse scroll (F2: back to text selection)`.
   The wheel over the conversation scrolls it by 3 lines per notch (the
   same scroll as the keys: scrolling down to the last line follows again),

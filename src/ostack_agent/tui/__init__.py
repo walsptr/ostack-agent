@@ -26,8 +26,12 @@ Modules:
   (base64 only, bounded); no I/O and no UI library.
 - :mod:`ostack_agent.tui.controller`: the UI-less chat controller (input,
   turn thread, history, slash commands).
-- :mod:`ostack_agent.tui.app`: the full-screen application (the only module
-  that uses the optional UI library, inside its functions only).
+- :mod:`ostack_agent.tui.inline`: the pure parts of the inline chat (R5-6):
+  what to print into the scrollback, the live lines that fit, the mode
+  from ``OSTACK_AGENT_TUI``; no I/O and no UI library.
+- :mod:`ostack_agent.tui.app`: the chat application, inline by default or
+  full-screen (the only module that uses the optional UI library, inside
+  its functions only).
 - :mod:`ostack_agent.tui.run`: :func:`~ostack_agent.tui.run.run_tui`, the
   setup of ``ostack-agent [chat]`` with ``openai-compat`` before the screen
   opens; ``agent_cli`` imports it inside a function only.

@@ -2114,7 +2114,9 @@ def test_run_app_passes_the_credential_line(monkeypatch) -> None:
     c = _make(FakeTurns())
     line = "credential: reader"
     with _pipe_input() as inp:
-        code = app_mod.run_app(c, STATUS, input=inp, output=DummyOutput(), credential=line)
+        code = app_mod.run_app(
+            c, STATUS, input=inp, output=DummyOutput(), credential=line, inline=False
+        )
     assert code == EXIT_OK
     (pane,) = seen
     assert pane[pane.index(STATUS) + 1] == line

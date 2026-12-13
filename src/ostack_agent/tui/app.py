@@ -1,4 +1,15 @@
-"""Full-screen ``ostack-agent`` chat on top of :class:`ChatController`.
+"""Full-screen and inline ``ostack-agent`` chat on top of :class:`ChatController`.
+
+Inline by default (R5-6, :func:`run_app`; ``OSTACK_AGENT_TUI=fullscreen``
+picks the full screen, :func:`~ostack_agent.tui.inline.chat_mode`): no
+alternate screen, no mouse capture; the banner (tips
+:data:`~ostack_agent.tui.inline.INLINE_TIPS`) and the finished conversation
+are printed once into the terminal's scrollback
+(:class:`~ostack_agent.tui.inline.Transcript`), and only the live lines of
+the running turn (:func:`~ostack_agent.tui.inline.live_tail`), the progress
+line, the input box, the slash menu and the status line are drawn (see
+:func:`build_application`). The rest of this text describes the
+full-screen mode; the keys are the same except the scroll keys and F2.
 
 The only module of the package that imports ``prompt_toolkit`` (optional
 extra ``[tui]``), and only inside functions: importing this module never
@@ -121,6 +132,13 @@ from ostack_agent import __version__
 from ostack_agent.agent_app import MAX_LINE_CHARS
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, NOT_TEXT, banner_lines
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
+from ostack_agent.tui.inline import (
+    CHAT_MODE_FULL_SCREEN,
+    INLINE_TIPS,
+    Transcript,
+    chat_mode,
+    live_tail,
+)
 from ostack_agent.tui.input import (
     INPUT_PLACEHOLDER,
     InputHistory,
@@ -630,8 +648,22 @@ def build_application(
     environ: Optional[Mapping[str, str]] = None,
     scroll: Optional[ChatScroll] = None,
     credential: Optional[str] = None,
+    inline: bool = False,
 ) -> Any:
     """Build the full-screen ``Application`` (needs ``prompt_toolkit``).
+
+    With ``inline`` (R5-6, the default of :func:`run_app`) it is the inline
+    chat instead: no alternate screen and no mouse capture, so the terminal
+    scrolls and selects text itself. The banner, then every finished part of
+    the conversation, is printed once above the application into the
+    terminal's scrollback (:class:`~ostack_agent.tui.inline.Transcript`,
+    after a render, only while no turn runs, through ``run_in_terminal``);
+    the application only draws the lines of the running turn not printed
+    yet (their last screen rows, :func:`~ostack_agent.tui.inline.live_tail`),
+    the progress line, the input box, the slash menu and the status line,
+    and erases them on exit. The scroll keys and F2 are not bound (Home/End
+    move the cursor of the input); :func:`run_app` prints what is left after
+    the turn ended. Every other key works as in the full-screen chat.
 
     ``environ`` (default: the process environment) only decides
     :func:`style_rules` (``NO_COLOR``); ``scroll`` (default: a new
@@ -642,7 +674,7 @@ def build_application(
     """
     if credential is not None and not isinstance(credential, str):
         raise TypeError(NOT_TEXT.format(name="credential"))
-    from prompt_toolkit.application import Application
+    from prompt_toolkit.application import Application, run_in_terminal
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Point
     from prompt_toolkit.document import Document
@@ -744,6 +776,65 @@ def build_application(
         height=1,
         style=STYLE_STATUS,
     )
+    transcript = Transcript()
+    printed = {"banner": False}
+
+    def screen_rows() -> int:
+        try:
+            rows = holder[0].output.get_size().rows
+        except Exception:  # no application yet or a broken output
+            return PAGE_ROWS_FALLBACK
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+            return PAGE_ROWS_FALLBACK
+        return rows
+
+    def live_fragments() -> List[Tuple[str, str]]:
+        # The running turn's lines not printed yet, cut to the free rows.
+        columns = output_columns(holder[0].output) if holder else DEFAULT_COLUMNS
+        progress = progress_text(controller, columns)
+        free = screen_rows() - FIXED_ROWS - input_rows(buffer.text) - len(menu_rows() or [])
+        free -= 2 if progress is not None else 1
+        lines = live_tail(transcript.live(controller.lines()), columns, max(free, 1))
+        return chat_fragments(lines, (), progress)
+
+    def printable(lines: List[Tuple[str, str]], banner: Sequence[str] = ()) -> Any:
+        from prompt_toolkit.formatted_text import FormattedText
+
+        fragments = chat_fragments(lines, banner)
+        return FormattedText(fragments + [(STYLE_PLAIN, "\n")]) if fragments else None
+
+    def print_pending() -> None:
+        # After a render, in the event loop: print the banner once, then the
+        # finished lines (never while a turn runs: its lines may still change).
+        if not holder:
+            return
+        application = holder[0]
+        if application.is_done:
+            return  # the exit redraw: print_rest prints what is left
+        banner: Sequence[str] = ()
+        if not printed["banner"]:
+            printed["banner"] = True
+            columns = output_columns(application.output)
+            banner = banner_lines(__version__, status_text(), columns, INLINE_TIPS, credential)
+        lines: List[Tuple[str, str]] = []
+        if not controller.busy:  # busy first: lines read after it are final
+            lines = transcript.commit(controller.lines())
+        text = printable(lines, banner)
+        if text is not None:
+            run_in_terminal(lambda: application.print_text(text))
+
+    def print_rest() -> None:
+        # After the application ended (the turn already finished): what is
+        # left, straight to the output.
+        from prompt_toolkit.shortcuts import print_formatted_text
+
+        if not holder or controller.busy:
+            return
+        text = printable(transcript.commit(controller.lines()))
+        if text is not None:
+            application = holder[0]
+            print_formatted_text(text, style=application.style, output=application.output)
+
     # Enter is bound below (submit); multiline lets Alt+Enter add a line.
     buffer = Buffer(multiline=True)
     history = InputHistory()
@@ -864,26 +955,28 @@ def build_application(
         if text is not None:
             show_history(text)
 
+    full = Condition(lambda: not inline)
+
     # Scroll of the chat pane. Up/Down without Shift stay the input keys.
-    @bindings.add("pageup")
+    @bindings.add("pageup", filter=full)
     def _page_up(event: Any) -> None:
         scroll.page_up(state["page"])
 
-    @bindings.add("pagedown")
+    @bindings.add("pagedown", filter=full)
     def _page_down(event: Any) -> None:
         scroll.page_down(state["page"])
 
-    @bindings.add("s-up")
+    @bindings.add("s-up", filter=full)
     def _line_up(event: Any) -> None:
         scroll.line_up()
 
-    @bindings.add("s-down")
+    @bindings.add("s-down", filter=full)
     def _line_down(event: Any) -> None:
         scroll.line_down()
 
     # Home/End scroll only on an empty input; else the default bindings
     # move the cursor of the input as before.
-    input_empty = Condition(lambda: buffer.text == "")
+    input_empty = Condition(lambda: buffer.text == "") & full
 
     @bindings.add("home", filter=input_empty)
     def _top(event: Any) -> None:
@@ -925,23 +1018,35 @@ def build_application(
 
     # F2: text selection (default) <-> mouse scroll. Only the state changes; the mouse_support
     # filter below reads it at the next render (the key press redraws).
-    @bindings.add("f2", eager=True)
+    @bindings.add("f2", eager=True, filter=full)
     def _selection(event: Any) -> None:
         selection.toggle()
 
+    if inline:
+        live = Window(
+            FormattedTextControl(live_fragments, focusable=False),
+            wrap_lines=True,
+            always_hide_cursor=True,
+            dont_extend_height=True,
+        )
+        body = [live, rule(), input_line, rule(), menu, status_bar]
+    else:
+        body = [chat, rule(), input_line, rule(), menu, status_bar, Window()]
     app = Application(
-        layout=Layout(
-            HSplit([chat, rule(), input_line, rule(), menu, status_bar, Window()]),
-            focused_element=input_line,
-        ),
+        layout=Layout(HSplit(body), focused_element=input_line),
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
-        full_screen=True,
-        mouse_support=Condition(selection.mouse_enabled),
+        full_screen=not inline,
+        mouse_support=False if inline else Condition(selection.mouse_enabled),
+        erase_when_done=inline,
         refresh_interval=REFRESH_INTERVAL_S,
         input=input,
         output=output,
     )
+    if inline:
+        app.after_render += lambda _sender: print_pending()
+        # Called by run_app once the application ended.
+        app.ostack_print_rest = print_rest
     # Runs after every key press (also typed text): any key but a confirming
     # Ctrl-D disarms the exit confirmation.
     app.key_processor.after_key_press += lambda _sender: confirm.key_done()
@@ -959,15 +1064,29 @@ def run_app(
     output: Any = None,
     environ: Optional[Mapping[str, str]] = None,
     credential: Optional[str] = None,
+    inline: Optional[bool] = None,
 ) -> int:
     """Run the application; the exit code (0 or 130).
 
-    ``credential`` is the banner line of :func:`build_application`. On
-    every exit path the active turn is cancelled and waited for (bounded by
-    :data:`EXIT_WAIT_S`) and the redraw callback is removed.
+    ``credential`` is the banner line of :func:`build_application`.
+    ``inline`` None (the default) is the inline chat unless the environment
+    (``environ``, default the process environment) asks for the full screen
+    (:func:`~ostack_agent.tui.inline.chat_mode`). On every exit path the
+    active turn is cancelled and waited for (bounded by
+    :data:`EXIT_WAIT_S`), the inline chat prints what is left of the
+    conversation and the redraw callback is removed.
     """
+    if inline is None:
+        env = _process_environ if environ is None else environ
+        inline = chat_mode(env) != CHAT_MODE_FULL_SCREEN
     app = build_application(
-        controller, status, input=input, output=output, environ=environ, credential=credential
+        controller,
+        status,
+        input=input,
+        output=output,
+        environ=environ,
+        credential=credential,
+        inline=inline,
     )
     try:
         result = app.run()
@@ -975,6 +1094,12 @@ def run_app(
         result = EXIT_INTERRUPTED
     finally:
         finish(controller)
+        try:
+            rest = getattr(app, "ostack_print_rest", None)
+            if rest is not None:
+                rest()
+        except Exception:  # noqa: S110  # nosec B110  # a broken output must not hide the exit code
+            pass
         controller.set_on_change(None)
         controller.set_clipboard_writer(None)
     if isinstance(result, int) and not isinstance(result, bool):

@@ -52,6 +52,16 @@ the commit it was built from.
   echoing the argument.
 
 ### Changed
+- The chat (both providers, with the `[tui]` extra on a terminal) is now
+  inline by default, like Claude Code: no alternate screen and no mouse
+  capture. The banner and every finished part of the conversation are
+  printed into the terminal's own scrollback, so the mouse wheel scrolls
+  and a plain drag selects text at the same time; only the running turn,
+  the progress line, the input box, the slash menu and the status line
+  are redrawn under it. Ctrl-T prints the last tool output below the
+  conversation. The banner tips are `/help, Esc or Ctrl-C cancels, Ctrl-D
+  twice exits`. `OSTACK_AGENT_TUI=fullscreen` opens the previous
+  full-screen mode (scroll keys, F2 mouse scroll).
 - Node wrapper `tail <service> [N]`: when the current log file has fewer
   than N lines (a quiet log rotated daily is often empty right after the
   rotation), the missing lines come from the end of the plain rotation
