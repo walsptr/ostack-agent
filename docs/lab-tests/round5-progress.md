@@ -208,7 +208,7 @@ Klaim kunci dicek terhadap data mentah (cp-health, `openstack ... --all-projects
   Info: teks `os resource provider trait list` terpotong (agent menyarankan `--json`).
 
 ## Fase 6 — hasil dan cleanup (selesai)
-- Laporan: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md`. Isu baru → ROADMAP M5.7 "lab fixes round 5".
+- Laporan: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md`. Isu baru → ROADMAP M5.8 "lab fixes round 5".
   DECISIONS: pertanyaan "lapisan read-only sisi server" ditutup untuk pilot (R4-e), "uji `claude setup-token`"
   usang (R5-1c).
 - Cleanup lab: VM/flavor uji dihapus (P5.4); credential admin dicabut (`--revoke --dedicated-user admin`, rc=0,

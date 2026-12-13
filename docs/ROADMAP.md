@@ -954,12 +954,102 @@ Medium items, then Low.
   dev VM afterwards. Build metadata outside the source tree (temporary copy)
   or remove it after the download; test.
 
-## M5.6 — Linux node diagnostics (linux-admin skill) (operator request, 2026-12-14)
+## M5.6 — Interactive installer (`runtime/install.sh`) (operator request, 2026-12-14)
+Goal: an interactive install with choices for the operator, without changing
+the core security guarantees (read-only enforced in code, root never runs the
+agent, secrets never printed or logged, node changes always `--check --diff`
+first). Design decisions: DECISIONS 2026-12-14 "M5.6 interactive installer".
+Order: prompt framework → answers/dry-run → runtime user → credential →
+nodes → provider and other options → resume/summary/log → README → lab plan.
+Every task keeps the usual DoD (bash: `shellcheck` clean).
+
+- 1 (prompt framework): shared bash functions for install.sh: step header
+  `[n/N] Title`, a question with the default in `[brackets]`, validation
+  with re-ask (bounded), yes/no, a choice from a numbered list, typed-name
+  confirmation; colors only on a TTY and never with `NO_COLOR`; a Ctrl-C
+  trap that stops before the next change and reports what was already
+  applied (each step applies atomically or not at all; nothing half-written).
+  Acceptance: tests through a pty (or scripted stdin) for every helper,
+  invalid input re-asked, Ctrl-C at each prompt leaves no partial file.
+- 2 (answers file, flags, dry-run): every choice settable by a flag or
+  `--answers <file.yaml>` (no secret fields at all; validated against a fixed
+  schema by a Python helper `python -I -m ostack_agent.install_answers
+  validate`: unknown keys, wrong types and secret-looking keys such as
+  `password`, `secret`, `token`, `api_key` are refused with one fixed line that
+  never echoes values). `--dry-run` prints the plan (the summary of task 10)
+  and changes nothing (no user, file, credential, node or package change; a
+  test compares the file tree and the recorded commands before and after).
+  No TTY and no answers file = stop with one clear line. `--yes` accepts the
+  summary but never the node apply (task 7).
+- 3 (runtime user, Python side): config key `runtime_user` (default
+  `ostack-agent`); launcher/preflight, doctor and the sudoers example use it.
+  `root` (uid 0) is refused everywhere as the runtime user. doctor: permanent
+  WARN `runtime user is not a dedicated user: isolation is reduced` when it is
+  not the dedicated user created by setup-runtime-user.sh (marker), FAIL for
+  root. Acceptance: config validation tests, launcher tests, doctor tests.
+- 4 (setup-runtime-user.sh existing-user mode): `--existing-user NAME`
+  installs the deploy copy, venv, ssh key and Claude CLI in that user's home
+  without changing its groups, sudo rules or shell; refuses root; idempotent;
+  `--upgrade` works for both modes. Acceptance: script tests with a fake
+  passwd/sudo layer, no `usermod`/`gpasswd`/sudoers change in this mode.
+- 5 (install.sh runtime user step): a) dedicated user (default,
+  recommended), name changeable (default `ostack-agent`, validated
+  `^[a-z_][a-z0-9_-]{0,31}$`); b) existing user: when it is `stack`, has
+  sudo rights, or can read an overcloudrc (checked with the doctor isolation
+  probes), a strong warning `isolation lost: the agent can reach the
+  director's admin credentials` and the operator must type the user name
+  again; root refused. Acceptance: pty tests for each branch, warning and
+  retype required, root refused.
+- 6 (credential step): a) new application credential through
+  create-reader-credential.sh: role reader/admin (admin → the R4-e risk
+  confirmation), dedicated Keystone user or the current one, expiry
+  (default 2 days, required); b) existing credential: pick one entry of an
+  existing clouds.yaml (cloud NAMES only are shown, never values) and copy it
+  into the runtime user's clouds.yaml through a pipe as that user (0600,
+  through a writer module like `config_writer`, never a temp file), or
+  convert the operator's sourced rc environment (e.g. overcloudrc) into a
+  clouds.yaml entry without ever printing the password, with the warning
+  `password credentials do not expire; an application credential is
+  recommended`; the role (reader/member/admin) is detected with `ostack info
+  credential` and shown in the summary; c) skip (doctor FAILs `clouds` until
+  set). Acceptance: tests that no secret value appears on stdout, stderr or in
+  the install log for every branch (planted secret strings), names-only
+  listing, file mode 0600, refusal of malformed clouds.yaml.
+- 7 (nodes step): all / per role (controller, compute) / manual choice from
+  the inventory; the node step always runs `--check --diff` first and then
+  asks y/N on a TTY; `--yes` and the answers file never skip that question
+  (without a TTY the node apply is skipped with one line telling how to run
+  it). Acceptance: tests that `--yes` does not apply, per-role selection.
+- 8 (provider and other options): provider claude-code (install the CLI
+  online / from an offline path / already installed) or openai-compat
+  (`base_url`, model, the NAME of the API key environment variable, never the
+  key); login now (`ostack-agent login` at the end) or later; extras
+  `[tui]`/`[osc]`; `log_timezone` detected from a node and confirmed; package
+  source online or wheelhouse. Acceptance: config written with these values,
+  no key value ever asked or stored.
+- 9 (resume and idempotency): detect what is installed (runtime user,
+  wrapper version, credential, config, ssh trust) and offer per step
+  skip / redo / change; a second run with the same answers changes nothing.
+- 10 (summary, log, doctor): a SUMMARY screen of every choice (user and its
+  isolation status, credential source and detected role, nodes, provider,
+  extras, timezone, package source) then one confirmation before anything is
+  applied; an install log file (mode 0600, no secrets, path shown at the end);
+  at the end doctor runs and the next steps are shown. Acceptance: log scrub
+  test, summary content test.
+- 11 (README): the install section rewritten along the interactive flow, an
+  example answers file (no secrets), the existing-user warning and the
+  credential choices explained; doc tests bound to the real flags.
+- 12 (lab plan items): added to `prompts/lab-test-6.md` (written in M5.7 task
+  18): interactive install with (a) a dedicated user and a new credential, and
+  (b) an existing user with an existing clouds.yaml credential; doctor WARNs
+  match the choices; `--dry-run` on the lab changes nothing.
+
+## M5.7 — Linux node diagnostics (linux-admin skill) (operator request, 2026-12-14)
 Goal: many incidents start in the Linux layer of a node (disk, inodes, memory,
 OOM, time, links/bonds, failed units, read-only filesystems, SELinux), not in
 an OpenStack service. The agent must check the OS health of controller,
 compute and EDPM nodes read-only and use it in RCA. Design decisions:
-DECISIONS 2026-12-14 "M5.6 Linux node diagnostics" and "M5.6 /var/log helper
+DECISIONS 2026-12-14 "M5.7 Linux node diagnostics" and "M5.7 /var/log helper
 and third-party services". Order: wrapper → client and CLI → installer →
 skill → RCA integration → openai-compat → /var/log helper and third-party
 services → lab plan.
@@ -1143,7 +1233,8 @@ Common rules for every check (locked by tests):
   never conclude without log evidence. Only recommendations for the operator
   (e.g. exclusions for `/var/lib/nova`, `/var/lib/libvirt`, `/var/lib/mysql`,
   disk images); never changes the agent's configuration.
-- 18 (lab plan, docs only): `prompts/lab-test-6.md`: every check on the 5
+- 18 (lab plan, docs only): `prompts/lab-test-6.md` (also holds the M5.6
+  interactive installer cases, M5.6 task 12): every check on the 5
   nodes (binary/path present on RHEL 9 / 17.1, `systemd-journal` group works,
   sudoers rules and the log helper work), safe scenarios with the operator's
   approval: fill a test file on one compute disk to ≥80% → health WARN and RCA
@@ -1155,14 +1246,14 @@ Common rules for every check (locked by tests):
   log and journal, then ask the agent "apakah ada service non-OpenStack yang
   mungkin mengganggu compute-0?" and score the answer against the evidence.
 
-## M5.7 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
+## M5.8 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
 Report: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md` (section 9). Already done
 during the round (operator request): R5-1b/R5-1c (login = `claude auth login`),
 R5-4..R5-7 (Claude Code style TUI, full screen with wheel scroll and drag-to-copy).
-Not started; it comes after M5.6 (Linux node diagnostics, operator decision
-2026-12-14: the Linux milestone took the number M5.6, these lab fixes moved
-to M5.7). Suggested order: R5-1, R5-9 (its stdout log entries can reuse the
-wrapper protocol work of M5.6), then the Low items.
+Not started; it comes after M5.6 (interactive installer) and M5.7 (Linux
+node diagnostics); renumbered twice on 2026-12-14 by operator decision (first
+M5.6, then M5.7, now M5.8). Suggested order: R5-1, R5-9 (its stdout log
+entries can reuse the log helper of M5.7 task 13), then the Low items.
 - R5-1 (Medium): `create-reader-credential.sh --role admin` (dedicated user): the
   first application credential create fails with Keystone 401 right after the
   role grant and password reset (likely a revocation event with one-second
