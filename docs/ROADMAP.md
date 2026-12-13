@@ -959,8 +959,10 @@ Goal: many incidents start in the Linux layer of a node (disk, inodes, memory,
 OOM, time, links/bonds, failed units, read-only filesystems, SELinux), not in
 an OpenStack service. The agent must check the OS health of controller,
 compute and EDPM nodes read-only and use it in RCA. Design decisions:
-DECISIONS 2026-12-14 "M5.6 Linux node diagnostics". Order: wrapper → client
-and CLI → installer → skill → RCA integration → openai-compat → lab plan.
+DECISIONS 2026-12-14 "M5.6 Linux node diagnostics" and "M5.6 /var/log helper
+and third-party services". Order: wrapper → client and CLI → installer →
+skill → RCA integration → openai-compat → /var/log helper and third-party
+services → lab plan.
 Every task keeps the usual DoD; one task per loop iteration.
 
 Common rules for every check (locked by tests):
@@ -1080,13 +1082,78 @@ Common rules for every check (locked by tests):
 - 12 (openai-compat): `agent/tools.py` allowlist accepts the `node`
   subcommand with the new checks and `health` (same validation as the CLI);
   forbidden forms refused. Acceptance: tool tests.
-- 13 (lab plan, docs only): `prompts/lab-test-6.md`: every check on the 5
+- 13 (root log helper): `/usr/local/libexec/ostack-ro-readlog` (root:root
+  0755, installed by install.yml), called by the wrapper through ONE sudoers
+  rule `ostack-ro ALL=(root) NOPASSWD: /usr/local/libexec/ostack-ro-readlog`
+  (no other root path for logs). The rule allows any arguments, so the helper
+  is the security boundary and validates everything itself: `#!/bin/bash -p`,
+  no `eval`, fixed `PATH`, `LC_ALL=C.UTF-8`, absolute binaries, arguments
+  only as plain words. Modes: `tail <alias> [N]` (N 1–2000), `grep <alias>
+  <word>` (`grep -F -i -m 2000 -- <word>`, word `^[A-Za-z0-9._:@/-]{3,64}$`),
+  `grep-req` stays the OpenStack log path of the wrapper. Files: regular file
+  only, never a symlink (`lstat` check; the file and every parent directory up
+  to `/var/log` or `/var/opt` must be root-owned and not writable by group or
+  others, so an unprivileged user cannot swap it between check and read),
+  plus one plain rotation `<file>.1`; output capped (lines and bytes).
+  Built-in aliases (RHEL 9): `messages`, `secure`, `cron`, `boot`, `dnf`
+  (`/var/log/dnf.log`), `audit` (`/var/log/audit/audit.log`). `secure` and
+  `audit` hold authentication data: read-only, always redacted on the client,
+  stated in README. Acceptance: helper tests reject an unknown alias, a word
+  outside the pattern, control characters, a symlink, a file in a group- or
+  world-writable directory, extra arguments; argv of tail/grep asserted.
+- 14 (operator list `/etc/ostack-ro/extra.conf`): root:root 0644, written by
+  install.yml from the Ansible variables `ostack_extra_units` and
+  `ostack_extra_logs`; format, one entry per line: `unit <unit-name>` and
+  `log <alias> <absolute path>`. Read only by the wrapper/helper (never input
+  from the agent). Validation: unit `^[A-Za-z0-9@._-]{1,64}$`, alias
+  `^[a-z0-9_-]{1,32}$` (must not shadow a built-in alias), path absolute under
+  `/var/log/` or `/var/opt/`, no `..`, not a symlink, the parent rules of task
+  13. One bad line rejects the whole file with one clear fixed line (nothing
+  from the file is used). Units in the list are accepted by `unit` and
+  `journal-unit`; logs by the helper's `tail`/`grep`. README/INSTALL.md show a
+  security-agent example with PLACEHOLDER values only (never guessed names):
+  `ostack_extra_units: [<Trend Micro agent unit>]`, `ostack_extra_logs:
+  [{alias: trendmicro, path: <agent log path>}]`. Acceptance: parser tests for
+  valid, broken and dangerous files (symlink path, `..`, `/etc/shadow`,
+  duplicate or shadowing alias, overlong names, control characters).
+- 15 (discovery, no root): `check units-running` (`systemctl list-units
+  --type=service --state=running --plain --no-legend --no-pager`, capped) to
+  see non-OpenStack services (security agents, backup, monitoring);
+  `check rpm-recent` (`rpm -qa --last`, first 30 lines) for recent package
+  changes as candidate causes; `ostack node <node> extra` shows the active
+  extra.conf: aliases and unit names only, never the paths; a rejected file
+  shows only the fixed rejection line. Acceptance: argv tests, caps, a test
+  that no path from extra.conf is printed.
+- 16 (CLI and client): `ostack node <node> log <alias> [--tail N | --grep
+  WORD]`; `unit <name>` and `journal-unit <name>` accept the built-in
+  allowlist plus the node's extra.conf (the wrapper decides; the client
+  validates the name pattern only and shows the wrapper's refusal). Every line
+  normalized and redacted (fictitious `secure`/`audit` lines with passwords,
+  tokens and keys in tests). openai-compat tool allowlist and the sync test
+  (built-in aliases: helper = CLI help = skill = INSTALL.md) are extended.
+- 17 (skill, third-party agents): linux-admin gets a section "third-party
+  agents (AV/EDR/backup/monitoring)": symptom → checks: high CPU/IO or slow
+  VMs → `top` (agent `comm`), `vmstat`, `journal-unit <agent>`;
+  connection/port failures or VIF timeout → `journal-unit` + the agent log
+  (firewall/IPS module), `kernel`; OpenStack processes dying suddenly →
+  `kernel`/`oom` + the agent log (quarantine/kill); file/disk errors → the
+  agent log (scan locks), `mounts-ro`. Time correlation: compare agent event
+  timestamps with the RCA timeline (UTC, `log_timezone`). An agent not in
+  extra.conf: name it from `units-running` and suggest the operator adds it;
+  never conclude without log evidence. Only recommendations for the operator
+  (e.g. exclusions for `/var/lib/nova`, `/var/lib/libvirt`, `/var/lib/mysql`,
+  disk images); never changes the agent's configuration.
+- 18 (lab plan, docs only): `prompts/lab-test-6.md`: every check on the 5
   nodes (binary/path present on RHEL 9 / 17.1, `systemd-journal` group works,
-  sudoers rules work), safe scenarios with the operator's approval: fill a
-  test file on one compute disk to ≥80% → health WARN and RCA names the disk,
-  then delete the file; stop chronyd for a short time on one compute →
-  health time WARN/CRIT, then start it again; everything restored and
-  checked.
+  sudoers rules and the log helper work), safe scenarios with the operator's
+  approval: fill a test file on one compute disk to ≥80% → health WARN and RCA
+  names the disk, then delete the file; stop chronyd for a short time on one
+  compute → health time WARN/CRIT, then start it again; everything restored
+  and checked. Third-party agent (Trend Micro XDR in the lab): `check
+  units-running` on the 5 nodes to find the real unit name and log path,
+  fill extra.conf through install.yml (check/diff first), read the agent's
+  log and journal, then ask the agent "apakah ada service non-OpenStack yang
+  mungkin mengganggu compute-0?" and score the answer against the evidence.
 
 ## M5.7 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
 Report: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md` (section 9). Already done
