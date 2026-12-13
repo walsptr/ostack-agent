@@ -1910,12 +1910,12 @@ as one fixed `--append-system-prompt` argument. It cannot be changed through
 "ostack-agent" logo (only when the terminal has at least 80 columns), the
 version, the status line (platform, cloud, provider, model; redacted, the
 provider key and `base_url` replaced, deploy root and home shown as `.` and
-`~`) and a tips line. The inline chat (the default) prints it once at the
-start, for the terminal width at that time, with the tips `/help`, Esc or
-Ctrl-C (cancel the turn) and Ctrl-D twice (exit). The full-screen mode
-(`OSTACK_AGENT_TUI=fullscreen`) keeps it at the top of the chat pane (also
-after `/clear`), follows the terminal width and adds PgUp/PgDn (scroll) and
-F2 (mouse scroll) to the tips. The line-based chat
+`~`) and a tips line. The full-screen chat (the default) keeps it at the
+top of the chat pane (also after `/clear`), follows the terminal width and
+shows the tips `/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice
+(exit), PgUp/PgDn (scroll) and "drag copies". The inline chat
+(`OSTACK_AGENT_TUI=inline`) prints it once at the start, for the terminal
+width at that time, without the scroll and drag tips. The line-based chat
 writes it once on stderr before the first `> ` prompt, never on stdout, with
 the tips line `/help for commands, /exit to leave` (the only time the tips
 are shown; there is no second ready line). Its status line shows
@@ -3387,8 +3387,8 @@ printed. As on that path, the tools are run by the Claude CLI itself under
 **Full-screen claude-code chat.** When stdin and stdout are both a
 terminal and the optional extra is installed
 (`pip install 'ostack-agent[tui]'`), the claude-code chat opens the same
-screen (inline by default, `OSTACK_AGENT_TUI=fullscreen` for the
-full-screen mode) as the
+screen (full screen by default, `OSTACK_AGENT_TUI=inline` for the
+inline mode) as the
 [`openai-compat` chat](#ostack-agent-chat-with-openai-compat): the
 conversation (tool uses and results as collapsed blocks), a grey status
 line under the input box
@@ -3449,15 +3449,22 @@ one turn; the conversation (questions, answers and tool results) is carried
 to the next turn.
 
 **Full-screen chat.** When stdin and stdout are both a terminal and the
-optional extra is installed, the chat opens on the terminal (inline by
-default, see below):
+optional extra is installed, the chat opens on the terminal (full screen
+by default, see below):
 
 ```
 pip install 'ostack-agent[tui]'    # adds prompt_toolkit
 ```
 
-Inline by default (R5-6), like Claude Code: the chat does not switch to
-the terminal's alternate screen and never captures the mouse. The banner
+Full screen by default (R5-7), like Claude Code: the chat takes the
+terminal's alternate screen and captures the mouse, so the mouse wheel
+scrolls the conversation and a plain drag over it selects text and copies
+it to the clipboard, both at the same time and without any key first (see
+"Mouse" below).
+
+`OSTACK_AGENT_TUI=inline` opens the inline chat instead (R5-6): the chat
+does not switch to the terminal's alternate screen and never captures the
+mouse. The banner
 and every finished part of the conversation are printed once into the
 terminal's own scrollback, so the mouse wheel, the scroll bar and
 Shift+PageUp scroll the conversation and a plain drag selects and copies
@@ -3470,9 +3477,8 @@ Ctrl-T prints the output of the last tool block below the conversation
 (closing it again prints nothing); `/clear` starts a new conversation
 under the old one, which stays in the scrollback; notes such as `press
 Ctrl-D again to exit` are printed too. On exit the input box is erased
-and the conversation stays on the terminal. `OSTACK_AGENT_TUI=fullscreen`
-opens the older full-screen mode instead (alternate screen, its own scroll
-keys and F2 mouse scroll, see the items marked "full-screen mode" below).
+and the conversation stays on the terminal. The scroll keys and the mouse
+items below are for the full-screen mode only.
 
 The screen has the conversation (your questions, shown after a `> `
 prompt, the answers while they stream, one collapsed block per tool call),
@@ -3575,25 +3581,24 @@ closes).
   down to the last line, follows again and removes it. Sending a question
   or command (Enter on a non-empty input) also jumps back to the bottom,
   and `/clear` resets the scroll.
-- Selection mode (full-screen mode only, both providers, on when the chat
-  opens): like Claude Code, the mouse capture is off, so the terminal itself selects and
-  copies text with a plain drag (no Shift, no key first). Scroll the
-  conversation with the keys above. Without the capture some terminals
-  turn the mouse wheel into Up/Down arrow keys on the full screen; that
-  only walks the input history (it never sends anything, Down brings the
-  draft back).
-- Mouse scroll (full-screen mode only, F2, both providers): F2 turns the mouse capture on; the
-  status bar then starts with `mouse scroll (F2: back to text selection)`.
-  The wheel over the conversation scrolls it by 3 lines per notch (the
-  same scroll as the keys: scrolling down to the last line follows again),
-  and a click on the `v new messages - End to jump` line jumps back to the
-  bottom. Other clicks on the conversation do nothing; a click in the
-  input moves its cursor, and the wheel over the input never changes its
-  text. While the capture is on, selecting text needs Shift held down
-  while dragging (Option/Alt in some terminals, e.g. iTerm2). F2 again
-  goes back to the selection mode. F2 works while a turn runs: it never
-  cancels the turn and never changes the input; every other key works the
-  same in both modes.
+- Mouse (full-screen mode only, both providers, R5-7, like Claude Code):
+  the mouse is always captured. The wheel over the conversation scrolls
+  it by 3 lines per notch (the same scroll as the keys: scrolling down to
+  the last line follows again), and a click on the `v new messages - End
+  to jump` line jumps back to the bottom. A plain drag over the
+  conversation (no Shift, no key first) selects text, shown reversed;
+  when the button is released the selected text (trailing spaces of each
+  line removed) is copied to the clipboard with the same OSC 52 sequence
+  as `/copy`, and the status bar starts with `copied N characters` for 3
+  seconds (`selection too large to copy, use /copy FILE.md` above 64 KiB).
+  The selection stays while you scroll or type and goes away with the next
+  click, `/clear` or a collapsed tool block. A click in the input moves its cursor, and the wheel over the
+  input never changes its text. Dragging never cancels a running turn.
+  The clipboard copy needs a terminal with OSC 52 (Windows Terminal,
+  iTerm2, kitty, WezTerm, Alacritty, xterm with `allowWindowOps`; inside
+  tmux `set -g set-clipboard on`); where it is missing, Shift+drag (Option
+  or Alt in some terminals) still selects with the terminal itself, or use
+  `/copy FILE.md`, or `OSTACK_AGENT_TUI=inline`.
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,

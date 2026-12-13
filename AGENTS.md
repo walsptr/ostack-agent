@@ -33,7 +33,8 @@ src/ostack_agent/          Python package, two entry points (below)
   tui/controller.py        UI-less chat controller: one turn thread, cancel, history, slash commands
   tui/claude_controller.py UI-less claude-code chat controller: injected session, same interface
   tui/clipboard.py         pure OSC 52 sequence of full-screen `/copy` (base64 only, <= 64 KiB, no I/O); `/copy FILE.md` via `agent_app.copy_to_file` -> `export.write_export`
-  tui/inline.py            pure parts of the inline chat (R5-6, default): `Transcript` (lines printed once into the terminal scrollback, prints only new/inserted lines), `live_tail`, `chat_mode` (`OSTACK_AGENT_TUI=fullscreen` = old full-screen mode); no I/O, no UI library
+  tui/inline.py            pure parts of the inline chat (R5-6, opt-in `OSTACK_AGENT_TUI=inline` since R5-7): `Transcript` (lines printed once into the terminal scrollback, prints only new/inserted lines), `live_tail`, `chat_mode` (default full screen; `OSTACK_AGENT_TUI=inline` = inline mode); no I/O, no UI library
+  tui/selection.py         pure mouse selection of the full-screen chat pane (R5-7, like Claude Code; the mouse stays captured for the wheel): `TextSelection` (drag anchor/head as content row/column), `highlight` (reversed style class, same text), `selected_text` (rstripped lines; copied on release via the `/copy` OSC 52 writer, `app.copy_notice`), `selection_event`; no I/O, no UI library
   tui/progress.py          pure TUI progress line: ASCII spinner, elapsed time, phase (no UI library)
   tui/line_spinner.py      line-mode chat spinner: stderr TTY only, fixed phase, erased before every write (stdlib)
   providers/openai_compat.py  openai-compat LLM provider (stdlib HTTP, no redirects, verified TLS, size/timeout caps)

@@ -37,31 +37,30 @@ the commit it was built from.
   a new file with the rules of `/export` (`.md`, never overwritten, no
   symlink, mode 0600, path never shown). `/help` and the slash hint list
   it; the line-based chat is unchanged.
-- Full-screen chat (both providers) opens in a selection mode, like
-  Claude Code: the mouse capture is off, so a plain drag selects and copies
-  text. F2 turns the mouse scroll on (wheel scroll, click on the
-  `v new messages` line; the status bar starts with
-  `mouse scroll (F2: back to text selection)`) and F2 again goes back. The
-  keyboard keys (scroll, Enter, Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab, history)
-  work the same in both modes and a running turn is never cancelled. The
-  banner tips line: `/help, Esc or Ctrl-C cancels, Ctrl-D twice exits,
-  PgUp/PgDn scrolls, F2 mouse`.
+- Full-screen chat (both providers): the mouse works like in Claude Code.
+  The mouse is always captured: the wheel scrolls the conversation (click
+  on the `v new messages` line jumps to the bottom) and a plain drag over
+  the conversation selects text (shown reversed) and, on release, copies
+  it to the clipboard with the OSC 52 sequence of `/copy` (at most
+  64 KiB); the status bar starts with `copied N characters` for 3
+  seconds. A click clears the selection; a running turn is never
+  cancelled. Without OSC 52 in the terminal, Shift+drag still selects
+  natively. The banner tips line: `/help, Esc or Ctrl-C cancels, Ctrl-D
+  twice exits, PgUp/PgDn scrolls, drag copies`.
 - `ostack-agent login --manual`: the existing paste flow (prompt, messages
   and exit codes unchanged; plain `login` still uses it). `--manual` given
   twice or next to any other argument exits 2 with the fixed line, never
   echoing the argument.
 
 ### Changed
-- The chat (both providers, with the `[tui]` extra on a terminal) is now
-  inline by default, like Claude Code: no alternate screen and no mouse
-  capture. The banner and every finished part of the conversation are
-  printed into the terminal's own scrollback, so the mouse wheel scrolls
-  and a plain drag selects text at the same time; only the running turn,
-  the progress line, the input box, the slash menu and the status line
-  are redrawn under it. Ctrl-T prints the last tool output below the
-  conversation. The banner tips are `/help, Esc or Ctrl-C cancels, Ctrl-D
-  twice exits`. `OSTACK_AGENT_TUI=fullscreen` opens the previous
-  full-screen mode (scroll keys, F2 mouse scroll).
+- `OSTACK_AGENT_TUI=inline` (both providers, with the `[tui]` extra on a
+  terminal) opens an inline chat instead of the full screen: no alternate
+  screen and no mouse capture. The banner and every finished part of the
+  conversation are printed into the terminal's own scrollback (the
+  terminal scrolls and selects); only the running turn, the progress
+  line, the input box, the slash menu and the status line are redrawn
+  under it. Ctrl-T prints the last tool output below the conversation.
+  The full screen stays the default.
 - Node wrapper `tail <service> [N]`: when the current log file has fewer
   than N lines (a quiet log rotated daily is often empty right after the
   rotation), the missing lines come from the end of the plain rotation

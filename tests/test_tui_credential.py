@@ -137,8 +137,11 @@ def _render(controller: Any, status: Any, credential: Any) -> List[str]:
 
 
 def _banner(screen: List[str]) -> List[str]:
-    """The banner lines of a chat pane: everything before the first empty line."""
-    return screen[: screen.index("")]
+    """The banner lines of a chat pane: everything before the first blank line.
+
+    R5-7: an empty pane line is drawn as one space (mouse mapping).
+    """
+    return screen[: [row.strip() for row in screen].index("")]
 
 
 def _assert_line_after_status(runner: ScreenRunner, line: str) -> None:

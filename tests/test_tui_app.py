@@ -554,11 +554,13 @@ def test_chat_fragments_with_banner_then_empty_line() -> None:
 
 def test_tui_tips_name_only_existing_keys() -> None:
     tips = app_mod.TUI_TIPS
-    assert tips == "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, F2 mouse"
+    assert tips == (
+        "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, drag copies"
+    )
     assert tips.isascii() and tips.isprintable()
     # One line that fits the full banner (80 columns) without a cut.
     assert len(tips) <= 80
-    assert "F2" in tips and "PgUp/PgDn" in tips
+    assert "F2" not in tips and "PgUp/PgDn" in tips and "drag copies" in tips
     source = APP.read_text(encoding="utf-8")
     assert "Esc comes with the interrupt key work" not in source
 
@@ -1921,15 +1923,15 @@ def _marker_screen_row(application: Any) -> Optional[int]:
     return None
 
 
-def test_mouse_support_off_at_start_and_mouse_binding_loaded() -> None:
+def test_mouse_support_on_at_start() -> None:
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.output import DummyOutput
 
     c = _make(FakeTurns())
     with _pipe_input() as inp:
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
-    # R5-5: selection first; the mouse scroll is one F2 away.
-    assert application.mouse_support() is False
+    # R5-7: always captured (wheel scroll and drag selection of its own).
+    assert application.mouse_support() is True
 
 
 def test_e2e_mouse_wheel_scroll_marker_and_click() -> None:
@@ -2021,16 +2023,17 @@ def test_e2e_mouse_wheel_over_input_keeps_text_and_esc_still_cancels() -> None:
     assert "q" in _texts(c)
 
 
-def test_readme_documents_mouse_wheel_marker_click_and_shift_drag() -> None:
+def test_readme_documents_mouse_wheel_marker_click_and_drag_copy() -> None:
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     text = " ".join(readme.split())
     assert "Mouse wheel scrolling is not supported" not in text
     assert f"scrolls it by {WHEEL_ROWS} lines per notch" in text
     assert f"a click on the `{marker_line(80)}` line jumps back to the bottom" in text
-    assert "Shift held down while dragging" in text
-    # R5-5: the selection mode is the default and F2 turns the wheel on.
-    assert "on when the chat opens" in text and "plain drag (no Shift" in text
-    assert "`mouse scroll (F2: back to text selection)`" in text
+    # R5-7: wheel and drag selection at the same time, no F2.
+    assert "A plain drag over the conversation (no Shift, no key first) selects text" in text
+    assert "`copied N characters`" in text and "OSC 52" in text
+    assert "Shift+drag" in text and "OSTACK_AGENT_TUI=inline" in text
+    assert "F2" not in text
 
 
 # --------------------------------------------------------------------------
@@ -2284,185 +2287,169 @@ def test_e2e_input_box_follows_the_conversation() -> None:
 
 
 # --------------------------------------------------------------------------
-# selection mode (on at start, R5-5): mouse capture off so the terminal can
-# select text; F2 turns the mouse scroll on and off
+# mouse selection (R5-7, like Claude Code): the mouse is always captured
+# (wheel scroll), a drag over the chat pane selects and copies (OSC 52)
 # --------------------------------------------------------------------------
 
-F2 = "\x1bOQ"
+
+def test_copy_notice() -> None:
+    written: List[str] = []
+    assert app_mod.copy_notice("abc", written.append) == "copied 3 characters"
+    assert written == ["\x1b]52;c;YWJj\x07"]
+    big = "x" * (64 * 1024 + 1)
+    assert app_mod.copy_notice(big, written.append) == app_mod.COPY_TOO_LARGE_NOTICE
+    assert app_mod.copy_notice("", written.append) == app_mod.COPY_FAILED_NOTICE
+    assert app_mod.copy_notice("abc", None) == app_mod.COPY_FAILED_NOTICE
+    assert app_mod.copy_notice(None, written.append) == app_mod.COPY_FAILED_NOTICE  # type: ignore[arg-type]
+
+    def broken(_sequence: str) -> None:
+        raise OSError("password=hunter2")
+
+    assert app_mod.copy_notice("abc", broken) == app_mod.COPY_FAILED_NOTICE
+    assert len(written) == 1
+    for notice in (app_mod.COPY_TOO_LARGE_NOTICE, app_mod.COPY_FAILED_NOTICE):
+        assert notice.isascii() and notice.isprintable()
 
 
-def test_selection_mode_pure_state() -> None:
-    mode = app_mod.SelectionMode()
-    assert mode.active is True and mode.mouse_enabled() is False
-    assert mode.toggle() is False
-    assert mode.active is False and mode.mouse_enabled() is True
-    assert mode.toggle() is True
-    assert mode.active is True and mode.mouse_enabled() is False
-
-
-def test_selection_mode_marker_is_fixed_ascii() -> None:
-    marker = app_mod.MOUSE_MODE_MARKER
-    assert marker == "mouse scroll (F2: back to text selection)"
-    assert marker.isascii() and marker.isprintable()
-
-
-def test_status_bar_text_mouse_off_is_unchanged() -> None:
+def test_status_bar_text_without_notice_is_unchanged() -> None:
     last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
     for controller in (object(), _FakeController(last)):
-        assert app_mod.status_bar_text(controller, STATUS, False) == app_mod.status_bar_text(
-            controller, STATUS
-        )
-    assert app_mod.status_bar_text(object(), STATUS, False) is STATUS
-    # Anything but True is "off".
-    assert app_mod.status_bar_text(object(), STATUS, 1) is STATUS  # type: ignore[arg-type]
+        for notice in (None, "", 1):
+            assert app_mod.status_bar_text(controller, STATUS, notice) == (  # type: ignore[arg-type]
+                app_mod.status_bar_text(controller, STATUS)
+            )
+    assert app_mod.status_bar_text(object(), STATUS, None) is STATUS
 
 
-def test_status_bar_text_mouse_on() -> None:
-    marker = app_mod.MOUSE_MODE_MARKER
-    assert app_mod.status_bar_text(object(), STATUS, True) == f"{marker}  |  {STATUS}"
+def test_status_bar_text_notice_first_one_line_and_capped() -> None:
     last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
+    note = "copied 3 characters"
+    assert app_mod.status_bar_text(object(), STATUS, note) == f"{note}  |  {STATUS}"
     assert (
-        app_mod.status_bar_text(_FakeController(last), STATUS, True)
-        == f"{marker}  |  {STATUS}  |  last: 1.0s | tokens: 1 in / 2 out"
+        app_mod.status_bar_text(_FakeController(last), STATUS, note)
+        == f"{note}  |  {STATUS}  |  last: 1.0s | tokens: 1 in / 2 out"
     )
-    broken = _FakeController(error=RuntimeError("password=hunter2"))
-    text = app_mod.status_bar_text(broken, STATUS, True)
-    assert text == f"{marker}  |  {STATUS}" and "hunter2" not in text
-
-
-def test_status_bar_text_mouse_on_one_line_and_capped() -> None:
-    last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
-    text = app_mod.status_bar_text(_FakeController(last), "a\nb\r" + "x" * 1000, True)
+    text = app_mod.status_bar_text(_FakeController(last), "a\nb\r" + "x" * 1000, note)
     assert "\n" not in text and "\r" not in text
     assert len(text) == agent_app.MAX_LINE_CHARS
-    # The marker comes first: the cut never hides it.
-    assert text.startswith(app_mod.MOUSE_MODE_MARKER + "  |  a b ")
-    short = app_mod.status_bar_text(object(), "s\nt", True)
-    assert short == app_mod.MOUSE_MODE_MARKER + "  |  s t"
+    assert text.startswith(note + "  |  a b ")
 
 
-def test_status_bar_text_mouse_never_raises(monkeypatch) -> None:
-    # A failing flatten of the joined line gives the marker alone.
-    monkeypatch.setattr(app_mod, "_LINE_BREAKS", None)
-    text = app_mod.status_bar_text(object(), STATUS, True)
-    assert text == app_mod.MOUSE_MODE_MARKER
-
-
-def test_f2_binding_exists_once_and_mouse_support_is_a_filter() -> None:
+def test_no_f2_binding_and_mouse_always_captured() -> None:
     pytest.importorskip("prompt_toolkit")
-    from prompt_toolkit.filters import Filter
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.output import DummyOutput
 
     c = _make(FakeTurns())
     with _pipe_input() as inp:
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
-    found = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.F2,)]
-    assert len(found) == 1
-    assert isinstance(application.mouse_support, Filter)
-    # R5-5: the chat opens in the selection mode (mouse capture off).
-    assert application.mouse_support() is False
+    assert not [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.F2,)]
+    assert application.mouse_support() is True
+    source = APP.read_text(encoding="utf-8")
+    assert "SelectionMode" not in source and "MOUSE_MODE_MARKER" not in source
 
 
-def test_e2e_f2_toggles_mouse_support_marker_and_keeps_input() -> None:
+class _RecordingOutput:
+    """A DummyOutput that keeps every ``write_raw`` (the OSC 52 sequences)."""
+
+    def __new__(cls) -> Any:
+        from prompt_toolkit.output import DummyOutput
+
+        class Recording(DummyOutput):  # type: ignore[misc]
+            def __init__(self) -> None:
+                self.raw: List[str] = []
+
+            def write_raw(self, data: str) -> None:
+                self.raw.append(data)
+
+        return Recording()
+
+
+def _content_row(application: Any, needle: str) -> Tuple[int, str]:
+    """The content row (= screen row: the pane starts at the top, no wrap) holding ``needle``."""
+    content = _chat_window(application).render_info.ui_content
+    for row in range(content.line_count):
+        text = "".join(f[1] for f in content.get_line(row))
+        if needle in text:
+            return row, text
+    raise AssertionError(needle)
+
+
+def test_e2e_drag_selects_highlights_and_copies() -> None:
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.formatted_text import to_formatted_text
 
     turns = FakeTurns("answer")
     c = _make(turns)
     holder: List[Any] = []
-    seen: List[Any] = []
+    output = _RecordingOutput()
+    seen: dict = {}
 
     def bar() -> str:
         status = _status_window(holder[0])
         return "".join(t for _, t, *_ in to_formatted_text(status.text))
 
-    def script(send: Callable[[str], None]) -> None:
-        assert _until(lambda: bool(holder))
-        application = holder[0]
-        buffer = application.current_buffer
-        assert application.mouse_support() is False
-        assert bar() == STATUS
-        send("half typed")
-        assert _until(lambda: buffer.text == "half typed")
-        send(F2)
-        assert _until(lambda: application.mouse_support() is True)
-        assert _until(lambda: bar() == f"{app_mod.MOUSE_MODE_MARKER}  |  {STATUS}")
-        assert buffer.text == "half typed" and buffer.cursor_position == len("half typed")
-        # Typing and Enter work as before while the mouse scroll is on.
-        send(" q\r")
-        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
-        assert application.mouse_support() is True
-        with_stats = app_mod.status_bar_text(c, STATUS)
-        assert with_stats.startswith(STATUS + "  |  last: ")
-        assert _until(lambda: bar() == f"{app_mod.MOUSE_MODE_MARKER}  |  {with_stats}")
-        send(F2)
-        assert _until(lambda: application.mouse_support() is False)
-        # Selection again: byte for byte the status bar without the marker.
-        assert _until(lambda: bar() == with_stats)
-        seen.append(buffer.text)
-        send("/exit\r")
+    def selected() -> str:
+        content = _chat_window(holder[0]).render_info.ui_content
+        return "".join(
+            f[1]
+            for row in range(content.line_count)
+            for f in content.get_line(row)
+            if "class:selected" in f[0]
+        )
 
-    code, _ = _drive_app(c, script, holder)
+    def script(send: Callable[[str], None]) -> None:
+        send("q\r")
+        assert _until(lambda: "the answer" in _texts(c) and not c.busy)
+        assert _until(lambda: _chat_window(holder[0]).render_info is not None)
+        row, text = _content_row(holder[0], "the answer")
+        first = text.index("the answer")
+        last = first + len("the answer") - 1
+        send("typed")
+        # Press, drag, release: the selection is drawn and copied.
+        send(_sgr(0, first, row) + _sgr(32, first + 3, row))
+        assert _until(lambda: selected() == "the ")
+        send(_sgr(32, last, row) + _sgr(0, last, row, release=True))
+        assert _until(lambda: selected() == "the answer")
+        expected = app_mod.osc52_sequence("the answer")
+        assert _until(lambda: expected in output.raw)
+        assert _until(lambda: bar().startswith("copied 10 characters  |  "))
+        seen["input"] = holder[0].current_buffer.text
+        # The wheel keeps the selection; a plain click clears it.
+        send(WHEEL_UP_AT_TOP)
+        time.sleep(0.2)
+        assert selected() == "the answer"
+        send(_sgr(0, 0, row) + _sgr(0, 0, row, release=True))
+        assert _until(lambda: selected() == "")
+        assert output.raw.count(expected) == 1
+        send("\x15/exit\r")
+
+    code, _ = _drive_app(c, script, holder, output=output)
     assert code == EXIT_OK
-    assert _texts(c) == ["half typed q", "the answer"]
-    assert seen == [""]
+    assert seen == {"input": "typed"}
     assert turns.calls == [2]
 
 
-def test_e2e_f2_during_a_turn_does_not_cancel_and_keys_still_work() -> None:
+def test_e2e_drag_during_a_turn_does_not_cancel_it() -> None:
     pytest.importorskip("prompt_toolkit")
     turns = _Stream()
     c = _make(turns)
-    scroll = ChatScroll()
     holder: List[Any] = []
-    seen: List[Any] = []
+    output = _RecordingOutput()
 
     def script(send: Callable[[str], None]) -> None:
         send("q\r")
         assert turns.started.wait(WAIT)
-        assert _until(lambda: scroll.total > 80 and scroll.follow)
-        application = holder[0]
-        assert application.mouse_support() is False
-        send(F2)
-        assert _until(lambda: application.mouse_support() is True)
-        send(F2)
-        assert _until(lambda: application.mouse_support() is False)
+        send(_sgr(0, 0, 0) + _sgr(32, 5, 1) + _sgr(0, 5, 1, release=True))
+        assert _until(lambda: any(r.startswith("\x1b]52;c;") for r in output.raw))
         time.sleep(0.1)
-        assert c.busy  # F2 never cancels the turn
-        # Keyboard scroll keys work in the selection mode.
-        send(PAGE_UP)
-        assert _until(lambda: not scroll.follow)
-        send(PAGE_DOWN)
-        send(END)
-        assert _until(lambda: scroll.follow)
-        send(SHIFT_UP)
-        assert _until(lambda: not scroll.follow)
-        send(SHIFT_DOWN)
-        assert _until(lambda: scroll.follow)
-        # Esc still cancels the turn.
+        assert c.busy  # a selection never cancels the turn
         send("\x1b")
         assert _until(lambda: not c.busy and TURN_CANCELLED in _texts(c))
-        seen.append(application.mouse_support())
-        send(F2)
-        assert _until(lambda: application.mouse_support() is True)
-        # The wheel scrolls again once the mode is off.
-        send(WHEEL_UP_AT_TOP)
-        assert _until(lambda: not scroll.follow)
         send("/exit\r")
 
-    code, _ = _drive_app(c, script, holder, scroll=scroll)
+    code, _ = _drive_app(c, script, holder, output=output)
     assert code == EXIT_OK
-    assert seen == [False]
-
-
-def test_selection_toggle_has_no_io_process_or_escape() -> None:
-    source = APP.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SelectionMode")
-    segment = ast.get_source_segment(source, cls) or ""
-    for word in ("open(", "write", "subprocess", "\\x1b", "\\033", "print(", "os."):
-        assert word not in segment, word
 
 
 def test_menu_enter() -> None:

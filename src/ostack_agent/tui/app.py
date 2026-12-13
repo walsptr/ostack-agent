@@ -1,7 +1,9 @@
 """Full-screen and inline ``ostack-agent`` chat on top of :class:`ChatController`.
 
-Inline by default (R5-6, :func:`run_app`; ``OSTACK_AGENT_TUI=fullscreen``
-picks the full screen, :func:`~ostack_agent.tui.inline.chat_mode`): no
+Full screen by default (R5-7, like Claude Code: alternate screen, the
+mouse wheel scrolls the chat pane and a drag selects and copies text, see
+"Mouse" below). ``OSTACK_AGENT_TUI=inline`` picks the inline chat
+(R5-6, :func:`run_app`, :func:`~ostack_agent.tui.inline.chat_mode`): no
 alternate screen, no mouse capture; the banner (tips
 :data:`~ostack_agent.tui.inline.INLINE_TIPS`) and the finished conversation
 are printed once into the terminal's scrollback
@@ -9,7 +11,7 @@ are printed once into the terminal's scrollback
 the running turn (:func:`~ostack_agent.tui.inline.live_tail`), the progress
 line, the input box, the slash menu and the status line are drawn (see
 :func:`build_application`). The rest of this text describes the
-full-screen mode; the keys are the same except the scroll keys and F2.
+full-screen mode; the keys are the same except the scroll keys.
 
 The only module of the package that imports ``prompt_toolkit`` (optional
 extra ``[tui]``), and only inside functions: importing this module never
@@ -94,23 +96,23 @@ Keys (the pure ``*_action`` functions below, testable without
   input (else they move the cursor of the input). Reaching the last line
   follows again. Enter with a non-blank input goes back to the bottom;
   ``/clear`` resets the scroll (:func:`scroll_after_enter`);
-- F2: turns the selection mode off or on (:class:`SelectionMode`, ON when
-  the application opens, R5-5: text selection with a plain drag like
-  Claude Code). While it is on, ``Application.mouse_support`` (a filter
-  evaluated at every render) is False, so prompt_toolkit keeps the mouse
-  capture of the terminal off and the terminal itself can select and copy
-  text. F2 turns the mouse scroll on (capture on, the status bar starts
-  with :data:`MOUSE_MODE_MARKER`) and F2 again back to the selection.
-  F2 never calls the controller (a running turn goes on, the input is
-  kept); every other key works the same in both modes.
-
-Mouse (mouse scroll on with F2, selection mode off): the wheel over the chat pane scrolls it by
+Mouse (R5-7, always captured in the full-screen mode, like Claude Code):
+the wheel over the chat pane scrolls it by
 :data:`~ostack_agent.tui.scroll.WHEEL_ROWS` lines through the same
 :class:`~ostack_agent.tui.scroll.ChatScroll` (never the built-in scroll of
 the ``Window``); a click on the marker line goes back to the bottom
-(:func:`~ostack_agent.tui.scroll.chat_mouse_action`); every other mouse
-event on the chat pane does nothing. A mouse event counts as a key press
-(it disarms the Ctrl-D exit confirmation).
+(:func:`~ostack_agent.tui.scroll.chat_mouse_action`). A left-button drag
+over the chat pane selects text
+(:class:`~ostack_agent.tui.selection.TextSelection`, drawn reversed by
+:func:`~ostack_agent.tui.selection.highlight`); on release the selected
+plain text (:func:`~ostack_agent.tui.selection.selected_text`) is sent to
+the terminal clipboard as one OSC 52 sequence through the same writer as
+``/copy`` and the status bar starts with :func:`copy_notice` for
+:data:`NOTICE_S` seconds. A plain click clears the selection; it stays
+(also while scrolling) until the next click, ``/clear`` or a collapsed
+tool block. Shift+drag is left to the
+terminal (most terminals select natively then). A mouse event counts as a
+key press (it disarms the Ctrl-D exit confirmation).
 
 ``/copy`` without a file: the controller gets :func:`clipboard_writer` of
 the application's own prompt_toolkit output (never ``sys.stdout``
@@ -124,6 +126,7 @@ without any event. No child process, no network access, no
 file access (``/copy FILE.md`` and ``/export`` write through the controller).
 """
 
+import time
 from dataclasses import dataclass
 from os import environ as _process_environ
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -131,9 +134,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ostack_agent import __version__
 from ostack_agent.agent_app import MAX_LINE_CHARS
 from ostack_agent.tui.banner import DEFAULT_COLUMNS, NOT_TEXT, banner_lines
+from ostack_agent.tui.clipboard import osc52_sequence
 from ostack_agent.tui.controller import RESULT_EXIT, ChatController
 from ostack_agent.tui.inline import (
-    CHAT_MODE_FULL_SCREEN,
+    CHAT_MODE_INLINE,
     INLINE_TIPS,
     Transcript,
     chat_mode,
@@ -155,6 +159,16 @@ from ostack_agent.tui.scroll import (
     apply_mouse_action,
     chat_mouse_action,
     marker_line,
+)
+from ostack_agent.tui.selection import (
+    SELECT_END,
+    SELECT_EXTEND,
+    SELECT_START,
+    TextSelection,
+    highlight,
+    pad_empty_lines,
+    selected_text,
+    selection_event,
 )
 from ostack_agent.tui.view import (
     ANSWER_STYLES,
@@ -247,13 +261,18 @@ STYLE_RULES = {
     # (bold also without color).
     "menu": "ansibrightblack",
     "menu-selected": "bold ansicyan",
+    # Mouse selection of the chat pane (reverse also without color).
+    "selected": "reverse",
 }
 
 # One line of at most 80 columns (the width of the full banner).
-TUI_TIPS = "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, F2 mouse"
-# The start of the status bar while the mouse scroll is on (F2; the
-# selection mode is off).
-MOUSE_MODE_MARKER = "mouse scroll (F2: back to text selection)"
+TUI_TIPS = "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, drag copies"
+# The start of the status bar right after a mouse selection was copied (or
+# could not be), for NOTICE_S seconds.
+COPIED_NOTICE = "copied {count} characters"
+COPY_TOO_LARGE_NOTICE = "selection too large to copy, use /copy FILE.md"
+COPY_FAILED_NOTICE = "copy failed, use /copy FILE.md"
+NOTICE_S = 3.0
 # The note of the first Ctrl-D on an empty input (ExitConfirm armed).
 EXIT_CONFIRM_NOTE = "press Ctrl-D again to exit"
 NO_COLOR_ENV = "NO_COLOR"
@@ -403,28 +422,6 @@ def toggle_action(controller: ChatController) -> Action:
     return Action()
 
 
-class SelectionMode:
-    """The selection mode of F2: pure state, no I/O, no terminal escape.
-
-    On by default (R5-5: the terminal selects text with a plain drag, like
-    Claude Code). :meth:`mouse_enabled` is what the application's
-    ``mouse_support`` filter asks at every render; prompt_toolkit itself
-    turns the terminal's mouse capture on or off from it.
-    """
-
-    def __init__(self) -> None:
-        self.active = True
-
-    def toggle(self) -> bool:
-        """Turn the mode on or off; True when it is now on."""
-        self.active = not self.active
-        return self.active
-
-    def mouse_enabled(self) -> bool:
-        """True while the mode is off (the mouse drives the chat pane)."""
-        return not self.active
-
-
 def clipboard_writer(output: Any) -> Callable[[str], None]:
     """The ``/copy`` writer: ``output.write_raw(sequence)`` then ``output.flush()``.
 
@@ -440,6 +437,30 @@ def clipboard_writer(output: Any) -> Callable[[str], None]:
         output.flush()
 
     return write
+
+
+def copy_notice(text: str, write: Optional[Callable[[str], None]]) -> str:
+    """Copy ``text`` (a mouse selection) through ``write``; the status notice.
+
+    ``write`` is the ``/copy`` writer (:func:`clipboard_writer`); it gets
+    the one OSC 52 sequence of
+    :func:`~ostack_agent.tui.clipboard.osc52_sequence`. Too large:
+    :data:`COPY_TOO_LARGE_NOTICE`, nothing written; no writer or a failing
+    one: :data:`COPY_FAILED_NOTICE`. Never raises.
+    """
+    try:
+        sequence = osc52_sequence(text)
+    except Exception:  # not a str: nothing to copy
+        return COPY_FAILED_NOTICE
+    if sequence is None:
+        return COPY_TOO_LARGE_NOTICE if text else COPY_FAILED_NOTICE
+    if write is None:
+        return COPY_FAILED_NOTICE
+    try:
+        write(sequence)
+    except Exception:  # a broken output must never break the screen
+        return COPY_FAILED_NOTICE
+    return COPIED_NOTICE.format(count=len(text))
 
 
 def style_rules(environ: Mapping[str, str]) -> Dict[str, str]:
@@ -593,12 +614,12 @@ def status_source(status: Status) -> Callable[[], str]:
     return current
 
 
-def status_bar_text(controller: Any, status_text: str, mouse: bool = False) -> str:
+def status_bar_text(controller: Any, status_text: str, notice: Optional[str] = None) -> str:
     """The status bar: ``status_text``, then the last-turn statistics once known.
 
-    With ``mouse`` (the mouse scroll of F2 is on) the line starts with
-    :data:`MOUSE_MODE_MARKER` + :data:`STATUS_STATS_SEPARATOR` (first,
-    so the cut never hides it), flattened to one line and cut to
+    With a ``notice`` (a non-empty str: the copy notice of a mouse
+    selection) the line starts with it + :data:`STATUS_STATS_SEPARATOR`
+    (first, so the cut never hides it), flattened to one line and cut to
     :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`; without it the text is
     exactly the one described below.
 
@@ -612,13 +633,10 @@ def status_bar_text(controller: Any, status_text: str, mouse: bool = False) -> s
     ``status_text``.
     """
     text = _status_with_stats(controller, status_text)
-    if mouse is not True:
+    if not isinstance(notice, str) or not notice:
         return text
-    try:
-        line = f"{MOUSE_MODE_MARKER}{STATUS_STATS_SEPARATOR}{text}"
-        return line.translate(_LINE_BREAKS)[:MAX_LINE_CHARS]
-    except Exception:  # never break the screen: the marker alone
-        return MOUSE_MODE_MARKER
+    line = f"{notice}{STATUS_STATS_SEPARATOR}{text}"
+    return line.translate(_LINE_BREAKS)[:MAX_LINE_CHARS]
 
 
 def _status_with_stats(controller: Any, status_text: str) -> str:
@@ -652,7 +670,9 @@ def build_application(
 ) -> Any:
     """Build the full-screen ``Application`` (needs ``prompt_toolkit``).
 
-    With ``inline`` (R5-6, the default of :func:`run_app`) it is the inline
+    The full-screen chat (the default of :func:`run_app`) always captures
+    the mouse: wheel scroll and drag selection of the chat pane (see the
+    module text). With ``inline`` (R5-6, ``OSTACK_AGENT_TUI=inline``) it is the inline
     chat instead: no alternate screen and no mouse capture, so the terminal
     scrolls and selects text itself. The banner, then every finished part of
     the conversation, is printed once above the application into the
@@ -661,7 +681,7 @@ def build_application(
     the application only draws the lines of the running turn not printed
     yet (their last screen rows, :func:`~ostack_agent.tui.inline.live_tail`),
     the progress line, the input box, the slash menu and the status line,
-    and erases them on exit. The scroll keys and F2 are not bound (Home/End
+    and erases them on exit. The scroll keys are not bound (Home/End
     move the cursor of the input); :func:`run_app` prints what is left after
     the turn ended. Every other key works as in the full-screen chat.
 
@@ -687,8 +707,14 @@ def build_application(
     from prompt_toolkit.styles import Style
 
     status_text = status_source(status)
-    selection = SelectionMode()
+    selection = TextSelection()
+    # The copy notice of the status bar and when it goes away (monotonic).
+    notice: Dict[str, Any] = {"text": None, "until": 0.0}
     state: Dict[str, Any] = {
+        # The plain fragments of the last render (the text a selection copies).
+        "fragments": [],
+        # The conversation rows (banner included, no cut) of the last render.
+        "total": 0,
         "rows": 0,
         "page": PAGE_ROWS_FALLBACK,
         "top": False,
@@ -734,7 +760,17 @@ def build_application(
         state["top"] = scroll.at_top
         state["rows"] = chat_rows(lines, banner, progress, marker, last_row)
         state["marker"] = None if marker is None else chat_rows(lines, banner, None, None, last_row)
-        return chat_fragments(lines, banner, progress, marker, last_row)
+        # Every empty line gets one space: the UI library maps a mouse
+        # position only onto drawn characters (an empty line would be
+        # reported as row 0, column 0).
+        fragments = pad_empty_lines(chat_fragments(lines, banner, progress, marker, last_row))
+        state["fragments"] = fragments
+        # /clear or a collapsed tool block (fewer rows than before): the rows
+        # under a selection changed, so it is gone. Scrolling up never drops it.
+        if total < state["total"]:
+            selection.clear()
+        state["total"] = total
+        return highlight(fragments, selection.span)
 
     def chat_cursor() -> Point:
         # The cursor on the last shown line keeps that line at the bottom of
@@ -744,14 +780,38 @@ def build_application(
             return Point(x=0, y=0)
         return Point(x=0, y=max(state["rows"] - 1, 0))
 
+    def copy_selection(span: Any) -> None:
+        text = selected_text(state["fragments"], span)
+        if not text:
+            return
+        notice["text"] = copy_notice(text, clipboard_writer(holder[0].output) if holder else None)
+        notice["until"] = time.monotonic() + NOTICE_S
+
+    def current_notice() -> Optional[str]:
+        if notice["text"] is not None and time.monotonic() >= notice["until"]:
+            notice["text"] = None
+        return notice["text"]
+
     class ChatControl(FormattedTextControl):  # type: ignore[misc]
-        """The chat pane: the wheel and a click on the marker drive ``scroll``."""
+        """The chat pane: wheel scroll, a click on the marker, drag selection."""
 
         def mouse_handler(self, mouse_event: Any) -> Any:
-            # position.y is the line of the content (the Window maps the
-            # screen row of a wrapped line back to it).
-            row = mouse_event.position.y
-            on_marker = state["marker"] is not None and row == state["marker"]
+            # position is (character, line) of the content (the Window maps
+            # the screen cell of a wrapped line back to it).
+            position = mouse_event.position
+            event = selection_event(mouse_event.event_type, getattr(mouse_event, "button", None))
+            if event == SELECT_START:
+                selection.start(position)
+                return None
+            if event == SELECT_EXTEND:
+                selection.extend(position)
+                return None
+            if event == SELECT_END and selection.dragging:
+                span = selection.end(position)
+                if span is not None:
+                    copy_selection(span)
+                    return None
+            on_marker = state["marker"] is not None and position.y == state["marker"]
             action = chat_mouse_action(mouse_event.event_type, on_marker)
             if not apply_mouse_action(scroll, action):
                 return NotImplemented
@@ -767,10 +827,9 @@ def build_application(
         dont_extend_height=True,
     )
     chat_window.append(chat)
-    mouse_on = selection.mouse_enabled
     status_bar = Window(
         FormattedTextControl(
-            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text(), mouse_on()))],
+            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text(), current_notice()))],
             focusable=False,
         ),
         height=1,
@@ -1016,12 +1075,6 @@ def build_application(
     def _toggle(event: Any) -> None:
         apply(event, toggle_action(controller))
 
-    # F2: text selection (default) <-> mouse scroll. Only the state changes; the mouse_support
-    # filter below reads it at the next render (the key press redraws).
-    @bindings.add("f2", eager=True, filter=full)
-    def _selection(event: Any) -> None:
-        selection.toggle()
-
     if inline:
         live = Window(
             FormattedTextControl(live_fragments, focusable=False),
@@ -1037,7 +1090,7 @@ def build_application(
         key_bindings=bindings,
         style=Style.from_dict(style_rules(_process_environ if environ is None else environ)),
         full_screen=not inline,
-        mouse_support=False if inline else Condition(selection.mouse_enabled),
+        mouse_support=not inline,
         erase_when_done=inline,
         refresh_interval=REFRESH_INTERVAL_S,
         input=input,
@@ -1069,16 +1122,16 @@ def run_app(
     """Run the application; the exit code (0 or 130).
 
     ``credential`` is the banner line of :func:`build_application`.
-    ``inline`` None (the default) is the inline chat unless the environment
-    (``environ``, default the process environment) asks for the full screen
-    (:func:`~ostack_agent.tui.inline.chat_mode`). On every exit path the
+    ``inline`` None (the default) is the full-screen chat unless the
+    environment (``environ``, default the process environment) asks for the
+    inline one (:func:`~ostack_agent.tui.inline.chat_mode`). On every exit path the
     active turn is cancelled and waited for (bounded by
     :data:`EXIT_WAIT_S`), the inline chat prints what is left of the
     conversation and the redraw callback is removed.
     """
     if inline is None:
         env = _process_environ if environ is None else environ
-        inline = chat_mode(env) != CHAT_MODE_FULL_SCREEN
+        inline = chat_mode(env) == CHAT_MODE_INLINE
     app = build_application(
         controller,
         status,

@@ -1,4 +1,4 @@
-"""Pure parts of the inline chat screen (R5-6), like Claude Code's.
+"""Pure parts of the inline chat screen (R5-6, opt-in since R5-7).
 
 The inline chat does not take the whole screen: the finished conversation is
 printed once into the terminal's own scrollback, so the terminal scrolls it
@@ -9,14 +9,15 @@ menu and the status line.
 
 :class:`Transcript` remembers what was printed and gives what to print next;
 :func:`live_tail` cuts the live lines to the rows left on the screen;
-:func:`chat_mode` picks the inline or the full-screen chat from the
-environment. No UI library, no I/O.
+:func:`chat_mode` picks the full-screen (default since R5-7) or the inline
+chat from the environment. No UI library, no I/O.
 """
 
 from typing import List, Mapping, Sequence, Tuple
 
-# The environment variable that picks the old full-screen chat (alternate
-# screen, its own scroll keys and F2 mouse scroll) instead of the inline one.
+# The environment variable that picks the inline chat (``inline``) instead
+# of the full-screen one (the default since R5-7: alternate screen, wheel
+# scroll and drag selection of its own, like Claude Code).
 CHAT_MODE_ENV = "OSTACK_AGENT_TUI"
 CHAT_MODE_FULL_SCREEN = "fullscreen"
 CHAT_MODE_INLINE = "inline"
@@ -27,19 +28,20 @@ Line = Tuple[str, str]
 
 
 def chat_mode(environ: Mapping[str, str]) -> str:
-    """:data:`CHAT_MODE_FULL_SCREEN` when the environment asks for it, else inline.
+    """:data:`CHAT_MODE_INLINE` when the environment asks for it, else full screen.
 
-    Only the exact value ``fullscreen`` (case and surrounding blanks
-    ignored) of :data:`CHAT_MODE_ENV` picks the full-screen chat; anything
-    else, a missing variable or a broken mapping is the inline chat.
+    Only the exact value ``inline`` (case and surrounding blanks ignored)
+    of :data:`CHAT_MODE_ENV` picks the inline chat; anything else (also
+    ``fullscreen``), a missing variable or a broken mapping is the
+    full-screen chat.
     """
     try:
         value = environ.get(CHAT_MODE_ENV, "")
-        if isinstance(value, str) and value.strip().lower() == CHAT_MODE_FULL_SCREEN:
-            return CHAT_MODE_FULL_SCREEN
+        if isinstance(value, str) and value.strip().lower() == CHAT_MODE_INLINE:
+            return CHAT_MODE_INLINE
     except Exception:  # noqa: S110  # nosec B110  # a broken environment: the default
         pass
-    return CHAT_MODE_INLINE
+    return CHAT_MODE_FULL_SCREEN
 
 
 def _common_prefix(old: Sequence[Line], new: Sequence[Line]) -> int:

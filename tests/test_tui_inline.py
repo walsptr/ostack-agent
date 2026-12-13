@@ -44,12 +44,13 @@ _ESCAPES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 @pytest.mark.parametrize(
     "value, mode",
     [
-        (None, CHAT_MODE_INLINE),
-        ("", CHAT_MODE_INLINE),
-        ("inline", CHAT_MODE_INLINE),
-        ("full", CHAT_MODE_INLINE),
+        # R5-7: the full screen is the default again, inline is opt-in.
+        (None, CHAT_MODE_FULL_SCREEN),
+        ("", CHAT_MODE_FULL_SCREEN),
         ("fullscreen", CHAT_MODE_FULL_SCREEN),
-        (" FullScreen \n", CHAT_MODE_FULL_SCREEN),
+        ("inlined", CHAT_MODE_FULL_SCREEN),
+        ("inline", CHAT_MODE_INLINE),
+        (" InLine \n", CHAT_MODE_INLINE),
     ],
 )
 def test_chat_mode(value: Any, mode: str) -> None:
@@ -62,8 +63,8 @@ def test_chat_mode_never_raises() -> None:
         def get(self, *args: Any) -> Any:
             raise RuntimeError("broken")
 
-    assert chat_mode(Broken()) == CHAT_MODE_INLINE
-    assert chat_mode({CHAT_MODE_ENV: 1}) == CHAT_MODE_INLINE  # type: ignore[dict-item]
+    assert chat_mode(Broken()) == CHAT_MODE_FULL_SCREEN
+    assert chat_mode({CHAT_MODE_ENV: 1}) == CHAT_MODE_FULL_SCREEN  # type: ignore[dict-item]
 
 
 def test_inline_tips_fit_the_banner() -> None:
@@ -177,7 +178,7 @@ def test_build_inline_application_no_alternate_screen_no_mouse() -> None:
     assert getattr(full, "ostack_print_rest", None) is None
 
 
-def test_scroll_keys_and_f2_inactive_inline() -> None:
+def test_scroll_keys_inactive_inline() -> None:
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.keys import Keys
 
@@ -188,12 +189,13 @@ def test_scroll_keys_and_f2_inactive_inline() -> None:
             application = app_mod.build_application(
                 c, STATUS, input=inp, output=output, inline=inline
             )
-        for key in (Keys.PageUp, Keys.PageDown, Keys.F2, Keys.ShiftUp, Keys.ShiftDown):
+        assert application.mouse_support() is (not inline)
+        for key in (Keys.PageUp, Keys.PageDown, Keys.ShiftUp, Keys.ShiftDown):
             (binding,) = [b for b in application.key_bindings.bindings if b.keys == (key,)]
             assert binding.filter() is active, (inline, key)
 
 
-def test_run_app_picks_inline_unless_fullscreen(monkeypatch) -> None:
+def test_run_app_picks_fullscreen_unless_inline(monkeypatch) -> None:
     seen: List[Any] = []
 
     class Stop(Exception):
@@ -210,10 +212,10 @@ def test_run_app_picks_inline_unless_fullscreen(monkeypatch) -> None:
             app_mod.run_app(c, STATUS, environ=environ)
     with pytest.raises(Stop):
         app_mod.run_app(c, STATUS, environ={CHAT_MODE_ENV: "fullscreen"}, inline=True)
-    monkeypatch.setenv(CHAT_MODE_ENV, "fullscreen")
+    monkeypatch.setenv(CHAT_MODE_ENV, "inline")
     with pytest.raises(Stop):
         app_mod.run_app(c, STATUS)
-    assert seen == [True, False, True, True, False]
+    assert seen == [False, False, True, True, True]
 
 
 def test_e2e_inline_prints_banner_and_conversation_into_the_scrollback() -> None:
