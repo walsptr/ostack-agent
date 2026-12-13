@@ -37,15 +37,15 @@ the commit it was built from.
   a new file with the rules of `/export` (`.md`, never overwritten, no
   symlink, mode 0600, path never shown). `/help` and the slash hint list
   it; the line-based chat is unchanged.
-- Full-screen chat (both providers): F2 turns a selection mode on or off.
-  While it is on the mouse capture is off, so the terminal can select and
-  copy text with a plain drag, and the status bar starts with
-  `selection mode (F2: back to mouse scroll)`; the keyboard keys (scroll,
-  Enter, Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab, history) work as before and a
-  running turn is never cancelled. The chat opens with the mode off
-  (mouse wheel scroll as before). The banner tips line now names F2 and
-  Shift+drag: `/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or
-  Shift+drag selects text`.
+- Full-screen chat (both providers) opens in a selection mode, like
+  Claude Code: the mouse capture is off, so a plain drag selects and copies
+  text. F2 turns the mouse scroll on (wheel scroll, click on the
+  `v new messages` line; the status bar starts with
+  `mouse scroll (F2: back to text selection)`) and F2 again goes back. The
+  keyboard keys (scroll, Enter, Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab, history)
+  work the same in both modes and a running turn is never cancelled. The
+  banner tips line: `/help, Esc or Ctrl-C cancels, Ctrl-D twice exits,
+  PgUp/PgDn scrolls, F2 mouse`.
 - `ostack-agent login --manual`: the existing paste flow (prompt, messages
   and exit codes unchanged; plain `login` still uses it). `--manual` given
   twice or next to any other argument exits 2 with the fixed line, never

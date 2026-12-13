@@ -83,15 +83,17 @@ Keys (the pure ``*_action`` functions below, testable without
   input (else they move the cursor of the input). Reaching the last line
   follows again. Enter with a non-blank input goes back to the bottom;
   ``/clear`` resets the scroll (:func:`scroll_after_enter`);
-- F2: turns the selection mode on or off (:class:`SelectionMode`, off when
-  the application opens). While it is on, ``Application.mouse_support``
-  (a filter evaluated at every render) is False, so prompt_toolkit turns
-  the mouse capture of the terminal off and the terminal itself can select
-  and copy text; the status bar starts with :data:`SELECTION_MODE_MARKER`.
+- F2: turns the selection mode off or on (:class:`SelectionMode`, ON when
+  the application opens, R5-5: text selection with a plain drag like
+  Claude Code). While it is on, ``Application.mouse_support`` (a filter
+  evaluated at every render) is False, so prompt_toolkit keeps the mouse
+  capture of the terminal off and the terminal itself can select and copy
+  text. F2 turns the mouse scroll on (capture on, the status bar starts
+  with :data:`MOUSE_MODE_MARKER`) and F2 again back to the selection.
   F2 never calls the controller (a running turn goes on, the input is
-  kept); every other key works as with the mode off.
+  kept); every other key works the same in both modes.
 
-Mouse (mouse support on, selection mode off): the wheel over the chat pane scrolls it by
+Mouse (mouse scroll on with F2, selection mode off): the wheel over the chat pane scrolls it by
 :data:`~ostack_agent.tui.scroll.WHEEL_ROWS` lines through the same
 :class:`~ostack_agent.tui.scroll.ChatScroll` (never the built-in scroll of
 the ``Window``); a click on the marker line goes back to the bottom
@@ -230,9 +232,10 @@ STYLE_RULES = {
 }
 
 # One line of at most 80 columns (the width of the full banner).
-TUI_TIPS = "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or Shift+drag selects text"
-# The start of the status bar while the selection mode is on (F2).
-SELECTION_MODE_MARKER = "selection mode (F2: back to mouse scroll)"
+TUI_TIPS = "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, F2 mouse"
+# The start of the status bar while the mouse scroll is on (F2; the
+# selection mode is off).
+MOUSE_MODE_MARKER = "mouse scroll (F2: back to text selection)"
 # The note of the first Ctrl-D on an empty input (ExitConfirm armed).
 EXIT_CONFIRM_NOTE = "press Ctrl-D again to exit"
 NO_COLOR_ENV = "NO_COLOR"
@@ -385,13 +388,14 @@ def toggle_action(controller: ChatController) -> Action:
 class SelectionMode:
     """The selection mode of F2: pure state, no I/O, no terminal escape.
 
-    Off by default. :meth:`mouse_enabled` is what the application's
+    On by default (R5-5: the terminal selects text with a plain drag, like
+    Claude Code). :meth:`mouse_enabled` is what the application's
     ``mouse_support`` filter asks at every render; prompt_toolkit itself
     turns the terminal's mouse capture on or off from it.
     """
 
     def __init__(self) -> None:
-        self.active = False
+        self.active = True
 
     def toggle(self) -> bool:
         """Turn the mode on or off; True when it is now on."""
@@ -571,11 +575,11 @@ def status_source(status: Status) -> Callable[[], str]:
     return current
 
 
-def status_bar_text(controller: Any, status_text: str, selection: bool = False) -> str:
+def status_bar_text(controller: Any, status_text: str, mouse: bool = False) -> str:
     """The status bar: ``status_text``, then the last-turn statistics once known.
 
-    With ``selection`` (the F2 selection mode is on) the line starts with
-    :data:`SELECTION_MODE_MARKER` + :data:`STATUS_STATS_SEPARATOR` (first,
+    With ``mouse`` (the mouse scroll of F2 is on) the line starts with
+    :data:`MOUSE_MODE_MARKER` + :data:`STATUS_STATS_SEPARATOR` (first,
     so the cut never hides it), flattened to one line and cut to
     :data:`~ostack_agent.agent_app.MAX_LINE_CHARS`; without it the text is
     exactly the one described below.
@@ -590,13 +594,13 @@ def status_bar_text(controller: Any, status_text: str, selection: bool = False) 
     ``status_text``.
     """
     text = _status_with_stats(controller, status_text)
-    if selection is not True:
+    if mouse is not True:
         return text
     try:
-        line = f"{SELECTION_MODE_MARKER}{STATUS_STATS_SEPARATOR}{text}"
+        line = f"{MOUSE_MODE_MARKER}{STATUS_STATS_SEPARATOR}{text}"
         return line.translate(_LINE_BREAKS)[:MAX_LINE_CHARS]
     except Exception:  # never break the screen: the marker alone
-        return SELECTION_MODE_MARKER
+        return MOUSE_MODE_MARKER
 
 
 def _status_with_stats(controller: Any, status_text: str) -> str:
@@ -731,9 +735,10 @@ def build_application(
         dont_extend_height=True,
     )
     chat_window.append(chat)
+    mouse_on = selection.mouse_enabled
     status_bar = Window(
         FormattedTextControl(
-            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text(), selection.active))],
+            lambda: [(STYLE_STATUS, status_bar_text(controller, status_text(), mouse_on()))],
             focusable=False,
         ),
         height=1,
@@ -918,7 +923,7 @@ def build_application(
     def _toggle(event: Any) -> None:
         apply(event, toggle_action(controller))
 
-    # F2: the selection mode. Only the state changes; the mouse_support
+    # F2: text selection (default) <-> mouse scroll. Only the state changes; the mouse_support
     # filter below reads it at the next render (the key press redraws).
     @bindings.add("f2", eager=True)
     def _selection(event: Any) -> None:

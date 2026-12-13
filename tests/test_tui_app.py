@@ -554,11 +554,11 @@ def test_chat_fragments_with_banner_then_empty_line() -> None:
 
 def test_tui_tips_name_only_existing_keys() -> None:
     tips = app_mod.TUI_TIPS
-    assert tips == "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, F2 or Shift+drag selects text"
+    assert tips == "/help, Esc or Ctrl-C cancels, Ctrl-D twice exits, PgUp/PgDn scrolls, F2 mouse"
     assert tips.isascii() and tips.isprintable()
     # One line that fits the full banner (80 columns) without a cut.
     assert len(tips) <= 80
-    assert "F2" in tips and "Shift+drag" in tips
+    assert "F2" in tips and "PgUp/PgDn" in tips
     source = APP.read_text(encoding="utf-8")
     assert "Esc comes with the interrupt key work" not in source
 
@@ -1921,14 +1921,15 @@ def _marker_screen_row(application: Any) -> Optional[int]:
     return None
 
 
-def test_mouse_support_on_and_mouse_binding_loaded() -> None:
+def test_mouse_support_off_at_start_and_mouse_binding_loaded() -> None:
     pytest.importorskip("prompt_toolkit")
     from prompt_toolkit.output import DummyOutput
 
     c = _make(FakeTurns())
     with _pipe_input() as inp:
         application = app_mod.build_application(c, STATUS, input=inp, output=DummyOutput())
-    assert application.mouse_support() is True
+    # R5-5: selection first; the mouse scroll is one F2 away.
+    assert application.mouse_support() is False
 
 
 def test_e2e_mouse_wheel_scroll_marker_and_click() -> None:
@@ -2027,6 +2028,9 @@ def test_readme_documents_mouse_wheel_marker_click_and_shift_drag() -> None:
     assert f"scrolls it by {WHEEL_ROWS} lines per notch" in text
     assert f"a click on the `{marker_line(80)}` line jumps back to the bottom" in text
     assert "Shift held down while dragging" in text
+    # R5-5: the selection mode is the default and F2 turns the wheel on.
+    assert "on when the chat opens" in text and "plain drag (no Shift" in text
+    assert "`mouse scroll (F2: back to text selection)`" in text
 
 
 # --------------------------------------------------------------------------
@@ -2278,7 +2282,8 @@ def test_e2e_input_box_follows_the_conversation() -> None:
 
 
 # --------------------------------------------------------------------------
-# selection mode (F2): mouse capture off so the terminal can select text
+# selection mode (on at start, R5-5): mouse capture off so the terminal can
+# select text; F2 turns the mouse scroll on and off
 # --------------------------------------------------------------------------
 
 F2 = "\x1bOQ"
@@ -2286,20 +2291,20 @@ F2 = "\x1bOQ"
 
 def test_selection_mode_pure_state() -> None:
     mode = app_mod.SelectionMode()
-    assert mode.active is False and mode.mouse_enabled() is True
-    assert mode.toggle() is True
     assert mode.active is True and mode.mouse_enabled() is False
     assert mode.toggle() is False
     assert mode.active is False and mode.mouse_enabled() is True
+    assert mode.toggle() is True
+    assert mode.active is True and mode.mouse_enabled() is False
 
 
 def test_selection_mode_marker_is_fixed_ascii() -> None:
-    marker = app_mod.SELECTION_MODE_MARKER
-    assert marker == "selection mode (F2: back to mouse scroll)"
+    marker = app_mod.MOUSE_MODE_MARKER
+    assert marker == "mouse scroll (F2: back to text selection)"
     assert marker.isascii() and marker.isprintable()
 
 
-def test_status_bar_text_selection_off_is_unchanged() -> None:
+def test_status_bar_text_mouse_off_is_unchanged() -> None:
     last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
     for controller in (object(), _FakeController(last)):
         assert app_mod.status_bar_text(controller, STATUS, False) == app_mod.status_bar_text(
@@ -2310,8 +2315,8 @@ def test_status_bar_text_selection_off_is_unchanged() -> None:
     assert app_mod.status_bar_text(object(), STATUS, 1) is STATUS  # type: ignore[arg-type]
 
 
-def test_status_bar_text_selection_on() -> None:
-    marker = app_mod.SELECTION_MODE_MARKER
+def test_status_bar_text_mouse_on() -> None:
+    marker = app_mod.MOUSE_MODE_MARKER
     assert app_mod.status_bar_text(object(), STATUS, True) == f"{marker}  |  {STATUS}"
     last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
     assert (
@@ -2323,22 +2328,22 @@ def test_status_bar_text_selection_on() -> None:
     assert text == f"{marker}  |  {STATUS}" and "hunter2" not in text
 
 
-def test_status_bar_text_selection_on_one_line_and_capped() -> None:
+def test_status_bar_text_mouse_on_one_line_and_capped() -> None:
     last = app_mod.LastTurn(seconds=1.0, usage=Usage(1, 2))
     text = app_mod.status_bar_text(_FakeController(last), "a\nb\r" + "x" * 1000, True)
     assert "\n" not in text and "\r" not in text
     assert len(text) == agent_app.MAX_LINE_CHARS
     # The marker comes first: the cut never hides it.
-    assert text.startswith(app_mod.SELECTION_MODE_MARKER + "  |  a b ")
+    assert text.startswith(app_mod.MOUSE_MODE_MARKER + "  |  a b ")
     short = app_mod.status_bar_text(object(), "s\nt", True)
-    assert short == app_mod.SELECTION_MODE_MARKER + "  |  s t"
+    assert short == app_mod.MOUSE_MODE_MARKER + "  |  s t"
 
 
-def test_status_bar_text_selection_never_raises(monkeypatch) -> None:
+def test_status_bar_text_mouse_never_raises(monkeypatch) -> None:
     # A failing flatten of the joined line gives the marker alone.
     monkeypatch.setattr(app_mod, "_LINE_BREAKS", None)
     text = app_mod.status_bar_text(object(), STATUS, True)
-    assert text == app_mod.SELECTION_MODE_MARKER
+    assert text == app_mod.MOUSE_MODE_MARKER
 
 
 def test_f2_binding_exists_once_and_mouse_support_is_a_filter() -> None:
@@ -2353,7 +2358,8 @@ def test_f2_binding_exists_once_and_mouse_support_is_a_filter() -> None:
     found = [b for b in application.key_bindings.bindings if tuple(b.keys) == (Keys.F2,)]
     assert len(found) == 1
     assert isinstance(application.mouse_support, Filter)
-    assert application.mouse_support() is True
+    # R5-5: the chat opens in the selection mode (mouse capture off).
+    assert application.mouse_support() is False
 
 
 def test_e2e_f2_toggles_mouse_support_marker_and_keeps_input() -> None:
@@ -2373,24 +2379,24 @@ def test_e2e_f2_toggles_mouse_support_marker_and_keeps_input() -> None:
         assert _until(lambda: bool(holder))
         application = holder[0]
         buffer = application.current_buffer
-        assert application.mouse_support() is True
+        assert application.mouse_support() is False
         assert bar() == STATUS
         send("half typed")
         assert _until(lambda: buffer.text == "half typed")
         send(F2)
-        assert _until(lambda: application.mouse_support() is False)
-        assert _until(lambda: bar() == f"{app_mod.SELECTION_MODE_MARKER}  |  {STATUS}")
+        assert _until(lambda: application.mouse_support() is True)
+        assert _until(lambda: bar() == f"{app_mod.MOUSE_MODE_MARKER}  |  {STATUS}")
         assert buffer.text == "half typed" and buffer.cursor_position == len("half typed")
-        # Typing and Enter work as before while the mode is on.
+        # Typing and Enter work as before while the mouse scroll is on.
         send(" q\r")
         assert _until(lambda: "the answer" in _texts(c) and not c.busy)
-        assert application.mouse_support() is False
+        assert application.mouse_support() is True
         with_stats = app_mod.status_bar_text(c, STATUS)
         assert with_stats.startswith(STATUS + "  |  last: ")
-        assert _until(lambda: bar() == f"{app_mod.SELECTION_MODE_MARKER}  |  {with_stats}")
+        assert _until(lambda: bar() == f"{app_mod.MOUSE_MODE_MARKER}  |  {with_stats}")
         send(F2)
-        assert _until(lambda: application.mouse_support() is True)
-        # Mode off: byte for byte the status bar without the mode.
+        assert _until(lambda: application.mouse_support() is False)
+        # Selection again: byte for byte the status bar without the marker.
         assert _until(lambda: bar() == with_stats)
         seen.append(buffer.text)
         send("/exit\r")
@@ -2415,6 +2421,9 @@ def test_e2e_f2_during_a_turn_does_not_cancel_and_keys_still_work() -> None:
         assert turns.started.wait(WAIT)
         assert _until(lambda: scroll.total > 80 and scroll.follow)
         application = holder[0]
+        assert application.mouse_support() is False
+        send(F2)
+        assert _until(lambda: application.mouse_support() is True)
         send(F2)
         assert _until(lambda: application.mouse_support() is False)
         time.sleep(0.1)

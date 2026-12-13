@@ -1912,8 +1912,8 @@ version, the status line (platform, cloud, provider, model; redacted, the
 provider key and `base_url` replaced, deploy root and home shown as `.` and
 `~`) and a tips line. In the full-screen chat it stays at the top of the chat
 pane (also after `/clear`) and follows the terminal width; its tips name
-`/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice (exit) and F2 or
-Shift+drag (select text, see the selection mode below). The line-based chat
+`/help`, Esc or Ctrl-C (cancel the turn), Ctrl-D twice (exit), PgUp/PgDn
+(scroll) and F2 (mouse scroll, see the selection mode below). The line-based chat
 writes it once on stderr before the first `> ` prompt, never on stdout, with
 the tips line `/help for commands, /exit to leave` (the only time the tips
 are shown; there is no second ready line). Its status line shows
@@ -3552,26 +3552,25 @@ closes).
   down to the last line, follows again and removes it. Sending a question
   or command (Enter on a non-empty input) also jumps back to the bottom,
   and `/clear` resets the scroll.
-- Mouse: the wheel over the conversation scrolls it by 3 lines per notch
-  (the same scroll as the keys: scrolling down to the last line follows
-  again), and a click on the `v new messages - End to jump` line jumps back
-  to the bottom. Other clicks on the conversation do nothing; a click in
-  the input moves its cursor, and the wheel over the input never changes
-  its text. While mouse support is on, the terminal sends mouse events to
-  the application, so selecting text with the mouse usually needs Shift
-  held down while dragging (Option/Alt in some terminals, e.g. iTerm2).
-- Selection mode (F2, both providers): F2 turns the mouse capture off so
-  the terminal itself can select and copy text with a plain drag; the
-  status bar then starts with `selection mode (F2: back to mouse scroll)`.
-  F2 again turns the capture back on (wheel scroll and the click on the
-  `v new messages` line work again). The chat opens with the mode off.
-  F2 works while a turn runs: it never cancels the turn and never changes
-  the input. In the selection mode the keyboard keeps working as before:
-  PageUp/PageDown, Shift+Up/Shift+Down, Home/End on an empty input, Enter,
-  Esc/Ctrl-C, Ctrl-D, Ctrl-T, Tab and Up/Down. Without the capture some
-  terminals turn the mouse wheel into Up/Down arrow keys on the full
-  screen; that only walks the input history (it never sends anything),
-  so scroll the conversation with the keys while the mode is on.
+- Selection mode (both providers, on when the chat opens): like Claude
+  Code, the mouse capture is off, so the terminal itself selects and
+  copies text with a plain drag (no Shift, no key first). Scroll the
+  conversation with the keys above. Without the capture some terminals
+  turn the mouse wheel into Up/Down arrow keys on the full screen; that
+  only walks the input history (it never sends anything, Down brings the
+  draft back).
+- Mouse scroll (F2, both providers): F2 turns the mouse capture on; the
+  status bar then starts with `mouse scroll (F2: back to text selection)`.
+  The wheel over the conversation scrolls it by 3 lines per notch (the
+  same scroll as the keys: scrolling down to the last line follows again),
+  and a click on the `v new messages - End to jump` line jumps back to the
+  bottom. Other clicks on the conversation do nothing; a click in the
+  input moves its cursor, and the wheel over the input never changes its
+  text. While the capture is on, selecting text needs Shift held down
+  while dragging (Option/Alt in some terminals, e.g. iTerm2). F2 again
+  goes back to the selection mode. F2 works while a turn runs: it never
+  cancels the turn and never changes the input; every other key works the
+  same in both modes.
 - While a turn runs, the last line of the conversation shows its progress:
   an ASCII spinner, the elapsed time (`12s`, `1m05s`) and what the agent
   does (`thinking...`, `reading skill <name>`, `reading reference <path>`,
