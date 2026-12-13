@@ -954,12 +954,148 @@ Medium items, then Low.
   dev VM afterwards. Build metadata outside the source tree (temporary copy)
   or remove it after the download; test.
 
-## M5.6 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
+## M5.6 — Linux node diagnostics (linux-admin skill) (operator request, 2026-12-14)
+Goal: many incidents start in the Linux layer of a node (disk, inodes, memory,
+OOM, time, links/bonds, failed units, read-only filesystems, SELinux), not in
+an OpenStack service. The agent must check the OS health of controller,
+compute and EDPM nodes read-only and use it in RCA. Design decisions:
+DECISIONS 2026-12-14 "M5.6 Linux node diagnostics". Order: wrapper → client
+and CLI → installer → skill → RCA integration → openai-compat → lab plan.
+Every task keeps the usual DoD; one task per loop iteration.
+
+Common rules for every check (locked by tests):
+- fixed argv per check (absolute binaries as readonly constants), no free
+  input; the only arguments are a unit name (fixed allowlist or the validated
+  pattern `tripleo_[a-z0-9_]+`, max 64 chars) and a time window from the
+  fixed list `1h|6h|24h` (`oom`: `24h` only); anything else = exit 2,
+  rejected before any command runs, in the wrapper AND in the client;
+- output capped in the wrapper (lines and bytes per check, stated in the
+  protocol comment), stderr discarded, NUL bytes stripped, `timeout -k 5 15`;
+- on the client side every line goes through the normalize/redaction path
+  (journal lines may hold passwords or tokens), output short for the LLM,
+  `--json` optional;
+- root only through `sudo -n` with ONE exact-argv rule per command in
+  `/etc/sudoers.d/ostack-ro` (no wildcard, no `*`, validated `visudo -cf`);
+  journal reads through the `systemd-journal` group, never sudo;
+- process lists show `comm` only, never arguments (secrets in argv).
+
+- 1 (wrapper, resource checks): protocol version 3 (`version` prints
+  `ostack-node-wrapper 3`; v1/v2 requests unchanged). New `check` names:
+  `loadavg` (`/proc/loadavg` + `nproc`), `memory` (`free -m`, a fixed subset
+  of `/proc/meminfo`: MemTotal, MemAvailable, SwapTotal, SwapFree, Committed_AS,
+  HugePages_Total, HugePages_Free), `top` (`ps -eo
+  pid,user,%cpu,%mem,rss,comm --sort=-%cpu` first 15 rows), `df-inodes`
+  (`df -iPl`), `mounts-ro` (read-only mounts from `/proc/self/mounts`,
+  excluding a fixed list of pseudo filesystems), `file-nr`
+  (`/proc/sys/fs/file-nr`), `vmstat` (`vmstat 1 3`), `sockets` (`ss -s`).
+  Acceptance: argv per check asserted by tests (fake binaries record argv),
+  caps tested, unknown check / extra argument = exit 2, `comm` only in `top`.
+- 2 (wrapper, systemd): `failed-units` (`systemctl --failed --plain
+  --no-legend --no-pager`), `unit <name>` (`systemctl show -p
+  ActiveState,SubState,Result,NRestarts,ExecMainStatus,ActiveEnterTimestamp
+  -- <name>.service`). Allowlist (RHEL 9 / RHOSP 17.1, verified in the lab
+  plan, task 10): chronyd, sshd, openvswitch, ovs-vswitchd, ovsdb-server,
+  NetworkManager, auditd, iscsid, multipathd, rsyslog, podman, pacemaker,
+  corosync, pcsd, crond, systemd-journald, plus `tripleo_[a-z0-9_]+`.
+  Acceptance: name validation tests (`../`, spaces, `;`, upper case, too long,
+  a unit outside the list), argv tests.
+- 3 (wrapper, journal): `journal-unit <name> [1h|6h|24h]` (`journalctl -u
+  <name>.service --since -<w> -n 300 --no-pager -o short-iso`, default 1h),
+  `kernel [1h|6h|24h]` (`journalctl -k -p warning --since -<w> -n 300
+  --no-pager -o short-iso`), `oom [24h]` (kernel journal 24h filtered in the
+  wrapper with a fixed pattern: `oom-kill|Out of memory|oom_reaper`),
+  `hardware [24h]` (kernel journal 24h, fixed pattern `mce|EDAC|Machine
+  Check|Hardware Error`). Runs as `ostack-ro` in group `systemd-journal`.
+  Acceptance: window list enforced, the same name rules as `unit`, caps, a
+  test journal line with `password=...` reaches the client redacted.
+- 4 (wrapper, time and network, no root): `time` (`timedatectl show`,
+  `chronyc -n tracking`, `chronyc -n sources`), `links` (`ip -br link`,
+  `ip -br addr`), `link-stats` (`ip -s -s link`; errors/drops), `mtu` (name,
+  state, mtu from `ip -o link`), `bonds` (`/proc/net/bonding/<bond>`, bond
+  names from the directory listing validated `[a-zA-Z0-9_.-]{1,15}`, never from
+  the caller), `routes` (`ip route`, `ip -6 route`), `resolv`
+  (`/etc/resolv.conf`, comments dropped). Acceptance: argv/paths asserted,
+  caps, a bond file name outside the pattern is skipped.
+- 5 (wrapper + sudoers source, root checks): `ovs` (`sudo -n ovs-vsctl
+  show`), `ovs-bonds` (`sudo -n ovs-appctl bond/show`), `selinux`
+  (`getenforce`; `sudo -n ausearch -m AVC -ts recent -i`, cut to 100 lines).
+  One single source for the sudoers rules (a file under `node-wrapper/`
+  read by install.yml and by tests); a missing binary = one fixed line
+  (`not available on this node`), exit 1.
+  Acceptance: the exact sudoers lines are tested, no wildcard, `visudo -cf`
+  passes in the test when available.
+- 6 (client): `platform/rhosp.py` request builders and validation for every
+  v3 check (same rules as the wrapper, single tuple of names per kind);
+  version negotiation: a v3 check against a v1/v2 wrapper is refused with one
+  fixed line naming the reinstall (`node wrapper protocol 2 is too old for
+  this check; rerun node-wrapper install.yml`), v1/v2 requests keep working;
+  output normalized and redacted per check; RHOSO EDPM nodes use the same
+  wrapper. Acceptance: fixtures per check (fictitious, scrubbed), redaction
+  tests, refusal message test.
+- 7 (CLI): `ostack node <node> <check> [args]` for every check, `--json`;
+  `ostack node --role controller|compute|edpm <check>` and `ostack node
+  --all <check>`: at most 4 nodes in parallel, per-node timeout, one summary
+  line per node then the details, a failing node never hides the others.
+  Acceptance: CLI tests with a fake ssh runner, help text lists the checks,
+  argument errors exit 2 with a fixed line.
+- 8 (health): `ostack node health <node>` (also with `--role`/`--all`): one
+  screen, one line per item with OK/WARN/CRIT and the evidence value. Pure
+  parser + fixed thresholds (module constants locked by tests): disk and
+  inode use ≥90% CRIT, ≥80% WARN; load1 > 2×nproc WARN; swap used > 50% WARN;
+  any OOM kill in 24h CRIT; chrony offset > 100 ms WARN, > 1 s CRIT, not
+  synchronised CRIT; failed unit WARN, CRIT when it is an OpenStack/OVS unit
+  (`tripleo_*`, openvswitch, ovs-vswitchd, ovsdb-server, pacemaker, corosync);
+  link or bond slave down CRIT; read-only filesystem CRIT; new AVC denial
+  WARN; a check that cannot run = UNKNOWN (never OK). Acceptance: fictitious
+  fixtures for OK/WARN/CRIT/UNKNOWN per item, boundary values (exactly 80%,
+  90%, 100 ms, 1 s) tested.
+- 9 (installer): `install.yml` installs wrapper v3, the sudoers file on every
+  node role that needs it (controller, compute, EDPM; exact rules from task 5,
+  `validate: visudo -cf`), `ostack-ro` in group `systemd-journal`;
+  idempotent (second run 0 changed); `uninstall.yml` removes the group
+  membership and the new rules; `INSTALL.md` updated (check/diff first,
+  serial 1, `sshd -t`). A sync test: the check names in the wrapper = in
+  `platform/rhosp.py` = in the CLI help = in the skill = the sudoers rules.
+- 10 (skill): `.claude/skills/linux-admin/SKILL.md` (≤150 lines) +
+  `references/rhel9.md`: flow symptom → relevant checks → thresholds →
+  conclusion that quotes output lines (the evidence rules of openstack-rca);
+  symptom map: VM slow/hung → loadavg, memory, top, oom, vmstat; boot fails
+  on a compute → df, df-inodes, oom, journal-unit tripleo_nova_libvirt (or
+  the 17.1 virtqemud unit), kernel; network/VIF timeout → links, link-stats,
+  bonds, ovs, mtu, journal-unit ovs-vswitchd; DB/RabbitMQ timeout → time,
+  df, memory on controllers; random API errors → time skew, file-nr,
+  sockets; storage → mounts-ro, kernel, iscsid/multipathd. `rhel9.md`: where
+  each output comes from, what it means, controller vs compute vs EDPM
+  differences. Only recommendations for the operator; never runs a fix,
+  never suggests more credentials or access. Acceptance: skill lint test
+  (every command in the skill is a valid `ostack` command and check), size
+  limit test.
+- 11 (RCA integration): openstack-rca gets an "OS layer" step: run `ostack
+  node health` on the nodes involved (instance host, controllers that served
+  the request) before concluding a root cause in OpenStack;
+  check-control-plane suggests `ostack node health --role controller` when
+  DEGRADED; the persona/system prompt mentions Linux node diagnostics.
+  Acceptance: skill text tests, prompt test, an eval fixture scenario where
+  the root cause is a full disk on the compute.
+- 12 (openai-compat): `agent/tools.py` allowlist accepts the `node`
+  subcommand with the new checks and `health` (same validation as the CLI);
+  forbidden forms refused. Acceptance: tool tests.
+- 13 (lab plan, docs only): `prompts/lab-test-6.md`: every check on the 5
+  nodes (binary/path present on RHEL 9 / 17.1, `systemd-journal` group works,
+  sudoers rules work), safe scenarios with the operator's approval: fill a
+  test file on one compute disk to ≥80% → health WARN and RCA names the disk,
+  then delete the file; stop chronyd for a short time on one compute →
+  health time WARN/CRIT, then start it again; everything restored and
+  checked.
+
+## M5.7 — lab fixes round 5 (from RHOSP 17.1 lab test 5, 2026-12-14)
 Report: `docs/lab-tests/2026-12-14-rhosp17.1-round5.md` (section 9). Already done
 during the round (operator request): R5-1b/R5-1c (login = `claude auth login`),
 R5-4..R5-7 (Claude Code style TUI, full screen with wheel scroll and drag-to-copy).
-Not started; the operator raises TARGET to start it. Suggested order: R5-1, R5-9,
-then the Low items.
+Not started; it comes after M5.6 (Linux node diagnostics, operator decision
+2026-12-14: the Linux milestone took the number M5.6, these lab fixes moved
+to M5.7). Suggested order: R5-1, R5-9 (its stdout log entries can reuse the
+wrapper protocol work of M5.6), then the Low items.
 - R5-1 (Medium): `create-reader-credential.sh --role admin` (dedicated user): the
   first application credential create fails with Keystone 401 right after the
   role grant and password reset (likely a revocation event with one-second
